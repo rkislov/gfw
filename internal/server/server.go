@@ -38,6 +38,7 @@ type session struct {
 const sessionLifetime = 30 * 24 * time.Hour
 
 type Server struct {
+	backups               *http.Client
 	monitor               *monitor.Monitor
 	monitorMu             sync.Mutex
 	metricHistory         metricWindow
@@ -131,6 +132,7 @@ func (s *Server) Handler() http.Handler {
 	s.xdpRoutes(api)
 	s.siemRoutes(api)
 	s.monitorRoutes(api)
+	s.backupRoutes(api)
 	s.openVPNRoutes(api)
 	api.HandleFunc("POST /api/v1/vpn/{protocol}/disconnect", s.disconnectVPN)
 	api.HandleFunc("GET /api/v1/auth/me", s.me)
@@ -203,7 +205,7 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("POST /api/v1/changes/{id}/confirm", s.confirm)
 	api.HandleFunc("POST /api/v1/changes/{id}/rollback", s.rollback)
 	api.HandleFunc("GET /api/v1/audit", s.audit)
-	mux.Handle("/api/v1/", s.authorize(api))
+	mux.Handle("/api/v1/", s.authorize(s.watchChanges(api)))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
@@ -367,7 +369,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, map[string]bool{"ok": true})
 }
 
-var version = "0.22.7-dev.18.1"
+var version = "0.22.7-dev.19"
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.Store.Read(r.Context())

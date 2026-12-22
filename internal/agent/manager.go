@@ -686,6 +686,9 @@ func (m *Manager) Recover() error {
 		}
 	}
 
+	if err := m.restoreTransition(); err != nil {
+		return err
+	}
 	if m.j.Pending != nil && (m.j.Pending.Services != nil || m.j.Pending.WireGuard != nil || m.j.Pending.OpenVPN != nil || m.j.Pending.IPsec != nil) && m.j.NetworkConfirmed != nil {
 		if m.network == nil {
 			return errors.New("network recovery requires -enable-network")

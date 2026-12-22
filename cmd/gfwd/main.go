@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/rkislov/gfw/internal/backup"
 	"github.com/rkislov/gfw/internal/pki"
 	"github.com/rkislov/gfw/internal/server"
 	"github.com/rkislov/gfw/internal/store"
@@ -82,6 +83,9 @@ func run() error {
 	defer vault.Close()
 	api := server.New(db, token, *agent)
 	api.PKI = vault
+	if *agent == "/run/gfw-agent/agent.sock" && *data == "/var/lib/gfw" {
+		api.EnableBackups(backup.Socket)
+	}
 	if err = api.EnableIdentity(filepath.Join(*data, "identity")); err != nil {
 		return err
 	}

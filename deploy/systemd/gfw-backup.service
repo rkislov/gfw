@@ -1,0 +1,30 @@
+[Unit]
+Description=GFW configuration snapshots and independent restore watchdog
+After=local-fs.target
+Before=gfw-agent.service gfwd.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStart=/usr/sbin/gfw-agent backups
+Restart=always
+RestartSec=3
+TimeoutStartSec=300
+StateDirectory=gfw-backup
+StateDirectoryMode=0700
+RuntimeDirectory=gfw-backup
+RuntimeDirectoryMode=0750
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_CHOWN CAP_SETUID CAP_SETGID CAP_DAC_OVERRIDE
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=/var/lib/gfw /var/lib/gfw-agent /etc/gfw /etc/sysctl.d
+
+[Install]
+WantedBy=multi-user.target

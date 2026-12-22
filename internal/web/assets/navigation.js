@@ -82,7 +82,7 @@ const panelNav = (() => {
     ids:{ids:'Настройки IDS / IPS',idset:'Подписки ET',idspolicy:'Правила и IOC',alerts:'События',ioc:'Проверка файла',idslog:'Журнал Suricata'},
     capture:{capture:'Новый захват',captures:'Сеансы и файлы PCAP'}
   };
-  const views = {qos:'network',redirect:'nat',health:'overview',bandwidth:'overview',running:'monitor',notifications:'monitor',incidents:'monitor'};
+  const views = {backupSchedule:'backups',backupHistory:'backups',qos:'network',redirect:'nat',health:'overview',bandwidth:'overview',running:'monitor',notifications:'monitor',incidents:'monitor'};
   for (const [key,label] of Object.entries({health:'Загрузка системы',bandwidth:'Трафик и XDP',running:'Состояние служб',incidents:'История событий',notifications:'Уведомления и восстановление'})) titles[key]=[label,''];
   for (const [module,items] of Object.entries(modules)) {
     for (const [key,label] of Object.entries(items)) {
@@ -94,7 +94,7 @@ const panelNav = (() => {
     ['home','Главная',{overview:'Дашборд',portal:'Личный кабинет'}],
     ['chart','Отчёты',{health:'Система',bandwidth:'Трафик и XDP',queries:'Запросы DNS'}],
     ['system','Система',{
-      'Доступ':{users:'Пользователи и вход'}, 'Конфигурация':{setup:'Мастер подключения'},
+      'Доступ':{users:'Пользователи и вход'}, 'Конфигурация':{setup:'Мастер подключения',backups:'Резервные копии',backupSchedule:'Расписание копий',backupHistory:'История изменений'},
       ...modules.routing, 'Настройки':{sysctl:'Производительность',logsettings:'Сбор и ClickHouse'},
       'Доверие':{pki:'Сертификаты и ACME'}, 'Журналы':{audit:'Аудит и SIEM'},
       'Диагностика':{running:'Состояние служб',incidents:'История событий',notifications:'Уведомления и восстановление'}
@@ -114,6 +114,7 @@ const panelNav = (() => {
     }]
   ];
   const related = [
+    ['backups','backupSchedule','backupHistory'],
     ...Object.values(modules).map(items => Object.keys(items)),
     ['running','incidents','notifications'], ['health','bandwidth'], ['objects','addresses','ports'], ['redirect','nat'], ['diagnose','limits'],
     ['processing','flow','xdp','qos'], ['traffic','states','logsettings']

@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/rkislov/gfw/internal/agent"
+	"github.com/rkislov/gfw/internal/backup"
 	"github.com/rkislov/gfw/internal/capture"
 	"github.com/rkislov/gfw/internal/ids"
 	"github.com/rkislov/gfw/internal/ipsec"
@@ -37,6 +38,18 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "backups" {
+		log.Fatal(backup.Run())
+	}
+	if len(os.Args) == 3 && os.Args[1] == "backup-panel" {
+		if os.Geteuid() == 0 {
+			log.Fatal("backup-panel must run as gfw")
+		}
+		if err := backup.Panel(os.Args[2]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "sysctl" {
 		action := "plan"
 		if len(os.Args) == 3 {

@@ -1,4 +1,6 @@
 [Unit]
+Wants=gfw-backup.service
+After=gfw-backup.service
 Description=GFW management API and web interface
 Wants=gfw-agent.service
 After=gfw-agent.service

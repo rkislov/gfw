@@ -1,4 +1,6 @@
 [Unit]
+Wants=gfw-backup.service
+After=gfw-backup.service
 Description=GFW nftables agent and rollback watchdog
 Wants=network-online.target
 After=network-online.target nftables.service systemd-modules-load.service
