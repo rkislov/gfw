@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -320,7 +321,9 @@ func (s *Server) serviceChecks(ctx context.Context, c monitor.Config, siem store
 		m.mu.Lock()
 		ok := m.lastError == "" && m.initialized
 		msg := "Экспорт работает"
-		if !ok {
+		if strings.HasPrefix(m.lastError, ackError) {
+			msg = m.lastError
+		} else if !ok {
 			msg = "Нет подтверждения записи или ошибка экспорта"
 		}
 		add(monitor.Probe("clickhouse", "ClickHouse", m.config.URL != "", ok, msg))

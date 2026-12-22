@@ -15,7 +15,14 @@ import (
 	"github.com/rkislov/gfw/internal/vpncred"
 )
 
+const ackError = "ClickHouse принял события. Агент не подтвердил удаление партии из очереди."
+
 type trafficManager struct {
+	// Serialize destination changes with ACKs. Never hold mu over disk or
+	// agent I/O: both the dashboard and the service monitor read it.
+	ackMu       sync.Mutex
+	pendingID   string
+	ackFailures uint64
 	mu          sync.Mutex
 	vault       *vpncred.Vault
 	config      traffic.Destination
@@ -61,6 +68,7 @@ func (s *Server) trafficStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.mu.Lock()
+	pending, failures := m.pendingID != "", m.ackFailures
 	conf, reason, last, ready := m.config, m.lastError, m.lastWrite, m.initialized
 	m.mu.Unlock()
 	conf.Password = ""
@@ -75,7 +83,7 @@ func (s *Server) trafficStatus(w http.ResponseWriter, r *http.Request) {
 	} else {
 		agentError = "Linux-агент не подключён"
 	}
-	respond(w, 200, map[string]any{"config": conf, "error": reason, "last_write": last, "ready": ready, "agent": agent, "agent_error": agentError})
+	respond(w, 200, map[string]any{"config": conf, "error": reason, "last_write": last, "ready": ready, "ack_pending": pending, "ack_failures": failures, "agent": agent, "agent_error": agentError})
 }
 
 func (s *Server) trafficConfig(w http.ResponseWriter, r *http.Request) {
@@ -95,18 +103,23 @@ func (s *Server) trafficConfig(w http.ResponseWriter, r *http.Request) {
 		fail(w, 422, err.Error())
 		return
 	}
+	m.ackMu.Lock()
+	defer m.ackMu.Unlock()
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if conf.URL == "" {
 		conf = traffic.Destination{}
 	}
 	if conf.Password == "" && conf.URL == m.config.URL && conf.User == m.config.User {
 		conf.Password = m.config.Password
 	}
+	m.mu.Unlock()
 	if err := m.vault.Put("clickhouse", conf); err != nil {
 		s.internal(w, err)
 		return
 	}
+	m.mu.Lock()
+	m.pendingID = ""
+	m.ackFailures = 0
 	m.config = conf
 	m.client = nil
 	m.initialized = false
@@ -115,6 +128,7 @@ func (s *Server) trafficConfig(w http.ResponseWriter, r *http.Request) {
 	if conf.URL != "" {
 		m.client = traffic.Connect(conf)
 	}
+	m.mu.Unlock()
 	respond(w, 200, map[string]bool{"ok": true})
 }
 
@@ -240,7 +254,7 @@ func (s *Server) RunTraffic(ctx context.Context) {
 func (s *Server) deliverTraffic(ctx context.Context) bool {
 	m := s.traffic
 	m.mu.Lock()
-	client, ready := m.client, m.initialized
+	client, ready, pending := m.client, m.initialized, m.pendingID
 	m.mu.Unlock()
 	if client == nil {
 		return false
@@ -256,8 +270,9 @@ func (s *Server) deliverTraffic(ctx context.Context) bool {
 				m.lastError = ""
 			}
 		}
+		changed := m.client != client
 		m.mu.Unlock()
-		if err != nil {
+		if changed || err != nil {
 			return false
 		}
 	}
@@ -268,9 +283,22 @@ func (s *Server) deliverTraffic(ctx context.Context) bool {
 	defer cancel()
 	var batch traffic.Batch
 	err := agentclient.Call(op, s.AgentSocket, "GET", "/v1/traffic/batch", nil, &batch)
+	// Only the single RunTraffic worker consumes this FIFO. An ACK may
+	// time out after the agent committed it. Read the queue again instead
+	// of blindly reusing a cursor or re-sending a confirmed prefix.
+	count := len(batch.Events)
+	if err == nil && pending != "" {
+		for i, event := range batch.Events {
+			if event.EventID == pending {
+				batch.Events = batch.Events[i+1:]
+				break
+			}
+		}
+	}
 	if err == nil && len(batch.Events) > 0 {
 		err = client.Insert(op, batch)
 		if err == nil {
+			pending = batch.Events[len(batch.Events)-1].EventID
 			// Forwarding has its own durable queue and never gates the ClickHouse ACK.
 			queueCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			queueErr := s.Store.EnqueueSIEMTraffic(queueCtx, batch.Events)
@@ -287,24 +315,49 @@ func (s *Server) deliverTraffic(ctx context.Context) bool {
 			s.siemMu.Unlock()
 		}
 	}
+	m.ackMu.Lock()
+	defer m.ackMu.Unlock()
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.client != client {
+		m.mu.Unlock()
 		return false
-	}
-	if err == nil && len(batch.Events) > 0 {
-		var result map[string]bool
-		ackCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		err = agentclient.Call(ackCtx, s.AgentSocket, "POST", "/v1/traffic/ack", map[string]int64{"cursor": batch.Cursor}, &result)
-		cancel()
-		if err == nil {
-			m.lastWrite = time.Now().UTC()
-		}
 	}
 	if err != nil {
 		m.lastError = err.Error()
-	} else {
-		m.lastError = ""
+		m.mu.Unlock()
+		return false
 	}
-	return err == nil && len(batch.Events) == traffic.BatchSize
+	if count == 0 {
+		// The agent already removed the batch whose response was lost.
+		if pending != "" {
+			m.lastWrite = time.Now().UTC()
+		}
+		m.pendingID, m.lastError = "", ""
+		m.mu.Unlock()
+		return false
+	}
+	m.pendingID = pending
+	m.mu.Unlock()
+
+	// SQLite may be completing a durable write or checkpoint. Give the
+	// ACK its own bounded budget while status readers continue to run.
+	ackCtx, stop := context.WithTimeout(ctx, 8*time.Second)
+	defer stop()
+	var result struct {
+		OK bool `json:"ok"`
+	}
+	err = agentclient.Call(ackCtx, s.AgentSocket, "POST", "/v1/traffic/ack", map[string]int64{"cursor": batch.Cursor}, &result)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err != nil || !result.OK {
+		m.ackFailures++
+		m.lastError = ackError
+		if errors.Is(err, context.DeadlineExceeded) {
+			m.lastError += " Истекло время ожидания ответа агента."
+		}
+		return false
+	}
+	m.pendingID, m.lastError = "", ""
+	m.lastWrite = time.Now().UTC()
+	return count == traffic.BatchSize
 }

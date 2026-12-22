@@ -147,6 +147,8 @@ async function refreshTraffic() {
       if (agent.incomplete_snapshots) parts.push(`Неполные снимки ${agent.incomplete_snapshots}`);
       if (agent.oldest_ms) parts.push(`Старейшее событие ${new Date(agent.oldest_ms).toLocaleString('ru-RU')}`);
     }
+    if (state.ack_pending && !state.error) parts.push('Ожидается подтверждение от агента');
+    if (state.ack_failures) parts.push(`Ошибок подтверждения от агента ${trafficNumber(state.ack_failures)}`);
     $('traffic-status').textContent = parts.join(' · ');
     $('traffic-health-error').textContent = [state.agent_error, agent.error, state.error].filter(Boolean).join(' · ');
   } catch (err) {
