@@ -104,6 +104,7 @@ function page(name) {
   if (name === 'logsettings') void refreshTraffic();
   if (view === 'nat' && snapshot) renderNAT();
   if (name === 'fess' && typeof refreshFESS === 'function') void refreshFESS();
+  if (name === 'ntp') void refreshClock();
   if (name === 'setup' && typeof refreshSetup === 'function') void refreshSetup();
   if (view === 'ids' && typeof refreshIDS === 'function') void refreshIDS();
   if (view === 'flow' && typeof refreshFlow === 'function') void refreshFlow();
@@ -308,6 +309,7 @@ async function refresh() {
   if (!$('page-updates').hidden) void updates.refresh();
   if (!$('page-backups').hidden) void backups.refresh();
   if (location.hash === '#portal' && currentAccount.personal) void refreshPortal();
+  if (location.hash === '#ntp') void refreshClock();
   if (location.hash === '#states') void loadConnections();
   if (location.hash === '#limits') $('limits-refresh').click();
   if (location.hash === '#users') void refreshIdentityUsers();

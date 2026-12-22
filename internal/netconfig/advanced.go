@@ -33,8 +33,17 @@ type Relay struct {
 }
 type Clock struct {
 	Servers []string `json:"servers"`
-	Allow   string   `json:"allow,omitempty"`
+	Allow   string   `json:"allow,omitempty"` // existing single-prefix profiles
+	Subnets []string `json:"subnets,omitempty"`
 }
+
+func (n Clock) clients() []string {
+	if n.Allow != "" {
+		return []string{n.Allow}
+	}
+	return n.Subnets
+}
+
 type Advertisement struct {
 	Interface string `json:"interface"`
 	Prefix    string `json:"prefix"`
@@ -79,6 +88,7 @@ func (a Advanced) clone() Advanced {
 	if a.NTP != nil {
 		v := *a.NTP
 		v.Servers = slices.Clone(v.Servers)
+		v.Subnets = slices.Clone(v.Subnets)
 		a.NTP = &v
 	}
 	a.RA = slices.Clone(a.RA)
@@ -162,13 +172,24 @@ func (c Config) validateAdvanced(members map[string]string) error {
 		}
 		seen := map[string]bool{}
 		for _, s := range n.Servers {
-			if !validServer(s) || seen[s] {
+			if !validServer(s) || seen[strings.ToLower(s)] {
 				return errors.New("NTP: укажите уникальные имена или IP серверов")
 			}
-			seen[s] = true
+			seen[strings.ToLower(s)] = true
 		}
-		if n.Allow != "" {
-			p, e := netip.ParsePrefix(n.Allow)
+		if n.Allow != "" && len(n.Subnets) > 0 {
+			return errors.New("NTP: используйте один формат списка подсетей")
+		}
+		if len(n.Subnets) > 256 {
+			return errors.New("NTP: допустимо до 256 подсетей")
+		}
+		prefixes := map[netip.Prefix]bool{}
+		for _, cidr := range n.clients() {
+			p, e := netip.ParsePrefix(cidr)
+			if prefixes[p] {
+				return errors.New("NTP: подсеть уже добавлена")
+			}
+			prefixes[p] = true
 			if e != nil || p != p.Masked() || !privatePrefix(p) {
 				return errors.New("NTP: разрешена только внутренняя подсеть с маской")
 			}

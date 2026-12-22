@@ -38,16 +38,19 @@ func (a Advanced) daemons(netplan bool) []daemon {
 		jobs = append(jobs, daemon{"relay", "dhcrelay", "", []string{"-4", "-d", "--no-pid", "-id", r.Interface, "-iu", r.Upstream, r.Server}})
 	}
 	if n := a.NTP; n != nil {
-		body := "pidfile /run/gfw-net/ntp.pid\ncmdport 0\n"
-		for _, s := range n.Servers {
-			body += "server " + s + " iburst\n"
+		// Use chronyd's native directive arguments and default runtime directory.
+		// Ubuntu's chronyd profile cannot read files under /run/gfw-net.
+		args := []string{"-n", "cmdport 0"}
+		for _, server := range n.Servers {
+			args = append(args, "server "+server+" iburst")
 		}
-		if n.Allow != "" {
-			body += "allow " + n.Allow + "\n"
-		} else {
-			body += "port 0\n"
+		for _, cidr := range n.clients() {
+			args = append(args, "allow "+cidr)
 		}
-		jobs = append(jobs, daemon{"ntp", "chronyd", body, []string{"-n", "-f", runDir + "/ntp.conf"}})
+		if len(n.clients()) == 0 {
+			args = append(args, "port 0")
+		}
+		jobs = append(jobs, daemon{"ntp", "chronyd", "", args})
 	}
 	if len(a.RA) > 0 {
 		var body strings.Builder

@@ -141,3 +141,15 @@ func (s *Server) networkApply(w http.ResponseWriter, r *http.Request) {
 	}
 	respond(w, 200, result)
 }
+
+func (s *Server) networkNTP(w http.ResponseWriter, r *http.Request) {
+	v := netconfig.ClockStatus{State: "unavailable"}
+	if s.AgentSocket != "" {
+		if err := agentclient.Call(r.Context(), s.AgentSocket, "GET", "/v1/network/ntp", nil, &v); err != nil {
+			s.agentError(w, err)
+			return
+		}
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	respond(w, 200, v)
+}

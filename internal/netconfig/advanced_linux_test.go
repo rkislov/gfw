@@ -76,7 +76,7 @@ func TestNetworkExtrasIsolated(t *testing.T) {
 		if e = os.WriteFile(path, []byte(d.config), 0600); e != nil {
 			t.Fatal(e)
 		}
-		args := []string{"-p", "-f", path}
+		args := append([]string{"-p"}, d.args[1:]...)
 		if d.id == "ra" {
 			args = []string{"--configtest", "-C", path}
 		}

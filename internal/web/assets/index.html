@@ -34,6 +34,7 @@
   <script src="/assets/sysctl.js" defer></script>
   <script src="/assets/editors.js" defer></script>
   <script src="/assets/multiwan.js" defer></script>
+  <script src="/assets/ntp.js" defer></script>
   <script src="/assets/advanced.js" defer></script>
 </head>
 <body class="bg-slate-50 text-slate-900 antialiased">
@@ -350,7 +351,7 @@
           </div>
         </section>
         <section id="page-network" class="page" hidden><div data-view="network"><div class="mb-5 text-sm text-slate-500" id="inventory-source"></div><div class="overflow-x-auto rounded-xl border border-slate-200 bg-white"><table class="w-full text-sm text-left"><thead class="bg-slate-100 text-xs text-slate-500"><tr><th class="p-4">Интерфейс</th><th class="p-4">Состояние</th><th class="p-4">Адреса</th><th class="p-4">MTU</th><th class="p-4">MAC</th></tr></thead><tbody id="interfaces" class="divide-y divide-slate-100"></tbody></table></div></div><div class="mt-8 rounded-xl border border-slate-200 bg-white p-5" data-settings="network">
-<h2 class="text-lg font-semibold">Настройка сети</h2><p id="network-state" class="mt-2 text-sm text-slate-500">Загрузка…</p><p id="network-lan" class="mt-2 text-sm text-teal-800"></p>
+<h2 id="network-heading" class="text-lg font-semibold">Настройка сети</h2><p id="network-state" class="mt-2 text-sm text-slate-500">Загрузка…</p><p id="network-lan" class="mt-2 text-sm text-teal-800"></p>
 <div class="mt-4 flex flex-wrap items-end gap-3"><button id="network-save" class="rounded-lg bg-teal-700 px-4 py-2.5 text-white text-sm">Сохранить</button><button id="network-plan" class="rounded-lg border border-slate-300 px-4 py-2.5 text-sm">Проверить</button><label class="max-w-48">До отката, с<input id="network-timeout" type="number" min="30" max="600" value="120"></label><button id="network-apply" disabled class="rounded-lg bg-teal-700 px-4 py-2.5 text-white text-sm">Применить</button></div><p id="network-dirty" class="mt-3 text-xs text-slate-500">Нет несохранённых изменений</p>
 <div id="network-pending" hidden class="mt-5 rounded-lg border border-amber-200 bg-amber-50 p-4"><p id="network-pending-text" class="text-sm text-amber-900"></p><p id="network-countdown" role="status" class="mt-2 font-semibold"></p><div class="mt-4 flex flex-wrap gap-3"><button id="network-confirm" class="rounded-lg bg-teal-700 px-4 py-2 text-sm text-white">Доступ работает — сохранить сеть</button><button id="network-rollback" class="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm">Вернуть предыдущую сеть</button></div></div><div id="network-history" class="mt-4 text-xs text-slate-500 space-y-2"></div></div>
 <section data-view="uplink" id="advanced-uplink" class="module-panel"></section>
@@ -358,7 +359,19 @@
 <section data-view="arp" id="advanced-arp" class="module-panel"></section>
 <section data-view="cards" id="advanced-cards" class="module-panel"></section>
 <section data-view="relay" id="advanced-relay" class="module-panel"></section>
-<section data-view="ntp" id="advanced-ntp" class="module-panel"></section>
+<section data-view="ntp" id="advanced-ntp">
+  <section class="module-panel">
+    <div class="module-title"><h2>Синхронизация часов шлюза</h2><span id="ntp-health" class="wan-badge" role="status">Получаем данные…</span></div>
+    <dl id="ntp-tracking"></dl>
+    <p id="ntp-owner" class="wan-hint"></p>
+  </section>
+  <div class="ntp-lists">
+    <section class="module-panel" id="ntp-servers"><h2>Серверы времени</h2>
+      <p class="wan-hint">Добавьте до восьми источников по имени или IP-адресу.</p></section>
+    <section class="module-panel" id="ntp-subnets"><h2>Подсети клиентов</h2>
+      <p class="wan-hint">Для клиентов разрешите UDP 123 со стороны LAN. Без подсетей время получает только шлюз.</p></section>
+  </div>
+</section>
 <section data-view="ra" id="advanced-ra" class="module-panel"></section>
 <div data-view="assignments" class="module-panel"><h2 class="mt-8 text-lg font-semibold">Управляемые интерфейсы</h2><p class="mt-2 text-sm text-slate-500">В черновик добавляются только интерфейсы, которыми должен управлять GFW. Физический порт не удаляется из оборудования.</p><div id="network-links" class="mt-4 rounded-xl border border-slate-200 bg-white divide-y divide-slate-100"></div>
 <form id="network-link-form" class="mt-5 grid gap-4 rounded-xl border border-slate-200 bg-white p-6 sm:grid-cols-2 xl:grid-cols-3">

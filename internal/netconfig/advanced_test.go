@@ -14,7 +14,7 @@ func advancedExample() Config {
 		{Name: "srv0", Type: "physical", Up: true, MTU: 1500, Addresses: []string{"10.3.0.1/24"}},
 	}
 	c.Uplink = &Uplink{"wan0", "dhcp", "", 105}
-	c.NTP = &Clock{[]string{"time.example.org", "192.0.2.12"}, "10.2.0.0/24"}
+	c.NTP = &Clock{Servers: []string{"time.example.org", "192.0.2.12"}, Allow: "10.2.0.0/24"}
 	c.Relay = &Relay{"lan0", "srv0", "10.3.0.2"}
 	c.RA = []Advertisement{{"lan0", "2001:db8:1::/64"}}
 	c.ARP = []Neighbor{{"lan0", "10.2.0.2", "02:00:00:00:00:02"}}

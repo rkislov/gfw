@@ -499,6 +499,13 @@ func Handler(m *Manager) http.Handler {
 		v, err := m.Rollback(r.PathValue("id"))
 		call(w, v, err)
 	})
+	mux.HandleFunc("GET /v1/network/ntp", func(w http.ResponseWriter, r *http.Request) {
+		if m == nil {
+			jsonResponse(w, 200, netconfig.ClockStatus{State: "unavailable"})
+			return
+		}
+		jsonResponse(w, 200, netconfig.ReadClock(r.Context()))
+	})
 	mux.HandleFunc("GET /v1/network", func(w http.ResponseWriter, r *http.Request) {
 		if m == nil {
 			jsonResponse(w, 200, NetworkState{Confirmed: netconfig.Empty(), History: []Record{}})

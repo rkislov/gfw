@@ -25,10 +25,6 @@ const advancedTables = {
     title:'DHCP Relay', single:true, hint:'Пересылает запросы IPv4 на удалённый DHCP-сервер. Перед применением отключите локальный сервер GoDHCP. Проверьте маршруты обратно к клиентской сети и разрешения UDP 67/68.',
     fields:[['interface','От клиентов','link'],['upstream','К серверу','link'],['server','IPv4 сервера','text','10.20.0.2']]
   },
-  ntp: {
-    title:'Синхронизация времени',single:true,hint:'Укажите до восьми источников времени через запятую. Оставьте подсеть пустой для синхронизации только самого шлюза. Для обслуживания клиентов разрешите UDP 123 в правилах LAN. Требуется свободный chronyd.',
-    fields:[['servers','Серверы NTP','text','time.example.org, 192.0.2.2'],['allow','Обслуживать подсеть','text','192.168.10.0/24 · необязательно']]
-  },
   ra: {
     title:'Объявления маршрутизатора IPv6',hint:'Для автоматической настройки клиентов назначьте интерфейсу IPv6 из этой сети /64 и включите пересылку IPv6. Проверьте правила ICMPv6.',
     fields:[['interface','Интерфейс','link'],['prefix','Префикс SLAAC','text','2001:db8:1::/64']]
@@ -116,7 +112,6 @@ function mountAdvanced(key,spec) {
     const cfg=networkSnapshot.config;
     const row=Object.fromEntries([...new FormData(form)].map(([k,v])=>[k,v.trim()]));
     if(key==='cards') for(const k of ['gro','gso','tso'])row[k]=row[k]==='on';
-    if(key==='ntp') row.servers=row.servers.split(/[\s,]+/).filter(Boolean);
     if(key==='uplink') row.metric=Number(row.metric);
     const rows=advancedRows(cfg,key).slice(), index=Number(form.dataset.index);
     if (index<0) rows.push(row); else rows[index]=row;
@@ -125,4 +120,4 @@ function mountAdvanced(key,spec) {
   };
 }
 for(const [key,spec] of Object.entries(advancedTables)) mountAdvanced(key,spec);
-function renderAdvanced(config) {for(const spec of Object.values(advancedTables)) spec.render(config);}
+function renderAdvanced(config) {renderNTP(config);for(const spec of Object.values(advancedTables)) spec.render(config);}

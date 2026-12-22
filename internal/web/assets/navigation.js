@@ -117,7 +117,7 @@ const panelNav = (() => {
   ];
   const related = [
     ['backups','backupSchedule','backupHistory'],
-    ...Object.values(modules).map(items => Object.keys(items)),
+    ...Object.values(modules).filter(items => items !== modules.netservices).map(items => Object.keys(items)),
     ['running','incidents','notifications'], ['health','bandwidth'], ['objects','addresses','ports'], ['redirect','nat'], ['diagnose','limits'],
     ['processing','flow','xdp','qos'], ['traffic','states','logsettings']
   ];
@@ -220,6 +220,11 @@ const panelNav = (() => {
     const view = Object.hasOwn(views,key) ? views[key] : key;
     for (const el of $('page-' + view).querySelectorAll('[data-view]')) {
       el.hidden = !el.dataset.view.split(' ').includes(key);
+    }
+    if (view === 'network') {
+      const service = Object.hasOwn(modules.netservices,key);
+      $('network-heading').textContent = service ? 'Изменения общей сетевой конфигурации' : 'Настройка сети';
+      $('network-lan').hidden = service;
     }
     if (view === 'overview') $('page-overview').dataset.report = key;
     return view;
