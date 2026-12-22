@@ -125,8 +125,8 @@ $('feed-refresh').addEventListener('click', () => {
 });
 
 const feedConsumers = {
-  firewall: {file: 'ips.txt', page: 'Межсетевой экран'},
-  dns: {file: 'domains.txt', page: 'DNS и DHCP'}
+  firewall: {file: 'ips.txt', page: 'Межсетевой экран → Правила'},
+  dns: {file: 'domains.txt', page: 'Службы → DNS'}
 };
 
 function feedDraft(kind) {
@@ -153,8 +153,9 @@ function renderFeedConsumers() {
     }
     const draftLabel = revision ? feedFilterLabel(filter) : 'загрузка';
     const editLabel = edited ? ' · Сначала сохраните изменения' : '';
-    $('feed-' + kind + '-draft').textContent = 'Черновик · ' + draftLabel + editLabel;
-    $(kind + '-feed-draft').textContent = 'Черновик · ' + draftLabel;
+    const label = edited ? 'В редакторе · ' : revision && current?.confirmed_revision === revision ? 'Подтверждено · ' : 'В настройках · ';
+    $('feed-' + kind + '-draft').textContent = label + draftLabel + editLabel;
+    $(kind + '-feed-draft').textContent = label + draftLabel;
     $('feed-' + kind + '-confirmed').textContent = current?.enabled ?
       'Подтверждённый снимок · ' + feedFilterLabel(current.security_feed) : 'Состояние агента недоступно';
     const disabled = feedBusy || !revision || edited;
@@ -188,7 +189,7 @@ async function stageFeedConsumer(kind, disable = false) {
         snapshot = saved;
         editVersion++;
         $('revision').textContent = saved.revision;
-        $('preview-section').hidden = true;
+        $('preview-section').close();
         renderRules();
       } else {
         servicesSnapshot = saved;

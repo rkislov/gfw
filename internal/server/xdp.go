@@ -3,8 +3,11 @@ package server
 import (
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 
 	"github.com/rkislov/gfw/internal/agent"
@@ -30,7 +33,8 @@ type xdpApply struct {
 
 func (s *Server) xdpRoutes(api *http.ServeMux) {
 	api.HandleFunc("GET /api/v1/xdp/state", s.xdpState)
-	api.HandleFunc("POST /api/v1/xdp/apply", s.xdpApply)
+	api.HandleFunc("POST /api/v1/xdp/apply", func(w http.ResponseWriter, r *http.Request) { s.xdpProfile(w, r, false) })
+	api.HandleFunc("POST /api/v1/xdp/check", func(w http.ResponseWriter, r *http.Request) { s.xdpProfile(w, r, true) })
 	api.HandleFunc("POST /api/v1/xdp/changes/{id}/confirm", s.confirm)
 	api.HandleFunc("POST /api/v1/xdp/changes/{id}/rollback", s.rollback)
 }
@@ -61,7 +65,7 @@ func (s *Server) xdpState(w http.ResponseWriter, r *http.Request) {
 	}{state, available})
 }
 
-func (s *Server) xdpApply(w http.ResponseWriter, r *http.Request) {
+func (s *Server) xdpProfile(w http.ResponseWriter, r *http.Request, preview bool) {
 	s.changeMu.Lock()
 	defer s.changeMu.Unlock()
 	if s.AgentSocket == "" {
@@ -73,7 +77,7 @@ func (s *Server) xdpApply(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "некорректный профиль XDP")
 		return
 	}
-	if !captureID.MatchString(in.ID) || in.Revision < 0 || in.TimeoutSeconds < 30 || in.TimeoutSeconds > 600 {
+	if in.Revision < 0 || !preview && (!captureID.MatchString(in.ID) || in.TimeoutSeconds < 30 || in.TimeoutSeconds > 600) {
 		fail(w, 422, "нужны ID операции, текущая ревизия и срок 30–600 секунд")
 		return
 	}
@@ -115,8 +119,18 @@ func (s *Server) xdpApply(w http.ResponseWriter, r *http.Request) {
 		fail(w, 422, err.Error())
 		return
 	}
-	if !fitsFeedDraft(cfg) {
-		fail(w, 422, "профиль XDP превышает размер запроса агента")
+	if raw, e := json.Marshal(cfg); e != nil || len(raw) > xdpguard.MaxProfileRequest-1024 {
+		fail(w, 422, "профиль XDP превышает 6 МиБ после упаковки")
+		return
+	}
+	if preview {
+		var check agent.Record
+		req := agent.XDPRequest{Revision: in.Revision, Config: cfg}
+		if err = agentclient.Call(r.Context(), s.AgentSocket, "POST", "/v1/xdp/check", req, &check); err != nil {
+			s.agentError(w, err)
+			return
+		}
+		respond(w, 200, map[string]any{"status": check.Status, "warnings": xdpAccessWarnings(r, cfg), "manual": len(cfg.Block), "feed": cfg.Feed.Summary()})
 		return
 	}
 	if err = s.Store.LogAudit(r.Context(), "xdp.apply.request:"+in.ID, in.Revision+1); err != nil {
@@ -130,4 +144,34 @@ func (s *Server) xdpApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	respond(w, 200, result)
+}
+
+// Compare the socket endpoints only. Proxies and NAT may change what the WAN sees.
+func xdpAccessWarnings(r *http.Request, cfg xdpguard.Config) []string {
+	warnings := []string{}
+	inspect := func(endpoint, label string) {
+		addr, err := netip.ParseAddrPort(endpoint)
+		if err != nil {
+			return
+		}
+		ip := addr.Addr().Unmap()
+		contains := func(values []string) bool {
+			for _, s := range values {
+				if p, e := netip.ParsePrefix(s); e == nil && p.Contains(ip) {
+					return true
+				}
+			}
+			return false
+		}
+		if contains(cfg.Block) || cfg.Feed != nil && !contains(cfg.Feed.Exceptions) && contains(cfg.Feed.Values) {
+			warnings = append(warnings, label+" "+ip.String()+" попадает под блокировку. При доступе через выбранный WAN связь может прерваться.")
+		}
+	}
+	if cfg.Match != "destination" {
+		inspect(r.RemoteAddr, "Адрес подключения")
+	}
+	if local, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && cfg.Match != "source" {
+		inspect(local.String(), "Адрес панели")
+	}
+	return warnings
 }

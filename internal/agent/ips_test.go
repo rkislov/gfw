@@ -80,3 +80,27 @@ func TestIPSDriftRollsBackWithoutReplacingFirewall(t *testing.T) {
 		t.Fatal("drift rollback did not restore the previous IPS configuration independently")
 	}
 }
+
+func TestIDSMixedQueueAndUpdateScope(t *testing.T) {
+	c := ids.Config{Enabled: true, Mode: "ips", FailurePolicy: "closed", Interfaces: []string{"wan0", "lan0"}, Passive: []string{"lan0"}, AutoET: true, ET: &ids.Subscription{Source: "et-open", Categories: map[string]string{"test": "alert"}}}
+	table := ipsSnapshot(c).Rules
+	if !strings.Contains(table, "wan0") || strings.Contains(table, "lan0") || strings.Contains(table, "bypass") {
+		t.Fatal(table)
+	}
+	next := c
+	et := *c.ET
+	et.Packed = []byte("changed")
+	next.ET = &et
+	if !allowedIDSUpdate(c, next) {
+		t.Fatal("content-only update refused")
+	}
+	next.Passive = nil
+	if allowedIDSUpdate(c, next) {
+		t.Fatal("automatic interface change")
+	}
+	next.Passive = c.Passive
+	next.ET.Categories = map[string]string{"test": "drop"}
+	if allowedIDSUpdate(c, next) {
+		t.Fatal("automatic policy change")
+	}
+}

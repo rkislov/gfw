@@ -13,6 +13,22 @@ func registerTraffic(mux *http.ServeMux, m *Manager) {
 	if m == nil || m.traffic == nil {
 		return
 	}
+	mux.HandleFunc("PUT /v1/traffic/queue", func(w http.ResponseWriter, r *http.Request) {
+		var in traffic.QueueConfig
+		if jsonRequest(w, r, &in) != nil {
+			jsonResponse(w, 400, map[string]string{"error": "Некорректный лимит очереди"})
+			return
+		}
+		if err := m.traffic.SetQueueLimit(r.Context(), in.Limit); err != nil {
+			if err == traffic.ErrQueueLimit {
+				jsonResponse(w, 422, map[string]string{"error": err.Error()})
+				return
+			}
+			jsonResponse(w, 503, map[string]string{"error": "Очередь агента недоступна"})
+			return
+		}
+		jsonResponse(w, 200, map[string]bool{"ok": true})
+	})
 	mux.HandleFunc("GET /v1/traffic/status", func(w http.ResponseWriter, r *http.Request) {
 		s, err := m.traffic.Status(r.Context())
 		if err != nil {

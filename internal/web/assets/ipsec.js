@@ -7,7 +7,7 @@ let ipsecRefreshing = false;
 
 function ipsecButtons() {
   const pending = ipsecState?.agent.pending;
-  $('ipsec-apply').disabled = ipsecBusy || !ipsecDraft || !ipsecState?.agent.enabled || Boolean(pending);
+  $('ipsec-apply').disabled = ipsecBusy || !canApplyRevision(ipsecDraft, ipsecState?.agent);
   $('ipsec-plan').disabled = ipsecBusy || !ipsecDraft;
   $('ipsec-confirm').disabled = ipsecBusy || pending?.kind !== 'ipsec' || pending.status !== 'pending';
   $('ipsec-rollback').disabled = ipsecBusy || pending?.kind !== 'ipsec';
@@ -18,7 +18,7 @@ function renderIPsec() {
   const agent = ipsecState?.agent;
   const pending = agent?.pending;
   $('ipsec-status').textContent = agent?.runtime_error || (agent?.enabled
-    ? `Черновик ${ipsecDraft?.revision ?? '—'} · подтверждённая ревизия ${agent.confirmed_revision || '—'}`
+    ? revisionLabel(ipsecDraft?.revision,agent)
     : 'Применение доступно через Linux-агент с IPsec.');
   const sync = ipsecState?.crl_sync;
   $('ipsec-crl').textContent = sync?.error ? 'Доставка CRL ожидает повторной попытки · ' + sync.error : '';
@@ -31,48 +31,34 @@ function renderIPsec() {
   }
   const configured = ipsecDraft?.config.tunnels ?? [];
   const active = agent?.active?.tunnels ?? [];
-  const list = $('ipsec-tunnels');
-  list.replaceChildren();
-  for (const tunnel of [...configured, ...active.filter(t => !configured.some(d => d.id === t.id))]) {
+  const sessions = [];
+  const visible = [...configured,...active.filter(t => !configured.some(d => d.id === t.id))];
+  const rows = visible.map(tunnel => {
     const state = agent?.runtime?.find(t => t.id === tunnel.id);
-    const inDraft = configured.some(t => t.id === tunnel.id);
-    const box = node('div', '', 'rounded-lg border p-3');
-    box.append(node('p', tunnel.name + ' · ' + tunnel.interface, 'font-medium'));
-    box.append(node('p', `${tunnel.local_address} → ${tunnel.auth ? 'Удалённый доступ · ' + tunnel.public_endpoint : tunnel.remote_address}`, 'text-xs text-slate-500'));
-    box.append(node('p', state?.blocked || (state?.established ? 'Туннель установлен'
-      : state?.loaded ? 'Конфигурация загружена · ожидание соединения' : 'Туннель не активен'), 'mt-1 text-sm'));
-    if (state?.crl_number) box.append(node('p', 'CRL № ' + state.crl_number, 'text-xs text-slate-500'));
+    const status = node('div',state?.blocked || (state?.established ? 'Установлен' :
+      state?.loaded ? 'Ожидание соединения' : 'Не активен'));
+    if (state?.crl_number) status.append(node('small','CRL №' + state.crl_number));
+    if (state?.details) {
+      const details = node('details');
+      details.append(node('summary','Подробнее'),node('pre',state.details,'whitespace-pre-wrap break-all text-xs'));
+      status.append(details);
+    }
     if (active.some(t => t.id === tunnel.id && t.auth)) {
       for (const session of state?.sessions || []) {
         const user = session.username || session.identity;
-        const row = node('div', '', 'flex flex-wrap items-center justify-between gap-3 py-2');
-        row.append(node('span', `${user} · IKE SA #${session.ike_id ?? '—'}`, 'break-all text-sm'));
-        if (session.ike_id && user) row.append(vpnDisconnectButton('ipsec', tunnel.id, session.ike_id, user, refreshIPsec));
-        box.append(row);
+        const button = session.ike_id && user ?
+          vpnDisconnectButton('ipsec',tunnel.id,session.ike_id,user,refreshIPsec) : '—';
+        sessions.push([user || '—',tunnel.name,String(session.ike_id ?? '—'),button]);
       }
     }
-    if (state?.details) box.append(node('pre', state.details, 'mt-2 whitespace-pre-wrap break-words text-xs'));
-    if (inDraft) {
-      const actions = node('div', '', 'mt-2 flex gap-4 text-sm');
-      const edit = node('button', 'Изменить', 'text-teal-800');
-      edit.addEventListener('click', () => editIPsec(tunnel));
-      const remove = node('button', 'Удалить из черновика', 'text-red-700');
-      remove.addEventListener('click', () => runIPsec(async () => {
+    const actions = configured.includes(tunnel) ?
+      editActions(tunnel.name,() => editIPsec(tunnel),() => runIPsec(async () => {
         await saveIPsec(configured.filter(t => t.id !== tunnel.id));
-        if ($('ipsec-form').elements.id.value === tunnel.id) {
-          $('ipsec-form').reset();
-          $('ipsec-form').elements.id.value = '';
-    ipsecMode();
-        }
-      }));
-      actions.append(edit, remove);
-      box.append(actions);
-    } else {
-      box.append(node('p', 'Удалён из черновика', 'text-xs text-slate-500'));
-    }
-    list.append(box);
-  }
-  if (!list.children.length) list.append(node('p', 'Туннели ещё не настроены.', 'text-sm text-slate-500'));
+      })) : 'Удалён из настроек';
+    return [tunnel.name,tunnel.interface,tunnel.local_address,tunnel.auth ? 'IKEv2 · ' + tunnel.public_endpoint : tunnel.remote_address,status,actions];
+  });
+  policyTable('ipsec-tunnels',['Имя','Интерфейс','Локальный адрес','Удалённый узел','Состояние','Действия'],rows,'Туннели ещё не настроены.');
+  policyTable('ipsec-sessions',['Пользователь','Туннель','IKE SA','Действия'],sessions,'Нет активных клиентских подключений.');
   ipsecButtons();
 }
 
@@ -152,7 +138,7 @@ function editIPsec(tunnel) {
     if (field.type === 'checkbox') field.checked = value;
     else field.value = Array.isArray(value) ? value.join('\n') : value;
   }
-  form.elements.name.focus();
+  showEditor('ipsec-form');
 }
 $('ipsec-form').addEventListener('submit', event => {
   event.preventDefault();
@@ -183,6 +169,7 @@ $('ipsec-form').addEventListener('submit', event => {
     if (index < 0) tunnels.push(tunnel);
     else tunnels[index] = tunnel;
     await saveIPsec(tunnels);
+    finishEditor($('ipsec-form'));
     $('ipsec-form').reset();
     $('ipsec-form').elements.id.value = '';
     ipsecMode();
@@ -204,13 +191,15 @@ $('ipsec-apply').addEventListener('click', () => void runIPsec(async () => {
   await api('/ipsec/apply', { method: 'POST', body: JSON.stringify({
     id: crypto.randomUUID(), revision: ipsecDraft.revision, timeout_seconds: Number(timeout.value)
   }) });
-  message('IPsec ожидает подтверждения.');
+  await pollChanges();
 }));
 for (const action of ['confirm', 'rollback']) {
   $('ipsec-' + action).addEventListener('click', () => void runIPsec(async () => {
     const pending = ipsecState?.agent.pending;
     if (pending?.kind !== 'ipsec') return;
     await api('/ipsec/changes/' + encodeURIComponent(pending.id) + '/' + action, { method: 'POST', body: '{}' });
+    await pollChanges();
+    message(action === 'confirm' ? 'Изменения IPsec подтверждены.' : 'Настройки IPsec восстановлены.');
   }));
 }
 $('ipsec-logs').addEventListener('click', () => void runIPsec(async () => {

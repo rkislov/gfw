@@ -193,7 +193,18 @@ func newTrie(values []string) (*ebpf.Map, error) {
 	return m, nil
 }
 
+func (b *Linux) Preflight(c Config, lan string) error {
+	if len(c.Interfaces) == 0 {
+		return errors.New("выберите WAN-интерфейс")
+	}
+	return b.load(c, lan, false)
+}
+
 func (b *Linux) Activate(c Config, lan string) error {
+	return b.load(c, lan, true)
+}
+
+func (b *Linux) load(c Config, lan string, attach bool) error {
 	var err error
 	if c, err = c.Normalize(); err != nil {
 		return err
@@ -251,6 +262,10 @@ func (b *Linux) Activate(c Config, lan string) error {
 		return fmt.Errorf("ядро отклонило XDP: %w", err)
 	}
 	defer program.Close()
+	// Kernel verification and map population succeeded. Keep the existing links and counters intact.
+	if !attach {
+		return nil
+	}
 	info, err := program.Info()
 	if err != nil {
 		return err
@@ -290,7 +305,7 @@ func (b *Linux) Ports() ([]Port, error) {
 		if err := b.counters.Lookup(uint32(a.index), &entries); err != nil {
 			return nil, err
 		}
-		p := Port{Name: name, IfIndex: a.index}
+		p := Port{Name: name, IfIndex: a.index, ProgramID: uint32(a.programID)}
 		for _, v := range entries {
 			p.Passed += v.Passed
 			p.PassedBytes += v.PassedBytes

@@ -27,7 +27,10 @@ func jsonResponse(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 func jsonRequest(w http.ResponseWriter, r *http.Request, v any) error {
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20))
+	return jsonRequestLimit(w, r, v, 2<<20)
+}
+func jsonRequestLimit(w http.ResponseWriter, r *http.Request, v any, limit int64) error {
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	d.DisallowUnknownFields()
 	if err := d.Decode(v); err != nil {
 		return err
@@ -41,6 +44,9 @@ func jsonRequest(w http.ResponseWriter, r *http.Request, v any) error {
 func Handler(m *Manager) http.Handler {
 	mux := http.NewServeMux()
 	registerTraffic(mux, m)
+	registerConnections(mux, m)
+	registerSchedules(mux, m)
+	registerLimits(mux, m)
 	registerVPNDisconnect(mux, m)
 	mux.HandleFunc("GET /v1/firewall/flow", func(w http.ResponseWriter, r *http.Request) {
 		state := FlowState{Interfaces: []string{}, Excluded: []FlowExclusion{}}
@@ -64,6 +70,9 @@ func Handler(m *Manager) http.Handler {
 		if err != nil {
 			jsonResponse(w, 503, map[string]string{"error": "system metrics unavailable"})
 			return
+		}
+		if m != nil {
+			sample.XDP = m.xdpMetrics()
 		}
 		jsonResponse(w, 200, sample)
 	})
@@ -137,7 +146,7 @@ func Handler(m *Manager) http.Handler {
 			return
 		}
 		var c ids.Config
-		if jsonRequest(w, r, &c) != nil {
+		if jsonRequestLimit(w, r, &c, ids.MaxRequest) != nil {
 			jsonResponse(w, 400, map[string]string{"error": "invalid IDS config"})
 			return
 		}
@@ -149,7 +158,7 @@ func Handler(m *Manager) http.Handler {
 			return
 		}
 		var in IDSRequest
-		if jsonRequest(w, r, &in) != nil {
+		if jsonRequestLimit(w, r, &in, ids.MaxRequest) != nil {
 			jsonResponse(w, 400, map[string]string{"error": "invalid IDS request"})
 			return
 		}
@@ -448,6 +457,18 @@ func Handler(m *Manager) http.Handler {
 			return
 		}
 		v, err := m.Plan(c)
+		call(w, v, err)
+	})
+	mux.HandleFunc("POST /v1/firewall/refresh-sources", func(w http.ResponseWriter, r *http.Request) {
+		if !enabled(w) {
+			return
+		}
+		var in ApplyRequest
+		if jsonRequest(w, r, &in) != nil {
+			jsonResponse(w, 400, map[string]string{"error": "invalid refresh JSON"})
+			return
+		}
+		v, err := m.RefreshSources(in)
 		call(w, v, err)
 	})
 	mux.HandleFunc("POST /v1/firewall/apply", func(w http.ResponseWriter, r *http.Request) {

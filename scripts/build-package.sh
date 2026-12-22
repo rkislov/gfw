@@ -2,7 +2,9 @@
 set -eu
 cd "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 gfw_arch=${GFW_PACKAGE_ARCH:-$(go env GOARCH)}
-gfw_version=${GFW_PACKAGE_VERSION:-0.22.6}
+gfw_version=${GFW_PACKAGE_VERSION:-0.22.7-dev.17}
+gfw_build=${GFW_PACKAGE_RELEASE:-2}
+case "$gfw_build" in ''|0*|*[!0-9]*) echo 'Invalid package release' >&2; exit 1;; esac
 gfw_target=${1:-altp10}
 case "$gfw_version" in ''|*[!a-zA-Z0-9.+~-]*) echo 'Invalid package version' >&2; exit 1;; esac
 case "$gfw_arch" in
@@ -13,13 +15,13 @@ esac
 case "$gfw_target" in
     altp10|altp11)
         gfw_format=rpm
-        gfw_release=1.$gfw_target
+        gfw_release=$gfw_build.$gfw_target
         gfw_filename=gfw-$gfw_version-$gfw_release.$gfw_rpm_arch.rpm
         gfw_dependencies='[systemd, nftables, etcnet, iproute2, shadow-utils, openssl, "openvpn >= 2.6", "strongswan >= 5.9.13", "suricata >= 8.0.4", tcpdump]'
         ;;
     ubuntu26.04)
         gfw_format=deb
-        gfw_release=1.ubuntu26.04
+        gfw_release=$gfw_build.ubuntu26.04
         gfw_filename=gfw_${gfw_version}-${gfw_release}_${gfw_arch}.deb
         gfw_dependencies='[systemd, dbus, "netplan.io (>= 1.2)", nftables, iproute2, passwd, openssl, ca-certificates, "openvpn (>= 2.6)", "strongswan-charon (>= 5.9.13)", strongswan-swanctl, libcharon-extra-plugins, libstrongswan-extra-plugins, "suricata (>= 1:8.0.3)", tcpdump]'
         ;;

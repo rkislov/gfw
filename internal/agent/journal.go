@@ -4,10 +4,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"syscall"
 )
+
+// During IDS rollback the journal includes confirmed, previous and target snapshots.
+const journalLimit = 96 << 20
 
 type diskJournal struct {
 	path string
@@ -46,7 +50,10 @@ func (d *diskJournal) load() (journal, error) {
 		return journal{}, err
 	}
 	defer f.Close()
-	raw, err := readLimited(f)
+	raw, err := io.ReadAll(io.LimitReader(f, journalLimit+1))
+	if len(raw) > journalLimit {
+		return journal{}, errors.New("journal exceeds 96 MiB")
+	}
 	if err != nil {
 		return journal{}, err
 	}
@@ -54,7 +61,7 @@ func (d *diskJournal) load() (journal, error) {
 	if err = json.Unmarshal(raw, &j); err != nil {
 		return j, err
 	}
-	if j.Version < 1 || j.Version > 14 {
+	if j.Version < 1 || j.Version > 16 {
 		return j, fmt.Errorf("unsupported journal version %d", j.Version)
 	}
 	if j.Pending != nil && ((j.Pending.Record.Kind == "network") != (j.Pending.Network != nil)) {
@@ -82,12 +89,19 @@ func (d *diskJournal) load() (journal, error) {
 	return j, nil
 }
 func (d *diskJournal) save(j journal) error {
+	// Older agents must not interpret a packed list as an empty filter.
+	if j.XDPConfirmed != nil && j.XDPConfirmed.Feed != nil && j.XDPConfirmed.Feed.UsesPackedIPs() ||
+		j.FirewallConfig != nil && j.FirewallConfig.SecurityFeed != nil && j.FirewallConfig.SecurityFeed.UsesPackedIPs() ||
+		j.Pending != nil && ((j.Pending.XDP != nil && j.Pending.XDP.Target.Feed != nil && j.Pending.XDP.Target.Feed.UsesPackedIPs()) ||
+			(j.Pending.FirewallConfig != nil && j.Pending.FirewallConfig.SecurityFeed != nil && j.Pending.FirewallConfig.SecurityFeed.UsesPackedIPs())) {
+		j.Version = max(j.Version, 15)
+	}
 	raw, err := json.MarshalIndent(j, "", "  ")
 	if err != nil {
 		return err
 	}
-	if len(raw) > 32<<20 {
-		return errors.New("journal exceeds 32 MiB")
+	if len(raw) > journalLimit {
+		return errors.New("journal exceeds 96 MiB")
 	}
 	f, err := os.CreateTemp(filepath.Dir(d.path), ".journal-*")
 	if err != nil {

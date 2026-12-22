@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"net/http"
@@ -82,27 +83,9 @@ func (s *Server) stageFileIOC(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "Укажите ревизию и SHA-256 снимка или пустой SHA-256 для отключения")
 		return
 	}
-	var pinned *ids.FileIOC
-	if in.Snapshot != "" {
-		if !s.fileIOCMu.TryLock() {
-			fail(w, 429, "Выполняется другая операция с файловыми IOC")
-			return
-		}
-		defer s.fileIOCMu.Unlock()
-		sha, _, raw, err := s.Store.ReadIOCFile(r.Context())
-		if errors.Is(err, sql.ErrNoRows) || err == nil && sha != in.Snapshot {
-			fail(w, 409, "Снимок IOC изменился или отсутствует")
-			return
-		}
-		if err != nil {
-			s.internal(w, err)
-			return
-		}
-		pinned, err = pinFileIOC(r, sha, raw)
-		if err != nil {
-			fail(w, 422, err.Error())
-			return
-		}
+	pinned, ok := s.readFileIOC(w, r, in.Snapshot)
+	if !ok {
+		return
 	}
 	s.changeMu.Lock()
 	defer s.changeMu.Unlock()
@@ -120,7 +103,7 @@ func (s *Server) stageFileIOC(w http.ResponseWriter, r *http.Request) {
 		fail(w, 422, err.Error())
 		return
 	}
-	if !fitsFeedDraft(draft.Config) {
+	if !fitsIDS(draft.Config) {
 		fail(w, 422, "Черновик со списком превышает размер запроса агента")
 		return
 	}
@@ -136,18 +119,18 @@ func (s *Server) stageFileIOC(w http.ResponseWriter, r *http.Request) {
 	respondIDS(w, snap)
 }
 
-func pinFileIOC(r *http.Request, sha string, raw []byte) (*ids.FileIOC, error) {
+func pinFileIOC(ctx context.Context, sha string, raw []byte) (*ids.FileIOC, error) {
 	seen := map[[2]string]bool{}
 	lists := map[string][]string{}
 	size := 0
-	err := feed.VisitFileIndicators(r.Context(), raw, func(i feed.FileIndicator) error {
+	err := feed.VisitFileIndicators(ctx, raw, func(i feed.FileIndicator) error {
 		key := [2]string{i.Algorithm, i.Hash}
 		if seen[key] {
 			return nil
 		}
 		size += len(i.Hash) + 1
 		if size > ids.MaxFileIOCBytes {
-			return errors.New("Список файловых IOC превышает 1 МиБ")
+			return errors.New("Список файловых IOC превышает 8 МиБ")
 		}
 		seen[key] = true
 		lists[i.Algorithm] = append(lists[i.Algorithm], i.Hash)
@@ -165,4 +148,34 @@ func pinFileIOC(r *http.Request, sha string, raw []byte) (*ids.FileIOC, error) {
 		pinned.Lists[algorithm] = strings.Join(values, "\n") + "\n"
 	}
 	return pinned, nil
+}
+
+func (s *Server) readFileIOC(w http.ResponseWriter, r *http.Request, snapshot string) (*ids.FileIOC, bool) {
+	var pinned *ids.FileIOC
+	if snapshot != "" {
+		if !feed.ValidHash("sha256", snapshot) {
+			fail(w, 400, "Некорректный SHA-256 снимка IOC")
+			return nil, false
+		}
+		if !s.fileIOCMu.TryLock() {
+			fail(w, 429, "Выполняется другая операция с файловыми IOC")
+			return nil, false
+		}
+		defer s.fileIOCMu.Unlock()
+		sha, _, raw, err := s.Store.ReadIOCFile(r.Context())
+		if errors.Is(err, sql.ErrNoRows) || err == nil && sha != snapshot {
+			fail(w, 409, "Снимок IOC изменился или отсутствует")
+			return nil, false
+		}
+		if err != nil {
+			s.internal(w, err)
+			return nil, false
+		}
+		pinned, err = pinFileIOC(r.Context(), sha, raw)
+		if err != nil {
+			fail(w, 422, err.Error())
+			return nil, false
+		}
+	}
+	return pinned, true
 }

@@ -122,6 +122,17 @@ func (c *ClickHouse) Insert(ctx context.Context, batch Batch) error {
 }
 
 func (c *ClickHouse) Search(ctx context.Context, input url.Values) ([]Event, error) {
+	page := 1
+	if raw := input.Get("page"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			return nil, errors.New("Номер страницы должен быть от 1 до 10000")
+		}
+		page = parsed
+	}
+	if page < 1 || page > 10000 {
+		return nil, errors.New("Номер страницы должен быть от 1 до 10000")
+	}
 	hours, err := strconv.Atoi(input.Get("hours"))
 	if err != nil || hours < 1 || hours > 2160 {
 		return nil, errors.New("Диапазон поиска должен быть от 1 до 2160 часов")
@@ -129,52 +140,12 @@ func (c *ClickHouse) Search(ctx context.Context, input url.Values) ([]Event, err
 	cutoff := time.Now().Add(-time.Duration(hours) * time.Hour).UnixMilli()
 	conditions := []string{"at_ms >= {since:Int64}"}
 	params := url.Values{"param_since": {strconv.FormatInt(cutoff, 10)}, "max_execution_time": {"5"}}
-	add := func(name, value, condition string) {
-		conditions = append(conditions, condition)
-		params.Set("param_"+name, value)
+	filters, err := searchFilters(input, params)
+	if err != nil {
+		return nil, err
 	}
-	switch input.Get("kind") {
-	case "":
-	case "flow":
-		conditions = append(conditions, "kind != 'rule'")
-	case "rule":
-		conditions = append(conditions, "kind = 'rule'")
-	default:
-		return nil, errors.New("Неизвестный вид события")
-	}
-	if value := input.Get("ip"); value != "" {
-		prefix, e := netip.ParsePrefix(value)
-		if e != nil {
-			ip, e := netip.ParseAddr(value)
-			if e != nil || ip.Zone() != "" {
-				return nil, errors.New("Укажите IP или CIDR")
-			}
-			ip = ip.Unmap()
-			prefix = netip.PrefixFrom(ip, ip.BitLen())
-		}
-		add("ip", prefix.Masked().String(), "(isIPAddressInRange(src,{ip:String}) OR isIPAddressInRange(dst,{ip:String}) OR isIPAddressInRange(reply_src,{ip:String}) OR isIPAddressInRange(reply_dst,{ip:String}))")
-	}
-	if value := input.Get("port"); value != "" {
-		if p, e := strconv.ParseUint(value, 10, 16); e != nil || p == 0 {
-			return nil, errors.New("Укажите порт от 1 до 65535")
-		}
-		add("port", value, "(sport={port:UInt16} OR dport={port:UInt16} OR reply_sport={port:UInt16} OR reply_dport={port:UInt16})")
-	}
-	if value := input.Get("proto"); value != "" {
-		if _, e := strconv.ParseUint(value, 10, 8); e != nil {
-			return nil, errors.New("Некорректный номер протокола")
-		}
-		add("proto", value, "proto = {proto:UInt8}")
-	}
-	for _, field := range []string{"rule", "action", "flow_id", "device"} {
-		if value := input.Get(field); value != "" {
-			if len(value) > 128 {
-				return nil, errors.New("Слишком длинный фильтр")
-			}
-			add(field, value, field+" = {"+field+":String}")
-		}
-	}
-	query := "SELECT * FROM " + table + " FINAL WHERE " + strings.Join(conditions, " AND ") + " ORDER BY at_ms DESC,event_id DESC LIMIT 250 FORMAT JSONEachRow"
+	conditions = append(conditions, filters...)
+	query := "SELECT * FROM " + table + " FINAL WHERE " + strings.Join(conditions, " AND ") + " ORDER BY at_ms DESC,event_id DESC LIMIT 101 OFFSET " + strconv.Itoa((page-1)*100) + " FORMAT JSONEachRow"
 	raw, err := c.request(ctx, query, nil, params)
 	if err != nil {
 		return nil, err

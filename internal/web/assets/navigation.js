@@ -1,0 +1,312 @@
+'use strict';
+
+function uiIcon(name) {
+  const paths = {
+    info:'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M12 11v6M12 7v.5',
+    shield:'M12 2 3 6v6q0 6 9 10 9-4 9-10V6z M8 12l3 3 5-6',
+    menu:'M3 5h18M3 12h18M3 19h18',
+    star:'m12 2 3 6.4 7 1-5 5 1.2 7-6.2-3.3-6.2 3.3 1.2-7-5-5 7-1z',
+    home:'M3 10 12 3l9 7v11h-7v-7h-4v7H3z',
+    system:'M3 6h18M3 12h18M3 18h18M8 4v4M16 10v4M9 16v4',
+    network:'M9 3h6v5H9zM3 16h6v5H3zM15 16h6v5h-6zM12 8v4M6 16v-4h12v4',
+    firewall:'M2 4h20v16H2zM2 9h20M2 15h20M9 4v5m6 0v6m-6 0v5',
+    vpn:'M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3',
+    services:'M3 3h18v7H3zM3 14h18v7H3zM7 6.5h2M7 17.5h2',
+    chart:'M3 3v18h18M7 16v-5m5 5V6m5 10V9',
+    exit:'M10 3H4v18h6M9 12h12m-5-5 5 5-5 5',
+    search:'M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0m-2 6 6 6',
+    user:'M16 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0M4 21a8 7 0 0 1 16 0',
+    refresh:'M20 5v6h-6M4 19v-6h6M20 11A8 8 0 0 0 5 8m-1 5a8 8 0 0 0 15 3',
+    add:'M12 4v16M4 12h16', close:'M5 5l14 14M19 5 5 19',
+    inspect:'M2 12h5l3-8 4 16 3-8h5', edit:'m4 16 12-12 4 4L8 20H4zM14 6l4 4',
+    copy:'M9 9h12v12H9zM15 5V3H3v12h2', delete:'M3 6h18M6 6l1 15h10l1-15M9 6V3h6v3m-5 4v7m4-7v7',
+    up:'M5 15l7-7 7 7', down:'M5 9l7 7 7-7', log:'M4 3h16v18H4zM8 8h8M8 12h8M8 16h5',
+    on:'M12 2v10M6 5a9 9 0 1 0 12 0', accept:'M4 12l5 5L20 6',
+    drop:'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M5 5l14 14', reject:'M5 10h10a5 5 0 0 1 0 10h-3M10 4l-6 6 6 6'
+  };
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns,'svg'), path = document.createElementNS(ns,'path');
+  svg.setAttribute('viewBox','0 0 24 24');
+  svg.setAttribute('aria-hidden','true');
+  svg.classList.add('glyph');
+  path.setAttribute('d',paths[name]);
+  svg.append(path);
+  return svg;
+}
+
+function directionIcon(kind) {
+  if (!Object.hasOwn(directions,kind)) return node('span',kind || '—');
+  const label = directions[kind];
+  const icon = node('span','','packet-direction');
+  icon.title = label;
+  icon.setAttribute('role','img');
+  icon.setAttribute('aria-label',label);
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns,'svg');
+  svg.setAttribute('viewBox','0 0 48 24');
+  svg.setAttribute('aria-hidden','true');
+  const box = document.createElementNS(ns,'path');
+  box.setAttribute('d','M0 4h18v16H0zM0 9h18M0 15h18M9 4v5m-5 0v6m10-6v6m-5 0v5');
+  box.setAttribute('transform','translate(' + ({input:27,output:3,forward:15,redirect:3})[kind] + ' 0)');
+  const arrow = document.createElementNS(ns,'path');
+  arrow.setAttribute('d',{
+    input:'M2 12h20m-6-6 6 6-6 6',
+    output:'M26 12h19m-6-6 6 6-6 6',
+    forward:'M1 12h10m-4-4 4 4-4 4M37 12h10m-4-4 4 4-4 4',
+    redirect:'M26 6h3q5 0 5 5v2q0 5 5 5h7m-5-5 5 5-5 5'
+  }[kind]);
+  svg.append(box,arrow);
+  icon.append(svg);
+  return icon;
+}
+
+const panelNav = (() => {
+  Object.assign(titles, {
+    routes:['Статические маршруты',''], multiwan:['Шлюзы и Multi-WAN',''], qos:['Управление полосой QoS',''],
+    addresses:['Группы адресов','Адреса и сети для многократного использования в правилах.'],
+    ports:['Группы сервисов','Протоколы, порты и диапазоны для правил.'],
+    nat:['Исходящий NAT','Преобразование адресов источника и исключения.'],
+    redirect:['Проброс портов','Входящие подключения к внутренним сервисам.'],
+    processing:['Обработка правил',''], changes:['Изменения политики',''],
+    diagnose:['Диагностика правил',''], limits:['Срабатывания лимитов',''],
+    states:['Состояния соединений',''], logsettings:['Журналирование в ClickHouse','']
+  });
+  const modules = {
+    network:{assignments:'Назначения и адреса',network:'Обзор интерфейсов'},
+    routing:{multiwan:'Шлюзы и Multi-WAN',routes:'Статические маршруты'},
+    dns:{dns:'Настройки DNS',zones:'Локальные зоны',queries:'Запросы DNS'},
+    dhcp:{dhcp:'Настройки DHCP',pools:'Пулы и резервации',leases:'Аренды DHCP'},
+    wireguard:{wireguard:'Туннели WireGuard',peers:'Пиры и трафик',wgdevice:'Подключить устройство'},
+    openvpn:{openvpn:'Экземпляры OpenVPN',profiles:'Профили клиентов',sessions:'Сеансы OpenVPN',ovpnlog:'Журнал OpenVPN'},
+    ipsec:{ipsec:'Туннели IPsec',ikesessions:'Сеансы IKEv2',ikelog:'Журнал IKE'},
+    ids:{ids:'Настройки IDS / IPS',idset:'Подписки ET',idspolicy:'Правила и IOC',alerts:'События',ioc:'Проверка файла',idslog:'Журнал Suricata'},
+    capture:{capture:'Новый захват',captures:'Сеансы и файлы PCAP'}
+  };
+  const views = {qos:'network',redirect:'nat',health:'overview',bandwidth:'overview',running:'overview'};
+  for (const [key,label] of Object.entries({health:'Загрузка системы',bandwidth:'Трафик и XDP',running:'Состояние служб'})) titles[key]=[label,''];
+  for (const [module,items] of Object.entries(modules)) {
+    for (const [key,label] of Object.entries(items)) {
+      views[key] = ['dns','dhcp'].includes(module) ? 'services' : module === 'routing' ? 'network' : module;
+      if (!titles[key]) titles[key] = [label,''];
+    }
+  }
+  const groups = [
+    ['home','Главная',{overview:'Дашборд',portal:'Личный кабинет'}],
+    ['chart','Отчёты',{health:'Система',bandwidth:'Трафик и XDP',queries:'Запросы DNS'}],
+    ['system','Система',{
+      'Доступ':{users:'Пользователи и вход'}, 'Конфигурация':{setup:'Мастер подключения'},
+      ...modules.routing, 'Настройки':{sysctl:'Производительность',logsettings:'Сбор и ClickHouse'},
+      'Доверие':{pki:'Сертификаты и ACME'}, 'Журналы':{audit:'Аудит и SIEM'},
+      'Диагностика':{running:'Состояние служб'}
+    }],
+    ['network','Интерфейсы',{...modules.network,'Диагностика':modules.capture}],
+    ['firewall','Межсетевой экран',{
+      'Объекты':{objects:'Зоны сети',addresses:'Группы адресов',ports:'Группы сервисов'},
+      firewall:'Правила', NAT:{nat:'Исходящий NAT',redirect:'Проброс портов'},qos:'Управление полосой',
+      'Настройки':{processing:'Обработка правил',flow:'Ускорение транзита',xdp:'Фильтрация XDP'},
+      'Журналы':{traffic:'Журнал трафика',changes:'Изменения политики'},
+      'Диагностика':{states:'Состояния соединений',diagnose:'Проверка правил',limits:'Лимиты подключений'}
+    }],
+    ['vpn','VPN',{IPsec:modules.ipsec,OpenVPN:modules.openvpn,WireGuard:modules.wireguard}],
+    ['services','Службы',{
+      'DHCP · GoDHCP':modules.dhcp, 'DNS · GoDNS':{dns:modules.dns.dns,zones:modules.dns.zones},
+      'Suricata · IDS / IPS':modules.ids, feed:'Security Feed',fess:'Reverse proxy и WAF'
+    }]
+  ];
+  const related = [
+    ...Object.values(modules).map(items => Object.keys(items)),
+    ['health','bandwidth'], ['objects','addresses','ports'], ['redirect','nat'], ['diagnose','limits'],
+    ['processing','flow','xdp','qos'], ['traffic','states','logsettings']
+  ];
+  const policyPages = new Set(['firewall','objects','addresses','ports','nat','redirect','processing','changes','flow','diagnose']);
+  const mobile = matchMedia('(max-width: 900px)');
+  const menu = $('navigation'), search = $('nav-search'), results = $('nav-results');
+  let pages = new Map(), current, favorites, storageKey, index, favoriteGroup;
+  for (const el of document.querySelectorAll('[data-icon]')) el.prepend(uiIcon(el.dataset.icon));
+  for (const button of document.querySelectorAll('[data-close]')) button.onclick = () => button.closest('dialog').close();
+
+  function group(parent, label, icon) {
+    const details = node('details','',icon ? 'navigation-group' : 'subgroup');
+    const summary = node('summary',label);
+    if (icon) summary.prepend(uiIcon(icon));
+    details.append(summary);
+    parent.append(details);
+    return details;
+  }
+  function link(parent, key, label) {
+    const a = node('a',label,'nav');
+    a.href = '#' + key;
+    a.dataset.page = key;
+    parent.append(a);
+    return a;
+  }
+  function fill(parent, entries, path) {
+    for (const [key,label] of Object.entries(entries)) {
+      if (typeof label === 'object') {
+        fill(group(parent,key),label,[...path,key]);
+      } else if (key === 'portal' ? currentAccount.personal : isAdmin()) {
+        const a = link(parent,key,label);
+        pages.set(key,{a,label,path,full:[...path,label].join(' / ')});
+      }
+    }
+  }
+  function drawFavorites() {
+    favoriteGroup.querySelectorAll('a').forEach(el => el.remove());
+    for (const key of favorites) {
+      if (pages.has(key)) link(favoriteGroup,key,pages.get(key).label);
+    }
+    favoriteGroup.hidden = !favoriteGroup.querySelector('a');
+    const active = favorites.has(current);
+    $('favorite').setAttribute('aria-pressed',String(active));
+    $('favorite').title = active ? 'Убрать из избранного' : 'Добавить в избранное';
+    $('favorite').setAttribute('aria-label',$('favorite').title);
+    for (const a of menu.querySelectorAll('.nav')) {
+      if (a.dataset.page === current) a.setAttribute('aria-current','page');
+      else a.removeAttribute('aria-current');
+    }
+  }
+  function start(me) {
+    pages.clear();
+    menu.replaceChildren();
+    storageKey = 'gfw.favorites.' + me.user;
+    try { favorites = new Set(JSON.parse(localStorage.getItem(storageKey) || '[]')); }
+    catch { favorites = new Set(); }
+    favoriteGroup = group(menu,'Избранное','star');
+    favoriteGroup.open = true;
+    for (const [icon,label,items] of groups) {
+      const section = group(menu,label,icon);
+      fill(section,items,[label]);
+      if (!section.querySelector('a')) section.remove();
+    }
+    document.querySelector('.brand').href = isAdmin() ? '#overview' : '#portal';
+    $('pending-change').hidden = true;
+    $('change-indicator').hidden = true;
+    closeSearch();
+  }
+  function show(key) {
+    current = key;
+    const entry = pages.get(key);
+    if (entry) {
+      for (const section of menu.querySelectorAll('details')) {
+        if (section !== favoriteGroup) section.open = section.contains(entry.a);
+      }
+      $('page-breadcrumb').textContent = entry.path.join(' / ');
+      document.title = titles[key][0] + ' · GFW';
+    }
+    if (entry && menu.clientHeight) {
+      const row = entry.a.getBoundingClientRect(), box = menu.getBoundingClientRect();
+      if (row.top < box.top || row.bottom > box.bottom) entry.a.scrollIntoView({block:'nearest'});
+    }
+    $('page-description').hidden = !titles[key][1];
+    drawFavorites();
+    closeSearch();
+    if (mobile.matches) toggleMenu(false);
+    for (const d of document.querySelectorAll('dialog[open]')) d.close();
+    window.scrollTo(0,0);
+    const siblings = related.find(keys => keys.includes(key)) || [];
+    const tabs = $('related-pages');
+    tabs.replaceChildren();
+    for (const id of siblings) {
+      if (!pages.has(id)) continue;
+      const a = link(tabs,id,pages.get(id).label);
+      if (id === key) a.setAttribute('aria-current','page');
+    }
+    tabs.hidden = !tabs.childElementCount;
+    $('policy-bar').hidden = !policyPages.has(key);
+    updatePolicy();
+    const view = Object.hasOwn(views,key) ? views[key] : key;
+    for (const el of $('page-' + view).querySelectorAll('[data-view]')) {
+      el.hidden = !el.dataset.view.split(' ').includes(key);
+    }
+    if (view === 'overview') $('page-overview').dataset.report = key;
+    return view;
+  }
+  function updatePolicy() {
+    const pending = firewallState?.pending;
+    const active = firewallState?.confirmed_revision;
+    const saved = snapshot?.revision;
+    const unapplied = !!saved && firewallState?.enabled && saved > (active || 0) && (active || saved > 1);
+    const confirmed = !!saved && active === saved;
+    $('dirty').textContent = pending?.kind === 'firewall' ? 'Проверьте доступ к панели' : savingPolicy ? 'Сохранение…' :
+      dirty ? 'Есть несохранённые изменения' : unapplied ? 'Изменения не применены' : confirmed ? 'Изменений нет' : 'Политика';
+    $('apply').title = dirty ? 'Сначала сохраните изменения' : !firewallState?.enabled ? 'Для применения нужен Linux-агент' :
+      confirmed ? 'Эта ревизия уже подтверждена' : 'Временно применить сохранённую политику с автоматическим откатом';
+    $('policy-bar').classList.toggle('changed',!!(dirty || unapplied || pending?.kind === 'firewall'));
+    $('policy-revisions').textContent = revisionLabel(saved, firewallState);
+    const indicator = $('change-indicator');
+    indicator.hidden = !isAdmin() || !(pending || dirty || unapplied);
+    indicator.textContent = pending ? 'Ожидает подтверждения' : dirty ? 'Не сохранено' : 'Не применено';
+    indicator.href = '#' + ({network:'network',services:'dns',ids:'ids',openvpn:'openvpn',ipsec:'ipsec',xdp:'xdp',wireguard:'wireguard'}[pending?.kind] || 'changes');
+  }
+  $('favorite').onclick = () => {
+    if (favorites.has(current)) favorites.delete(current); else favorites.add(current);
+    try { localStorage.setItem(storageKey,JSON.stringify([...favorites])); } catch {}
+    favoriteGroup.open = true;
+    drawFavorites();
+  };
+  function toggleMenu(open) {
+    $('app').classList.toggle('menu-open',open);
+    $('app').classList.toggle('menu-collapsed',!open && !mobile.matches);
+    $('nav-mask').hidden = !open || !mobile.matches;
+    $('nav-toggle').setAttribute('aria-expanded',String(open));
+  }
+  $('nav-toggle').onclick = () => toggleMenu($('nav-toggle').getAttribute('aria-expanded') !== 'true');
+  $('nav-mask').onclick = () => toggleMenu(false);
+  menu.onclick = e => { if (mobile.matches && e.target.closest('a')) toggleMenu(false); };
+  mobile.addEventListener('change',() => toggleMenu(!mobile.matches));
+  toggleMenu(!mobile.matches);
+  function closeSearch() {
+    search.value = '';
+    results.hidden = true;
+    results.replaceChildren();
+    search.setAttribute('aria-expanded','false');
+    search.removeAttribute('aria-activedescendant');
+  }
+  function select(i) {
+    const options = [...results.querySelectorAll('a')];
+    if (!options.length) return;
+    index = (i + options.length) % options.length;
+    options.forEach((a,j) => a.setAttribute('aria-selected',String(index === j)));
+    search.setAttribute('aria-activedescendant',options[index].id);
+    options[index].scrollIntoView({block:'nearest'});
+  }
+  search.oninput = () => {
+    const q = search.value.trim().toLowerCase();
+    if (!q) return closeSearch();
+    search.removeAttribute('aria-activedescendant');
+    results.replaceChildren();
+    for (const [key,item] of pages) {
+      if (!(item.full+' '+titles[key][0]+' '+key).toLowerCase().includes(q)) continue;
+      const a = link(results,key,item.full);
+      a.setAttribute('role','option');
+      a.id = 'suggest-' + key;
+    }
+    if (!results.childElementCount) results.append(node('p','Ничего не найдено','p-3'));
+    results.hidden = false;
+    search.setAttribute('aria-expanded','true');
+    select(0);
+  };
+  search.onkeydown = e => {
+    if (results.hidden) return;
+    if (e.key === 'Enter') results.querySelector('[aria-selected="true"]')?.click();
+    if (['ArrowDown','ArrowUp'].includes(e.key)) {
+      e.preventDefault();
+      select(index + (e.key === 'ArrowDown' ? 1 : -1));
+    }
+  };
+  results.onclick = event => {
+    const item = event.target.closest('a');
+    if (!item) return;
+    event.preventDefault();
+    location.hash = item.dataset.page;
+    search.blur();
+    closeSearch();
+  };
+  document.addEventListener('pointerdown', e => { if (!e.target.closest('#quick-find')) closeSearch(); });
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape') return;
+    closeSearch();
+    if (mobile.matches) toggleMenu(false);
+  });
+  return {start,show,updatePolicy};
+})();

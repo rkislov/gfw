@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rkislov/gfw/internal/metrics"
 	"github.com/rkislov/gfw/internal/policy"
 	"github.com/rkislov/gfw/internal/xdpguard"
 )
@@ -75,6 +76,32 @@ func (m *Manager) checkXDPZones(config xdpguard.Config, firewall *policy.Config)
 		}
 	}
 	return nil
+}
+
+// Sample only the active profile and counters, without copying filter lists or history.
+func (m *Manager) xdpMetrics() *metrics.XDP {
+	if !m.mu.TryLock() {
+		return &metrics.XDP{Error: "Агент занят. Ожидаем следующий замер."}
+	}
+	defer m.mu.Unlock()
+	if m.xdp == nil {
+		return nil
+	}
+	cfg := m.xdpConfig()
+	pending := m.j.Pending != nil && m.j.Pending.XDP != nil
+	if pending {
+		cfg = m.j.Pending.XDP.Target
+	}
+	out := &metrics.XDP{Mode: cfg.Mode, Expected: slices.Clone(cfg.Interfaces), Pending: pending, Error: m.xdpError}
+	ports, err := m.xdp.Ports()
+	if err != nil {
+		out.Error = err.Error()
+		return out
+	}
+	for _, p := range ports {
+		out.Ports = append(out.Ports, metrics.XDPPort{Name: p.Name, Index: p.IfIndex, Program: p.ProgramID, Passed: p.Passed, Manual: p.ManualDrops, Feed: p.FeedDrops})
+	}
+	return out
 }
 
 func (m *Manager) XDPState() XDPState {
@@ -142,28 +169,7 @@ func (m *Manager) XDPApply(req XDPRequest) (Record, error) {
 		}
 		return Record{}, fmt.Errorf("%w: ID использован с другими параметрами", ErrConflict)
 	}
-	if req.Revision != m.j.XDPRevision {
-		return Record{}, fmt.Errorf("%w: ревизия профиля XDP изменилась", ErrConflict)
-	}
-	if err = m.checkXDPZones(cfg, m.j.FirewallConfig); err != nil {
-		return Record{}, err
-	}
-	if len(cfg.Interfaces) > 0 {
-		if m.j.Confirmed == nil {
-			return Record{}, errors.New("сначала подтвердите базовую политику межсетевого экрана")
-		}
-		if err = m.validateLAN(); err != nil {
-			return Record{}, err
-		}
-		actual, e := m.backend.Snapshot()
-		if e != nil {
-			return Record{}, e
-		}
-		if !actual.Exists {
-			return Record{}, errors.New("действующая таблица firewall отсутствует")
-		}
-	}
-	if err = m.xdp.Check(cfg, m.safety.LANInterface); err != nil {
+	if err = m.validateXDP(cfg, req.Revision); err != nil {
 		return Record{}, err
 	}
 	now := m.now()
@@ -257,4 +263,55 @@ func (m *Manager) maintainXDP() error {
 		return err
 	}
 	return m.restoreXDP(cfg)
+}
+
+// Caller holds m.mu.
+func (m *Manager) validateXDP(cfg xdpguard.Config, revision int64) error {
+	if revision != m.j.XDPRevision {
+		return fmt.Errorf("%w: ревизия профиля XDP изменилась", ErrConflict)
+	}
+	if err := m.checkXDPZones(cfg, m.j.FirewallConfig); err != nil {
+		return err
+	}
+	if len(cfg.Interfaces) > 0 {
+		if m.j.Confirmed == nil {
+			return errors.New("сначала подтвердите базовую политику межсетевого экрана")
+		}
+		if err := m.validateLAN(); err != nil {
+			return err
+		}
+		actual, e := m.backend.Snapshot()
+		if e != nil {
+			return e
+		}
+		if !actual.Exists {
+			return errors.New("действующая таблица firewall отсутствует")
+		}
+	}
+	if err := m.xdp.Check(cfg, m.safety.LANInterface); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (m *Manager) XDPPreflight(req XDPRequest) error {
+	cfg, err := req.Config.Normalize()
+	if err != nil {
+		return err
+	}
+	if len(cfg.Interfaces) == 0 {
+		return errors.New("выберите WAN-интерфейс")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.xdp == nil || m.stopping {
+		return errors.New("ранняя фильтрация XDP недоступна")
+	}
+	if m.j.Pending != nil {
+		return fmt.Errorf("%w: сначала завершите текущее изменение", ErrConflict)
+	}
+	if err = m.validateXDP(cfg, req.Revision); err != nil {
+		return err
+	}
+	return m.xdp.Preflight(cfg, m.safety.LANInterface)
 }

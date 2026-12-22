@@ -57,6 +57,10 @@ func (m *Manager) flowConfig(c policy.Config, revision int64) (Snapshot, FlowSta
 	if m.flow == nil {
 		return Snapshot{}, s, errors.New("Linux-агент не поддерживает ускорение транзита")
 	}
+	if policy.HasSchedules(c) {
+		s.Reason = "Ускорение приостановлено для проверки расписаний каждого пакета"
+		return Snapshot{}, s, nil
+	}
 	if s.Rules == 0 {
 		s.Reason = "В политике нет включённых разрешающих правил TCP/UDP с ускорением"
 		return Snapshot{}, s, nil
@@ -80,7 +84,7 @@ func (m *Manager) flowConfig(c policy.Config, revision int64) (Snapshot, FlowSta
 	ids := m.idsConfig()
 	for _, name := range c.Flowtable.Interfaces {
 		switch {
-		case ids.Inline() && slices.Contains(ids.Interfaces, name):
+		case ids.Inline() && slices.Contains(ids.InlineInterfaces(), name):
 			s.Excluded = append(s.Excluded, FlowExclusion{name, "Suricata IPS"})
 		case !ports[name]:
 			s.Excluded = append(s.Excluded, FlowExclusion{name, "Требуется включённый самостоятельный Ethernet-порт"})

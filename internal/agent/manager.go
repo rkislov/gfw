@@ -35,6 +35,7 @@ type ApplyRequest struct {
 	Config         policy.Config `json:"config"`
 }
 type Record struct {
+	RuleID    string    `json:"rule_id,omitempty"`
 	Kind      string    `json:"kind,omitempty"`
 	ID        string    `json:"id"`
 	Revision  int64     `json:"revision"`
@@ -59,6 +60,10 @@ type pending struct {
 	Observed       Snapshot          `json:"observed"`
 }
 type journal struct {
+	ScheduleResets     []scheduleReset        `json:"schedule_resets,omitempty"`
+	ScheduleEvents     []Record               `json:"schedule_events,omitempty"`
+	ScheduleDay        string                 `json:"schedule_day,omitempty"`
+	ScheduleStates     map[string]bool        `json:"schedule_states,omitempty"`
 	XDPConfirmed       *xdpguard.Config       `json:"xdp_confirmed,omitempty"`
 	XDPRevision        int64                  `json:"xdp_revision,omitempty"`
 	IDSConfirmed       *ids.Config            `json:"ids_confirmed,omitempty"`
@@ -83,6 +88,7 @@ type journal struct {
 	History            []Record               `json:"history"`
 }
 type State struct {
+	Schedules         []ScheduleStatus    `json:"schedules,omitempty"`
 	SecurityFeed      *feed.FilterSummary `json:"security_feed,omitempty"`
 	Enabled           bool                `json:"enabled"`
 	ConfirmedRevision int64               `json:"confirmed_revision"`
@@ -111,6 +117,8 @@ type Manager struct {
 	ids          ids.Backend
 	ipsec        ipsec.Backend
 	stopping     bool
+	wanStatus    []WANStatus
+	wanRuntime   wanRuntime
 	openvpn      openvpn.Backend
 	wireguard    wireguard.Backend
 	services     services.Backend
@@ -171,6 +179,7 @@ func (m *Manager) State() State {
 	s := State{Enabled: true, ConfirmedRevision: m.j.ConfirmedRevision, Safety: m.safety, History: append([]Record{}, m.j.History...)}
 	if m.j.FirewallConfig != nil {
 		s.SecurityFeed = m.j.FirewallConfig.SecurityFeed.Summary()
+		s.Schedules = scheduleStatuses(*m.j.FirewallConfig, m.now())
 	}
 	if m.j.Pending != nil {
 		r := m.j.Pending.Record
@@ -247,9 +256,12 @@ func (m *Manager) Plan(c policy.Config) (Plan, error) {
 }
 
 func (m *Manager) Apply(req ApplyRequest) (Record, error) {
-	req.Config = policy.Canonical(req.Config)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.apply(req)
+}
+func (m *Manager) apply(req ApplyRequest) (Record, error) {
+	req.Config = policy.Canonical(req.Config)
 	if m.stopping {
 		return Record{}, fmt.Errorf("%w: agent shutting down", ErrConflict)
 	}
@@ -441,11 +453,17 @@ func (m *Manager) rollback(reason string) (Record, error) {
 		p.Record.Error = "rules restored, but completion was not persisted: " + err.Error()
 		return p.Record, err
 	}
+	if p.Network != nil {
+		m.wanRuntime = wanRuntime{}
+	}
 	return r, nil
 }
 func (m *Manager) Confirm(id string) (Record, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.confirm(id)
+}
+func (m *Manager) confirm(id string) (Record, error) {
 	p := m.j.Pending
 	if p == nil {
 		for _, r := range m.j.History {
@@ -596,6 +614,7 @@ func (m *Manager) Confirm(id string) (Record, error) {
 		m.j.Confirmed = &p.Target
 		m.j.ConfirmedRevision = p.Record.Revision
 		m.j.FirewallConfig = p.FirewallConfig
+		m.j.ScheduleDay = m.now().UTC().Format("2006-01-02")
 	}
 	m.j.Pending = nil
 	r := p.Record
@@ -604,6 +623,9 @@ func (m *Manager) Confirm(id string) (Record, error) {
 	if err = m.save(m.j); err != nil {
 		m.j = old
 		return Record{}, fmt.Errorf("confirmation not durable: %w", err)
+	}
+	if p.Network != nil {
+		m.wanRuntime = wanRuntime{}
 	}
 	if p.IDS != nil {
 		m.ipsConfirmed = nil
@@ -764,7 +786,7 @@ func (m *Manager) Tick() error {
 		_, err := m.rollback("confirmation timeout or recovery retry")
 		return err
 	}
-	result := errors.Join(m.maintainXDP(), m.maintainFlow())
+	result := errors.Join(m.maintainSchedules(), m.maintainXDP(), m.maintainFlow(), m.maintainMultiWAN())
 	if m.openvpn != nil {
 		result = errors.Join(result, m.openvpn.Maintain(m.openVPNActive()))
 	}

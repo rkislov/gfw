@@ -24,7 +24,26 @@ type Interface struct {
 	TX   uint64 `json:"tx_bytes,string"`
 }
 
+// XDPPort identifies a counter lifetime by program and interface.
+type XDPPort struct {
+	Name    string `json:"name"`
+	Index   int    `json:"ifindex"`
+	Program uint32 `json:"program"`
+	Passed  uint64 `json:"passed,string"`
+	Manual  uint64 `json:"manual_drops,string"`
+	Feed    uint64 `json:"feed_drops,string"`
+}
+
+type XDP struct {
+	Mode     string    `json:"mode,omitempty"`
+	Expected []string  `json:"interfaces,omitempty"`
+	Pending  bool      `json:"pending,omitempty"`
+	Ports    []XDPPort `json:"ports,omitempty"`
+	Error    string    `json:"error,omitempty"`
+}
+
 type Sample struct {
+	XDP             *XDP        `json:"xdp,omitempty"`
 	UptimeMS        int64       `json:"uptime_ms"`
 	CPU             CPU         `json:"cpu"`
 	MemoryTotal     uint64      `json:"memory_total"`

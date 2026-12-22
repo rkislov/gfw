@@ -44,6 +44,9 @@ type Batch struct {
 }
 
 type Status struct {
+	NFLOGReceived       uint64  `json:"nflog_received"`
+	NFLOGInvalid        uint64  `json:"nflog_invalid"`
+	Capacity            int     `json:"capacity"`
 	Queued              int     `json:"queued"`
 	Oldest              int64   `json:"oldest_ms"`
 	Evicted             uint64  `json:"evicted"`

@@ -93,3 +93,23 @@ func TestProtectedLANRulePrecedesUserDeny(t *testing.T) {
 		t.Fatal("unsafe interface accepted")
 	}
 }
+
+func TestNFLOGDoesNotLimitEventsOrChangeConnectionLimits(t *testing.T) {
+	c := Default()
+	c.Stateful = true
+	r := validRule()
+	r.Limits = &Limits{NewPerSecond: 25, Burst: 50}
+	c.Rules = []Rule{r}
+	out, err := CompileLogged(c, Safety{LANInterface: "lan0", ManagementPort: 8443}, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "limit rate 25/second burst 50 packets } return") || !strings.Contains(out, "gfw:anti-lockout") || !strings.Contains(out, "gfw:7:forward:accept:dns_1") || !strings.Contains(out, "gfw:7:input:drop:@default") {
+		t.Fatal(out)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "log prefix") && (strings.Contains(line, "limit rate") || !strings.Contains(line, `counter name "gfw_traffic_seen" counter name "gfw_traffic_logged"`)) {
+			t.Fatal(line)
+		}
+	}
+}

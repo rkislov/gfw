@@ -13,6 +13,7 @@ import (
 	dhcpserver "github.com/rkislov/gfw/internal/engines/gdhcp/server"
 	dhcpstorage "github.com/rkislov/gfw/internal/engines/gdhcp/storage"
 	dnsengine "github.com/rkislov/gfw/internal/engines/gdns/core"
+	dnstransport "github.com/rkislov/gfw/internal/engines/gdns/transport"
 	"io"
 	"log/slog"
 	"net"
@@ -185,7 +186,10 @@ func (r *Runtime) Activate(c Config) error {
 			return fail(e)
 		}
 		r.sockets = append(r.sockets, tcp)
-		for _, s := range []*dns.Server{{PacketConn: udp, Net: "udp", Handler: engine, ReadTimeout: 2 * time.Second, WriteTimeout: 2 * time.Second}, {Listener: tcp, Net: "tcp", Handler: engine, ReadTimeout: 2 * time.Second, WriteTimeout: 2 * time.Second, IdleTimeout: func() time.Duration { return 5 * time.Second }, MaxTCPQueries: 100}} {
+		udpServer := dnstransport.NewUDPServer(udp, engine, engine)
+		udpServer.ReadTimeout = 2 * time.Second
+		udpServer.WriteTimeout = 2 * time.Second
+		for _, s := range []*dns.Server{udpServer, {Listener: tcp, Net: "tcp", Handler: engine, ReadTimeout: 2 * time.Second, WriteTimeout: 2 * time.Second, IdleTimeout: func() time.Duration { return 5 * time.Second }, MaxTCPQueries: 100}} {
 			ready := make(chan struct{})
 			s.NotifyStartedFunc = func() { close(ready) }
 			r.dnsServers = append(r.dnsServers, s)

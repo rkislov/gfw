@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -45,6 +46,10 @@ func (s *Server) EnableTraffic(dir string) error {
 
 func (s *Server) trafficRoutes(api *http.ServeMux) {
 	api.HandleFunc("GET /api/v1/traffic/status", s.trafficStatus)
+	api.HandleFunc("GET /api/v1/traffic/storage", s.trafficStorage)
+	api.HandleFunc("GET /api/v1/traffic/activity", s.trafficActivity)
+	api.HandleFunc("PUT /api/v1/traffic/retention", s.trafficRetention)
+	api.HandleFunc("PUT /api/v1/traffic/queue", s.trafficQueue)
 	api.HandleFunc("PUT /api/v1/traffic/config", s.trafficConfig)
 	api.HandleFunc("GET /api/v1/traffic/events", s.trafficEvents)
 }
@@ -79,6 +84,8 @@ func (s *Server) trafficConfig(w http.ResponseWriter, r *http.Request) {
 		fail(w, 503, "Хранилище настроек журналирования недоступно")
 		return
 	}
+	s.changeMu.Lock()
+	defer s.changeMu.Unlock()
 	var conf traffic.Destination
 	if decode(w, r, &conf) != nil {
 		fail(w, 400, "Некорректные настройки ClickHouse")
@@ -111,17 +118,95 @@ func (s *Server) trafficConfig(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, map[string]bool{"ok": true})
 }
 
-func (s *Server) trafficEvents(w http.ResponseWriter, r *http.Request) {
+func (s *Server) trafficClient(w http.ResponseWriter) *traffic.ClickHouse {
 	m := s.traffic
 	if m == nil {
 		fail(w, 503, "ClickHouse не настроен")
-		return
+		return nil
 	}
 	m.mu.Lock()
-	client, ready := m.client, m.initialized
-	m.mu.Unlock()
-	if client == nil || !ready {
+	defer m.mu.Unlock()
+	if m.client == nil || !m.initialized {
 		fail(w, 503, "ClickHouse недоступен")
+		return nil
+	}
+	return m.client
+}
+
+func (s *Server) trafficStorage(w http.ResponseWriter, r *http.Request) {
+	c := s.trafficClient(w)
+	if c == nil {
+		return
+	}
+	stats, err := c.Storage(r.Context())
+	if err != nil {
+		fail(w, 503, err.Error())
+		return
+	}
+	respond(w, 200, stats)
+}
+
+func (s *Server) trafficActivity(w http.ResponseWriter, r *http.Request) {
+	c := s.trafficClient(w)
+	if c == nil {
+		return
+	}
+	stats, err := c.Activity(r.Context())
+	if err != nil {
+		fail(w, 503, err.Error())
+		return
+	}
+	respond(w, 200, stats)
+}
+
+func (s *Server) trafficRetention(w http.ResponseWriter, r *http.Request) {
+	var in traffic.Retention
+	if decode(w, r, &in) != nil {
+		fail(w, 400, "Укажите сроки хранения")
+		return
+	}
+	s.changeMu.Lock()
+	defer s.changeMu.Unlock()
+	c := s.trafficClient(w)
+	if c == nil {
+		return
+	}
+	if err := s.Store.LogAuditActor(r.Context(), requestIdentity(r).Name, fmt.Sprintf("traffic.retention.request:%d:%d", in.FlowDays, in.RuleDays), 0); err != nil {
+		s.internal(w, err)
+		return
+	}
+	if err := c.SetRetention(r.Context(), in); err != nil {
+		fail(w, 422, err.Error())
+		return
+	}
+	respond(w, 200, map[string]bool{"ok": true})
+}
+
+func (s *Server) trafficQueue(w http.ResponseWriter, r *http.Request) {
+	var in traffic.QueueConfig
+	if s.AgentSocket == "" {
+		fail(w, 503, "Linux-агент не подключён")
+		return
+	}
+	if decode(w, r, &in) != nil {
+		fail(w, 400, "Укажите лимит очереди")
+		return
+	}
+	if err := s.Store.LogAuditActor(r.Context(), requestIdentity(r).Name, fmt.Sprintf("traffic.queue.request:%d", in.Limit), 0); err != nil {
+		s.internal(w, err)
+		return
+	}
+	var out map[string]bool
+	if err := agentclient.Call(r.Context(), s.AgentSocket, "PUT", "/v1/traffic/queue", in, &out); err != nil {
+		s.agentError(w, err)
+		return
+	}
+	respond(w, 200, out)
+}
+
+func (s *Server) trafficEvents(w http.ResponseWriter, r *http.Request) {
+	client := s.trafficClient(w)
+	if client == nil {
 		return
 	}
 	events, err := client.Search(r.Context(), r.URL.Query())
@@ -136,18 +221,18 @@ func (s *Server) RunTraffic(ctx context.Context) {
 	if s.traffic == nil {
 		return
 	}
-	timer := time.NewTicker(2 * time.Second)
+	// An idle collector polls every two seconds. A full, acknowledged batch
+	// means there may be more on disk, so continue without a fixed throughput cap.
+	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			for range 8 {
-				if ctx.Err() != nil || !s.deliverTraffic(ctx) {
-					break
-				}
+			for ctx.Err() == nil && s.deliverTraffic(ctx) {
 			}
+			timer.Reset(2 * time.Second)
 		}
 	}
 }

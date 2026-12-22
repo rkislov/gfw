@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -15,6 +16,12 @@ import (
 const QueueNumber = 43013
 
 type Config struct {
+	ET      *Subscription `json:"et,omitempty"`
+	Passive []string      `json:"passive,omitempty"`
+	AutoET  bool          `json:"auto_et,omitempty"`
+	AutoIOC bool          `json:"auto_ioc,omitempty"`
+	Hours   int           `json:"update_hours,omitempty"`
+
 	FileIOC       *FileIOC `json:"file_ioc,omitempty"`
 	Mode          string   `json:"mode,omitempty"`
 	FailurePolicy string   `json:"failure_policy,omitempty"`
@@ -26,6 +33,41 @@ type Config struct {
 
 func (c Config) Inline() bool { return c.Enabled && c.Mode == "ips" }
 
+// Passive is the IDS-only subset of an otherwise inline configuration.
+func (c Config) InlineInterfaces() []string {
+	if !c.Inline() {
+		return nil
+	}
+	if len(c.Passive) == 0 {
+		return c.Interfaces
+	}
+	var names []string
+	for _, n := range c.Interfaces {
+		if !slices.Contains(c.Passive, n) {
+			names = append(names, n)
+		}
+	}
+	return names
+}
+
+func (c Config) split() (Config, Config) {
+	if !c.Inline() || len(c.Passive) == 0 {
+		return c, Empty()
+	}
+	passive := c
+	passive.Interfaces = c.Passive
+	passive.Mode, passive.FailurePolicy, passive.Passive = "ids", "", nil
+	lines := strings.Split(c.Rules, "\n")
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "drop ") || strings.HasPrefix(trimmed, "drop\t") {
+			lines[i] = "alert" + trimmed[4:]
+		}
+	}
+	passive.Rules = strings.Join(lines, "\n")
+	c.Interfaces, c.Passive = c.InlineInterfaces(), nil
+	return c, passive
+}
 func Empty() Config { return Config{Interfaces: []string{}, HomeNet: []string{}} }
 
 type Plan struct {
@@ -36,6 +78,9 @@ type Plan struct {
 }
 
 type Status struct {
+	Passive []string `json:"passive,omitempty"`
+	ETCount int      `json:"et_count,omitempty"`
+
 	FileIOCSnapshot string       `json:"file_ioc_snapshot,omitempty"`
 	Mode            string       `json:"mode,omitempty"`
 	Queue           *QueueStatus `json:"queue,omitempty"`
@@ -73,6 +118,31 @@ func Validate(c Config) error {
 		}
 		seen[name] = true
 	}
+	if len(c.Passive) > 0 && (c.Mode != "ips" || len(c.Passive) >= len(c.Interfaces)) {
+		return errors.New("Укажите отдельные интерфейсы IDS и IPS")
+	}
+	for _, name := range c.Passive {
+		if !seen[name] {
+			return errors.New("Недопустимый или повторный интерфейс IDS")
+		}
+		delete(seen, name)
+	}
+	if c.AutoET && c.ET == nil || c.AutoIOC && c.FileIOC == nil {
+		return errors.New("Сначала выберите категории ET или снимок файловых IOC для автообновления")
+	}
+	if c.Hours < 0 || c.Hours > 168 || (c.AutoET || c.AutoIOC) && c.Hours == 0 {
+		return errors.New("Интервал обновления должен быть от 1 до 168 часов")
+	}
+	if c.ET != nil {
+		if !ValidSource(c.ET.Source) || len(c.ET.Categories) == 0 || len(c.ET.Packed) == 0 || len(c.ET.Packed) > 16<<20 || c.ET.Count <= 0 || len(c.ET.Digest) != 64 {
+			return errors.New("ET: загрузите каталог и выберите категории")
+		}
+		for name, action := range c.ET.Categories {
+			if !categoryFile.MatchString(name+".rules") || action != "alert" && action != "drop" {
+				return errors.New("ET: некорректная категория или действие")
+			}
+		}
+	}
 	for _, subnet := range c.HomeNet {
 		p, err := netip.ParsePrefix(subnet)
 		if err != nil || p != p.Masked() || p.Addr().Is4In6() {
@@ -96,14 +166,25 @@ func Validate(c Config) error {
 			return fmt.Errorf("IDS: строка %d допустимы alert для IDS, alert и drop для IPS, без файлов, скриптов и обхода проверки", i+1)
 		}
 	}
-	if c.Enabled && (len(c.Interfaces) == 0 || len(c.HomeNet) == 0 || (count == 0 && c.FileIOC == nil)) {
-		return errors.New("IDS: выберите интерфейс, задайте HOME_NET и добавьте хотя бы одну сигнатуру")
+	if c.Enabled {
+		if len(c.Interfaces) == 0 {
+			return errors.New("IDS: выберите хотя бы один интерфейс наблюдения")
+		}
+		if len(c.HomeNet) == 0 {
+			return errors.New("IDS: укажите хотя бы одну защищаемую подсеть HOME_NET")
+		}
+		if count == 0 && c.FileIOC == nil && c.ET == nil {
+			return errors.New("Выберите категории ET, снимок в поле «Файловые IOC» или добавьте сигнатуру на вкладке «Правила и IOC».")
+		}
 	}
 	return nil
 }
 
 func RuleHash(c Config) string {
 	text := c.Rules
+	if c.ET != nil {
+		text += fmt.Sprintf("\x00%x:%t", sha256.Sum256(c.ET.Packed), c.Inline())
+	}
 	if c.FileIOC != nil {
 		text += "\x00" + c.FileIOC.Snapshot
 	}
@@ -120,17 +201,23 @@ func Preview(c Config) Plan {
 		p.Actions = []string{
 			"Запустить Suricata IDS на " + strings.Join(c.Interfaces, ", "),
 			"HOME_NET " + strings.Join(c.HomeNet, ", "),
-			"SHA-256 локальных правил " + RuleHash(c),
+			"SHA-256 правил " + RuleHash(c),
 		}
 	}
 	if c.Inline() {
-		p.Actions[0] = "Проверять разрешённый firewall транзит в обоих направлениях на " + strings.Join(c.Interfaces, ", ")
+		p.Actions[0] = "Проверять разрешённый firewall транзит в обоих направлениях на " + strings.Join(c.InlineInterfaces(), ", ")
+		if len(c.Passive) > 0 {
+			p.Actions = append(p.Actions, "Только IDS на "+strings.Join(c.Passive, ", "))
+		}
 		p.Warnings = []string{"NFQUEUE применяется только к транзиту. Доступ к панели через LAN вне очереди."}
 		if c.FailurePolicy == "open" {
 			p.Warnings = append(p.Warnings, "Без слушателя или при заполнении очереди новый трафик может пройти без проверки. При закрытии сокета ожидающие пакеты могут быть потеряны.")
 		} else {
 			p.Warnings = append(p.Warnings, "Без слушателя или при заполнении очереди выбранный транзит блокируется.")
 		}
+	}
+	if c.Enabled && c.ET != nil {
+		p.Actions = append(p.Actions, fmt.Sprintf("%s · категорий %d, сигнатур %d", c.ET.Source, len(c.ET.Categories), c.ET.Count))
 	}
 	if c.Enabled && c.FileIOC != nil {
 		p.Actions = append(p.Actions, fmt.Sprintf("Файловые IOC HTTP: %d хэшей, снимок %s", c.FileIOC.Count(), c.FileIOC.Snapshot))

@@ -25,7 +25,8 @@ function renderXDPForm(state, reset) {
     label.append(box, node('span', name));
     return label;
   }));
-  if (!state.wan.length) $('xdp-interfaces').append(node('p', 'Назначьте интерфейс зоне WAN и подтвердите политику межсетевого экрана.', 'text-sm text-slate-500'));
+  $('xdp-wan-help').hidden = state.wan.length > 0;
+  if (!state.wan.length) $('xdp-interfaces').append(node('p', 'Нет интерфейсов в подтверждённой зоне WAN.', 'text-sm text-slate-500'));
   const feed = controls.feed_sha256;
   const selectedFeed = reset ? confirmed.feed?.sha256 || '' : feed.value;
   feed.replaceChildren(new Option('Без подписки', ''));
@@ -41,6 +42,13 @@ function renderXDPForm(state, reset) {
     feed.append(expired);
   }
   feed.value = selectedFeed;
+  feed.onchange = () => {
+    const current = available?.sha256 === feed.value ? available : confirmed.feed;
+    $('xdp-feed-info').textContent = feed.value && !feed.selectedOptions[0]?.disabled
+      ? 'Записей в снимке · ' + (current?.count || 0).toLocaleString('ru-RU') + '. До 4 МиБ в упакованном виде и до 256 исключений. Вручную копировать адреса не нужно.'
+      : 'Список адресов фида не отображается в ручном поле выше.';
+  };
+  feed.onchange();
   if (reset) {
     controls.mode.value = confirmed.mode || 'native';
     controls.match.value = confirmed.match || 'source';
@@ -71,6 +79,7 @@ function renderXDPButtons() {
   const pending = state?.pending;
   const own = pending?.kind === 'xdp' ? pending : null;
   $('xdp-fields').disabled = !state?.enabled || !!pending || xdpBusy;
+  $('xdp-check').disabled = !state?.wan.length;
   $('xdp-apply').disabled = !state?.wan.length;
   $('xdp-disable').disabled = !state?.confirmed.interfaces?.length;
   $('xdp-pending').hidden = !own;
@@ -101,6 +110,9 @@ async function refreshXDP() {
     $('xdp-status').textContent = !state.enabled ? 'Для ранней фильтрации нужен Linux-агент с модулем XDP.' :
       state.pending && state.pending.kind !== 'xdp' ? 'Завершите другое изменение, прежде чем применять профиль XDP.' :
         `Подтверждённая ревизия ${state.revision} · ${state.confirmed.interfaces?.length ? 'настроен' : 'профиль выключен'}`;
+    if (state.confirmed.feed && state.available_feed && state.confirmed.feed.sha256 !== state.available_feed.sha256) {
+      $('xdp-status').textContent += ' · Доступен новый снимок Security Feed';
+    }
     $('xdp-runtime-error').textContent = state.error || '';
     const last = state.history.at(-1);
     $('xdp-last-change').textContent = last ?
@@ -121,13 +133,20 @@ async function xdpChange(path, body) {
   const session = xdpSession;
   xdpBusy = true;
   renderXDPButtons();
-  $('xdp-note').textContent = '';
+  const note = $('xdp-note');
+  note.classList.remove('text-red-700');
+  note.textContent = path === '/xdp/check' ? 'Проверяем профиль в ядре…' : '';
   try {
     const result = await api(path, {method: 'POST', body: JSON.stringify(body)});
     if (session !== xdpSession) return;
-    $('xdp-note').textContent = changeLabels[result.status] || result.status;
+    if (path === '/xdp/check') {
+      note.classList.toggle('text-red-700', !!result.warnings.length);
+      note.textContent = [...result.warnings,
+        'Ядро приняло программу. Записей в фиде · ' + (result.feed?.count || 0).toLocaleString('ru-RU') + ' · Вручную · ' + result.manual,
+        'Профиль не применялся. Поддержка режима драйвером проверяется при подключении.'].join('\n');
+    } else note.textContent = changeLabels[result.status] || result.status;
   } catch (err) {
-    if (session === xdpSession) $('xdp-note').textContent = err.message;
+    if (session === xdpSession) { note.textContent = err.message; note.classList.add('text-red-700'); }
   } finally {
     if (session === xdpSession) {
       xdpBusy = false;
@@ -137,7 +156,7 @@ async function xdpChange(path, body) {
   }
 }
 
-function submitXDP(disable) {
+function submitXDP(disable, check = false) {
   if (xdpBusy || !xdpState?.enabled || xdpState.pending) return;
   const fields = new FormData(xdpForm);
   const profile = disable ? {interfaces: []} : {
@@ -153,7 +172,7 @@ function submitXDP(disable) {
     $('xdp-note').textContent = 'Выберите доступный снимок Security Feed.';
     return;
   }
-  void xdpChange('/xdp/apply', {id: xdpID(), revision: xdpState.revision, timeout_seconds: Number(fields.get('timeout')), profile});
+  void xdpChange(check ? '/xdp/check' : '/xdp/apply', {id: xdpID(), revision: xdpState.revision, timeout_seconds: Number(fields.get('timeout')), profile});
 }
 
 function resetXDP() {
@@ -169,6 +188,8 @@ function resetXDP() {
   renderXDPButtons();
 }
 
+xdpForm.addEventListener('input', () => { $('xdp-note').textContent = ''; });
+$('xdp-check').addEventListener('click', () => submitXDP(false,true));
 xdpForm.addEventListener('submit', event => { event.preventDefault(); submitXDP(false); });
 $('xdp-disable').addEventListener('click', () => { if (xdpForm.reportValidity()) submitXDP(true); });
 $('xdp-refresh').addEventListener('click', refreshXDP);

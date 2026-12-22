@@ -38,10 +38,16 @@ func program(match string, manual, supplied, exceptions bool, manualFD, feedFD, 
 	if match != "source" {
 		ins = append(ins, lookupAddress(destinationKey, "passed", manual, supplied, exceptions, manualFD, feedFD, exceptFD)...)
 	}
+	// Generate only verdicts referenced by the enabled lookups. The kernel
+	// rejects an unreachable drop block even when the map itself is empty.
+	ins = append(ins, asm.Mov.Imm(asm.R9, 0).WithSymbol("passed"), asm.Ja.Label("stats"))
+	if manual {
+		ins = append(ins, asm.Mov.Imm(asm.R9, 1).WithSymbol("manual_drop"), asm.Ja.Label("stats"))
+	}
+	if supplied {
+		ins = append(ins, asm.Mov.Imm(asm.R9, 2).WithSymbol("feed_drop"))
+	}
 	ins = append(ins,
-		asm.Mov.Imm(asm.R9, 0).WithSymbol("passed"), asm.Ja.Label("stats"),
-		asm.Mov.Imm(asm.R9, 1).WithSymbol("manual_drop"), asm.Ja.Label("stats"),
-		asm.Mov.Imm(asm.R9, 2).WithSymbol("feed_drop"),
 		asm.LoadMem(asm.R1, asm.R6, 12, asm.Word).WithSymbol("stats"),
 		asm.StoreMem(asm.RFP, counterKey, asm.R1, asm.Word),
 	)

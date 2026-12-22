@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/rkislov/gfw/internal/traffic"
 )
@@ -52,22 +53,20 @@ func prefixes(g AddressGroup) []string {
 		p, _ := netip.ParsePrefix(n)
 		xs = append(xs, p)
 	}
+	for _, src := range g.Sources {
+		_ = src.visit(g.Family, func(p netip.Prefix) bool { xs = append(xs, p); return true })
+	}
+	// Sorting by start address, widest prefix first, makes all subnets of
+	// the last retained prefix contiguous, even for large subscription lists.
 	sort.Slice(xs, func(i, j int) bool {
-		if xs[i].Bits() != xs[j].Bits() {
+		if xs[i].Addr() == xs[j].Addr() {
 			return xs[i].Bits() < xs[j].Bits()
 		}
 		return xs[i].Addr().Less(xs[j].Addr())
 	})
-	kept := []netip.Prefix{}
+	kept := xs[:0]
 	for _, p := range xs {
-		covered := false
-		for _, q := range kept {
-			if q.Contains(p.Addr()) {
-				covered = true
-				break
-			}
-		}
-		if !covered {
+		if len(kept) == 0 || !kept[len(kept)-1].Contains(p.Addr()) {
 			kept = append(kept, p)
 		}
 	}
@@ -130,6 +129,9 @@ func ruleLines(c Config, r Rule, tag string, revision *int64) []string {
 	out := []string{}
 	for _, proto := range ps {
 		p := []string{}
+		if r.Schedule != nil {
+			p = append(p, scheduleGuard(r))
+		}
 		ip := "ip"
 		if f == "ipv6" {
 			ip = "ip6"
@@ -163,6 +165,23 @@ func ruleLines(c Config, r Rule, tag string, revision *int64) []string {
 		} else if r.DestinationPort != 0 {
 			p = append(p, proto+" dport "+strconv.Itoa(r.DestinationPort))
 		}
+		if r.Limits != nil {
+			families := []string{"4", "6"}
+			if f == "ipv4" {
+				families = []string{"4"}
+			} else if f == "ipv6" {
+				families = []string{"6"}
+			}
+			for _, family := range families {
+				match := append([]string{}, p...)
+				nf := "ipv4"
+				if family == "6" {
+					nf = "ipv6"
+				}
+				match = append(match, "meta nfproto "+nf, "ct direction original", "jump "+limitGuardName(r.ID, family))
+				out = append(out, strings.Join(match, " "))
+			}
+		}
 		if c.Stateful && r.Action == "accept" && proto == "icmpv6" {
 			nd := append([]string{}, p...)
 			nd = append(nd, "ip6 hoplimit 255 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, nd-router-advert }")
@@ -179,11 +198,8 @@ func ruleLines(c Config, r Rule, tag string, revision *int64) []string {
 			out = append(out, logRule(strings.Join(p, " "), *revision, r.Chain, r.Action, r.ID))
 		}
 		if c.Stateful && r.Action == "accept" {
-			ruleTag := tag
-			if c.Flowtable != nil && r.FastPath && !r.LogRequired {
-				ruleTag = fastGeneration(tag)
-			}
-			p = append(p, stamp(ruleTag))
+			stampTag := ruleTag(c, r, tag)
+			p = append(p, stamp(stampTag))
 		}
 		p = append(p, "counter", r.Action, strconv.Quote("gfw:"+r.ID))
 		p[len(p)-1] = "comment " + p[len(p)-1]
@@ -332,6 +348,8 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 		fmt.Fprintf(&b, "  counter %s { }\n  counter %s { }\n", traffic.SeenCounter, traffic.LoggedCounter)
 	}
 	emitSets(&b, c)
+	emitLimits(&b, c, tag, revision)
+	emitScheduleSets(&b, c, time.Now())
 	feedSets := emitFeedSets(&b, c.SecurityFeed)
 	for _, chain := range []string{"input", "forward", "output"} {
 		verdict := "drop"
@@ -353,6 +371,26 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 				fmt.Fprintf(&b, "    ct direction reply ct state { established, related } ct label & %s == %s counter accept comment \"gfw:flow-reply\"\n", labelMask(flowPairBits, 63), labelValue(fastGeneration(tag)))
 			}
 		}
+		if c.Stateful {
+			for _, r := range c.Rules {
+				if !r.Enabled || r.Schedule == nil || r.Action != "accept" {
+					continue
+				}
+				label := fmt.Sprintf("ct label & %s == %s", labelMask(0, 63), labelValue(scheduleTag(tag, r)))
+				fmt.Fprintf(&b, "    %s meta time != @%s counter drop comment %q\n", label, scheduleName(r), "gfw:schedule-expired:"+r.ID)
+				fmt.Fprintf(&b, "    %s meta time @%s_end counter drop comment %q\n", label, scheduleName(r), "gfw:schedule-end:"+r.ID)
+				replyChain := r.Chain
+				if replyChain == "input" {
+					replyChain = "output"
+				} else if replyChain == "output" {
+					replyChain = "input"
+				}
+				if replyChain == chain {
+					fmt.Fprintf(&b, "    %s ct direction reply ct state { established, related } %s counter accept comment %q\n", scheduleGuard(r), label, "gfw:scheduled-reply:"+r.ID)
+				}
+			}
+		}
+
 		for _, r := range c.Rules {
 			if r.Enabled && r.Chain == chain {
 				for _, line := range ruleLines(c, r, tag, revision) {
@@ -378,5 +416,5 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 
 func logRule(match string, revision int64, direction, action, id string) string {
 	prefix := fmt.Sprintf("gfw:%d:%s:%s:%s", revision, direction, action, id)
-	return strings.TrimSpace(fmt.Sprintf("%s counter name %q limit rate 25/second burst 50 packets counter name %q log prefix %q group %d snaplen 128", match, traffic.SeenCounter, traffic.LoggedCounter, prefix, traffic.Group))
+	return strings.TrimSpace(fmt.Sprintf("%s counter name %q counter name %q log prefix %q group %d snaplen 128", match, traffic.SeenCounter, traffic.LoggedCounter, prefix, traffic.Group))
 }

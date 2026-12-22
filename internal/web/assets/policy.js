@@ -7,13 +7,76 @@ function splitValues(s){return String(s||'').split(/[\s,]+/).filter(Boolean);}
 function updateSelect(el,values,empty){const selected=el.value;el.replaceChildren();const option=node('option',empty);option.value='';el.append(option);for(const x of values){const o=node('option',x.name);o.value=x.id;el.append(o);}el.value=values.some(x=>x.id===selected)?selected:'';}
 function policyUses(id){const c=policyConfig(),names=[];for(const r of c.rules){if([r.source_zone,r.destination_zone,r.source_group,r.destination_group,r.service].includes(id))names.push(r.name);}for(const n of c.nat){if([n.source_zone,n.destination_zone].includes(id))names.push('NAT: '+n.name);}return names;}
 function editForm(id,object){const f=$(id);for(const[k,v]of Object.entries(object)){const input=f.elements[k];if(!input)continue;if(input.type==='checkbox')input.checked=v;else input.value=Array.isArray(v)?v.join(', '):v;}f.elements.name.focus();}
-function policyRows(target,items,describe,form,collection){
- $(target).replaceChildren();for(const o of items){const row=node('div','','flex flex-wrap justify-between items-center gap-3 py-4');const info=node('div','');info.append(node('p',o.name,'font-medium text-sm'),node('p',describe(o),'mt-1 text-xs text-slate-500'));const actions=node('div','','flex gap-4');const edit=node('button','Изменить','text-xs text-teal-800');edit.addEventListener('click',()=>editForm(form,o));const del=node('button','Удалить','text-xs text-slate-500');del.addEventListener('click',()=>{const used=policyUses(o.id);if(used.length){message('Объект используется: '+used.join(', '));return;}const c=policyConfig();c[collection]=c[collection].filter(x=>x.id!==o.id);markDirty();renderRules();});actions.append(edit,del);row.append(info,actions);$(target).append(row);}if(!items.length)$(target).append(node('p','Объекты не добавлены.','py-4 text-sm text-slate-500'));
+function policyTable(target,headers,rows,empty) {
+  const table = node('table','','grid-table');
+  const head = table.createTHead().insertRow();
+  for (const header of headers) head.append(node('th',header));
+  const body = table.createTBody();
+  for (const cells of rows) {
+    const row = body.insertRow();
+    for (const value of cells) row.insertCell().append(value);
+  }
+  if (!rows.length) {
+    const cell = body.insertRow().insertCell();
+    cell.colSpan = headers.length;
+    cell.className = 'empty';
+    cell.textContent = empty;
+  }
+  $(target).replaceChildren(table);
+}
+
+function openObject(kind,object) {
+  const form = $(kind+'-form');
+  form.reset();
+  form.elements.id.value = '';
+  const label = document.querySelector('[data-new="'+kind+'"]').textContent;
+  $(kind+'-title').textContent = object ? label.replace('Добавить','Изменить') : label;
+  if (kind === 'nat') {
+    const incoming = location.hash === '#redirect';
+    for (const option of form.elements.type.options) {
+      option.disabled = option.hidden = (option.value === 'dnat') !== incoming;
+    }
+    form.elements.type.value = incoming ? 'dnat' : 'masquerade';
+  }
+  $(kind+'-editor').showModal();
+  if (object) {
+    editForm(kind+'-form',object);
+    if (kind === 'nat') {
+      form.elements.destination_port.value = object.destination_port || '';
+      form.elements.translated_port.value = object.translated_port || '';
+    }
+  }
+  if (kind === 'address') addressSources.open(object);
+  if (kind === 'nat') syncNATForm();
+  form.elements.name.focus();
+}
+for (const add of document.querySelectorAll('[data-new]')) add.onclick = () => openObject(add.dataset.new);
+
+function policyRows(target,items,describe,form,collection) {
+  const rows = items.map(o => {
+    const edit = () => openObject(form.split('-')[0],o);
+    const name = node('button',o.name,'text-link');
+    name.onclick = edit;
+    const actions = node('div','','row-actions');
+    actions.append(iconButton('edit','Изменить · '+o.name,edit),iconButton('delete','Удалить · '+o.name,() => {
+      const used = policyUses(o.id);
+      if (used.length) return message('Объект используется в правилах «'+used.join('», «')+'».');
+      if (!confirm('Удалить «'+o.name+'» из черновика?')) return;
+      const c = policyConfig();
+      c[collection] = c[collection].filter(x => x.id !== o.id);
+      markDirty();
+      renderRules();
+    }));
+    return [name,describe(o),actions];
+  });
+  policyTable(target,['Название','Состав','Управление'],rows,'Объекты пока не добавлены.');
 }
 function renderPolicyObjects(){
- const c=policyConfig();if(!c)return;$('stateful').checked=!!c.stateful;
+ const c=policyConfig();if(!c)return;
+ for(const add of document.querySelectorAll('[data-new]'))add.disabled=false;
+ $('stateful').checked=!!c.stateful;
  policyRows('zones-list',c.zones,z=>`${z.kind.toUpperCase()} · ${z.interfaces?.join(', ')||'интерфейсы не назначены'}`,'zone-form','zones');
- policyRows('address-list',c.address_groups,g=>`${g.family.toUpperCase()} · ${g.networks.join(', ')}`,'address-form','address_groups');
+ policyRows('address-list',c.address_groups,g => addressSources.summary(g),'address-form','address_groups');
  policyRows('service-list',c.service_groups,g=>`${g.protocol==='tcp_udp'?'TCP и UDP':g.protocol.toUpperCase()} · ${g.ports.join(', ')}`,'service-form','service_groups');
  for(const el of document.querySelectorAll('[data-policy-zone]'))updateSelect(el,c.zones,el.required?'Выберите зону':'Любая зона');
  for(const el of document.querySelectorAll('[data-policy-address]'))updateSelect(el,c.address_groups,'Прямой IP/CIDR или любой');
@@ -23,7 +86,8 @@ function renderPolicyObjects(){
 function syncRuleForm(){
  const f=$('rule-form');if(!f.elements.service)return;
  for(const [group,direct]of [['source_group','source'],['destination_group','destination']]){f.elements[direct].disabled=!!f.elements[group].value;if(f.elements[group].value)f.elements[direct].value='';}
- const service=!!f.elements.service.value;f.elements.protocol.disabled=service;f.elements.destination_port.disabled=service;if(service){f.elements.protocol.value='any';f.elements.destination_port.value='';}
+ const service=!!f.elements.service.value;f.elements.protocol.disabled=service;f.elements.destination_port.disabled=service || !['tcp','udp'].includes(f.elements.protocol.value);
+ if(f.elements.destination_port.disabled)f.elements.destination_port.value='';if(service){f.elements.protocol.value='any';f.elements.destination_port.value='';}
  f.elements.destination_zone.disabled=f.elements.chain.value==='input';if(f.elements.destination_zone.disabled)f.elements.destination_zone.value='';
  f.elements.source_zone.disabled=f.elements.chain.value==='output';if(f.elements.source_zone.disabled)f.elements.source_zone.value='';
  const transport = service ? policyConfig()?.service_groups.find(group => group.id === f.elements.service.value)?.protocol : f.elements.protocol.value;
@@ -31,33 +95,200 @@ function syncRuleForm(){
  const fast = f.elements.flow_policy.querySelector('option[value="fast"]');
  fast.disabled = !allowed;
  if (!allowed && f.elements.flow_policy.value === 'fast') f.elements.flow_policy.value = 'normal';
+ syncRuleVisual();
 }
 for(const name of ['service','source_group','destination_group','chain','protocol','action'])$('rule-form').elements[name].addEventListener('change',syncRuleForm);
-function editPolicyRule(r){const f=$('rule-form');f.reset();for(const[k,v]of Object.entries(r)){if(f.elements[k])f.elements[k].value=v;}f.elements.flow_policy.value=r.fast_path?'fast':r.log_required?'required':'normal';syncRuleForm();f.elements.name.focus();}
-$('stateful').addEventListener('change',()=>{const c=policyConfig();if(c){c.stateful=$('stateful').checked;markDirty();}});
+for (const button of document.querySelectorAll('[data-rule-chain]')) {
+  const kind = button.dataset.ruleChain;
+  button.title = directions[kind];
+  button.setAttribute('aria-label',button.title);
+  button.replaceChildren(directionIcon(kind));
+}
+function syncRuleVisual(){
+ const f=$('rule-form');
+ for(const button of document.querySelectorAll('[data-rule-chain]')){const active=button.dataset.ruleChain===f.elements.chain.value;button.setAttribute('aria-pressed',String(active));button.className=active?'rounded-lg border border-teal-700 bg-teal-50 px-3 py-2 text-sm font-medium text-teal-900':'rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-600 hover:bg-slate-50';}
+ const selected={accept:'min-w-36 rounded-lg border border-teal-500 bg-teal-50 px-4 py-2 text-sm font-semibold text-teal-900 ring-1 ring-teal-300',drop:'min-w-36 rounded-lg border border-red-500 bg-red-50 px-4 py-2 text-sm font-semibold text-red-900 ring-1 ring-red-300',reject:'min-w-36 rounded-lg border border-amber-500 bg-amber-50 px-4 py-2 text-sm font-semibold text-amber-900 ring-1 ring-amber-300'};
+ for(const button of document.querySelectorAll('[data-rule-action]')){const active=button.dataset.ruleAction===f.elements.action.value;button.setAttribute('aria-pressed',String(active));button.className=active?selected[button.dataset.ruleAction]:'min-w-36 rounded-lg border border-slate-200 px-4 py-2 text-sm text-slate-600 hover:bg-slate-50';}
+}
+for(const button of document.querySelectorAll('[data-rule-chain]'))button.addEventListener('click',()=>{$('rule-form').elements.chain.value=button.dataset.ruleChain;$('rule-form').elements.chain.dispatchEvent(new Event('change',{bubbles:true}));});
+for(const button of document.querySelectorAll('[data-rule-action]'))button.addEventListener('click',()=>{$('rule-form').elements.action.value=button.dataset.ruleAction;$('rule-form').elements.action.dispatchEvent(new Event('change',{bubbles:true}));});
+for(const button of document.querySelectorAll('[data-service-preset]'))button.addEventListener('click',()=>{
+ const f=$('rule-form').elements;f.service.value='';
+ const presets={any:['any',''],https:['tcp','443'],http:['tcp','80'],dns:['udp','53'],ssh:['tcp','22']};
+ [f.protocol.value,f.destination_port.value]=presets[button.dataset.servicePreset];
+ f.protocol.dispatchEvent(new Event('change',{bubbles:true}));
+});
+syncRuleForm();
+$('stateful').addEventListener('change',()=>{const c=policyConfig();if(c){c.stateful=$('stateful').checked;markDirty();renderRuleTable();}});
 $('zone-presets').addEventListener('click',()=>{const c=policyConfig();if(!c)return;for(const kind of ['lan','wan','dmz','vpn'])if(!c.zones.some(x=>x.kind===kind))c.zones.push({id:crypto.randomUUID(),name:kind.toUpperCase(),kind,interfaces:[]});markDirty();renderRules();});
-function savePolicyObject(form,collection,build){$(form).addEventListener('submit',e=>{e.preventDefault();const c=policyConfig();if(!c)return;const f=new FormData(e.target),o=build(f);o.id=f.get('id')||crypto.randomUUID();o.name=f.get('name').trim();const i=c[collection].findIndex(x=>x.id===o.id);if(i<0)c[collection].push(o);else c[collection][i]=o;e.target.reset();if(form==='nat-form')syncNATForm();markDirty();renderRules();});}
+function savePolicyObject(form,collection,build){$(form).addEventListener('submit',e=>{e.preventDefault();const c=policyConfig();if(!c)return;const f=new FormData(e.target),o=build(f);if(!o)return;o.id=f.get('id')||crypto.randomUUID();o.name=f.get('name').trim();const i=c[collection].findIndex(x=>x.id===o.id);if(i<0)c[collection].push(o);else c[collection][i]=o;e.target.closest('dialog').close();e.target.reset();if(form==='nat-form')syncNATForm();markDirty();renderRules();});}
 savePolicyObject('zone-form','zones',f=>({kind:f.get('kind'),interfaces:splitValues(f.get('interfaces'))}));
-savePolicyObject('address-form','address_groups',f=>({family:f.get('family'),networks:splitValues(f.get('networks'))}));
+savePolicyObject('address-form','address_groups',addressSources.build);
 savePolicyObject('service-form','service_groups',f=>({protocol:f.get('protocol'),ports:splitValues(f.get('ports'))}));
 savePolicyObject('nat-form','nat',f=>{
  const type=f.get('type'),dnat=type==='dnat';
  return{type,enabled:f.has('enabled'),source_zone:f.get('source_zone'),destination_zone:f.get('destination_zone'),source:f.get('source').trim(),destination:f.get('destination').trim(),protocol:f.get('protocol'),destination_port:Number(f.get('destination_port')||0),translated_address:['dnat','snat'].includes(type)?f.get('translated_address').trim():'',translated_port:dnat?Number(f.get('translated_port')||0):0,allow_forward:dnat&&f.has('allow_forward'),hairpin:dnat&&f.has('hairpin')};
 });
 const natNames={masquerade:'Выход через интерфейс',snat:'Фиксированный SNAT',no_snat:'Без исходящего NAT',dnat:'Проброс порта'};
-function renderNAT(){const c=policyConfig();$('nat-list').replaceChildren();c.nat.forEach((n,i)=>{
- const row=node('div','','flex flex-wrap items-center justify-between gap-3 py-4');const info=node('div','');info.append(node('p',n.name+(n.enabled?'':' · выключено'),'font-medium text-sm'),node('p',`${natNames[n.type]} · ${objectName(c.zones,n.source_zone)} → ${objectName(c.zones,n.destination_zone)}${n.type==='dnat'?` · ${n.protocol.toUpperCase()} ${n.destination||'любой IP'}:${n.destination_port} → ${n.translated_address}:${n.translated_port}`:''}${n.type==='snat'?' · '+n.translated_address:''}`,'mt-1 text-xs text-slate-500'));
- if(n.allow_forward)info.append(node('p','Разрешение перенаправленного трафика: включено'+(n.hairpin?' · hairpin включён':''),'mt-2 text-xs text-teal-800'));
- const actions=node('div','','flex flex-wrap gap-3');for(const[label,fn,disabled]of [
- ['Изменить',()=>{editForm('nat-form',n);syncNATForm();},false],
- [n.enabled?'Выключить':'Включить',()=>{n.enabled=!n.enabled;markDirty();renderRules();},false],
- ['↑',()=>{[c.nat[i-1],c.nat[i]]=[c.nat[i],c.nat[i-1]];markDirty();renderRules();},i===0],
- ['↓',()=>{[c.nat[i+1],c.nat[i]]=[c.nat[i],c.nat[i+1]];markDirty();renderRules();},i===c.nat.length-1],
- ['Удалить',()=>{c.nat.splice(i,1);markDirty();renderRules();},false]
- ]){const button=node('button',label,'text-xs text-slate-500 disabled:opacity-30');button.disabled=disabled;button.addEventListener('click',fn);actions.append(button);}row.append(info,actions);$('nat-list').append(row);
- });if(!c.nat.length)$('nat-list').append(node('p','Преобразования не добавлены.','py-4 text-sm text-slate-500'));
+function renderNAT() {
+  const c = policyConfig();
+  const incoming = location.hash === '#redirect';
+  const entries = c.nat.filter(n => (n.type === 'dnat') === incoming);
+  const rows = entries.map((n,i) => {
+    const actions = node('div','','row-actions');
+    const move = offset => {
+      const from = c.nat.indexOf(n), to = c.nat.indexOf(entries[i+offset]);
+      [c.nat[from],c.nat[to]] = [c.nat[to],c.nat[from]];
+      markDirty();
+      renderRules();
+    };
+    const edit = () => openObject('nat',n);
+    const name = node('button',n.name,'text-link');
+    name.onclick = edit;
+    const action = (icon,title,fn,disabled) => iconButton(icon,title+' · '+n.name,fn,disabled);
+    actions.append(
+      action('on',n.enabled?'Выключить':'Включить',() => { n.enabled=!n.enabled; markDirty(); renderRules(); }),
+      action('edit','Изменить',edit),
+      action('up','Выше',() => move(-1),i===0),
+      action('down','Ниже',() => move(1),i===entries.length-1),
+      action('delete','Удалить',() => {
+        if (!confirm('Удалить «'+n.name+'» из черновика?')) return;
+        c.nat.splice(c.nat.indexOf(n),1);
+        markDirty();
+        renderRules();
+      })
+    );
+    const service = (n.protocol==='any'?'Любой':n.protocol.toUpperCase())+(n.destination_port?' / '+n.destination_port:'');
+    const translated = node('span',n.translated_address ? n.translated_address+(incoming?':'+n.translated_port:'') : natNames[n.type]);
+    if (incoming) translated.append(node('small',(n.allow_forward?'Транзит разрешён':'Без разрешения транзита')+(n.hairpin?' · Hairpin':'')));
+    const zones = node('span','','nat-path');
+    zones.append(objectName(c.zones,n.source_zone),incoming ? directionIcon('redirect') : '→',objectName(c.zones,n.destination_zone));
+    return [n.enabled?'Включено':'Выключено',name,zones,
+      n.source||'Любой',n.destination||'Любой',service,translated,actions];
+  });
+  policyTable('nat-list',['Статус','Название','Зоны','Источник','Назначение','Протокол / порт','Преобразование','Управление'],rows,'Нет правил NAT этого типа.');
 }
-function syncNATForm(){const f=$('nat-form'),dnat=f.elements.type.value==='dnat',snat=f.elements.type.value==='snat';for(const k of ['translated_port','allow_forward','hairpin'])f.elements[k].disabled=!dnat;f.elements.translated_address.disabled=!dnat&&!snat;if(dnat&&f.elements.protocol.value==='any')f.elements.protocol.value='tcp';}
+function syncNATForm(){const f=$('nat-form'),dnat=f.elements.type.value==='dnat',snat=f.elements.type.value==='snat';for(const k of ['translated_port','allow_forward','hairpin']){f.elements[k].disabled=!dnat;f.elements[k].closest("label").hidden=!dnat;}f.elements.translated_address.disabled=!dnat&&!snat;f.elements.translated_address.closest('label').hidden=!dnat&&!snat;if(dnat&&f.elements.protocol.value==='any')f.elements.protocol.value='tcp';}
 $('nat-form').elements.type.addEventListener('change',syncNATForm);
-$('nat-reset').addEventListener('click',()=>{$('nat-form').reset();syncNATForm();});
+$('nat-reset').addEventListener('click',()=>{$('nat-editor').close();});
 syncNATForm();
+
+$('policy-diagnose').addEventListener('submit', async event => {
+ event.preventDefault();
+ if (!snapshot) return;
+ const button = event.submitter;
+ button.disabled = true;
+ const output = $('policy-diagnosis');
+ output.replaceChildren();
+ try {
+  const packet = Object.fromEntries(new FormData(event.currentTarget));
+  packet.source_port = Number(packet.source_port);
+  packet.destination_port = Number(packet.destination_port);
+  const result = await api('/policy/diagnose', {method:'POST',body:JSON.stringify({config:snapshot.config,packet})});
+  const actions = {accept:'Разрешено',drop:'Заблокировано',reject:'Отклонено',unknown:'Нужны дополнительные данные'};
+  output.append(node('p',actions[result.action]+' — '+result.reason,'font-medium'));
+  for (const step of result.steps) output.append(node('p',step,'text-slate-600'));
+  output.append(node('p','Правила, полностью перекрытые одним более ранним правилом','font-medium'));
+  const name = id => snapshot.config.rules.find(rule=>rule.id===id)?.name || id;
+  for (const item of result.shadows) output.append(node('p','«'+name(item.rule_id)+'» перекрыто правилом «'+name(item.by)+'».'));
+  if (!result.shadows.length) output.append(node('p','Доказанных полных перекрытий не найдено.','text-slate-600'));
+ } catch(error) { output.append(node('p',error.message,'text-red-700')); }
+ finally { button.disabled=false; }
+});
+
+function readRuleSchedule(form) {
+ const f=form.elements;
+ if(!f.schedule_enabled.checked)return null;
+ const minute=value=>Number(value.slice(0,2))*60+Number(value.slice(3));
+ const start=minute(f.schedule_start.value),end=minute(f.schedule_end.value);
+ const duration=Number(f.schedule_duration.value);
+ const expires=duration?new Date(Math.floor(Date.now()/1000)*1000+duration*60000).toISOString():(f.schedule_expires.value?new Date(f.schedule_expires.value+'Z').toISOString():null);
+ return {reset_states:f.schedule_reset_states.checked,timezone:f.schedule_timezone.value.trim(),days:Array.from(f.schedule_days.selectedOptions).map(o=>Number(o.value)),
+  start_minute:start,end_minute:end===0?1440:end,
+  not_before:f.schedule_not_before.value?new Date(f.schedule_not_before.value+'Z').toISOString():null,
+  expires};
+}
+function editRuleSchedule(schedule) {
+ const f=$('rule-form').elements;
+ f.schedule_enabled.checked=!!schedule;
+ f.schedule_duration.value='';
+ f.schedule_reset_states.checked=!!schedule?.reset_states;
+ f.schedule_timezone.value=schedule?.timezone||'Europe/Moscow';
+ const clock=n=>String(Math.floor((n%1440)/60)).padStart(2,'0')+':'+String(n%60).padStart(2,'0');
+ f.schedule_start.value=clock(schedule?.start_minute||0);
+ f.schedule_end.value=clock(schedule?.end_minute||0);
+ for(const option of f.schedule_days.options)option.selected=(schedule?.days||[]).includes(Number(option.value));
+ f.schedule_not_before.value=schedule?.not_before?new Date(schedule.not_before).toISOString().slice(0,19):'';
+ f.schedule_expires.value=schedule?.expires?new Date(schedule.expires).toISOString().slice(0,19):'';
+}
+function scheduleSummary(schedule) {
+ const clock=n=>String(Math.floor(n/60)).padStart(2,'0')+':'+String(n%60).padStart(2,'0');
+ return schedule.timezone+' · '+clock(schedule.start_minute)+'–'+clock(schedule.end_minute)+(schedule.expires?' · до '+new Date(schedule.expires).toLocaleString('ru-RU'):'');
+}
+
+function renderScheduleStates(state) {
+ for(const label of document.querySelectorAll('[data-schedule-rule]')) {
+  const rule=snapshot?.config.rules.find(r=>r.id===label.dataset.scheduleRule);
+  if(!rule?.schedule)continue;
+  let text=scheduleSummary(rule.schedule);
+  const status=state.schedules?.find(s=>s.rule_id===rule.id);
+  if(!dirty && state.confirmed_revision===snapshot.revision && status) {
+   text+=' · '+(status.active?'Сейчас действует':'Сейчас не действует');
+   if(Date.parse(status.next)>0)text+=' · Следующее переключение '+new Date(status.next).toLocaleString('ru-RU');
+  }else{text+=' · Черновик';}
+  label.textContent=text;
+ }
+}
+
+$('rule-form').elements.schedule_duration.addEventListener('change',event=>{
+ const f=$('rule-form').elements;
+ const minutes=Number(event.target.value);
+ if(minutes) {
+  f.schedule_enabled.checked=true;
+  f.schedule_expires.value=new Date(Math.floor(Date.now()/1000)*1000+minutes*60000).toISOString().slice(0,19);
+ }
+});
+
+function readRuleLimits(form) {
+ const f=form.elements;
+ if(!f.limits_enabled.checked)return null;
+ const rate=Number(f.limits_new.value),syn=Number(f.limits_syn.value);
+ return {connections:Number(f.limits_connections.value),new_per_second:rate,burst:rate?Number(f.limits_burst.value):0,
+ syn_per_second:syn,syn_burst:syn?Number(f.limits_syn_burst.value):0,exemptions:splitValues(f.limits_exemptions.value)};
+}
+function editRuleLimits(limits) {
+ const f=$('rule-form').elements;
+ f.limits_enabled.checked=!!limits;
+ f.limits_connections.value=limits?.connections||0;
+ f.limits_new.value=limits?.new_per_second||0;
+ f.limits_burst.value=limits?.burst||20;
+ f.limits_syn.value=limits?.syn_per_second||0;
+ f.limits_syn_burst.value=limits?.syn_burst||20;
+ f.limits_exemptions.value=(limits?.exemptions||[]).join('\n');
+}
+let limitsGeneration=0;
+function resetLimits(){
+ limitsGeneration++;
+ $('limits-counters').replaceChildren();
+ $('limits-status').textContent='Счётчики активной политики с момента её применения.';
+}
+$('limits-refresh').addEventListener('click',async event=>{
+ const generation=limitsGeneration,button=event.currentTarget;
+ button.disabled=true;
+ try{
+  const result=await api('/policy/limits');
+  if(generation!==limitsGeneration)return;
+  $('limits-counters').replaceChildren();
+  $('limits-status').textContent='Ревизия '+result.revision+'. Счётчики с момента применения политики.';
+  const labels={n:'Новые соединения',c:'Одновременные состояния',s:'TCP SYN'};
+  for(const counter of result.counters){
+   const row=node('div','','flex flex-wrap justify-between gap-3 border-t border-slate-100 py-2');
+   row.append(node('span',counter.name+' · '+labels[counter.kind]),node('span',counter.packets+' пакетов · '+counter.bytes+' байт'));
+   const journal=node('button','Журнал','text-teal-800 underline');
+   journal.addEventListener('click',()=>{location.hash='traffic';filterTraffic({rule:'lim-'+counter.kind+'-'+counter.rule_id});});
+   row.append(journal);$('limits-counters').append(row);
+  }
+  if(!result.counters.length)$('limits-counters').append(node('p','В активной политике лимиты не настроены.'));
+ }catch(error){if(generation===limitsGeneration)$('limits-status').textContent=error.message;}
+ finally{button.disabled=false;}
+});

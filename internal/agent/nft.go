@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"regexp"
@@ -179,13 +178,4 @@ func (n NFT) Replace(target Snapshot) error {
 	}
 	_, err = n.run(script, "-f", "-")
 	return err
-}
-
-// Prevent an accidental unbounded journal read in a privileged process.
-func readLimited(r io.Reader) ([]byte, error) {
-	b, err := io.ReadAll(io.LimitReader(r, 32<<20+1))
-	if err == nil && len(b) > 32<<20 {
-		return nil, errors.New("journal exceeds 32 MiB")
-	}
-	return b, err
 }

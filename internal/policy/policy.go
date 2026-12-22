@@ -12,23 +12,25 @@ import (
 )
 
 type Rule struct {
-	FastPath         bool   `json:"fast_path,omitempty"`
-	LogRequired      bool   `json:"log_required,omitempty"`
-	SourceZone       string `json:"source_zone,omitempty"`
-	DestinationZone  string `json:"destination_zone,omitempty"`
-	SourceGroup      string `json:"source_group,omitempty"`
-	DestinationGroup string `json:"destination_group,omitempty"`
-	Service          string `json:"service,omitempty"`
-	ID               string `json:"id"`
-	Name             string `json:"name"`
-	Chain            string `json:"chain"`
-	Family           string `json:"family"`
-	Source           string `json:"source"`
-	Destination      string `json:"destination"`
-	Protocol         string `json:"protocol"`
-	DestinationPort  int    `json:"destination_port"`
-	Action           string `json:"action"`
-	Enabled          bool   `json:"enabled"`
+	Limits           *Limits   `json:"limits,omitempty"`
+	Schedule         *Schedule `json:"schedule,omitempty"`
+	FastPath         bool      `json:"fast_path,omitempty"`
+	LogRequired      bool      `json:"log_required,omitempty"`
+	SourceZone       string    `json:"source_zone,omitempty"`
+	DestinationZone  string    `json:"destination_zone,omitempty"`
+	SourceGroup      string    `json:"source_group,omitempty"`
+	DestinationGroup string    `json:"destination_group,omitempty"`
+	Service          string    `json:"service,omitempty"`
+	ID               string    `json:"id"`
+	Name             string    `json:"name"`
+	Chain            string    `json:"chain"`
+	Family           string    `json:"family"`
+	Source           string    `json:"source"`
+	Destination      string    `json:"destination"`
+	Protocol         string    `json:"protocol"`
+	DestinationPort  int       `json:"destination_port"`
+	Action           string    `json:"action"`
+	Enabled          bool      `json:"enabled"`
 }
 
 type Config struct {
@@ -65,6 +67,18 @@ func Validate(c Config) error {
 	}
 	ids := map[string]bool{}
 	for i, r := range c.Rules {
+		if err := validateLimits(c, r); err != nil {
+			return fmt.Errorf("правило %d: %w", i+1, err)
+		}
+		if err := r.Schedule.Validate(); err != nil {
+			return fmt.Errorf("правило %d: %w", i+1, err)
+		}
+		if r.Schedule != nil && r.Schedule.ResetStates && (r.Action != "accept" || !c.Stateful) {
+			return fmt.Errorf("правило %d: сброс состояний требует разрешающего правила и stateful", i+1)
+		}
+		if r.Schedule != nil && r.FastPath {
+			return fmt.Errorf("правило %d: ускорение несовместимо с расписанием", i+1)
+		}
 		fail := func(s string) error { return fmt.Errorf("правило %d: %s", i+1, s) }
 		if !identifier.MatchString(r.ID) || ids[r.ID] {
 			return fail("нужен уникальный ID из букв, цифр, _ и -")

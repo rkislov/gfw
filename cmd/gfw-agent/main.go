@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"github.com/rkislov/gfw/internal/identity"
 	"github.com/rkislov/gfw/internal/tuning"
 	"log"
@@ -12,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"os/user"
 	"path/filepath"
@@ -95,10 +97,26 @@ func run() error {
 	netEnabled := flag.Bool("enable-network", false, "enable static network management")
 	netBackend := flag.String("network-backend", "etcnet", "static network backend: etcnet or netplan")
 	ipPath := flag.String("ip", "/usr/bin/ip", "absolute iproute2 executable path")
+	tcPath := flag.String("tc", "", "optional tc traffic-control executable path; otherwise resolved from PATH")
 	etcnetRoot := flag.String("etcnet-root", "/etc/net/ifaces", "etcnet interface configuration root")
 	lan := flag.String("lan-interface", "", "required LAN interface for protected panel access")
 	port := flag.Int("management-port", 0, "required actual TCP port of the management listener")
+	migrateSafety := flag.Bool("migrate-safety", false, "explicitly migrate the persisted LAN safety interface; run with the agent stopped")
+	agentEnv := flag.String("agent-env", "/etc/gfw/agent.env", "systemd agent environment file used for safety migration")
 	flag.Parse()
+	if *migrateSafety {
+		if runtime.GOOS != "linux" || os.Geteuid() != 0 {
+			return errors.New("safety migration requires Linux and root")
+		}
+		if *lan == "" || *port < 1 {
+			return errors.New("safety migration requires -lan-interface and -management-port")
+		}
+		if err := agent.MigrateSafety(*stateDir, *agentEnv, policy.Safety{LANInterface: *lan, ManagementPort: *port}); err != nil {
+			return err
+		}
+		fmt.Printf("LAN safety migrated to %s; the current nftables table was left untouched. Restart gfw-agent, then apply and confirm the firewall rule for WAN management.\n", *lan)
+		return nil
+	}
 	if (*netEnabled || *servicesEnabled || *wgEnabled || *ovpnEnabled || *ipsecEnabled || *idsEnabled || *trafficEnabled || *captureEnabled || *xdpEnabled) && !*enabled {
 		return errors.New("agent runtime modules require enable-apply")
 	}
@@ -127,6 +145,13 @@ func run() error {
 		manager.SetIPSBackend(backendNFT.ForIPS())
 		manager.SetFlowBackend(backendNFT.ForFlow())
 		if *netEnabled {
+			if *tcPath == "" {
+				var err error
+				*tcPath, err = exec.LookPath("tc")
+				if err != nil {
+					return errors.New("find tc from the iproute2 package in PATH")
+				}
+			}
 			if !filepath.IsAbs(*ipPath) {
 				return errors.New("ip path must be absolute")
 			}
@@ -138,7 +163,18 @@ func run() error {
 			if !ok || st.Uid != 0 || !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 {
 				return errors.New("ip must be a trusted root-owned executable")
 			}
-			linux := netconfig.Linux{IP: *ipPath, Root: *etcnetRoot, LAN: *lan}
+			if !filepath.IsAbs(*tcPath) {
+				return errors.New("tc path must be absolute")
+			}
+			tcInfo, err := os.Stat(*tcPath)
+			if err != nil {
+				return err
+			}
+			tcStat, ok := tcInfo.Sys().(*syscall.Stat_t)
+			if !ok || tcStat.Uid != 0 || !tcInfo.Mode().IsRegular() || tcInfo.Mode().Perm()&0022 != 0 {
+				return errors.New("tc must be a trusted root-owned executable")
+			}
+			linux := netconfig.Linux{IP: *ipPath, TC: *tcPath, Root: *etcnetRoot, LAN: *lan}
 			switch *netBackend {
 			case "etcnet":
 				manager.SetNetworkBackend(linux)

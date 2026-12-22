@@ -55,3 +55,15 @@ func TestStoreKeepsOnlyAlertMetadata(t *testing.T) {
 		t.Fatal("non-alert event accepted")
 	}
 }
+
+func TestFullFileIOCSize(t *testing.T) {
+	line := strings.Repeat("a", 64) + "\n"
+	f := &FileIOC{Snapshot: strings.Repeat("b", 64), Lists: map[string]string{"sha256": strings.Repeat(line, 71000)}}
+	if err := f.Validate(); err != nil || f.Count() != 71000 {
+		t.Fatal(err, f.Count())
+	}
+	f.Lists["sha256"] = strings.Repeat(line, MaxFileIOCBytes/len(line)+1)
+	if f.Validate() == nil {
+		t.Fatal("oversized indicator list accepted")
+	}
+}

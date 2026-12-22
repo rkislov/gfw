@@ -39,6 +39,7 @@ func Open(path string) (*Store, error) {
 	_, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
  CREATE TABLE IF NOT EXISTS schema_version(version INTEGER NOT NULL);
  INSERT INTO schema_version SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM schema_version);
+ CREATE TABLE IF NOT EXISTS address_refresh(id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS config(id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, body TEXT NOT NULL, updated_at TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, revision INTEGER NOT NULL);`)
 	if err != nil {
@@ -115,6 +116,14 @@ func (s *Store) Read(ctx context.Context) (Snapshot, error) {
 	return out, err
 }
 func (s *Store) Save(ctx context.Context, revision int64, c policy.Config) (Snapshot, error) {
+	return s.savePolicy(ctx, revision, c, "admin", "policy.draft.save")
+}
+
+func (s *Store) SaveAddressRefresh(ctx context.Context, revision int64, c policy.Config) (Snapshot, error) {
+	return s.savePolicy(ctx, revision, c, "scheduler", "policy.sources.update")
+}
+
+func (s *Store) savePolicy(ctx context.Context, revision int64, c policy.Config, actor, action string) (Snapshot, error) {
 	c = policy.Canonical(c)
 	if err := policy.Validate(c); err != nil {
 		return Snapshot{}, err
@@ -140,7 +149,7 @@ func (s *Store) Save(ctx context.Context, revision int64, c policy.Config) (Snap
 	if n != 1 {
 		return Snapshot{}, ErrConflict
 	}
-	_, err = tx.ExecContext(ctx, "INSERT INTO audit(at,actor,action,revision) VALUES(?,?,?,?)", at, "admin", "policy.draft.save", revision+1)
+	_, err = tx.ExecContext(ctx, "INSERT INTO audit(at,actor,action,revision) VALUES(?,?,?,?)", at, actor, action, revision+1)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -167,4 +176,11 @@ func (s *Store) readAudit(ctx context.Context, query string, args ...any) ([]Eve
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// LogAuditOnce imports an agent event atomically. Retried delivery after a
+// lost acknowledgement retains one audit row.
+func (s *Store) LogAuditOnce(ctx context.Context, actor, action string, revision int64) error {
+	_, err := s.db.ExecContext(ctx, "INSERT INTO audit(at,actor,action,revision) SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM audit WHERE actor=? AND action=?)", time.Now().UTC().Format(time.RFC3339Nano), actor, action, revision, actor, action)
+	return err
 }

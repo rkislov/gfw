@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"regexp"
@@ -13,6 +14,8 @@ import (
 )
 
 func (s *Server) idsRoutes(api *http.ServeMux) {
+	api.HandleFunc("GET /api/v1/ids/et", s.etCatalog)
+	api.HandleFunc("POST /api/v1/ids/et", s.etCatalog)
 	api.HandleFunc("GET /api/v1/ids/config", s.idsConfig)
 	api.HandleFunc("POST /api/v1/ids/file-ioc/scan", s.scanFileIOC)
 	api.HandleFunc("POST /api/v1/ids/file-ioc/stage", s.stageFileIOC)
@@ -37,7 +40,41 @@ func (s *Server) idsConfig(w http.ResponseWriter, r *http.Request) {
 
 func respondIDS(w http.ResponseWriter, snap store.IDSSnapshot) {
 	w.Header().Set("ETag", strconv.Quote(strconv.FormatInt(snap.Revision, 10)))
+	if snap.Config.ET != nil {
+		public := *snap.Config.ET
+		public.Packed = nil
+		snap.Config.ET = &public
+	}
 	respond(w, 200, snap)
+}
+
+// A missing selection preserves the pinned lists. An empty string explicitly removes them.
+// Only the server can supply hashes, from the saved draft or an exact feed snapshot.
+type idsForm struct {
+	ids.Config
+	Snapshot *string `json:"file_ioc_snapshot"`
+}
+
+func (s *Server) resolveIDS(w http.ResponseWriter, r *http.Request, form idsForm, old ids.Config) (ids.Config, bool) {
+	c := form.Config
+	et, err := s.resolveET(c.ET, old.ET)
+	if err != nil {
+		fail(w, 422, err.Error())
+		return c, false
+	}
+	c.ET = et
+	c.FileIOC = old.FileIOC
+	if form.Snapshot == nil || old.FileIOC != nil && old.FileIOC.Snapshot == *form.Snapshot {
+		return c, true
+	}
+	pinned, ok := s.readFileIOC(w, r, *form.Snapshot)
+	c.FileIOC = pinned
+	return c, ok
+}
+
+func fitsIDS(c ids.Config) bool {
+	data, err := json.Marshal(c)
+	return err == nil && len(data) <= ids.MaxRequest-1024
 }
 
 func (s *Server) saveIDS(w http.ResponseWriter, r *http.Request) {
@@ -56,8 +93,8 @@ func (s *Server) saveIDS(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "неверная ревизия IDS")
 		return
 	}
-	var c ids.Config
-	if decode(w, r, &c) != nil {
+	var form idsForm
+	if decode(w, r, &form) != nil {
 		fail(w, 400, "некорректный JSON настроек IDS")
 		return
 	}
@@ -72,12 +109,15 @@ func (s *Server) saveIDS(w http.ResponseWriter, r *http.Request) {
 		fail(w, 412, store.ErrConflict.Error())
 		return
 	}
-	c.FileIOC = old.Config.FileIOC
+	c, ok := s.resolveIDS(w, r, form, old.Config)
+	if !ok {
+		return
+	}
 	if err = ids.Validate(c); err != nil {
 		fail(w, 422, err.Error())
 		return
 	}
-	if !fitsFeedDraft(c) {
+	if !fitsIDS(c) {
 		fail(w, 422, "Черновик превышает размер запроса агента")
 		return
 	}
@@ -105,8 +145,8 @@ func (s *Server) idsState(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) idsPlan(w http.ResponseWriter, r *http.Request) {
-	var c ids.Config
-	if decode(w, r, &c) != nil {
+	var form idsForm
+	if decode(w, r, &form) != nil {
 		fail(w, 400, "некорректный JSON настроек IDS")
 		return
 	}
@@ -115,7 +155,10 @@ func (s *Server) idsPlan(w http.ResponseWriter, r *http.Request) {
 		s.internal(w, err)
 		return
 	}
-	c.FileIOC = draft.Config.FileIOC
+	c, ok := s.resolveIDS(w, r, form, draft.Config)
+	if !ok {
+		return
+	}
 	if err := ids.Validate(c); err != nil {
 		fail(w, 422, err.Error())
 		return

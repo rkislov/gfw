@@ -23,11 +23,13 @@ type feedSettings struct {
 }
 
 type feedSource interface {
+	DownloadIPs(context.Context, string) ([]byte, error)
 	Catalog(context.Context, string) (feed.Entry, error)
 	Download(context.Context, string) ([]feed.Entry, error)
 }
 
 type feedManager struct {
+	et       *etManager
 	mu       sync.Mutex
 	refresh  sync.Mutex
 	settings feedSettings
@@ -43,6 +45,7 @@ func (s *Server) EnableFeed(dir string) error {
 		return err
 	}
 	m := &feedManager{
+		et:       &etManager{vault: vault, client: &http.Client{Timeout: 60 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}},
 		vault:    vault,
 		settings: feedSettings{Revision: 1},
 		client:   feed.NewClient(),

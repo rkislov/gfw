@@ -18,7 +18,38 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const spoolLimit = 50000
+const spoolSchema = `PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=2500;
+	PRAGMA max_page_count=65536; PRAGMA wal_autocheckpoint=256;
+	CREATE TABLE IF NOT EXISTS spool(seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, body BLOB NOT NULL);
+	CREATE TABLE IF NOT EXISTS totals(id INTEGER PRIMARY KEY CHECK(id=1), evicted INTEGER NOT NULL);
+	INSERT OR IGNORE INTO totals VALUES(1,0);
+ CREATE TABLE IF NOT EXISTS queue_config(id INTEGER PRIMARY KEY CHECK(id=1), capacity INTEGER NOT NULL CHECK(capacity BETWEEN 10000 AND 200000));
+ INSERT OR IGNORE INTO queue_config VALUES(1,50000);`
+
+type QueueConfig struct {
+	Limit int `json:"limit"`
+}
+
+var ErrQueueLimit = errors.New("Укажите от 10 000 до 200 000 событий. Лимит должен вмещать текущую очередь")
+
+func (c *Collector) SetQueueLimit(ctx context.Context, limit int) error {
+	if limit < 10000 || limit > 200000 {
+		return ErrQueueLimit
+	}
+	// The check and the update must be atomic with respect to the spool writer.
+	result, err := c.db.ExecContext(ctx, "UPDATE queue_config SET capacity=? WHERE id=1 AND (SELECT count(*) FROM spool)<=?", limit, limit)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrQueueLimit
+	}
+	return nil
+}
 
 type Collector struct {
 	db                           *sql.DB
@@ -26,6 +57,7 @@ type Collector struct {
 	stop                         context.CancelFunc
 	sources, writer              sync.WaitGroup
 	lost                         atomic.Uint64
+	nflogReceived, nflogInvalid  atomic.Uint64
 	incompleteSnapshots          atomic.Uint64
 	conntrack                    atomic.Bool
 	nflog                        atomic.Bool
@@ -79,17 +111,13 @@ func Open(dir string) (*Collector, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	_, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=2500;
-	PRAGMA max_page_count=32768; PRAGMA wal_autocheckpoint=256;
-	CREATE TABLE IF NOT EXISTS spool(seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, body BLOB NOT NULL);
-	CREATE TABLE IF NOT EXISTS totals(id INTEGER PRIMARY KEY CHECK(id=1), evicted INTEGER NOT NULL);
-	INSERT OR IGNORE INTO totals VALUES(1,0);`)
+	_, err = db.Exec(spoolSchema)
 	if err != nil {
 		db.Close()
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	c := &Collector{db: db, queue: make(chan Event, 4096), stop: cancel, device: device, boot: strings.TrimSpace(string(boot)), namespace: ns, run: hex.EncodeToString(run[:])}
+	c := &Collector{db: db, queue: make(chan Event, 16384), stop: cancel, device: device, boot: strings.TrimSpace(string(boot)), namespace: ns, run: hex.EncodeToString(run[:])}
 	c.writer.Add(1)
 	go c.write()
 	c.startSources(ctx)
@@ -124,7 +152,7 @@ func (c *Collector) write() {
 	defer c.writer.Done()
 	t := time.NewTicker(250 * time.Millisecond)
 	defer t.Stop()
-	batch := make([]Event, 0, 256)
+	batch := make([]Event, 0, 512)
 	flush := func() {
 		if len(batch) == 0 {
 			return
@@ -160,18 +188,23 @@ func (c *Collector) append(ctx context.Context, batch []Event) error {
 		return err
 	}
 	defer tx.Rollback()
-	stmt, err := tx.PrepareContext(ctx, "INSERT INTO spool(at,body) VALUES(?,?)")
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
+	// Keep each statement below the legacy SQLite host-parameter limit.
+	// Only the last rowid of the transaction is needed for FIFO eviction.
+	const rows = 128
 	var last int64
-	for _, e := range batch {
-		body, err := json.Marshal(e)
-		if err != nil {
-			return err
+	args := make([]any, 0, 2*min(len(batch), rows))
+	for len(batch) > 0 {
+		n := min(len(batch), rows)
+		args = args[:0]
+		for _, e := range batch[:n] {
+			body, err := json.Marshal(e)
+			if err != nil {
+				return err
+			}
+			args = append(args, e.At, body)
 		}
-		result, err := stmt.ExecContext(ctx, e.At, body)
+		query := "INSERT INTO spool(at,body) VALUES(?,?)" + strings.Repeat(",(?,?)", n-1)
+		result, err := tx.ExecContext(ctx, query, args...)
 		if err != nil {
 			return err
 		}
@@ -179,8 +212,9 @@ func (c *Collector) append(ctx context.Context, batch []Event) error {
 		if err != nil {
 			return err
 		}
+		batch = batch[n:]
 	}
-	result, err := tx.ExecContext(ctx, "DELETE FROM spool WHERE seq<=?", last-spoolLimit)
+	result, err := tx.ExecContext(ctx, "DELETE FROM spool WHERE seq<=?-(SELECT capacity FROM queue_config WHERE id=1)", last)
 	if err != nil {
 		return err
 	}
@@ -227,7 +261,7 @@ func (c *Collector) Status(ctx context.Context) (Status, error) {
 	message := c.lastError
 	c.mu.Unlock()
 	acct, _ := os.ReadFile("/proc/sys/net/netfilter/nf_conntrack_acct")
-	s := Status{Conntrack: c.conntrack.Load(), NFLOG: c.nflog.Load(), NFLOGConntrack: c.nflogConntrack.Load(), Lost: c.lost.Load(), IncompleteSnapshots: c.incompleteSnapshots.Load(), Error: message, Accounting: strings.TrimSpace(string(acct)) == "1"}
-	err := c.db.QueryRowContext(ctx, "SELECT (SELECT COUNT(*) FROM spool),COALESCE((SELECT at FROM spool ORDER BY seq LIMIT 1),0),evicted FROM totals WHERE id=1").Scan(&s.Queued, &s.Oldest, &s.Evicted)
+	s := Status{NFLOGReceived: c.nflogReceived.Load(), NFLOGInvalid: c.nflogInvalid.Load(), Conntrack: c.conntrack.Load(), NFLOG: c.nflog.Load(), NFLOGConntrack: c.nflogConntrack.Load(), Lost: c.lost.Load(), IncompleteSnapshots: c.incompleteSnapshots.Load(), Error: message, Accounting: strings.TrimSpace(string(acct)) == "1"}
+	err := c.db.QueryRowContext(ctx, "SELECT (SELECT COUNT(*) FROM spool),COALESCE((SELECT at FROM spool ORDER BY seq LIMIT 1),0),evicted,(SELECT capacity FROM queue_config WHERE id=1) FROM totals WHERE id=1").Scan(&s.Queued, &s.Oldest, &s.Evicted, &s.Capacity)
 	return s, err
 }

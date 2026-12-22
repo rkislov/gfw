@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"reflect"
 	"regexp"
 	"time"
 
@@ -20,6 +22,7 @@ type idsPending struct {
 }
 
 type IDSRequest struct {
+	AutoFrom       int64      `json:"auto_from,omitempty"`
 	ID             string     `json:"id"`
 	Revision       int64      `json:"revision"`
 	TimeoutSeconds int        `json:"timeout_seconds"`
@@ -82,6 +85,25 @@ func (m *Manager) IDSPlan(c ids.Config) (ids.Plan, error) {
 	return p, err
 }
 
+// Scheduled updates may only replace the content of existing subscriptions.
+func allowedIDSUpdate(old, next ids.Config) bool {
+	if !old.Enabled || (!old.AutoET && !old.AutoIOC) {
+		return false
+	}
+	if old.AutoET {
+		if old.ET == nil || next.ET == nil || old.ET.Source != next.ET.Source || !maps.Equal(old.ET.Categories, next.ET.Categories) {
+			return false
+		}
+		next.ET = old.ET
+	}
+	if old.AutoIOC {
+		if old.FileIOC == nil || next.FileIOC == nil {
+			return false
+		}
+		next.FileIOC = old.FileIOC
+	}
+	return reflect.DeepEqual(old, next)
+}
 func (m *Manager) IDSApply(req IDSRequest) (Record, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -111,6 +133,9 @@ func (m *Manager) IDSApply(req IDSRequest) (Record, error) {
 			return r, nil
 		}
 	}
+	if req.AutoFrom != 0 && (m.j.IDSRevision != req.AutoFrom || req.Revision != req.AutoFrom+1 || !allowedIDSUpdate(m.idsConfig(), req.Config)) {
+		return Record{}, ErrConflict
+	}
 	if _, err = m.ids.Prepare(req.Config); err != nil {
 		return Record{}, err
 	}
@@ -129,6 +154,9 @@ func (m *Manager) IDSApply(req IDSRequest) (Record, error) {
 	}
 	if m.j.Version < 10 && (p.IDS.Previous.FileIOC != nil || p.IDS.Target.FileIOC != nil) {
 		m.j.Version = 10
+	}
+	if req.Config.ET != nil || len(req.Config.Passive) > 0 || req.Config.AutoIOC {
+		m.j.Version = max(m.j.Version, 16)
 	}
 	m.j.Pending = p
 	if err = m.save(m.j); err != nil {

@@ -22,6 +22,9 @@ type FlowConfig struct {
 }
 
 func (c Config) FlowRuleCount() int {
+	if HasSchedules(c) {
+		return 0
+	}
 	count := 0
 	for _, rule := range c.Rules {
 		if rule.Enabled && rule.FastPath && !rule.LogRequired {

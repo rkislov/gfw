@@ -44,13 +44,20 @@ func NewClient() *Client {
 func newClient(origin string, transport http.RoundTripper) *Client {
 	return &Client{origin: origin, http: &http.Client{
 		Transport:     transport,
-		Timeout:       20 * time.Second,
+		Timeout:       60 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
 }
 
 func (c *Client) fetch(ctx context.Context, key, name string, limit int64) (Entry, error) {
 	e := Entry{Name: name}
+	// Keep the short budget for small projections. The full IOC feed can
+	// approach 96 MiB and is still bounded by the overall refresh deadline.
+	if name != "iocs.json" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.origin+"/feeds/v1/"+name, nil)
 	if err != nil {
 		return e, errors.New("не удалось создать запрос Security Feed")
@@ -72,8 +79,14 @@ func (c *Client) fetch(ctx context.Context, key, name string, limit int64) (Entr
 		return e, fmt.Errorf("%s: Security Feed вернул HTTP %d", name, resp.StatusCode)
 	}
 	e.Raw, err = io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil || int64(len(e.Raw)) > limit {
-		return e, fmt.Errorf("%s: неполный ответ или превышен лимит размера", name)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return e, fmt.Errorf("%s: истекло время загрузки", name)
+	}
+	if err != nil {
+		return e, fmt.Errorf("%s: неполный ответ", name)
+	}
+	if int64(len(e.Raw)) > limit {
+		return e, fmt.Errorf("%s: превышен лимит %d КиБ", name, limit>>10)
 	}
 	sum := sha256.Sum256(e.Raw)
 	e.SHA256 = hex.EncodeToString(sum[:])
@@ -102,6 +115,20 @@ func (c *Client) Catalog(ctx context.Context, key string) (Entry, error) {
 		return Entry{}, fmt.Errorf("catalog.json: %w", ErrInvalidData)
 	}
 	return e, nil
+}
+
+// DownloadIPs refreshes only the IP projection, independently of the full
+// subscription schedule. Never send the subscription key to third parties.
+func (c *Client) DownloadIPs(ctx context.Context, key string) ([]byte, error) {
+	entry, err := c.fetch(ctx, key, "ips.txt", 12<<20)
+	if err != nil {
+		return nil, err
+	}
+	data, n, err := normalizeList(entry.Raw, true)
+	if err != nil || n == 0 {
+		return nil, ErrInvalidData
+	}
+	return data, nil
 }
 
 func (c *Client) Download(ctx context.Context, key string) ([]Entry, error) {

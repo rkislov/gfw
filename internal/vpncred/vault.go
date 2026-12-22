@@ -116,7 +116,11 @@ func (v *Vault) Put(name string, value any) error {
 	}
 	return errors.Join(d.Sync(), d.Close())
 }
-func (v *Vault) Get(name string, value any) error {
+func (v *Vault) Get(name string, value any) error { return v.get(name, value, 2<<20) }
+
+// GetArchive allows a 32 MiB ruleset plus JSON/base64 and encryption overhead.
+func (v *Vault) GetArchive(name string, value any) error { return v.get(name, value, 44<<20) }
+func (v *Vault) get(name string, value any, limit int64) error {
 	if name == "." || name == ".." || filepath.Base(name) != name || name == "device.key" {
 		return errors.New("invalid vault entry name")
 	}
@@ -126,7 +130,7 @@ func (v *Vault) Get(name string, value any) error {
 	if e != nil {
 		return e
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 2<<20 {
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > limit {
 		return errors.New("unsafe VPN vault entry")
 	}
 	raw, e := os.ReadFile(path)

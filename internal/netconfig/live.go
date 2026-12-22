@@ -30,6 +30,8 @@ type RuntimeRoute struct {
 }
 type Snapshot struct {
 	Netplan   *NetplanSnapshot     `json:"netplan,omitempty"`
+	QoSBefore *QoSConfig           `json:"qos_before,omitempty"`
+	QoSAfter  *QoSConfig           `json:"qos_after,omitempty"`
 	Scope     []string             `json:"scope"`
 	Links     []RuntimeLink        `json:"links"`
 	Routes    []RuntimeRoute       `json:"routes"`
@@ -53,6 +55,7 @@ type Backend interface {
 type Linux struct {
 	ctx  context.Context
 	IP   string
+	TC   string
 	Root string
 	LAN  string
 }
@@ -210,6 +213,11 @@ func (l Linux) live() (map[string]RuntimeLink, []RuntimeRoute, error) {
 		}
 		for _, r := range rows {
 			if textValue(r.Protocol) == "kernel" {
+				continue
+			}
+			// Protocol 186 is reserved for GFW-managed WAN routes. Its ECMP
+			// route has no single device, so it is reconciled by Multi-WAN.
+			if textValue(r.Protocol) == "bgp" && len(r.Multipath) > 0 {
 				continue
 			}
 			dst := r.Dst

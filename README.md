@@ -6,13 +6,15 @@
 
 Система управления NGFW на Go. Один RPM для ALT Linux p10/p11 или один DEB для Ubuntu 26.04 LTS на архитектуру. На ALT поддерживаются VLAN, bridge/bond, IP и маршруты через etcnet. На Ubuntu панель управляет выделенными интерфейсами через Netplan и systemd-networkd. Правила nftables, stateful, NAT, подтверждение и автооткат доступны через Linux-агент. Интерфейс Tailwind CSS встроен в Go-бинарник, внешние CDN не используются.
 
-[Релизы на GitHub](https://github.com/rkislov/gfw/releases) · [Сборка и установка пакетов](docs/single-package.md).
+[Сайт проекта](https://rkislov.github.io/gfw/) · [Релизы на GitHub](https://github.com/rkislov/gfw/releases) · [Сборка и установка пакетов](docs/single-package.md).
 
-Дашборд показывает загрузку CPU и памяти, трафик интерфейса, запущенные службы, VPN-сеансы и актуальность IOC. Виджеты можно скрывать и переставлять.
+Дашборд показывает загрузку CPU и памяти, трафик интерфейса, график фильтрации XDP, запущенные службы, VPN-сеансы и актуальность IOC. Виджеты можно скрывать и переставлять.
 
-![Обзор системы GFW на тестовом узле](docs/screenshots/dashboard.png)
+![Обзор системы GFW на тестовом узле](docs/screenshots/dashboard-xdp.png)
 
-[Правила межсетевого экрана](docs/screenshots/firewall.png) · [Настройка захвата пакетов](docs/screenshots/packet-capture.png) · [Сертификаты и ACME](docs/screenshots/certificates.png). Скриншоты сделаны на изолированном тестовом узле с демонстрационными данными.
+[Правила межсетевого экрана](docs/screenshots/firewall-table.png) · [Настройка захвата пакетов](docs/screenshots/packet-capture.png) · [Сертификаты и ACME](docs/screenshots/certificates.png). Скриншоты сделаны на изолированном тестовом узле с демонстрационными данными.
+
+В предварительном выпуске **0.22.7-dev.17** доступны [подписки ET Open и ET Pro](docs/ids.md), выбор категорий и обновление файловых IOC. Режимы IDS и IPS задаются по интерфейсам. [Экран настройки подписок](docs/screenshots/suricata-et.png).
 
 Об ошибках и предложениях сообщайте в [Issues](https://github.com/rkislov/gfw/issues). Изменения кода предлагайте через pull request из своего форка. Запись в основной репозиторий и слияние PR выполняет владелец.
 

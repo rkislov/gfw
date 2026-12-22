@@ -2,14 +2,168 @@
 let idsDraft = null, idsState = null, idsDirty = false, idsBusy = false;
 let idsAlertsBefore = 0, idsAlertsBusy = false, idsSession = 0;
 const idsForm = $('ids-form');
+let idsFeed = null, idsFeedRequest = 0;
+function idsSources(reset = false) {
+  const field = $('ids-ioc-select');
+  const current = idsDraft?.config.file_ioc?.snapshot_sha256 || '';
+  const selected = reset ? current : field.value;
+  const latest = idsFeed?.entries?.find(e => e.name === 'iocs.json');
+  field.replaceChildren(new Option('Без файловых IOC',''));
+  if (current) field.add(new Option('Сохранённый снимок · ' + current.slice(0,12),current));
+  if (latest && latest.sha256 !== current) field.add(new Option('Последний загруженный · ' + latest.sha256.slice(0,12), latest.sha256));
+  if (selected && ![...field.options].some(o => o.value === selected)) {
+    field.add(new Option('Снимок сменился. Выберите новый.',selected));
+  }
+  field.value = selected;
+  const date = idsFeed?.success_at ? new Date(idsFeed.success_at).toLocaleString('ru-RU') : '';
+  $('ids-ioc-info').textContent = latest ? [
+    'iocs.json', date, latest.count.toLocaleString('ru-RU') + ' индикаторов всех типов',
+    idsFeed.error ? 'Ошибка последнего обновления' : idsFeed.stale ? 'Снимок устарел' : ''
+  ].filter(Boolean).join(' · ') : !idsFeed ? 'Нет данных о подписке.' :
+    idsFeed.has_key ? 'Загрузите iocs.json в Security Feed.' : 'Настройте подписку Security Feed и загрузите iocs.json.';
+}
+async function idsLoadSources() {
+  const id = ++idsFeedRequest;
+  const feed = await api('/feed').catch(() => null);
+  if (id !== idsFeedRequest) return;
+  idsFeed = feed;
+  idsSources();
+}
+const idsStarterRule = 'alert icmp any any -> $HOME_NET any (msg:"GFW ICMP echo request"; itype:8; sid:1000001; rev:1;)';
+
+let etRequest = 0, etLoading = false, etCatalog = null, etSelection = {}, etDigest = '';
+function etSummary() {
+  const names = Object.keys(etSelection);
+  const total = etCatalog?.digest === etDigest ? names.reduce((n,k) => n + (etCatalog?.counts[k] || 0), 0) : idsDraft?.config.et?.count;
+  $('et-count').textContent = 'Выбрано категорий · ' + names.length + '   /   Сигнатур · ' + (total?.toLocaleString('ru-RU') || '—');
+}
+function etRender() {
+  const rows = $('et-rows');
+  rows.replaceChildren();
+  $('et-picker').hidden = !etCatalog && !Object.keys(etSelection).length;
+  const query = $('et-search').value.toLowerCase().trim();
+  const names = new Set([...Object.keys(etCatalog?.counts || {}), ...Object.keys(etSelection)]);
+  for (const name of [...names].sort()) {
+    if (!name.toLowerCase().includes(query)) continue;
+    const row = node('tr','');
+    const select = node('select','');
+    select.setAttribute('aria-label',name);
+    select.add(new Option('Выкл.', ''));
+    select.add(new Option('Событие','alert'));
+    select.add(new Option('Блокировать в IPS','drop'));
+    select.value = etSelection[name] || '';
+    select.onchange = () => {
+      if (select.value) etSelection[name] = select.value;
+      else delete etSelection[name];
+      etDigest = etCatalog?.digest || etDigest;
+      etSummary();
+      idsChanged();
+    };
+    const cell = node('td','');
+    cell.append(select);
+    row.append(node('td',name),node('td',etCatalog?.counts[name]?.toLocaleString('ru-RU') || '—'),cell);
+    rows.append(row);
+  }
+  if (!rows.children.length) {
+    const row = node('tr',''), cell = node('td','Категории не найдены');
+    cell.colSpan = 3;
+    row.append(cell);
+    rows.append(row);
+  }
+  etSummary();
+}
+async function etLoad(download = false) {
+  const req = ++etRequest;
+  const source = $('et-source').value;
+  $('et-license').hidden = source !== 'et-pro';
+  $('et-download').hidden = !source;
+  $('et-info').textContent = source ? 'Загрузка каталога…' : 'Можно использовать локальные правила и файловые IOC.';
+  etLoading = true;
+  idsButtons();
+  try {
+    const key = source === 'et-pro' ? $('et-key').value.trim() : '';
+    if (download) $('et-key').value = '';
+    const options = download ? {method:'POST', body:JSON.stringify({key})} : {};
+    const data = await api('/ids/et?source=' + (source || 'et-open'),options);
+    if (req !== etRequest) return;
+    $('et-key').value = '';
+    $('et-key').placeholder = data.has_key ? 'Ключ сохранён' : 'Oinkcode';
+    const u = data.update;
+    $('et-update').textContent = u?.message ? new Date(u.at).toLocaleString('ru-RU') + ' · ' + u.message : 'По расписанию ещё не запускалось';
+    $('et-update').classList.toggle('text-red-700',!!u?.failed);
+    if (!source) return;
+    etCatalog = data.catalog || null;
+    $('et-info').textContent = etCatalog ? [
+      new Date(data.updated_at).toLocaleString('ru-RU'), Object.keys(etCatalog.counts).length + ' кат.',
+      'Пропущено строк · ' + etCatalog.skipped
+    ].join(' · ') : 'Загрузите каталог и выберите нужные категории.';
+    if (download && etCatalog && etDigest !== etCatalog.digest && Object.keys(etSelection).length) {
+      etDigest = etCatalog.digest;
+      idsChanged();
+    }
+    if (!etDigest) etDigest = etCatalog?.digest || '';
+    if (etCatalog && etDigest !== etCatalog.digest) $('et-info').textContent += ' · Сохранён более ранний снимок. Нажмите «Загрузить каталог» для замены.';
+  } catch (e) {
+    if (req === etRequest) $('et-info').textContent = e.message;
+  } finally {
+    if (req === etRequest) {
+      etLoading = false;
+      etRender();
+      idsButtons();
+    }
+  }
+}
+function etReset(et) {
+  etRequest++;
+  etLoading = false;
+  etCatalog = null;
+  etSelection = {...et?.categories};
+  etDigest = et?.digest || '';
+  $('et-source').value = et?.source || '';
+  $('et-search').value = $('et-key').value = '';
+  $('et-key').placeholder = 'Oinkcode';
+  $('et-update').textContent = $('et-info').textContent = '';
+  etRender();
+}
+$('et-source').onchange = () => {
+  const source = $('et-source').value;
+  etReset(source === idsDraft?.config.et?.source ? idsDraft.config.et : {source});
+  if (!source) idsForm.elements.auto_et.checked = false;
+  idsChanged();
+  void etLoad();
+};
+$('et-download').onclick = () => etLoad(true);
+$('et-search').oninput = etRender;
+for (const id of ['et-all','et-none']) $(id).onclick = () => {
+  const query = $('et-search').value.toLowerCase().trim();
+  for (const name of new Set([...Object.keys(etCatalog?.counts || {}), ...Object.keys(etSelection)])) {
+    if (!name.toLowerCase().includes(query)) continue;
+    if (id === 'et-all' && etCatalog?.counts[name]) etSelection[name] = 'alert';
+    else delete etSelection[name];
+  }
+  etDigest = etCatalog?.digest || etDigest;
+  etRender();
+  idsChanged();
+};
+function idsPolicies() {
+  return [...$('ids-interfaces').querySelectorAll('select')].filter(s => s.value);
+}
 
 function idsConfig() {
   const form = new FormData(idsForm);
+  const enabled = idsPolicies();
+  const ips = enabled.some(s => s.value === 'ips');
   return {
     enabled: form.has('enabled'),
-    mode: form.get('mode'),
-    failure_policy: form.get('mode') === 'ips' ? form.get('failure_policy') : '', 
-    interfaces: form.getAll('interfaces'),
+    file_ioc_snapshot: form.get('file_ioc_snapshot'),
+    mode: ips ? 'ips' : 'ids',
+    failure_policy: ips ? form.get('failure_policy') : '',
+    interfaces: enabled.map(s => s.dataset.name),
+    passive: ips ? enabled.filter(s => s.value === 'ids').map(s => s.dataset.name) : [],
+    auto_et: form.has('auto_et'),
+    auto_ioc: form.has('auto_ioc'),
+    update_hours: Number(form.get('update_hours')),
+    et: {source:$('et-source').value, digest:etDigest, categories:etSelection},
     home_net: form.get('home_net').split(/[\s,]+/).filter(Boolean),
     rules: form.get('rules')
   };
@@ -18,25 +172,32 @@ function idsConfig() {
 function idsButtons() {
   const pending = idsState?.pending;
   const own = pending?.kind === 'ids';
-  $('ids-save').disabled = idsBusy || !idsDraft;
-  $('ids-plan').disabled = idsBusy || !idsDraft;
+  $('ids-save').disabled = etLoading || idsBusy || !idsDraft || !idsDirty;
+  $('ids-plan').disabled = etLoading || idsBusy || !idsDraft;
+  $('ids-example').disabled = idsBusy || !idsDraft || !!idsForm.elements.rules.value.trim();
   const pinned = idsDraft?.config.file_ioc?.snapshot_sha256;
   const active = idsState?.runtime.running && idsState.runtime.file_ioc_snapshot;
-  $('ioc-file-stage').disabled = idsBusy || idsDirty || !idsDraft;
-  $('ioc-file-disable').disabled = idsBusy || idsDirty || !pinned;
-  $('ioc-file-pin').textContent = [
-    pinned ? 'Черновик · ' + pinned : 'Снимок в черновике отсутствует',
-    active ? 'Работает · ' + active : ''
-  ].filter(Boolean).join(' · ');
-  $('ids-apply').disabled = idsBusy || idsDirty || !idsDraft || !idsState?.enabled || !!pending;
+  const hashes = Object.values(idsDraft?.config.file_ioc?.lists || {}).reduce((n,list) => n + list.split('\n').length - 1,0);
+  const info = [pinned ? 'Сохранено хешей · ' + hashes.toLocaleString('ru-RU') : 'В черновике нет IOC',
+    active ? 'В работе · ' + active.slice(0,12) : 'Проверка трафика по IOC не активна'].join(' · ');
+  $('ioc-file-pin').textContent = info;
+  $('ids-ioc-runtime').textContent = info;
+  const localCount = idsForm.elements.rules.value.split('\n').filter(line => line.trim() && !line.trim().startsWith('#')).length;
+  $('ids-rule-count').textContent = 'Локальных · ' + localCount + ' / Категорий ET · ' + Object.keys(etSelection).length;
+  $('ids-apply').disabled = idsBusy || idsDirty || !canApplyRevision(idsDraft, idsState);
   $('ids-pending').hidden = !pending;
   $('ids-pending-controls').hidden = !own;
   $('ids-confirm').disabled = idsBusy || !own || pending.status !== 'pending' || Date.parse(pending.deadline) <= Date.now();
   $('ids-rollback').disabled = idsBusy || !own;
   $('ids-alert-more').disabled = idsAlertsBusy;
   $('ids-alert-refresh').disabled = idsAlertsBusy;
-  for (const field of idsForm.querySelectorAll('input, textarea, select')) field.disabled = idsBusy;
-  $('ips-options').hidden = idsForm.elements.mode.value !== 'ips';
+  for (const field of idsForm.elements) if (field.matches('input,textarea,select')) field.disabled = idsBusy;
+  $('ips-options').hidden = !idsPolicies().some(s => s.value === 'ips');
+  $('et-download').disabled = etLoading || idsBusy || !idsDraft;
+  $('et-key').disabled = etLoading || idsBusy;
+  $('et-source').disabled = idsBusy || !idsDraft;
+  for (const id of ['et-all','et-none']) $(id).disabled = etLoading || idsBusy;
+  if (etLoading) for (const el of $('et-picker').querySelectorAll('select')) el.disabled = true;
   if (!pending) return;
   if (!own) {
     $('ids-pending-text').textContent = 'Дождитесь завершения другого изменения на агенте.';
@@ -50,27 +211,33 @@ function idsButtons() {
 
 function renderIDS(links) {
   const c = idsDraft.config;
+  idsSources(true);
   idsForm.elements.enabled.checked = c.enabled;
-  idsForm.elements.mode.value = c.mode || 'ids';
+  idsForm.elements.auto_et.checked = !!c.auto_et;
+  idsForm.elements.auto_ioc.checked = !!c.auto_ioc;
+  idsForm.elements.update_hours.value = c.update_hours || 24;
+  etReset(c.et);
+  void etLoad();
   idsForm.elements.failure_policy.value = c.failure_policy || 'closed';
   idsForm.elements.home_net.value = c.home_net.join('\n');
-  idsForm.elements.rules.value = c.rules;
+  idsForm.elements.rules.value = c.rules || '';
   const devices = new Map(links.filter(l => !l.loopback && l.mac).map(l => [l.name, l.up]));
   for (const name of c.interfaces) if (!devices.has(name)) devices.set(name, false);
   const list = $('ids-interfaces');
   list.replaceChildren();
   for (const [name, up] of devices) {
-    const label = node('label', '', 'flex items-center gap-2 rounded-lg border px-2 py-1');
-    const input = node('input', '');
-    input.type = 'checkbox';
-    input.name = 'interfaces';
-    input.value = name;
-    input.checked = c.interfaces.includes(name);
-    label.append(input, node('span', name + (up ? '' : ' · недоступен')));
+    const label = node('label', '', 'flex items-center justify-between gap-3');
+    const input = node('select', '');
+    input.dataset.name = name;
+    input.add(new Option('Выкл.', ''));
+    input.add(new Option('IDS · наблюдение', 'ids'));
+    input.add(new Option('IPS · проверка транзита', 'ips'));
+    input.value = !c.interfaces.includes(name) ? '' : c.passive?.includes(name) ? 'ids' : c.mode || 'ids';
+    label.append(node('span', name + (up ? '' : ' · недоступен')), input);
     list.append(label);
   }
   if (!devices.size) list.append(node('span', 'Подходящие интерфейсы не найдены', 'text-slate-500'));
-  $('ids-dirty').textContent = 'Сохранённая ревизия ' + idsDraft.revision;
+  if (!idsDirty) $('ids-dirty').textContent = 'Сохранённая ревизия ' + idsDraft.revision;
   idsButtons();
 }
 
@@ -85,6 +252,8 @@ async function pollIDS() {
     const revision = state.confirmed_revision || 'ещё нет';
     $('ids-state').textContent = !state.enabled ? 'Suricata недоступен на агенте. Можно подготовить черновик.' :
       `${runtime.running ? 'Suricata ' + mode + ' работает · ' + runtime.interfaces.join(', ') : 'Suricata остановлен'} · Подтверждённая ревизия ${revision}` +
+      (runtime.passive?.length ? ' · IDS ' + runtime.passive.join(', ') : '') +
+      (runtime.et_count ? ' · ET ' + runtime.et_count.toLocaleString('ru-RU') : '') +
       (runtime.error ? ' · ' + runtime.error : '') +
       (runtime.dropped_events ? ' · Не записано коллектором ' + runtime.dropped_events : '');
     const queue = runtime.queue;
@@ -118,6 +287,7 @@ async function refreshIDS() {
         if (session === idsSession) $('ids-error').textContent = error.message;
       }
     })(),
+    idsLoadSources(),
     pollIDS(),
     loadIDSAlerts()
   ]);
@@ -142,12 +312,26 @@ async function idsAction(action) {
   }
 }
 
-idsForm.addEventListener('input', () => {
+$('ids-example').onclick = () => {
+  const field = idsForm.elements.rules;
+  if (field.value.trim()) return;
+  field.value = idsStarterRule;
+  field.dispatchEvent(new Event('input',{bubbles:true}));
+  field.focus();
+};
+
+function idsChanged() {
   idsDirty = true;
+  $('ids-error').textContent = '';
   $('ids-preview').hidden = true;
   $('ids-dirty').textContent = 'Есть несохранённые изменения';
   idsButtons();
+}
+idsForm.addEventListener('input',e => {
+  if (!['et-key','et-search'].includes(e.target.id)) idsChanged();
 });
+for (const name of ['auto_et','auto_ioc','update_hours']) idsForm.elements[name].addEventListener('input',idsChanged);
+$('ids-ioc-select').addEventListener('input',idsChanged);
 
 idsForm.addEventListener('submit', event => {
   event.preventDefault();
@@ -159,6 +343,7 @@ idsForm.addEventListener('submit', event => {
     });
     if (session !== idsSession) return;
     idsDraft = saved;
+    idsSources(true);
     idsDirty = false;
     $('ids-dirty').textContent = 'Сохранённая ревизия ' + saved.revision;
   });
@@ -203,7 +388,10 @@ $('ids-logs').addEventListener('click', async () => {
     $('ids-log-output').textContent = lines.join('\n') || 'Журнал движка пуст.';
     $('ids-log-output').hidden = false;
   } catch (error) {
-    if (session === idsSession) $('ids-error').textContent = error.message;
+    if (session === idsSession) {
+      $('ids-log-output').hidden = false;
+      $('ids-log-output').textContent = error.message;
+    }
   }
 });
 
@@ -241,25 +429,6 @@ async function loadIDSAlerts(older = false) {
 $('ids-alert-refresh').addEventListener('click', () => loadIDSAlerts());
 $('ids-alert-more').addEventListener('click', () => loadIDSAlerts(true));
 
-async function stageIDSFileIOC(enable) {
-  if (idsDirty) return;
-  const session = idsSession;
-  await idsAction(async () => {
-    const latest = enable ? (await api('/feed')).entries.find(entry => entry.name === 'iocs.json') : null;
-    if (session !== idsSession) return;
-    if (enable && !latest) throw new Error('Сначала загрузите IOC в разделе Security Feed.');
-    const draft = await api('/ids/file-ioc/stage', {
-      method: 'POST', body: JSON.stringify({revision: idsDraft.revision, snapshot_sha256: latest?.sha256 || ''})
-    });
-    if (session !== idsSession) return;
-    idsDraft = draft;
-    $('ids-preview').hidden = true;
-    $('ids-dirty').textContent = 'Сохранённая ревизия ' + draft.revision;
-  });
-}
-
-$('ioc-file-stage').addEventListener('click', () => stageIDSFileIOC(true));
-$('ioc-file-disable').addEventListener('click', () => stageIDSFileIOC(false));
 $('ioc-file-form').addEventListener('submit', async event => {
   event.preventDefault();
   const file = $('ioc-file').files[0];
@@ -299,10 +468,13 @@ function resetIDS() {
   $('ioc-file-form').reset();
   $('ioc-file-result').replaceChildren();
   $('ioc-file-result').hidden = true;
-  idsDraft = idsState = null;
+  idsFeedRequest++;
+  idsDraft = idsState = idsFeed = null;
+  idsSources(true);
   idsDirty = idsBusy = idsAlertsBusy = false;
   idsAlertsBefore = 0;
   idsForm.reset();
+  etReset(null);
   for (const id of ['ids-interfaces', 'ids-alerts', 'ids-log-output', 'ids-error', 'ids-state', 'ips-state', 'ids-dirty', 'ids-preview', 'ids-alert-status']) $(id).replaceChildren();
   for (const id of ['ids-preview', 'ids-log-output', 'ids-alert-more']) $(id).hidden = true;
   idsButtons();

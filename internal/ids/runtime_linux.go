@@ -24,6 +24,7 @@ import (
 )
 
 type Runtime struct {
+	passive  *Runtime
 	mu       sync.Mutex
 	path     string
 	work     string
@@ -142,7 +143,8 @@ func NewRuntime(path, work, state string, uid, gid uint32) (*Runtime, error) {
 	if err != nil {
 		return fail(err)
 	}
-	return &Runtime{path: path, work: work, db: db, lock: lock, uid: uid, gid: gid}, nil
+	secondary := &Runtime{path: path, work: work, db: db, uid: uid, gid: gid}
+	return &Runtime{path: path, work: work, db: db, lock: lock, uid: uid, gid: gid, passive: secondary}, nil
 }
 
 func interfaces(c Config) ([]int, error) {
@@ -182,6 +184,11 @@ func (r *Runtime) stage(c Config) (string, error) {
 		return "", err
 	}
 	files := map[string]string{"suricata.yaml": render(c, dir), "local.rules": c.Rules + "\n"}
+	et, err := c.ET.render(c.Inline(), c.Rules)
+	if err != nil {
+		return "", err
+	}
+	files["local.rules"] += et
 	c.FileIOC.AddRules(files)
 	for _, name := range []string{"classification.config", "reference.config"} {
 		source, err := os.Open(filepath.Join("/etc/gfw/ids", name))
@@ -228,6 +235,25 @@ vars:
   address-groups:
     HOME_NET: %q
     EXTERNAL_NET: "!$HOME_NET"
+    HTTP_SERVERS: "$HOME_NET"
+    DNS_SERVERS: "$HOME_NET"
+    SMTP_SERVERS: "$HOME_NET"
+    SQL_SERVERS: "$HOME_NET"
+    TELNET_SERVERS: "$HOME_NET"
+    DNP3_SERVER: "$HOME_NET"
+    DNP3_CLIENT: "$HOME_NET"
+    MODBUS_CLIENT: "$HOME_NET"
+    MODBUS_SERVER: "$HOME_NET"
+    ENIP_CLIENT: "$HOME_NET"
+    ENIP_SERVER: "$HOME_NET"
+  port-groups:
+    HTTP_PORTS: "[80,8080]"
+    SHELLCODE_PORTS: "!80"
+    ORACLE_PORTS: 1521
+    SSH_PORTS: 22
+    DNP3_PORTS: 20000
+    MODBUS_PORTS: 502
+    FILE_DATA_PORTS: "[$HTTP_PORTS,110,143]"
 default-log-dir: %q
 default-rule-path: %q
 rule-files: [local.rules]
@@ -276,7 +302,7 @@ outputs:
 	}
 	b.WriteString("af-packet:\n")
 	for i, name := range c.Interfaces {
-		fmt.Fprintf(&b, "  - interface: %q\n    threads: 1\n    cluster-id: %d\n    cluster-type: cluster_flow\n    disable-promisc: yes\n    ring-size: 2048\n", name, 37910+i)
+		fmt.Fprintf(&b, "  - interface: %q\n    threads: 1\n    cluster-id: %d\n    cluster-type: cluster_flow\n    disable-promisc: yes\n    ring-size: 2048\n    tpacket-v3: yes\n    block-size: 262144\n", name, 37910+i)
 	}
 	return b.String()
 }
@@ -344,6 +370,23 @@ func (r *Runtime) Prepare(c Config) (Plan, error) {
 	if err := Validate(c); err != nil {
 		return p, err
 	}
+	main, passive := c.split()
+	if _, err := r.prepare(main); err != nil {
+		return p, err
+	}
+	if passive.Enabled {
+		if _, err := r.passive.prepare(passive); err != nil {
+			return p, err
+		}
+	}
+	p.Checked, p.CanApply = true, true
+	return p, nil
+}
+func (r *Runtime) prepare(c Config) (Plan, error) {
+	p := Preview(c)
+	if err := Validate(c); err != nil {
+		return p, err
+	}
 	if !c.Enabled {
 		p.Checked, p.CanApply = true, true
 		return p, nil
@@ -362,7 +405,7 @@ func (r *Runtime) Prepare(c Config) (Plan, error) {
 		return p, err
 	}
 	defer sock.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cmd := r.command(ctx, dir, c, false)
 	log := newSensorLog()
@@ -485,12 +528,20 @@ func (r *Runtime) stop() error {
 func (r *Runtime) Activate(c Config) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	err := r.stop()
+	if err := Validate(c); err != nil {
+		return err
+	}
+	main, passive := c.split()
+	err := errors.Join(r.stop(), r.passive.stop())
 	if err == nil {
-		err = r.start(c)
+		err = r.start(main)
+	}
+	if err == nil && passive.Enabled {
+		err = r.passive.start(passive)
 	}
 	r.error = ""
 	if err != nil {
+		err = errors.Join(err, r.stop(), r.passive.stop())
 		r.error = err.Error()
 	}
 	return err
@@ -560,8 +611,8 @@ func (r *Runtime) start(c Config) error {
 		}
 	case <-s.done:
 		err = errors.New("Suricata завершился при запуске")
-	case <-time.After(10 * time.Second):
-		err = errors.New("Suricata не подтвердил готовность за 10 секунд")
+	case <-time.After(20 * time.Second):
+		err = errors.New("Suricata не подтвердил готовность за 20 секунд")
 	}
 	return errors.Join(err, r.stop())
 }
@@ -595,7 +646,8 @@ func (r *Runtime) verify(c Config) error {
 func (r *Runtime) Verify(c Config) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.verify(c)
+	main, passive := c.split()
+	return errors.Join(r.verify(main), r.passive.verify(passive))
 }
 
 func (r *Runtime) Status() Status {
@@ -612,6 +664,9 @@ func (r *Runtime) Status() Status {
 			}
 		}
 		s.Interfaces, s.RuleSHA256 = c.Interfaces, RuleHash(c)
+		if c.ET != nil {
+			s.ETCount = c.ET.Count
+		}
 		if c.FileIOC != nil {
 			s.FileIOCSnapshot = c.FileIOC.Snapshot
 		}
@@ -619,6 +674,14 @@ func (r *Runtime) Status() Status {
 			s.Error = err.Error()
 		} else {
 			s.Running = true
+		}
+	}
+	s.Dropped += r.passive.dropped.Load()
+	if p := r.passive.current; p != nil {
+		s.Passive = p.config.Interfaces
+		if err := r.passive.verify(p.config); err != nil {
+			s.Running = false
+			s.Error = err.Error()
 		}
 	}
 	return s
@@ -636,7 +699,11 @@ func (r *Runtime) Logs() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.current != nil {
-		return r.current.log.snapshot()
+		lines := r.current.log.snapshot()
+		if p := r.passive.current; p != nil {
+			lines = append(lines, p.log.snapshot()...)
+		}
+		return lines
 	}
 	return append([]string{}, r.lastLogs...)
 }
@@ -644,7 +711,7 @@ func (r *Runtime) Logs() []string {
 func (r *Runtime) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if err := r.stop(); err != nil {
+	if err := errors.Join(r.stop(), r.passive.stop()); err != nil {
 		return err
 	}
 	return errors.Join(r.db.Close(), r.lock.Close())

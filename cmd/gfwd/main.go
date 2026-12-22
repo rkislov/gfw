@@ -153,10 +153,14 @@ func run() error {
 		slog.Error("traffic logging unavailable", "error", err)
 	}
 	var workers sync.WaitGroup
-	workers.Add(7)
+	workers.Add(11)
+	go func() { defer workers.Done(); api.RunIDSUpdates(ctx) }()
+	go func() { defer workers.Done(); api.RunMetrics(ctx) }()
+	go func() { defer workers.Done(); api.RunAddressSources(ctx) }()
 	go func() { defer workers.Done(); api.RunSIEMTraffic(ctx) }()
 	go func() { defer workers.Done(); api.RunSIEM(ctx) }()
 	go func() { defer workers.Done(); api.RunTraffic(ctx) }()
+	go func() { defer workers.Done(); api.RunSchedules(ctx) }()
 	go func() { defer workers.Done(); api.RunFeed(ctx) }()
 	go func() { defer workers.Done(); api.RunVPNCRLSync(ctx) }()
 	go func() { defer workers.Done(); vault.RunACME(ctx) }()

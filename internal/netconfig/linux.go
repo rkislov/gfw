@@ -101,7 +101,7 @@ func rejectManagers(managers []string) error {
 	return nil
 }
 func newSnapshot(c, old Config) Snapshot {
-	return Snapshot{Scope: scope(c, old), Files: map[string]Directory{}, Links: []RuntimeLink{}, Routes: []RuntimeRoute{}}
+	return Snapshot{Scope: scope(c, old), Files: map[string]Directory{}, Links: []RuntimeLink{}, Routes: []RuntimeRoute{}, QoSBefore: old.QoS, QoSAfter: c.QoS}
 }
 
 func (l Linux) Prepare(c, old Config) (Snapshot, Plan, error) {
@@ -111,6 +111,9 @@ func (l Linux) Prepare(c, old Config) (Snapshot, Plan, error) {
 		return s, Plan{}, err
 	}
 	if err := validateRoot(l.Root); err != nil {
+		return s, Plan{}, err
+	}
+	if err := l.prepareQoS(c, old); err != nil {
 		return s, Plan{}, err
 	}
 	if err := noOtherManager(); err != nil {
@@ -510,6 +513,9 @@ func (l Linux) Activate(c, old Config) error {
 	if err = l.reconcile(before.Scope, target, routes, before.Protected); err != nil {
 		return err
 	}
+	if err = l.applyQoS(c.QoS, old.QoS); err != nil {
+		return err
+	}
 	return l.Verify(c)
 }
 func (l Linux) Restore(s Snapshot) error {
@@ -527,6 +533,9 @@ func (l Linux) Restore(s Snapshot) error {
 	}
 	// Still restore runtime connectivity if a persistent filesystem is failing.
 	if err := l.reconcile(s.Scope, s.Links, s.Routes, s.Protected); err != nil {
+		errs = append(errs, err)
+	}
+	if err := l.applyQoS(s.QoSBefore, s.QoSAfter); err != nil {
 		errs = append(errs, err)
 	}
 	if len(errs) == 0 {
@@ -585,7 +594,7 @@ func (l Linux) verifyRestored(s Snapshot) error {
 			return fmt.Errorf("не восстановлен маршрут %s", r.Route.Destination)
 		}
 	}
-	return nil
+	return l.verifyQoS(Config{QoS: s.QoSBefore})
 }
 func (l Linux) Verify(c Config) error {
 	c = Canonical(c)
@@ -608,7 +617,7 @@ func (l Linux) Verify(c Config) error {
 			}
 		}
 		if !waiting {
-			return nil
+			return l.verifyQoS(c)
 		}
 		if time.Now().After(deadline) {
 			return errors.New("IPv6 DAD не завершён или обнаружен дубликат")

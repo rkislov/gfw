@@ -1,0 +1,166 @@
+package traffic
+
+import (
+	"errors"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
+)
+
+// Only fixed column names and operators enter the query. All user input is
+// passed separately as typed ClickHouse parameters.
+var trafficFields = map[string][]string{
+	"ip":  {"src", "dst", "reply_src", "reply_dst"},
+	"src": {"src"}, "dst": {"dst"},
+	"port":  {"sport", "dport", "reply_sport", "reply_dport"},
+	"sport": {"sport"}, "dport": {"dport"},
+	"proto": {"proto"}, "rule": {"rule"}, "action": {"action"}, "kind": {"kind"},
+	"direction": {"direction"}, "flow_id": {"flow_id"}, "device": {"device"},
+}
+
+func searchCondition(field, op, value, key string, params url.Values) (string, error) {
+	columns, ok := trafficFields[field]
+	value = strings.TrimSpace(value)
+	if !ok || value == "" || len(value) > 256 || strings.ContainsAny(value, "\x00\r\n\t") {
+		return "", errors.New("Укажите поле и значение фильтра")
+	}
+	negative := op == "ne" || op == "lacks"
+	substring := op == "has" || op == "lacks"
+	if !negative && !substring && op != "eq" {
+		return "", errors.New("Неизвестный оператор фильтра")
+	}
+	var parts []string
+	param := "{" + key + ":String}"
+	switch {
+	case substring:
+		for _, column := range columns {
+			parts = append(parts, "positionCaseInsensitiveUTF8(toString("+column+"),"+param+") > 0")
+		}
+	case field == "ip" || field == "src" || field == "dst":
+		prefix, err := netip.ParsePrefix(value)
+		if err != nil {
+			ip, err := netip.ParseAddr(value)
+			if err != nil || ip.Zone() != "" {
+				return "", errors.New("Укажите IP или CIDR")
+			}
+			ip = ip.Unmap()
+			prefix = netip.PrefixFrom(ip, ip.BitLen())
+		}
+		value = prefix.Masked().String()
+		for _, column := range columns {
+			parts = append(parts, "isIPAddressInRange("+column+","+param+")")
+		}
+	case field == "port" || field == "sport" || field == "dport":
+		port, err := strconv.ParseUint(value, 10, 16)
+		if err != nil || port == 0 {
+			return "", errors.New("Укажите порт от 1 до 65535")
+		}
+		for _, column := range columns {
+			parts = append(parts, column+"={"+key+":UInt16}")
+		}
+	case field == "proto":
+		if _, err := strconv.ParseUint(value, 10, 8); err != nil {
+			return "", errors.New("Некорректный номер протокола")
+		}
+		parts = []string{"proto={" + key + ":UInt8}"}
+	case field == "kind" && value == "flow":
+		parts = []string{"kind != 'rule'"}
+	default:
+		parts = []string{columns[0] + "=" + param}
+	}
+	params.Set("param_"+key, value)
+	clause := "(" + strings.Join(parts, " OR ") + ")"
+	if negative {
+		clause = "NOT " + clause
+	}
+	return clause, nil
+}
+
+func searchFilters(input, params url.Values) ([]string, error) {
+	var conditions, group []string
+	if len(input["filter"])+len(input["rule"]) > 32 || len(input["q_rule"]) > 64 {
+		return nil, errors.New("Слишком много условий поиска")
+	}
+	if match := input.Get("match"); match != "" && match != "all" && match != "any" {
+		return nil, errors.New("Неизвестный способ объединения условий")
+	}
+	// Preserve links from the rule editor and existing API clients.
+	for _, field := range []string{"kind", "ip", "port", "proto", "action", "flow_id", "device"} {
+		if value := input.Get(field); value != "" {
+			if field == "kind" && value != "flow" && value != "rule" {
+				return nil, errors.New("Неизвестный вид события")
+			}
+			clause, err := searchCondition(field, "eq", value, field, params)
+			if err != nil {
+				return nil, err
+			}
+			conditions = append(conditions, clause)
+		}
+	}
+	var rules []string
+	for i, value := range input["rule"] {
+		if value == "" {
+			continue
+		}
+		clause, err := searchCondition("rule", "eq", value, "rule"+strconv.Itoa(i), params)
+		if err != nil {
+			return nil, err
+		}
+		rules = append(rules, clause)
+	}
+	if len(rules) > 0 {
+		conditions = append(conditions, "("+strings.Join(rules, " OR ")+")")
+	}
+	for i, raw := range input["filter"] {
+		// Split only twice so IPv6 addresses are preserved.
+		parts := strings.SplitN(raw, ":", 3)
+		if len(parts) != 3 {
+			return nil, errors.New("Неполное условие поиска")
+		}
+		clause, err := searchCondition(parts[0], parts[1], parts[2], "f"+strconv.Itoa(i), params)
+		if err != nil {
+			return nil, err
+		}
+		group = append(group, clause)
+	}
+	if len(group) > 0 {
+		join := " AND "
+		if input.Get("match") == "any" {
+			join = " OR "
+		}
+		conditions = append(conditions, "("+strings.Join(group, join)+")")
+	}
+	if q := strings.TrimSpace(input.Get("q")); q != "" {
+		var quick []string
+		field, op := "ip", "has"
+		if _, err := netip.ParsePrefix(q); err == nil {
+			op = "eq"
+		} else if ip, err := netip.ParseAddr(q); err == nil && ip.Zone() == "" {
+			op = "eq"
+		} else if port, err := strconv.ParseUint(q, 10, 16); err == nil && port != 0 {
+			field, op = "port", "eq"
+		} else if proto, ok := map[string]string{"TCP": "6", "UDP": "17", "ICMP": "1", "ICMPV6": "58", "ESP": "50", "SCTP": "132"}[strings.ToUpper(q)]; ok {
+			field, op, q = "proto", "eq", proto
+		}
+		clause, err := searchCondition(field, op, q, "quick", params)
+		if err != nil {
+			return nil, err
+		}
+		quick = append(quick, clause)
+		if op == "has" {
+			for _, column := range []string{"rule", "device", "flow_id", "action", "direction", "kind"} {
+				quick = append(quick, "positionCaseInsensitiveUTF8("+column+",{quick:String}) > 0")
+			}
+		}
+		for i, id := range input["q_rule"] {
+			clause, err := searchCondition("rule", "eq", id, "qr"+strconv.Itoa(i), params)
+			if err != nil {
+				return nil, err
+			}
+			quick = append(quick, clause)
+		}
+		conditions = append(conditions, "("+strings.Join(quick, " OR ")+")")
+	}
+	return conditions, nil
+}

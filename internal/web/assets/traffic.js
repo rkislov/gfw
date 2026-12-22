@@ -6,31 +6,142 @@ const trafficKinds = {new: 'Открытие', update: 'Обновление', d
 const trafficActions = {accept: 'Разрешено', drop: 'Отброшено', reject: 'Отклонено'};
 const trafficProtocols = {1: 'ICMP', 6: 'TCP', 17: 'UDP', 50: 'ESP', 58: 'ICMPv6', 132: 'SCTP'};
 const trafficSystemRules = {'@default': 'Блокировка по умолчанию', '@invalid': 'Некорректное состояние'};
-let trafficConfigLoaded = false, trafficSession = 0, trafficRequest = 0;
+let trafficConfigLoaded = false, trafficSession = 0, trafficRequest = 0, trafficPage = 1, trafficHasNext = false;
+
+const trafficNumber = n => Number(n).toLocaleString('ru-RU');
+const trafficGB = n => (n / 2**30).toLocaleString('ru-RU',{maximumFractionDigits:1})+' ГиБ';
+let previousTraffic, trafficPoll=0, activityBusy=false;
+
+function trafficWarning(state) {
+  const a=state?.agent;
+  if (!a) return '';
+  const alerts=[];
+  if (state.error || state.agent_error) alerts.push('Ошибка доставки событий');
+  if (a.capacity && a.queued >= a.capacity*.8) alerts.push('Заполнено '+Math.floor(100*a.queued/a.capacity)+'% очереди');
+  if (previousTraffic && !state.agent_error) {
+    if (a.evicted>previousTraffic.evicted) alerts.push('Вытеснено с прошлой проверки '+trafficNumber(a.evicted-previousTraffic.evicted));
+    if (a.lost>previousTraffic.lost) alerts.push('Потери коллектора с прошлой проверки '+trafficNumber(a.lost-previousTraffic.lost));
+  }
+  if (!state.agent_error) previousTraffic=a;
+  return alerts.join(' · ');
+}
+
+async function renderDelivery(state,session,seq) {
+  const a=state.agent;
+  const connected=state.ready && !state.error;
+  const capacity=!state.agent_error && a.capacity;
+  $('delivery-state').textContent=state.error ? 'Ошибка доставки' : connected ? 'ClickHouse подключён' : state.config?.url ? 'Подключение…' : 'Отключена';
+  $('delivery-write').textContent=Date.parse(state.last_write)>0 ? 'Последняя запись '+new Date(state.last_write).toLocaleTimeString('ru-RU') : 'Нет подтверждённых записей';
+  $('delivery-size').textContent=capacity ? trafficNumber(a.queued)+' / '+trafficNumber(capacity) : 'Нет данных';
+  $('delivery-load').max=capacity || 1;
+  $('delivery-load').value=capacity ? a.queued : 0;
+  const warning=trafficWarning(state);
+  $('delivery-warning').textContent=warning;
+  const queue=$('queue-form'),retention=$('retention-form');
+  if (!queue.dataset.editing && capacity) queue.elements.limit.value=capacity;
+  if (!queue.dataset.busy) queue.querySelector('button').disabled=!capacity;
+  let storage;
+  if (connected) {
+    try { storage=await api('/traffic/storage'); } catch { /* Optional metadata access. */ }
+  }
+  if (session!==trafficSession || seq!==trafficPoll) return;
+  const disk=storage?.disk;
+  $('delivery-space').textContent=disk ? 'Свободно '+trafficGB(disk.free_space)+' из '+trafficGB(disk.total_space) : 'Нет данных';
+  $('delivery-volume').textContent=storage ? 'Журнал · '+trafficNumber(storage.total_rows)+' строк · '+trafficNumber(Math.ceil(storage.total_bytes/1048576))+' МиБ' : '';
+  const low=disk && disk.free_space<=Math.max(disk.total_space*.15,disk.keep_free_space+1073741824);
+  $('delivery-warning').textContent=[warning,low && 'Мало места на диске ClickHouse'].filter(Boolean).join(' · ');
+  if (!retention.dataset.editing && storage?.retention) {
+    for (const k of ['flow_days','rule_days']) retention.elements[k].value=storage.retention[k];
+  }
+  if (!retention.dataset.busy) retention.querySelector('button').disabled=!storage?.retention;
+}
+
+for (const name of ['queue','retention']) {
+  const form=$(name+'-form'),note=$(name+'-note');
+  form.oninput=()=>{form.dataset.editing='1'; note.textContent='';};
+  form.onsubmit=async e=>{
+    e.preventDefault();
+    if (name==='retention' && !confirm('Изменить срок хранения журнала? ClickHouse сможет удалить события старше указанного срока.')) return;
+    const session=trafficSession;
+    const data=Object.fromEntries([...new FormData(form)].map(([key,v])=>[key,Number(v)]));
+    form.dataset.busy='1';
+    form.querySelector('button').disabled=true;
+    try {
+      await api('/traffic/'+name,{method:'PUT',body:JSON.stringify(data)});
+      if (session!==trafficSession) return;
+      delete form.dataset.editing;
+      note.textContent='Сохранено';
+    } catch (err) {
+      if (session===trafficSession) note.textContent=err.message;
+    } finally {
+      delete form.dataset.busy;
+      if (session===trafficSession) void refreshTraffic();
+    }
+  };
+}
+
+async function refreshActivity() {
+  if (activityBusy || !$('traffic-activity').open || $('page-traffic').hidden || !isAdmin() || $('app').hidden) return;
+  const session=trafficSession;
+  activityBusy=true;
+  try {
+    const stats=await api('/traffic/activity');
+    if (session!==trafficSession) return;
+    for (const key of ['src','proto']) {
+      const rows=stats.filter(r=>r.field===key);
+      const chart=$('activity-'+key);
+      chart.replaceChildren();
+      for (const row of rows) {
+        const label=key==='proto' ? trafficProtocols[row.value] || row.value : row.value;
+        const b=node('button','');
+        b.title='Отобрать события · '+label;
+        b.onclick=()=>addTrafficFilter(key,'eq',row.value);
+        const bar=node('progress','');
+        bar.max=rows[0].events;
+        bar.value=row.events;
+        bar.setAttribute('aria-hidden','true');
+        b.append(node('span',label),bar,node('span',trafficNumber(row.events)));
+        chart.append(b);
+      }
+    }
+    $('activity-note').textContent=stats.length ? 'Первые пять · '+new Date().toLocaleTimeString('ru-RU')+' · Выберите строку, чтобы добавить фильтр.' : 'Нет событий';
+  } catch(err) {
+    if (session===trafficSession) $('activity-note').textContent=err.message;
+  } finally { activityBusy=false; }
+}
+$('traffic-activity').ontoggle=refreshActivity;
+setInterval(()=>{
+  if (document.hidden || $('app').hidden || !isAdmin()) return;
+  if (!$('page-logsettings').hidden) void refreshTraffic();
+  if ($('traffic-live').checked && trafficPage===1 && !$('traffic-detail').open && !$('traffic-activity').contains(document.activeElement)) void refreshActivity();
+},10000);
 
 async function refreshTraffic() {
+  const seq=++trafficPoll;
   const session = trafficSession;
   try {
     const state = await api('/traffic/status');
-    if (session !== trafficSession) return;
-    if (!trafficConfigLoaded) {
+    if (session !== trafficSession || seq!==trafficPoll) return;
+    if (!trafficConfigLoaded && state.config) {
       for (const field of ['url', 'database', 'user']) {
         trafficConfigForm.elements[field].value = state.config[field] || (field === 'database' ? 'default' : '');
       }
       trafficConfigLoaded = true;
     }
     const agent = state.agent;
-    const parts = [state.config.url ? (state.error ? 'Ошибка доставки' : state.ready ? 'ClickHouse подключён' : 'Подключение к ClickHouse') : 'ClickHouse не настроен'];
+    const parts = [];
+    void renderDelivery(state,session,seq);
     if (!state.agent_error) {
       parts.push(`conntrack ${agent.conntrack ? 'активен' : 'неактивен'}`, `NFLOG ${agent.nflog ? 'активен' : 'неактивен'}`);
       if (agent.nflog && !agent.nflog_conntrack) parts.push('NFLOG передаёт адреса и порты');
       parts.push(`Учёт пакетов и байтов ${agent.accounting ? 'включён' : 'выключен'}`);
-      parts.push(`В очереди ${agent.queued}`, `Вытеснено ${agent.evicted}`, `Потери коллектора ${agent.lost}`);
-      if (agent.rate_limited != null) parts.push(`Пропущено по лимиту ${agent.rate_limited}`);
+      parts.push(`Вытеснено за всё время ${trafficNumber(agent.evicted)}`, `Потери коллектора ${agent.lost}`);
+      if (agent.nflog_received != null) parts.push(`Принято NFLOG с запуска агента ${trafficNumber(agent.nflog_received)}`);
+      if (agent.nflog_invalid) parts.push(`Не распознано NFLOG ${trafficNumber(agent.nflog_invalid)}`);
+      if (agent.rate_limited != null) parts.push(`Пропущено по лимиту правил ${trafficNumber(agent.rate_limited)}`);
       if (agent.incomplete_snapshots) parts.push(`Неполные снимки ${agent.incomplete_snapshots}`);
       if (agent.oldest_ms) parts.push(`Старейшее событие ${new Date(agent.oldest_ms).toLocaleString('ru-RU')}`);
     }
-    if (Date.parse(state.last_write) > 0) parts.push(`Последняя запись ${new Date(state.last_write).toLocaleString('ru-RU')}`);
     $('traffic-status').textContent = parts.join(' · ');
     $('traffic-health-error').textContent = [state.agent_error, agent.error, state.error].filter(Boolean).join(' · ');
   } catch (err) {
@@ -43,94 +154,293 @@ function trafficEndpoint(ip, port) {
   return port ? `${ip.includes(':') ? '[' + ip + ']' : ip}:${port}` : ip;
 }
 
+const trafficFields = {
+  ip:'Адрес (оба направления)',src:'Адрес источника',dst:'Адрес назначения',
+  port:'Порт (оба направления)',sport:'Порт источника',dport:'Порт назначения',
+  rule:'Правило',proto:'Протокол',action:'Действие',direction:'Направление',
+  kind:'Событие',flow_id:'ID соединения',device:'Устройство'
+};
+const trafficChoices = {
+  kind:{flow:'Все соединения',...trafficKinds},action:trafficActions,proto:trafficProtocols,
+  direction:{input:'Входящий',output:'Исходящий',forward:'Транзит'}
+};
+const trafficOperators = {eq:'равно',ne:'не равно',has:'содержит',lacks:'не содержит'};
+const trafficFilters = [];
+let trafficDebounce, trafficController, trafficLiveTimer;
+function trafficRules() {
+  const rules = new Map(Object.entries(trafficSystemRules));
+  for (const r of snapshot?.config.rules || []) rules.set(r.id,r.name);
+  for (const r of snapshot?.config.nat || []) if (r.type === 'dnat') rules.set('@nat-' + r.id,r.name);
+  return rules;
+}
+function fillTrafficChoices() {
+  const field = $('traffic-field').value, choices = trafficChoices[field];
+  const op = $('traffic-op'), old = op.value;
+  op.replaceChildren(...Object.entries(trafficOperators)
+    .filter(([key]) => !choices || key === 'eq' || key === 'ne')
+    .map(([key,label]) => new Option(label,key)));
+  if ([...op.options].some(o => o.value === old)) op.value = old;
+  const input = $('traffic-value');
+  input.value = '';
+  input.hidden = !!choices;
+  input.placeholder = field === 'rule' ? 'Выберите правило или введите ID' :
+    ['ip','src','dst'].includes(field) ? 'IP-адрес или CIDR' : trafficFields[field];
+  $('traffic-choice').hidden = !choices;
+  $('traffic-choice').replaceChildren(...Object.entries(choices || {}).map(([key,label]) => new Option(label,key)));
+  refreshRuleOptions();
+}
+function refreshRuleOptions() {
+  const list = $('traffic-options');
+  list.replaceChildren();
+  if ($('traffic-field').value === 'rule') {
+    for (const [id,label] of trafficRules()) list.append(new Option(label,id));
+  }
+}
+function drawTrafficFilters() {
+  const rules = trafficRules();
+  const severalRules = trafficFilters.filter(f => f.field === 'rule' && f.op === 'eq').length > 1;
+  $('traffic-chips').replaceChildren(...trafficFilters.map(({field,op,value},index) => {
+    const label = field === 'rule' ? rules.get(value) : trafficChoices[field]?.[value];
+    const prefix = field === 'rule' && op === 'eq' && severalRules ? 'Одно из правил · ' :
+      trafficFields[field] + ' ' + trafficOperators[op] + ' ';
+    const chip = node('button',prefix + (label || value),'filter-chip');
+    chip.type = 'button';
+    chip.title = 'Убрать условие · ' + value;
+    chip.append(uiIcon('close'));
+    chip.onclick = () => {
+      trafficFilters.splice(index,1);
+      drawTrafficFilters();
+      void searchTraffic(1);
+    };
+    return chip;
+  }));
+}
+function addTrafficFilter(field,op,value) {
+  if (trafficFilters.length >= 32) return message('Допускается до 32 условий.');
+  if (!trafficFilters.some(f => f.field === field && f.op === op && f.value === value)) {
+    trafficFilters.push({field,op,value});
+    drawTrafficFilters();
+  }
+  void searchTraffic(1);
+}
+function submitTrafficFilter() {
+  const field = $('traffic-field').value, op = $('traffic-op').value;
+  const input = trafficChoices[field] ? $('traffic-choice') : $('traffic-value');
+  let value = input.value.trim();
+  if (!value) return input.focus();
+  if (field === 'rule' && ['eq','ne'].includes(op)) {
+    const names = [...trafficRules()].filter(([,name]) => name === value);
+    if (names.length === 1) value = names[0][0];
+  }
+  addTrafficFilter(field,op,value);
+  $('traffic-value').value = '';
+}
+function filterTraffic(filters) {
+  trafficSearchForm.elements.q.value = '';
+  trafficSearchForm.elements.match.value = 'all';
+  trafficFilters.length = 0;
+  for (const [field,value] of Object.entries(filters)) {
+    if (value) trafficFilters.push({field,op:'eq',value:String(value)});
+  }
+  drawTrafficFilters();
+  if (!$('page-traffic').hidden) void searchTraffic(1);
+}
+function trafficDetails(event) {
+  const fields = $('traffic-fields');
+  const endpoint = trafficEndpoint;
+  fields.replaceChildren();
+  const values = [
+    ['Время',new Date(event.at_ms).toLocaleString('ru-RU')],['Устройство',event.device],
+    ['Событие',trafficKinds[event.kind] || event.kind],['Решение',trafficActions[event.action] || event.action],
+    ['Направление',directionIcon(event.direction)],['Протокол',trafficProtocols[event.proto] || event.proto],
+    ['Источник',endpoint(event.src,event.sport)],['Назначение',endpoint(event.dst,event.dport)],
+    ['Ответ / NAT',event.reply_src ? endpoint(event.reply_src,event.reply_sport)+' → '+endpoint(event.reply_dst,event.reply_dport) : '—'],
+    ['NAT',event.nat ? 'Да' : 'Нет'],['Вход / выход (индексы)',(event.in_ifindex || '—') + ' / ' + (event.out_ifindex || '—')],
+    ['Пакеты / байты',(event.packets ?? '—') + ' / ' + (event.bytes ?? '—')],
+    ['Ответ, пакеты / байты',(event.reply_packets ?? '—') + ' / ' + (event.reply_bytes ?? '—')],
+    ['ID правила',event.rule],['Ревизия',event.revision],['ID соединения',event.flow_id],['ID события',event.event_id]
+  ];
+  for (const [label,value] of values) {
+    const item = node('div');
+    item.append(node('strong',label),value || '—');
+    fields.append(item);
+  }
+  if (event.kind === 'rule' && event.src) {
+    const related = node('button','Соединения по адресу и порту','control');
+    related.onclick = () => {
+      $('traffic-detail').close();
+      filterTraffic({kind:'flow',ip:event.src,port:event.dport,proto:event.proto,device:event.device});
+    };
+    fields.append(related);
+  }
+  $('traffic-detail').showModal();
+}
 function trafficRow(event) {
-  const row = node('tr', '');
-  const time = node('td', new Date(event.at_ms).toLocaleString('ru-RU'), 'p-3 align-top whitespace-nowrap');
-  time.append(node('div', event.device, 'text-xs text-slate-500'));
-  const kind = node('td', trafficKinds[event.kind] || event.kind, 'p-3 align-top');
-  if (event.action) kind.append(node('div', trafficActions[event.action] || event.action, 'text-xs text-slate-500'));
-  const addresses = node('td', `${trafficProtocols[event.proto] || event.proto} · ${trafficEndpoint(event.src, event.sport)} → ${trafficEndpoint(event.dst, event.dport)}`, 'p-3 align-top font-mono text-xs');
-  if (event.reply_src) addresses.append(node('div', `Ответ · ${trafficEndpoint(event.reply_src, event.reply_sport)} → ${trafficEndpoint(event.reply_dst, event.reply_dport)}`, 'mt-1 text-slate-500'));
-  if (event.nat) addresses.append(node('div', 'NAT', 'mt-1 text-slate-500'));
-  const rule = node('td', '', 'p-3 align-top');
+  const row = node('tr');
+  const filter = (field,value,label) => {
+    if (!value) return '—';
+    const b = node('button',label || value,'text-link');
+    b.type = 'button';
+    b.title = 'Добавить условие · ' + trafficFields[field] + ' · ' + value;
+    b.onclick = () => addTrafficFilter(field,'eq',String(value));
+    return b;
+  };
+  row.append(node('td',new Date(event.at_ms).toLocaleString('ru-RU')));
+  const kind = node('span',trafficActions[event.action] || trafficKinds[event.kind] || event.kind,'verdict');
+  if (Object.hasOwn(trafficActions,event.action)) {
+    kind.classList.add(event.action);
+    kind.prepend(uiIcon(event.action));
+  }
+  row.insertCell().append(kind);
+  row.insertCell().append(directionIcon(event.rule?.startsWith('@nat-') ? 'redirect' : event.direction));
+  row.insertCell().append(filter('proto',event.proto,trafficProtocols[event.proto]));
+  for (const [field,port] of [['src','sport'],['dst','dport']]) {
+    const cell=row.insertCell(),ip=event[field];
+    cell.append(filter(field,ip,ip?.includes(':') && event[port] ? '['+ip+']' : ip));
+    if (event[port]) {
+      const button=filter(port,event[port]);
+      button.classList.add('traffic-port');
+      cell.append(':',button);
+    }
+  }
+  const rule = row.insertCell();
   if (event.rule) {
-    const current = !dirty && snapshot?.revision === event.revision && snapshot.config.rules.find(rule => rule.id === event.rule);
-    const label = current?.name || trafficSystemRules[event.rule] ||
-      (event.rule.startsWith('@feed-') ? 'Блокировка по Security Feed' : event.rule);
-    const filter = node('button', label, 'break-all text-left text-xs font-medium text-teal-800 hover:underline');
-    filter.type = 'button';
-    filter.title = `Поиск по правилу ${event.rule}`;
-    filter.addEventListener('click', () => filterTraffic({rule: event.rule}));
-    rule.append(filter, node('div', `Ревизия ${event.revision} · ${directions[event.direction] || event.direction}`, 'text-xs text-slate-500'));
-  }
-  if (event.flow_id) {
-    const filter = node('button', event.flow_id, 'mt-1 block break-all text-left font-mono text-xs text-teal-800 hover:underline');
-    filter.type = 'button';
-    filter.title = 'Показать события этого соединения';
-    filter.addEventListener('click', () => filterTraffic({flow_id: event.flow_id}));
-    rule.append(filter);
-  } else if (event.kind === 'rule' && event.src) {
-    const filter = node('button', 'Соединения по адресу и порту', 'mt-1 block text-left text-xs text-teal-800 hover:underline');
-    filter.type = 'button';
-    filter.addEventListener('click', () => filterTraffic({
-      kind: 'flow', ip: event.src, port: event.dport || '', proto: event.proto, device: event.device
-    }));
-    rule.append(filter);
-  }
-  if (!event.rule && !event.flow_id) rule.textContent = '—';
-  const accounting = node('td', '—', 'p-3 align-top whitespace-nowrap text-xs');
-  if (event.packets != null || event.bytes != null) accounting.textContent = `${event.packets ?? '—'} / ${event.bytes ?? '—'}`;
-  if (event.reply_packets != null || event.reply_bytes != null) accounting.append(node('div', `Ответ · ${event.reply_packets ?? '—'} / ${event.reply_bytes ?? '—'}`, 'mt-1 text-slate-500'));
-  row.append(time, kind, addresses, rule, accounting);
+    const current = !dirty && snapshot?.revision === event.revision;
+    const limit = /^lim-([ncs])-(.+)$/.exec(event.rule);
+    const id = limit ? limit[2] : event.rule;
+    const name = current && snapshot.config.rules.find(r => r.id === id)?.name;
+    const nat = current && snapshot.config.nat?.find(r => '@nat-' + r.id === id)?.name;
+    const label = limit ? 'Лимит ' + ({n:'новых соединений',c:'состояний',s:'TCP SYN'}[limit[1]]) + ' · ' + (name || id) :
+      name || nat || trafficSystemRules[id] || (id.startsWith('@feed-') ? 'Security Feed' : id);
+    rule.append(filter('rule',event.rule,label));
+  } else rule.append(filter('flow_id',event.flow_id));
+  row.insertCell().append(iconButton('info','Сведения о событии',() => trafficDetails(event)));
   return row;
 }
-
-function filterTraffic(filters) {
-  const hours = trafficSearchForm.elements.hours.value;
-  trafficSearchForm.reset();
-  trafficSearchForm.elements.hours.value = hours;
-  for (const [field, value] of Object.entries(filters)) trafficSearchForm.elements[field].value = value;
-  void searchTraffic();
+function stopTrafficSearch() {
+  clearTimeout(trafficLiveTimer);
+  clearTimeout(trafficDebounce);
+  trafficRequest++;
+  trafficController?.abort();
 }
-
-async function searchTraffic() {
-  const request = ++trafficRequest;
-  const query = new URLSearchParams();
-  for (const [field, raw] of new FormData(trafficSearchForm)) {
-    if (raw.trim()) query.set(field, raw.trim());
+function scheduleLiveTraffic() {
+  clearTimeout(trafficLiveTimer);
+  if (!$('traffic-live').checked || trafficPage !== 1 || $('page-traffic').hidden || $('app').hidden) return;
+  trafficLiveTimer = setTimeout(() => {
+    if (document.hidden || $('traffic-detail').open || $('traffic-rows').contains(document.activeElement)) {
+      scheduleLiveTraffic();
+    } else void searchTraffic(1,true);
+  },5000);
+}
+async function searchTraffic(page = trafficPage, background = false) {
+  stopTrafficSearch();
+  if ($('page-traffic').hidden || !isAdmin() || $('app').hidden) return;
+  trafficPage = page;
+  const request = trafficRequest;
+  const query = new URLSearchParams(new FormData(trafficSearchForm));
+  const q = query.get('q').trim().toLowerCase();
+  if (q) {
+    const ids = [...trafficRules()].filter(([,label]) => label.toLowerCase().includes(q));
+    if (ids.length > 64) {
+      $('traffic-results-note').textContent = 'Совпало больше 64 названий правил. Уточните поиск.';
+      $('traffic-pagination').hidden = $('traffic-results').hidden = true;
+      return;
+    }
+    for (const [id] of ids) query.append('q_rule',id);
   }
-  $('traffic-results-note').textContent = 'Поиск…';
-  $('traffic-results').hidden = true;
+  for (const {field,op,value} of trafficFilters) {
+    if (field === 'rule' && op === 'eq' && query.get('match') === 'all') query.append('rule',value);
+    else query.append('filter',field+':'+op+':'+value);
+  }
+  query.set('page',String(page));
+  if (!background) {
+    $('traffic-results-note').textContent = 'Поиск…';
+    $('traffic-pagination').hidden = $('traffic-results').hidden = true;
+  }
+  trafficController = new AbortController();
   try {
-    const events = await api('/traffic/events?' + query);
+    const events = await api('/traffic/events?' + query,{signal:trafficController.signal});
     if (request !== trafficRequest) return;
-    $('traffic-rows').replaceChildren(...events.map(trafficRow));
-    $('traffic-results').hidden = events.length === 0;
-    $('traffic-results-note').textContent = events.length === 250 ? 'Показаны 250 последних событий. Уточните фильтры, чтобы сузить поиск.' :
-      events.length ? `Событий найдено: ${events.length}` : 'Событий по этим фильтрам нет.';
+    trafficHasNext = events.length > 100 && page < 10000;
+    const visible = events.slice(0,100);
+    $('traffic-rows').replaceChildren(...visible.map(trafficRow));
+    $('traffic-results').hidden = !visible.length;
+    $('traffic-results-note').textContent = (visible.length ? 'Событий на странице · ' + visible.length : 'Нет событий') +
+      ' · ' + new Date().toLocaleTimeString('ru-RU') + (page > 1 ? ' · автообновление приостановлено' : '');
+    $('traffic-pagination').hidden = !visible.length && page === 1;
+    $('traffic-prev').disabled = page <= 1;
+    $('traffic-next').disabled = !trafficHasNext;
+    $('traffic-page-label').textContent = 'Страница ' + page;
   } catch (err) {
     if (request === trafficRequest) $('traffic-results-note').textContent = err.message;
+  } finally {
+    if (request === trafficRequest) scheduleLiveTraffic();
   }
 }
+for (const [key,label] of Object.entries(trafficFields)) $('traffic-field').append(new Option(label,key));
+$('traffic-field').onchange = fillTrafficChoices;
+fillTrafficChoices();
+$('traffic-add').onclick = submitTrafficFilter;
+$('traffic-live').onchange = () => {
+  if ($('traffic-live').checked) void searchTraffic(1);
+  else clearTimeout(trafficLiveTimer);
+};
+for (const key of ['hours','match']) trafficSearchForm.elements[key].onchange = () => void searchTraffic(1);
+trafficSearchForm.elements.q.oninput = () => {
+  stopTrafficSearch();
+  trafficDebounce = setTimeout(() => void searchTraffic(1),350);
+};
+$('traffic-value').onkeydown = event => {
+  if (event.key === 'Enter') { event.preventDefault(); submitTrafficFilter(); }
+};
+$('traffic-clear').onclick = () => {
+  const {hours} = trafficSearchForm.elements, period = hours.value, live = $('traffic-live').checked;
+  trafficSearchForm.reset();
+  hours.value = period;
+  $('traffic-live').checked = live;
+  fillTrafficChoices();
+  void searchTraffic(1);
+};
 
 function resetTraffic() {
+  resetConnections();
   trafficSession++;
+  previousTraffic=null;
+  for (const id of ['queue-form','retention-form']) {
+    $(id).reset();
+    delete $(id).dataset.editing;
+    $(id).querySelector('button').disabled=true;
+  }
+  $('traffic-activity').open=false;
+  for (const id of ['delivery-warning','delivery-state','delivery-space','delivery-size','delivery-volume','delivery-write','queue-note','retention-note','activity-src','activity-proto','activity-note']) $(id).replaceChildren();
   trafficConfigLoaded = false;
   trafficConfigForm.reset();
   trafficSearchForm.reset();
+  fillTrafficChoices();
+  trafficPage = 1;
+  trafficHasNext = false;
   for (const id of ['traffic-status', 'traffic-health-error', 'traffic-config-note', 'traffic-rows']) $(id).replaceChildren();
 }
 
 $('traffic-refresh').addEventListener('click', refreshTraffic);
 trafficSearchForm.addEventListener('submit', event => {
   event.preventDefault();
-  void searchTraffic();
+  void searchTraffic(1);
 });
 trafficSearchForm.addEventListener('reset', () => {
-  trafficRequest++;
+  stopTrafficSearch();
+  trafficFilters.length = 0;
+  $('traffic-chips').replaceChildren();
+  $('traffic-fields').replaceChildren();
+  $('traffic-detail').close();
+  trafficPage = 1;
+  trafficHasNext = false;
   $('traffic-results').hidden = true;
+  $('traffic-pagination').hidden = true;
   $('traffic-results-note').textContent = 'Задайте фильтры и нажмите «Найти».';
 });
+$('traffic-prev').addEventListener('click', () => { if (trafficPage > 1) void searchTraffic(trafficPage - 1); });
+$('traffic-next').addEventListener('click', () => { if (trafficHasNext) void searchTraffic(trafficPage + 1); });
 trafficConfigForm.addEventListener('submit', async event => {
   event.preventDefault();
   const button = event.submitter;
@@ -144,7 +454,7 @@ trafficConfigForm.addEventListener('submit', async event => {
     trafficConfigForm.elements.password.value = '';
     $('traffic-config-note').textContent = config.url ? 'Настройки сохранены. Агент доставки проверит подключение.' : 'Доставка в ClickHouse отключена.';
     trafficConfigLoaded = false;
-    trafficRequest++;
+    stopTrafficSearch();
     $('traffic-results').hidden = true;
     $('traffic-results-note').textContent = 'Задайте фильтры и нажмите «Найти».';
     await refreshTraffic();
@@ -153,4 +463,86 @@ trafficConfigForm.addEventListener('submit', async event => {
   } finally {
     button.disabled = false;
   }
+});
+
+let connectionsGeneration = 0, connectionsBusy = false;
+function resetConnections() {
+ connectionsGeneration++;
+ $('connections-all').checked = false;
+ $('connections-rows').replaceChildren();
+ $('connections-delete').disabled = true;
+ $('connections-note').textContent = 'Задайте фильтр и обновите список.';
+}
+async function loadConnections(event) {
+ event?.preventDefault();
+ if (connectionsBusy || !isAdmin()) return;
+ connectionsBusy = true;
+ const generation = ++connectionsGeneration;
+ $('connections-all').checked = false;
+ const form = $('connections-search');
+ const filter = Object.fromEntries(new FormData(form));
+ filter.protocol = Number(filter.protocol);
+ filter.port = Number(filter.port || 0);
+ form.querySelector('button').disabled = true;
+ $('connections-delete').disabled = true;
+ $('connections-note').textContent = 'Чтение таблицы conntrack…';
+ $('connections-rows').replaceChildren();
+ try {
+  const result = await api('/connections/list', {method:'POST',body:JSON.stringify(filter)});
+  if (generation !== connectionsGeneration) return;
+  for (const flow of result.flows) {
+   const e = flow.event;
+   const row = node('tr','','border-t border-slate-100');
+   const cell = node('td','','p-2');
+   const checkbox = document.createElement('input');
+   checkbox.type = 'checkbox'; checkbox.value = flow.id;
+   checkbox.disabled = flow.protected;
+   checkbox.setAttribute('aria-label', 'Выбрать '+trafficEndpoint(e.src,e.sport)+' → '+trafficEndpoint(e.dst,e.dport));
+   checkbox.style.width = 'auto';
+   checkbox.addEventListener('change',()=>{
+    $('connections-delete').disabled = connectionsBusy || !$('connections-rows').querySelector('input:checked');
+   });
+   cell.append(checkbox);
+   if (flow.protected) {
+    const lock = node('span','','connection-lock');
+    lock.title = 'Защита панели · сброс недоступен';
+    lock.setAttribute('role','img');
+    lock.setAttribute('aria-label',lock.title);
+    lock.append(uiIcon('shield'));
+    cell.append(lock);
+   }
+   row.append(cell,
+    node('td',trafficEndpoint(e.src,e.sport)+' → '+trafficEndpoint(e.dst,e.dport),'p-2 font-mono text-xs'),
+    node('td',trafficEndpoint(e.reply_src,e.reply_sport)+' → '+trafficEndpoint(e.reply_dst,e.reply_dport),'p-2 font-mono text-xs'),
+    node('td',(trafficProtocols[e.proto]||e.proto)+' / '+e.zone+' · '+flow.state,'p-2'),
+    node('td',String(flow.timeout),'p-2'),
+    node('td',(e.bytes??'—')+' / '+(e.reply_bytes??'—'),'p-2'));
+   $('connections-rows').append(row);
+  }
+  $('connections-note').textContent = 'Найдено '+result.total+'. '+(result.truncated?'Показана первая 1000, уточните фильтр. ':'')+'Состояния с портом управления защищены от сброса.';
+ } catch(error) {
+  if(generation===connectionsGeneration) $('connections-note').textContent=error.message;
+ } finally {
+  connectionsBusy=false;
+  form.querySelector('button').disabled=false;
+ }
+}
+$('connections-search').addEventListener('submit',loadConnections);
+$('connections-delete').addEventListener('click',async()=>{
+ const ids=Array.from($('connections-rows').querySelectorAll('input:checked')).map(el=>el.value);
+ if(connectionsBusy || !ids.length || !confirm('Сбросить выбранные состояния conntrack ('+ids.length+')? Отображения NAT будут удалены. Разрешённый трафик может восстановить соединения.')) return;
+ const generation=connectionsGeneration;
+ connectionsBusy=true; $('connections-delete').disabled=true;
+ try {
+  const result=await api('/connections/delete',{method:'POST',body:JSON.stringify({ids})});
+  if(generation!==connectionsGeneration)return;
+  message('Состояния conntrack: удалено '+result.deleted+', уже отсутствует '+result.missing+', защищено '+result.protected+', ошибок '+result.failed+'.');
+ }catch(error){if(generation===connectionsGeneration)message(error.message);}
+ finally {connectionsBusy=false;if(generation===connectionsGeneration)await loadConnections();}
+});
+
+$('connections-all').addEventListener('change',event=>{
+ if(connectionsBusy)return;
+ for(const checkbox of $('connections-rows').querySelectorAll('input:not(:disabled)'))checkbox.checked=event.target.checked;
+ $('connections-delete').disabled=!$('connections-rows').querySelector('input:checked');
 });

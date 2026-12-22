@@ -148,7 +148,10 @@ func (c *Collector) receive(ctx context.Context, logging bool) error {
 					seenSeq, logSeq = true, current
 				}
 				if event, ok := c.parseLog(attrs, at); ok {
+					c.nflogReceived.Add(1)
 					c.enqueue(event)
+				} else {
+					c.nflogInvalid.Add(1)
 				}
 			} else if !logging && subsystem == conntrackSubsystem {
 				kind := "update"
@@ -191,7 +194,10 @@ func requestSnapshot(fd int, sequence uint32) error {
 	return unix.Sendto(fd, request, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK})
 }
 
-func bindLog(fd int, withConntrack bool) error {
+func logBindRequest(withConntrack bool) []byte {
+	// NFULA_CFG_NLBUFSIZ, TIMEOUT (centiseconds) and QTHRESH are big-endian.
+	// Flush small bursts promptly, amortize recvmsg during sustained logging.
+	be32 := func(v uint32) []byte { return binary.BigEndian.AppendUint32(nil, v) }
 	mode := []byte{0, 0, 0, 128, 2, 0}
 	flags := []byte{0, 1} // Instance sequence.
 	if withConntrack {
@@ -205,7 +211,7 @@ func bindLog(fd int, withConntrack bool) error {
 	for _, attr := range []struct {
 		kind uint16
 		data []byte
-	}{{1, []byte{1}}, {2, mode}, {6, flags}} {
+	}{{1, []byte{1}}, {2, mode}, {3, be32(16 << 10)}, {4, be32(5)}, {5, be32(32)}, {6, flags}} {
 		size := 4 + len(attr.data)
 		record := make([]byte, (size+3)&^3)
 		binary.NativeEndian.PutUint16(record, uint16(size))
@@ -214,7 +220,11 @@ func bindLog(fd int, withConntrack bool) error {
 		request = append(request, record...)
 	}
 	binary.NativeEndian.PutUint32(request, uint32(len(request)))
-	if err := unix.Sendto(fd, request, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
+	return request
+}
+
+func bindLog(fd int, withConntrack bool) error {
+	if err := unix.Sendto(fd, logBindRequest(withConntrack), 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
 		return err
 	}
 	buffer := make([]byte, 4096)
@@ -379,4 +389,15 @@ ports:
 	if off+4 <= len(b) && (e.Protocol == 6 || e.Protocol == 17 || e.Protocol == 132) {
 		e.SourcePort, e.DestinationPort = u16(b[off:off+2]), u16(b[off+2:off+4])
 	}
+}
+
+// DecodeConnection exposes the same tuple parsing used by traffic ingestion.
+func DecodeConnection(data []byte) (Event, bool) {
+	var e Event
+	if len(data) < 4 {
+		return e, false
+	}
+	c := &Collector{}
+	ok := c.fillConntrack(&e, attributes(data[4:]))
+	return e, ok
 }

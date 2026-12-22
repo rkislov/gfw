@@ -219,7 +219,10 @@ def main():
                 return {('snapshot', 40003), ('rule', 40001), ('rule', 40002), ('new', 40001)} <= kinds
 
             wait(batch_has_traffic)
-            assert status()['agent']['rate_limited'] > 0
+            wait(lambda: sum(e['rule'] == 'lab-drop' for e in pending_events()) == 100)
+            current = status()['agent']
+            assert current['rate_limited'] == current['lost'] == current['nflog_invalid'] == 0, current
+            assert current['nflog_received'] >= 101, current
             events = pending_events()
             accepted = next(e for e in events if e['rule'] == 'lab-accept')
             dropped = next(e for e in events if e['rule'] == 'lab-drop')
@@ -264,6 +267,7 @@ def main():
             assert accept['revision'] == drop['revision'] == revision
             assert accept['src'] == PEER and accept['dst'] == GATEWAY and accept['flow_id'] == expected_flow, accept
             assert drop['sport'] == 41000 and drop['dport'] == 40002
+            wait(lambda: len(search(kind='rule', port=40002, rule='lab-drop', action='drop')) == 100)
 
             def ended():
                 return [e for e in search(flow_id=new['flow_id']) if e['kind'] == 'destroy']

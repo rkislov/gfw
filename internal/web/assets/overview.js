@@ -8,18 +8,21 @@ const [syncOverview, resetOverview] = (() => {
   const windowMS = 120_000;
   const sampleMS = 2_000;
   const colors = ['#0f766e', '#1d4ed8'];
-  let preferences, account, polling, metricsTimer, runtimeTimer;
-  let previous, points = [];
+  let preferences, account, polling, metricsTimer, runtimeTimer, runtimeBusy = false;
+  let samples = [], points = [];
 
-  const enabled = key => !preferences.hidden.includes(key);
-  const active = () => isAdmin() && !$('app').hidden && !$('page-overview').hidden && !document.hidden;
+  const reports = {health:['system'],bandwidth:['interface','xdp'],running:['modules','vpn','ioc']};
+  let report;
+  const enabled = key => report ? report.includes(key) : !preferences.hidden.includes(key);
+  const visibleSession = () => isAdmin() && !$('app').hidden && !document.hidden;
+  const active = () => visibleSession() && !$('page-overview').hidden;
 
   function loadLayout() {
     const stored = {};
     try { Object.assign(stored, JSON.parse(localStorage.getItem(account))); } catch {}
     const order = Array.isArray(stored.order) ? stored.order.filter(key => keys.includes(key)) : [];
     const hidden = Array.isArray(stored.hidden) ? stored.hidden.filter(key => keys.includes(key)) : [];
-    preferences = {order: [...new Set([...order, ...keys])], hidden, interface: stored.interface || ''};
+    preferences = {order: [...new Set([...order, ...keys])], hidden, xdp: stored.xdp || '', interface: stored.interface || ''};
     layout();
   }
 
@@ -84,7 +87,7 @@ const [syncOverview, resetOverview] = (() => {
     return value == null ? '—' : format.format(value) + '%';
   }
 
-  function draw(canvas, fields, max, label) {
+  function draw(canvas, fields, max, label, palette = colors) {
     const {width, height} = canvas.getBoundingClientRect();
     if (!width || !height) return;
     const ratio = window.devicePixelRatio || 1;
@@ -113,8 +116,8 @@ const [syncOverview, resetOverview] = (() => {
 
     const last = points.at(-1)?.time ?? 0;
     for (const [index, field] of fields.entries()) {
-      ctx.strokeStyle = colors[index];
-      ctx.fillStyle = colors[index];
+      ctx.strokeStyle = palette[index];
+      ctx.fillStyle = palette[index];
       ctx.lineWidth = 2;
       let previousX, previousY, previousTime;
       for (const point of points) {
@@ -122,7 +125,7 @@ const [syncOverview, resetOverview] = (() => {
         const x = x1 - (last - point.time) * (x1 - x0) / windowMS;
         const y = y1 - Math.min(point[field] / max, 1) * (y1 - y0);
         ctx.beginPath();
-        if (previousTime !== undefined && point.time - previousTime <= 4 * sampleMS) {
+        if (previousTime !== undefined && point.time - previousTime < 2 * sampleMS) {
           ctx.moveTo(previousX, previousY);
           ctx.lineTo(x, y);
           ctx.stroke();
@@ -143,6 +146,10 @@ const [syncOverview, resetOverview] = (() => {
     for (const point of points) peak = Math.max(peak, point.rx ?? 0, point.tx ?? 0);
     const unit = 10 ** Math.floor(Math.log10(peak));
     draw($('overview-link-chart'), ['rx', 'tx'], Math.ceil(peak / unit) * unit, rateLabel);
+    let pps = 2;
+    for (const point of points) for (const key of xdpSeries) pps = Math.max(pps, point[key] || 0);
+    const step = 10 ** Math.floor(Math.log10(pps));
+    draw($('overview-xdp-chart'), xdpSeries, Math.ceil(pps / step) * step, packets, xdpColors);
   }
 
   function difference(now, before) {
@@ -150,7 +157,58 @@ const [syncOverview, resetOverview] = (() => {
     return delta >= 0n ? Number(delta) : null;
   }
 
-  function updateMetrics(sample) {
+  const xdpSelect = $('overview-xdp-interface');
+  const xdpSeries = ['passed', 'feed_drops', 'manual_drops'];
+  const xdpColors = ['#0f766e', '#d97706', '#be3455'];
+  [...$('overview-xdp-legend').children].forEach((item,i) => item.style.setProperty('--series', xdpColors[i]));
+  const packets = n => n == null ? '—' : format.format(n) + ' пак/с';
+
+  function xdpRate(point, sample, previous, name) {
+    const ports = x => (x?.ports || []).filter(p => !name || p.name === name);
+    const current = ports(sample.xdp), before = ports(previous.xdp);
+    if (!current.length || current.length !== before.length || sample.xdp.error || previous.xdp.error) return;
+    const rates = [0,0,0];
+    for (const port of current) {
+      const old = before.find(p => p.name === port.name && p.ifindex === port.ifindex && p.program === port.program);
+      if (!old) return;
+      for (const [i,key] of xdpSeries.entries()) {
+        const delta = difference(port[key],old[key]);
+        if (delta == null) return;
+        rates[i] += delta * 1000 / (sample.uptime_ms - previous.uptime_ms);
+      }
+    }
+    xdpSeries.forEach((key,i) => point[key] = rates[i]);
+  }
+
+  function renderXDP(xdp, error) {
+    const status = $('overview-xdp-status');
+    const ports = xdp?.ports || [];
+    const names = ports.map(p => p.name);
+    const expected = xdp?.interfaces || [];
+    const missing = expected.filter(n => !names.includes(n));
+    const problem = error || xdp?.error || (missing.length ? 'Нет данных с ' + missing.join(', ') : '');
+    const state = problem ? 'error' : xdp?.pending ? 'pending' : ports.length ? 'active' : 'off';
+    status.dataset.state = state;
+    status.textContent = {error:'Нет данных', pending:'Ждёт подтверждения', active:'Работает', off:xdp ? 'Выключено' : 'Недоступно'}[state];
+    const mode = xdp?.mode === 'native' ? 'В драйвере' : 'Generic';
+    $('overview-xdp-detail').textContent = [ports.length ? mode + ' · ' + names.join(', ') : '', problem ||
+      (!xdp ? 'Для XDP нужен Linux-агент с включённым модулем.' : !ports.length ?
+        (xdp.pending ? 'Отключение профиля до подтверждения.' : 'Ранняя фильтрация на WAN отключена.') : '')].filter(Boolean).join(' · ');
+    $('overview-xdp-data').hidden = !ports.length;
+    xdpSelect.hidden = !ports.length || Math.max(expected.length, ports.length) < 2;
+    const options = [...new Set([...expected,...names])].sort();
+    if (options.join(',') !== xdpSelect.dataset.names) {
+      xdpSelect.replaceChildren(new Option('Все WAN',''),...options.map(n => new Option(n,n)));
+      xdpSelect.dataset.names = options.join(',');
+    }
+    xdpSelect.value = options.length > 1 && options.includes(preferences.xdp) ? preferences.xdp : '';
+    return xdpSelect.value;
+  }
+
+  function updateMetrics() {
+    const sample = samples.at(-1);
+    if (!sample) return;
+    const xdpName = renderXDP(sample.xdp);
     const names = sample.interfaces.map(link => link.name);
     if (!names.every((name, i) => name === select.options[i]?.value) || names.length !== select.options.length) {
       select.replaceChildren(...names.map(name => new Option(name, name)));
@@ -158,31 +216,31 @@ const [syncOverview, resetOverview] = (() => {
     const name = names.includes(preferences.interface) ? preferences.interface : names.find(item => item !== 'lo') ?? names[0];
     if (select.value !== name) select.value = name ?? '';
     select.disabled = !name;
-
     const now = sample.uptime_ms;
-    if (previous && previous.uptime_ms > now) { previous = null; points = []; }
-    const last = points.at(-1);
-    if (last?.interface !== name) {
-      for (const point of points) { point.rx = null; point.tx = null; }
-    }
-    const point = {time: now, interface: name, cpu: null, memory: (1 - sample.memory_available / sample.memory_total) * 100, rx: null, tx: null};
-    if (previous && now > previous.uptime_ms && now - previous.uptime_ms <= 4 * sampleMS) {
-      const total = difference(sample.cpu.total, previous.cpu.total);
-      const idle = difference(sample.cpu.idle, previous.cpu.idle);
-      if (total > 0 && idle != null && idle <= total) point.cpu = (1 - idle / total) * 100;
-      const link = sample.interfaces.find(item => item.name === name);
+    points = samples.map((s,i) => {
+      const previous = samples[i-1];
+      const p = {time:s.uptime_ms, memory:(1 - s.memory_available / s.memory_total) * 100};
+      const dt = s.uptime_ms - previous?.uptime_ms;
+      if (!(dt > 0 && dt < 2 * sampleMS)) return p;
+      const total = difference(s.cpu.total, previous.cpu.total);
+      const idle = difference(s.cpu.idle, previous.cpu.idle);
+      if (total > 0 && idle != null && idle <= total) p.cpu = (1 - idle / total) * 100;
+      const link = s.interfaces.find(item => item.name === name);
       const before = previous.interfaces.find(item => item.name === name);
       if (link && before) {
-        const perSecond = 8000 / (now - previous.uptime_ms);
         const rx = difference(link.rx_bytes, before.rx_bytes);
         const tx = difference(link.tx_bytes, before.tx_bytes);
-        point.rx = rx == null ? null : rx * perSecond;
-        point.tx = tx == null ? null : tx * perSecond;
+        if (rx != null) p.rx = rx * 8000 / dt;
+        if (tx != null) p.tx = tx * 8000 / dt;
       }
-    }
-    previous = sample;
-    points = points.filter(item => now - item.time < windowMS);
-    points.push(point);
+      xdpRate(p,s,previous,xdpName);
+      return p;
+    }).filter(p => now - p.time <= windowMS);
+    const point = points.at(-1);
+    $('overview-xdp-passed').textContent = packets(point.passed);
+    $('overview-xdp-feed').textContent = packets(point.feed_drops);
+    $('overview-xdp-manual').textContent = packets(point.manual_drops);
+    $('overview-xdp-note').textContent = point.passed == null ? 'Собираем замеры…' : 'Последние 2 минуты · шаг 2 с';
     $('overview-cpu').textContent = percent(point.cpu);
     $('overview-memory').textContent = percent(point.memory) + ' · ' + format.format((sample.memory_total - sample.memory_available) / 2**30) + ' ГиБ';
     $('overview-rx').textContent = rateLabel(point.rx);
@@ -195,7 +253,8 @@ const [syncOverview, resetOverview] = (() => {
   }
 
   function clearMetrics(note) {
-    previous = null;
+    samples = [];
+    renderXDP(null,note);
     points = [];
     for (const id of ['overview-cpu', 'overview-memory', 'overview-rx', 'overview-tx']) $(id).textContent = '—';
     $('overview-uptime').textContent = '';
@@ -219,8 +278,8 @@ const [syncOverview, resetOverview] = (() => {
     const rows = [];
     const add = (title, detail, page, condition) => { if (condition) rows.push([title, detail, page]); };
     add('Межсетевой экран', 'nftables', 'firewall', data.firewall?.enabled && (data.firewall.confirmed_revision || data.firewall.pending?.status === 'pending'));
-    add('Go DNS', 'Слушатель активен', 'services', data.services?.runtime?.dns_running);
-    add('Go DHCP', 'Активных слушателей: ' + data.services?.runtime?.dhcp_running, 'services', data.services?.runtime?.dhcp_running);
+    add('Go DNS', 'Слушатель активен', 'dns', data.services?.runtime?.dns_running);
+    add('Go DHCP', 'Активных слушателей: ' + data.services?.runtime?.dhcp_running, 'dhcp', data.services?.runtime?.dhcp_running);
     add('FESS', 'Reverse proxy / WAF', 'fess', data.fess?.enabled);
     add('Suricata', data.ids?.runtime?.mode?.toUpperCase() || 'IDS', 'ids', data.ids?.runtime?.running);
     add('WireGuard', 'Интерфейсы подняты', 'wireguard', data.wireguard?.runtime?.some(tunnel => tunnel.up));
@@ -230,13 +289,13 @@ const [syncOverview, resetOverview] = (() => {
     add('Ускорение транзита', 'Flowtable', 'firewall', data.flow?.active);
     add('Захват пакетов', 'Идёт захват', 'capture', data.capture?.sessions?.some(session => session.state === 'running'));
     add('Коллектор трафика', 'conntrack / NFLOG', 'traffic', data.traffic?.agent?.conntrack || data.traffic?.agent?.nflog);
-    add('Экспорт трафика', 'ClickHouse', 'traffic', data.traffic?.ready);
+    add('Экспорт трафика', 'ClickHouse', 'logsettings', data.traffic?.ready && !data.traffic.error);
     renderRows('overview-running', rows);
     const partial = Object.keys(data).some(key => key !== 'feed' && data[key] === null) ||
       data.openvpn?.agent?.runtime_error || data.ipsec?.agent?.runtime_error || data.wireguard?.runtime_error ||
       data.traffic?.agent_error || data.services?.runtime?.error || data.ids?.runtime?.error || data.xdp?.error || data.fess?.error;
-    $('overview-running-note').textContent = partial ? 'Часть служб не предоставила состояние.' :
-      rows.length ? '' : 'Активных служб нет.';
+    $('overview-running-note').textContent = trafficWarning(data.traffic) || (partial ? 'Часть служб не предоставила состояние.' :
+      rows.length ? '' : 'Активных служб нет.');
   }
 
   function renderVPN(data) {
@@ -301,15 +360,22 @@ const [syncOverview, resetOverview] = (() => {
 
   async function collectMetrics(signal) {
     try {
-      const sample = await api('/metrics', {signal: AbortSignal.any([signal, AbortSignal.timeout(4000)])});
-      if (!signal.aborted && active()) updateMetrics(sample);
+      const cursor = samples.at(-1)?.uptime_ms;
+      const path = '/metrics/history' + (cursor == null ? '' : '?after=' + cursor);
+      const data = await api(path, {signal: AbortSignal.any([signal, AbortSignal.timeout(4000)])});
+      if (signal.aborted || !active()) return;
+      samples = (data.reset ? data.samples : samples.concat(data.samples)).slice(-62);
+      updateMetrics();
     } catch (err) {
-      if (!signal.aborted && active()) clearMetrics(err.message);
+      if (!signal.aborted && visibleSession()) clearMetrics(err.message);
     }
     if (!signal.aborted && active()) metricsTimer = setTimeout(() => collectMetrics(signal), sampleMS);
   }
 
   async function collectRuntime(signal) {
+    runtimeTimer = null;
+    if (runtimeBusy || !active()) return;
+    runtimeBusy = true;
     const requests = {};
     if (enabled('vpn') || enabled('modules')) Object.assign(requests, {
       wireguard: '/wireguard/state', openvpn: '/openvpn/runtime/state', ipsec: '/ipsec/state'
@@ -323,6 +389,7 @@ const [syncOverview, resetOverview] = (() => {
     const data = Object.fromEntries(await Promise.all(Object.entries(requests).map(async ([key, path]) => {
       return [key, await api(path, {signal: bounded}).catch(() => null)];
     })));
+    runtimeBusy = false;
     if (signal.aborted || !active()) return;
     if (enabled('modules')) renderServices(data);
     if (enabled('vpn')) renderVPN(data);
@@ -333,30 +400,42 @@ const [syncOverview, resetOverview] = (() => {
   function stop() {
     polling?.abort();
     polling = null;
+    runtimeBusy = false;
     clearTimeout(metricsTimer);
     clearTimeout(runtimeTimer);
+    runtimeTimer = null;
   }
 
   function sync() {
     if (!active()) { stop(); return; }
     const key = 'gfw.dashboard.' + currentAccount.user;
-    if (account !== key) { account = key; loadLayout(); }
-    if (polling) return;
-    polling = new AbortController();
-    if (enabled('system') || enabled('interface')) void collectMetrics(polling.signal);
-    if (enabled('modules') || enabled('vpn') || enabled('ioc')) void collectRuntime(polling.signal);
+    const next = reports[$('page-overview').dataset.report];
+    if (next !== report || account !== key) {
+      stop();
+      report = next;
+      $('overview-layout').parentElement.hidden = !!report;
+      account = key;
+      loadLayout();
+    }
+    if (!polling) {
+      polling = new AbortController();
+      if (enabled('system') || enabled('interface') || enabled('xdp')) void collectMetrics(polling.signal);
+    }
+    if (active() && (enabled('modules') || enabled('vpn') || enabled('ioc')) && !runtimeBusy && !runtimeTimer) void collectRuntime(polling.signal);
   }
 
   select.addEventListener('change', () => {
     preferences.interface = select.value;
     saveLayout();
-    for (const point of points) { point.rx = null; point.tx = null; }
-    $('overview-rx').textContent = '—';
-    $('overview-tx').textContent = '—';
-    $('overview-link-note').textContent = 'Собираем замеры…';
-    drawCharts();
+    updateMetrics();
+  });
+  xdpSelect.addEventListener('change', () => {
+    preferences.xdp = xdpSelect.value;
+    saveLayout();
+    updateMetrics();
   });
   const observer = new ResizeObserver(drawCharts);
+  observer.observe($('overview-xdp-chart'));
   observer.observe($('overview-system-chart'));
   observer.observe($('overview-link-chart'));
   document.addEventListener('visibilitychange', sync);

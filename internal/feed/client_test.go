@@ -30,6 +30,10 @@ func TestDownloadTLSAndNormalize(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := newClient(srv.URL, srv.Client().Transport)
+	ips, err := c.DownloadIPs(context.Background(), "fixture-secret")
+	if err != nil || string(ips) != "192.0.2.1/32\n2001:db8:1::/64\n" {
+		t.Fatal("IP-only refresh failed", err)
+	}
 	snapshot, err := c.Download(context.Background(), "fixture-secret")
 	if err != nil {
 		t.Fatal(err)

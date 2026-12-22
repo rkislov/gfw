@@ -33,7 +33,11 @@ type session struct {
 	CSRF    string
 	Expires time.Time
 }
+
+const sessionLifetime = 30 * 24 * time.Hour
+
 type Server struct {
+	metricHistory         metricWindow
 	identity              *identity.Store
 	traffic               *trafficManager
 	fess                  *fessManager
@@ -67,6 +71,13 @@ func New(s *store.Store, token, agent string) *Server {
 }
 func random() string {
 	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b[:])
+}
+func randomSessionID() string {
+	var b [64]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		panic(err)
 	}
@@ -112,6 +123,7 @@ func (s *Server) Handler() http.Handler {
 	s.idsRoutes(api)
 	s.fessRoutes(api)
 	s.trafficRoutes(api)
+	s.connectionRoutes(api)
 	s.captureRoutes(api)
 	s.xdpRoutes(api)
 	s.siemRoutes(api)
@@ -122,6 +134,7 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("GET /api/v1/status", s.status)
 	api.HandleFunc("GET /api/v1/interfaces", s.interfaces)
 	api.HandleFunc("GET /api/v1/metrics", s.metrics)
+	api.HandleFunc("GET /api/v1/metrics/history", s.metricsHistory)
 
 	api.HandleFunc("GET /api/v1/ipsec/config", s.ipsecConfig)
 	api.HandleFunc("PUT /api/v1/ipsec/config", s.saveIPsec)
@@ -176,6 +189,10 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("GET /api/v1/config", s.config)
 	api.HandleFunc("PUT /api/v1/config", s.save)
 	api.HandleFunc("POST /api/v1/changes/plan", s.plan)
+	api.HandleFunc("POST /api/v1/policy/address-source", s.addressSource)
+	api.HandleFunc("GET /api/v1/policy/address-sources", s.sourceStatus)
+	api.HandleFunc("POST /api/v1/policy/diagnose", s.diagnosePolicy)
+	api.HandleFunc("GET /api/v1/policy/limits", s.policyLimits)
 	api.HandleFunc("GET /api/v1/changes/state", s.changeState)
 	api.HandleFunc("GET /api/v1/firewall/flow", s.flowState)
 	api.HandleFunc("POST /api/v1/changes/apply", s.apply)
@@ -247,8 +264,8 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	id := random()
-	ss := session{User: u, CSRF: random(), Expires: now.Add(8 * time.Hour)}
+	id := randomSessionID()
+	ss := session{User: u, CSRF: random(), Expires: now.Add(sessionLifetime)}
 	s.mu.Lock()
 	for k, v := range s.sessions {
 		if now.After(v.Expires) {
@@ -262,7 +279,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	s.sessions[id] = ss
 	s.mu.Unlock()
-	http.SetCookie(w, &http.Cookie{Name: "gfw_session", Value: id, Path: "/", HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode, MaxAge: 8 * 3600})
+	http.SetCookie(w, &http.Cookie{Name: "gfw_session", Value: id, Path: "/", HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode, MaxAge: int(sessionLifetime.Seconds())})
 	respond(w, 200, map[string]string{"user": u.Name, "role": u.Role, "csrf": ss.CSRF})
 }
 func (s *Server) authorize(next http.Handler) http.Handler {
@@ -278,9 +295,13 @@ func (s *Server) authorize(next http.Handler) http.Handler {
 		}
 		s.mu.Lock()
 		ss, ok := s.sessions[cookie.Value]
-		if ok && time.Now().After(ss.Expires) {
+		now := time.Now()
+		if ok && now.After(ss.Expires) {
 			delete(s.sessions, cookie.Value)
 			ok = false
+		} else if ok {
+			ss.Expires = now.Add(sessionLifetime)
+			s.sessions[cookie.Value] = ss
 		}
 		s.mu.Unlock()
 		if !ok {
@@ -312,6 +333,7 @@ func (s *Server) authorize(next http.Handler) http.Handler {
 			fail(w, 403, "требуется роль администратора")
 			return
 		}
+		http.SetCookie(w, &http.Cookie{Name: "gfw_session", Value: cookie.Value, Path: "/", HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode, MaxAge: int(sessionLifetime.Seconds())})
 		next.ServeHTTP(w, withIdentity(r, u))
 	})
 }
@@ -341,7 +363,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, map[string]bool{"ok": true})
 }
 
-var version = "0.22.6-dev"
+var version = "0.22.7-dev.17"
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.Store.Read(r.Context())
@@ -442,7 +464,8 @@ func (s *Server) save(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.SecurityFeed = draft.Config.SecurityFeed
-	if c.SecurityFeed != nil && !fitsFeedDraft(c) {
+	c = policy.Canonical(c)
+	if !fitsFeedDraft(c) {
 		fail(w, 422, "Черновик firewall со списком превышает размер запроса агента")
 		return
 	}

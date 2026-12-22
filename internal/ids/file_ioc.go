@@ -10,7 +10,7 @@ import (
 	"github.com/rkislov/gfw/internal/feed"
 )
 
-const MaxFileIOCBytes = 1 << 20
+const MaxFileIOCBytes = 8 << 20
 
 type FileIOC struct {
 	Snapshot string            `json:"snapshot_sha256"`

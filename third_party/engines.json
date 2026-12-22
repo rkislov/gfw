@@ -1,7 +1,7 @@
 [
   {
     "project": "gdns",
-    "revision": "b87f2d02e2536dba6a143800d94670945ba36f69",
+    "revision": "935fdce0813fa2e0dfe8eca1b57253476f1fbef8",
     "packages": [
       "core",
       "dnssec",
@@ -10,19 +10,31 @@
     "files": [
       {
         "path": "internal/core/cache.go",
-        "sha256": "8cf75fa79976ac23745a988888752ad41def62da461a72716b9e0ae7ce42b784"
+        "sha256": "1fd0350d159ae976a7a0ea7d1bd80ec37d5654d104d5affbdfafd6807be6bc3d"
+      },
+      {
+        "path": "internal/core/cache_address_test.go",
+        "sha256": "d4ad43d4c961f1e86c179f16b60379e466d0743541ab0effee4f833acefcf3de"
       },
       {
         "path": "internal/core/cache_concurrency_test.go",
-        "sha256": "69badc9579b0a4be9151467b955a9d6fbcaa40268003aceeb2d9d189a63b1162"
+        "sha256": "96efb75aa46932813172c95e502ec4ab713c5710b3628ebadb8442471f6d410d"
+      },
+      {
+        "path": "internal/core/cache_signed_default.go",
+        "sha256": "350175d008802d883627e8efbbc6295ece24174fd0ab4a6f4a124e6c06f9c75f"
+      },
+      {
+        "path": "internal/core/cache_signed_experimental.go",
+        "sha256": "78542f2cb76174c0a50137b85589fd8cb86649ced461895af53a138bd67e3162"
       },
       {
         "path": "internal/core/config.go",
-        "sha256": "0f7f675d543abea8d9733b72e533504942a4849398b6b07051a6395101f70843"
+        "sha256": "d195fb0d89e4327ab0771e59603e2e6e6c931a964c5c902079e10e2f2b8f3a95"
       },
       {
         "path": "internal/core/core_test.go",
-        "sha256": "8321096a9824b27b5e7732a4c083b682e47f62de13432e254a028ed89e3db5b5"
+        "sha256": "deeac051df82536a45d1899839e20a041c886ee6fb5805dc51e794bde39b45a1"
       },
       {
         "path": "internal/core/dnssec_live_test.go",
@@ -30,7 +42,7 @@
       },
       {
         "path": "internal/core/dnssec_test.go",
-        "sha256": "ad58af240848eb52c1e97dc765e1dfc97f6c9038435a9c6e84a58197735287c4"
+        "sha256": "8be5849a71d27e02919e849cfecb7470dd04166c39b7486f5bf983675661d147"
       },
       {
         "path": "internal/core/feed_auth_test.go",
@@ -38,7 +50,7 @@
       },
       {
         "path": "internal/core/feeds.go",
-        "sha256": "29473bf27f0f3e46e732f58aea00e25e99222aef4a72b81bd1d0a44cbdecef0d"
+        "sha256": "0f0043206951c4033940ac7f49a14d1662cea3b3f2423cb0832bc6f06dfd051f"
       },
       {
         "path": "internal/core/logs.go",
@@ -78,7 +90,7 @@
       },
       {
         "path": "internal/core/resolver.go",
-        "sha256": "b7e545bd0f5fe02a98ce8d523b4267297049459f663fa7bc23210d14be387aec"
+        "sha256": "17e39d42b9607ba5922ddaa8a6370ab79cf4b881fae34c0685a98f449db1334c"
       },
       {
         "path": "internal/core/transfer.go",
@@ -89,8 +101,20 @@
         "sha256": "aaee331dfc6b70ed0f9f1ffc5571fb4dd9199a58edd67665cb280adabe0f5ee9"
       },
       {
+        "path": "internal/core/udp_reply_test.go",
+        "sha256": "5d39cffde6d716bb1e515e2c8b979896de1e17476c0f90a96d0196bbbe918650"
+      },
+      {
+        "path": "internal/core/udp_truncate_test.go",
+        "sha256": "0297a9f15503ce0cabc798cd27fd8eb7d50aa1589bc8120b1c106269fb1727a9"
+      },
+      {
         "path": "internal/dnssec/answer.go",
-        "sha256": "1ffcf7da96286cdaeee4f5805320e21e5606b0269a110af48f80d69b7e155757"
+        "sha256": "e5e0b033e6f0a2cba62fd73cd873f9867e5aa31bfd4e3fdd56e5e63bcb1b895b"
+      },
+      {
+        "path": "internal/dnssec/chain_benchmark_test.go",
+        "sha256": "75be87fac64d89ee9f0d5ac4d1576c9f0c9b781688e1bfd3d8e8df69f5484797"
       },
       {
         "path": "internal/dnssec/config.go",
@@ -99,6 +123,14 @@
       {
         "path": "internal/dnssec/config_test.go",
         "sha256": "45f3c46c85676b99eaaac1509787b978442c9639da74015736c870631fc98bd4"
+      },
+      {
+        "path": "internal/dnssec/copy_isolation_test.go",
+        "sha256": "661cab58925161e5d1dbedcf1a3ee3af86b8abbc497ddb51550d76751dd92f6c"
+      },
+      {
+        "path": "internal/dnssec/delegation_proof_test.go",
+        "sha256": "802baf1138afdf5bd26a08608755f6a83e08b87e0be9e97c84137a9165265fd8"
       },
       {
         "path": "internal/dnssec/iana.go",
@@ -114,11 +146,11 @@
       },
       {
         "path": "internal/dnssec/validator.go",
-        "sha256": "86d437198f34e8b4ec463cd98df9d967dbb656d971536e65c72392d6c4effd2e"
+        "sha256": "2927850b22fd9224745c17c8a41222c85059c6c7186f882aed2f4580904a7856"
       },
       {
         "path": "internal/dnssec/validator_test.go",
-        "sha256": "b8edd806e2271f9167c698cbf280164d22088cd6a334214d7c917b9467317772"
+        "sha256": "d340d534f3c25620e3368c5f0584bf61ecc854296255906be9caddb2bcaad463"
       },
       {
         "path": "internal/transport/doh.go",
@@ -130,22 +162,66 @@
       },
       {
         "path": "internal/transport/udp.go",
-        "sha256": "4a537a4f81d398bb1874b64592f05a59781902a47af8a73015b0747458231168"
+        "sha256": "7c9e1f5ecc9a3e13f71aa7868e850887df78f5cecb10dcc4d73a5b8a722fa806"
+      },
+      {
+        "path": "internal/transport/udp_buffer_linux_test.go",
+        "sha256": "2ef18d620d2bce256b3f23264c373d5af23e8bd995e44891e0aec86dca61234e"
+      },
+      {
+        "path": "internal/transport/udp_direct_default_linux.go",
+        "sha256": "484d30cc968b803c75116015b616325d8bfc2c69c9ef2c94e390abd8109c383b"
+      },
+      {
+        "path": "internal/transport/udp_direct_experimental_linux.go",
+        "sha256": "59c14c2911aa0267847519786be3077b9c7b24524785fd36f350f546f363f5ad"
+      },
+      {
+        "path": "internal/transport/udp_direct_linux_test.go",
+        "sha256": "1ee70ae10a4e2216a4e066a55c4cd53a2e698a0dbc4c94220ef19572bc5474be"
       },
       {
         "path": "internal/transport/udp_linux.go",
-        "sha256": "a32f5b1c3fdb25327d1677265cc1e71061ecd6031042aff71acb5eedd1b4a408"
+        "sha256": "b091ad4a4defe87541f30390b23aeee1d424709568f83cb7793e969783314520"
       },
       {
         "path": "internal/transport/udp_other.go",
         "sha256": "89059ae20fe7c7c084afc0f423ce9c2a0cfdeb2e832fb87d90567472c9177aff"
       },
       {
+        "path": "internal/transport/udp_packet_benchmark_linux_test.go",
+        "sha256": "c229b4c3949717d10577d6e8e929a784771cc73f2059faf7ce99c11c9bf42cc6"
+      },
+      {
+        "path": "internal/transport/udp_packet_linux.go",
+        "sha256": "d661557ebcbdcfac251cc3cfdafebf32bbbc259ddec4f1551b73254d7f0fdfed"
+      },
+      {
+        "path": "internal/transport/udp_packet_linux_test.go",
+        "sha256": "0ed6dbd878f51e4a43e51bf6ada7586a8413a79e3924cf4e6b6a592ca31b4faa"
+      },
+      {
+        "path": "internal/transport/udp_packet_other.go",
+        "sha256": "191c0e295e4f76d94c1b8732fee3e7f562e0b805f4de22c9ac34840ee1b2b9bd"
+      },
+      {
         "path": "internal/transport/udp_test.go",
         "sha256": "305ad6a0f94fd4974e7d42558e267a4bb67f4c530b457ad46dc92860c848af27"
+      },
+      {
+        "path": "internal/transport/udp_writer_default_linux.go",
+        "sha256": "0739d26255af9c24004a8d61be82a16e3d69422ee797a69dd6b3ea5400dba2b7"
+      },
+      {
+        "path": "internal/transport/udp_writer_experimental_linux.go",
+        "sha256": "f9f0805533d801bd282dd590fcda465bc4b6c33cf021d6a9690c4240014cba6e"
+      },
+      {
+        "path": "internal/transport/udp_writer_linux_test.go",
+        "sha256": "6fd62fbc87180f0dda72ff86e2861374a1bdc1cdcf32ed184bc699d3f0129035"
       }
     ],
-    "changes": "Go internal import prefixes rewritten for GFW; standalone UI and accounts excluded. Snapshot includes working-tree source."
+    "changes": "Go internal import prefixes rewritten. Embedded core, DNSSEC and transport updated from the optimized bind9-performance branch. Standalone UI, accounts and telemetry-specific tests excluded. GFW retains per-interface socket binding and its FeedExceptions config and matching semantics."
   },
   {
     "project": "gdhcp",

@@ -4,13 +4,16 @@ package netconfig
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
 var Name = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_.-]{0,14}$`)
+var qosIdentifier = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 
 type Link struct {
 	Name      string   `json:"name"`
@@ -30,9 +33,46 @@ type Route struct {
 	Interface   string `json:"interface"`
 	Metric      int    `json:"metric"`
 }
+type MultiWAN struct {
+	Enabled         bool   `json:"enabled"`
+	Mode            string `json:"mode"`
+	IntervalSeconds int    `json:"interval_seconds"`
+	TimeoutMillis   int    `json:"timeout_millis"`
+	FailureCount    int    `json:"failure_count"`
+	RecoveryCount   int    `json:"recovery_count"`
+	WANs            []WAN  `json:"wans"`
+}
+type WAN struct {
+	Interface string   `json:"interface"`
+	Gateway   string   `json:"gateway"`
+	Metric    int      `json:"metric"`
+	Weight    int      `json:"weight"`
+	Targets   []string `json:"targets"`
+}
+type QoSConfig struct {
+	Interfaces []QoSInterface `json:"interfaces"`
+}
+type QoSInterface struct {
+	Name    string     `json:"name"`
+	Rate    uint64     `json:"rate_bps"`
+	Classes []QoSClass `json:"classes"`
+}
+type QoSClass struct {
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	Source          string `json:"source,omitempty"`
+	Destination     string `json:"destination,omitempty"`
+	Protocol        string `json:"protocol"`
+	DestinationPort int    `json:"destination_port,omitempty"`
+	MinRate         uint64 `json:"min_rate_bps"`
+	MaxRate         uint64 `json:"max_rate_bps"`
+	Priority        int    `json:"priority"`
+}
 type Config struct {
-	Interfaces []Link  `json:"interfaces"`
-	Routes     []Route `json:"routes"`
+	Interfaces []Link     `json:"interfaces"`
+	Routes     []Route    `json:"routes"`
+	MultiWAN   *MultiWAN  `json:"multi_wan,omitempty"`
+	QoS        *QoSConfig `json:"qos,omitempty"`
 }
 
 func Empty() Config { return Config{Interfaces: []Link{}, Routes: []Route{}} }
@@ -43,6 +83,22 @@ func Canonical(c Config) Config {
 	}
 	if c.Routes != nil {
 		c.Routes = append([]Route{}, c.Routes...)
+	}
+	if c.MultiWAN != nil {
+		copy := *c.MultiWAN
+		copy.WANs = append([]WAN{}, c.MultiWAN.WANs...)
+		for i := range copy.WANs {
+			copy.WANs[i].Targets = append([]string{}, copy.WANs[i].Targets...)
+		}
+		c.MultiWAN = &copy
+	}
+	if c.QoS != nil {
+		copy := *c.QoS
+		copy.Interfaces = append([]QoSInterface{}, c.QoS.Interfaces...)
+		for i := range copy.Interfaces {
+			copy.Interfaces[i].Classes = append([]QoSClass{}, copy.Interfaces[i].Classes...)
+		}
+		c.QoS = &copy
 	}
 	for i := range c.Interfaces {
 		l := &c.Interfaces[i]
@@ -63,6 +119,22 @@ func Canonical(c Config) Config {
 			r.Gateway = a.String()
 		}
 	}
+	if c.MultiWAN != nil {
+		for i := range c.MultiWAN.WANs {
+			w := &c.MultiWAN.WANs[i]
+			if a, err := netip.ParseAddr(w.Gateway); err == nil {
+				w.Gateway = a.String()
+			}
+			for j, target := range w.Targets {
+				host, port, err := net.SplitHostPort(target)
+				if err == nil {
+					if a, e := netip.ParseAddr(host); e == nil {
+						w.Targets[j] = net.JoinHostPort(a.String(), port)
+					}
+				}
+			}
+		}
+	}
 	return c
 }
 func (c Config) Map() map[string]Link {
@@ -73,6 +145,7 @@ func (c Config) Map() map[string]Link {
 	return out
 }
 func Validate(c Config) error {
+	c = Canonical(c)
 	if c.Interfaces == nil || c.Routes == nil {
 		return errors.New("interfaces и routes должны быть массивами")
 	}
@@ -204,11 +277,144 @@ func Validate(c Config) error {
 				return errors.New("шлюз должен находиться в подключённой подсети интерфейса")
 			}
 		}
-		key := fmt.Sprintf("%s/%d", r.Destination, r.Metric)
+		key := fmt.Sprintf("%s/%d/%s/%s", r.Destination, r.Metric, r.Interface, r.Gateway)
 		if seen[key] {
 			return errors.New("повтор назначения и метрики маршрута")
 		}
 		seen[key] = true
+	}
+	if c.MultiWAN != nil {
+		m := c.MultiWAN
+		if m.Enabled {
+			if m.Mode != "failover" && m.Mode != "balance" || len(m.WANs) < 2 || len(m.WANs) > 8 || m.IntervalSeconds < 5 || m.IntervalSeconds > 300 || m.TimeoutMillis < 100 || m.TimeoutMillis > 5000 || m.FailureCount < 1 || m.FailureCount > 10 || m.RecoveryCount < 1 || m.RecoveryCount > 10 {
+				return errors.New("Multi-WAN: проверьте режим, 2–8 каналов, интервал и пороги проверок")
+			}
+			wanKeys, routeKeys := map[string]bool{}, map[string]bool{}
+			families := map[bool]int{}
+			priorities := map[bool]map[int]bool{true: {}, false: {}}
+			for _, w := range m.WANs {
+				link, ok := links[w.Interface]
+				g, err := netip.ParseAddr(w.Gateway)
+				if !ok || !link.Up || err != nil || g.IsUnspecified() || g.IsMulticast() || g.IsLoopback() || w.Metric < 1 || w.Metric > 65535 || w.Weight < 1 || w.Weight > 256 || len(w.Targets) < 1 || len(w.Targets) > 8 {
+					return errors.New("Multi-WAN: укажите включённый интерфейс, IP-шлюз, метрику, вес и 1–8 проверок")
+				}
+				key := w.Interface + "/" + g.String()
+				if wanKeys[key] {
+					return errors.New("Multi-WAN: шлюз на интерфейсе повторяется")
+				}
+				wanKeys[key] = true
+				reachable := g.Is6() && g.IsLinkLocalUnicast()
+				for _, a := range link.Addresses {
+					p, _ := netip.ParsePrefix(a)
+					if p.Addr().Is4() == g.Is4() && p.Contains(g) && p.Addr() != g {
+						reachable = true
+					}
+				}
+				if !reachable {
+					return fmt.Errorf("Multi-WAN: шлюз %s должен находиться в подключённой подсети %s", g, w.Interface)
+				}
+				routeKey := ""
+				for _, r := range c.Routes {
+					p, _ := netip.ParsePrefix(r.Destination)
+					if p.IsValid() && p.Bits() == 0 && r.Interface == w.Interface && r.Gateway == g.String() && r.Metric == w.Metric {
+						routeKey = fmt.Sprintf("%t/%s/%s/%d", g.Is4(), r.Interface, g, r.Metric)
+						break
+					}
+				}
+				if routeKey == "" || routeKeys[routeKey] {
+					return errors.New("Multi-WAN: для каждого канала нужен отдельный default route с тем же шлюзом и метрикой")
+				}
+				routeKeys[routeKey] = true
+				if m.Mode == "failover" && priorities[g.Is4()][w.Metric] {
+					return errors.New("Multi-WAN: в режиме резервирования метрики каналов одного семейства должны различаться")
+				}
+				priorities[g.Is4()][w.Metric] = true
+				families[g.Is4()]++
+				for _, target := range w.Targets {
+					host, port, err := net.SplitHostPort(target)
+					ip, ipErr := netip.ParseAddr(host)
+					_, portErr := strconv.Atoi(port)
+					portNumber, _ := strconv.Atoi(port)
+					if err != nil || ipErr != nil || portErr != nil || portNumber < 1 || portNumber > 65535 || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLoopback() || ip.Is4() != g.Is4() {
+						return fmt.Errorf("Multi-WAN: проверка %q должна быть числовым IP:порт того же семейства", target)
+					}
+				}
+			}
+			if m.Mode == "balance" && (families[true] == 1 || families[false] == 1) {
+				return errors.New("Multi-WAN: балансировка требует минимум два канала в каждом семействе IP")
+			}
+			for _, r := range c.Routes {
+				p, _ := netip.ParsePrefix(r.Destination)
+				if p.IsValid() && p.Bits() == 0 {
+					key := fmt.Sprintf("%t/%s/%s/%d", p.Addr().Is4(), r.Interface, r.Gateway, r.Metric)
+					if !routeKeys[key] {
+						return errors.New("Multi-WAN: все default routes должны быть привязаны к каналам")
+					}
+				}
+			}
+		}
+	}
+	if c.QoS != nil {
+		if c.QoS.Interfaces == nil {
+			return errors.New("QoS: interfaces должен быть JSON-массивом")
+		}
+		if len(c.QoS.Interfaces) > 32 {
+			return errors.New("QoS: не более 32 интерфейсов")
+		}
+		usedIfaces := map[string]bool{}
+		for _, qi := range c.QoS.Interfaces {
+			if qi.Classes == nil {
+				return errors.New("QoS: classes должен быть JSON-массивом")
+			}
+			link, ok := links[qi.Name]
+			if !ok || !link.Up || members[qi.Name] != "" || usedIfaces[qi.Name] || qi.Rate < 10000 || qi.Rate > 100_000_000_000 || len(qi.Classes) > 64 {
+				return errors.New("QoS: проверьте включённый интерфейс, скорость и количество классов")
+			}
+			usedIfaces[qi.Name] = true
+			classIDs := map[uint16]string{}
+			var minimum uint64
+			for _, cl := range qi.Classes {
+				if !qosIdentifier.MatchString(cl.ID) || cl.Name == "" || len(cl.Name) > 100 || cl.Priority < 1 || cl.Priority > 7 || cl.MinRate == 0 || cl.MinRate > cl.MaxRate || cl.MaxRate > qi.Rate || cl.DestinationPort < 0 || cl.DestinationPort > 65535 {
+					return fmt.Errorf("QoS %s: проверьте имя, приоритет и скорости класса", qi.Name)
+				}
+				minimum += cl.MinRate
+				if minimum > qi.Rate {
+					return fmt.Errorf("QoS %s: гарантированная скорость классов превышает скорость интерфейса", qi.Name)
+				}
+				if cl.Protocol != "any" && cl.Protocol != "tcp" && cl.Protocol != "udp" {
+					return fmt.Errorf("QoS %s: протокол должен быть any, tcp или udp", qi.Name)
+				}
+				if cl.DestinationPort != 0 && cl.Protocol != "tcp" && cl.Protocol != "udp" {
+					return fmt.Errorf("QoS %s: порт допустим только для TCP/UDP", qi.Name)
+				}
+				family := -1
+				for _, raw := range []string{cl.Source, cl.Destination} {
+					if raw == "" {
+						continue
+					}
+					p, e := netip.ParsePrefix(raw)
+					if e != nil || p != p.Masked() || p.Addr().Is4In6() {
+						return fmt.Errorf("QoS %s: адрес должен быть каноническим IP/CIDR", qi.Name)
+					}
+					f := 0
+					if p.Addr().Is6() {
+						f = 1
+					}
+					if family >= 0 && family != f {
+						return fmt.Errorf("QoS %s: адреса класса должны быть одного семейства", qi.Name)
+					}
+					family = f
+				}
+				if cl.Source == "" && cl.Destination == "" && cl.Protocol == "any" {
+					return fmt.Errorf("QoS %s: класс должен содержать хотя бы одно условие", qi.Name)
+				}
+				minor := qosClassID(qi.Name, cl.ID)
+				if previous := classIDs[minor]; previous != "" {
+					return fmt.Errorf("QoS: ID классов %s и %s конфликтуют", previous, cl.ID)
+				}
+				classIDs[minor] = cl.ID
+			}
+		}
 	}
 	return nil
 }

@@ -13,6 +13,17 @@ import (
 	"github.com/rkislov/gfw/internal/netconfig"
 )
 
+type WANStatus struct {
+	Interface string    `json:"interface"`
+	Gateway   string    `json:"gateway"`
+	State     string    `json:"state"`
+	Active    bool      `json:"active"`
+	Failures  int       `json:"failures"`
+	Successes int       `json:"successes"`
+	CheckedAt time.Time `json:"checked_at,omitempty"`
+	Error     string    `json:"error,omitempty"`
+}
+
 type networkPending struct {
 	Previous netconfig.Snapshot `json:"previous"`
 	Target   netconfig.Config   `json:"target"`
@@ -30,6 +41,7 @@ type NetworkState struct {
 	Confirmed         netconfig.Config `json:"confirmed"`
 	Pending           *Record          `json:"pending,omitempty"`
 	History           []Record         `json:"history"`
+	WANs              []WANStatus      `json:"multi_wan,omitempty"`
 	LAN               string           `json:"lan_interface"`
 }
 
@@ -54,7 +66,7 @@ func (m *Manager) networkMode() string {
 func (m *Manager) NetworkState() NetworkState {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s := NetworkState{Backend: m.networkMode(), Enabled: m.network != nil, ConfirmedRevision: m.j.NetworkRevision, Confirmed: m.networkConfig(), History: append([]Record{}, m.j.History...), LAN: m.safety.LANInterface}
+	s := NetworkState{Backend: m.networkMode(), Enabled: m.network != nil, ConfirmedRevision: m.j.NetworkRevision, Confirmed: m.networkConfig(), History: append([]Record{}, m.j.History...), LAN: m.safety.LANInterface, WANs: append([]WANStatus{}, m.wanStatus...)}
 	if m.j.Pending != nil {
 		r := m.j.Pending.Record
 		s.Pending = &r
@@ -74,6 +86,12 @@ func (m *Manager) NetworkPlan(c netconfig.Config) (netconfig.Plan, error) {
 	_, plan, err := m.network.Prepare(c, m.networkConfig())
 	if m.j.ServicesConfirmed != nil {
 		plan.Warnings = append(plan.Warnings, "После изменения интерфейсов слушатели DNS/DHCP будут привязаны заново; возможна краткая пауза.")
+	}
+	if c.MultiWAN != nil && c.MultiWAN.Enabled {
+		plan.Warnings = append(plan.Warnings, "Multi-WAN проверяет каналы TCP-подключением к числовым IP и динамически удаляет недоступные default routes. Балансировка работает через ECMP; существующие соединения могут оборваться при отказе канала.")
+	}
+	if c.QoS != nil && len(c.QoS.Interfaces) > 0 {
+		plan.Warnings = append(plan.Warnings, "QoS заменяет корневой qdisc выбранных интерфейсов на управляемый HTB/fq_codel. При откате исходный стандартный qdisc будет восстановлен; пользовательские qdisc заранее защищены проверкой.")
 	}
 	plan.CanApply = err == nil && m.j.Pending == nil
 	return plan, err

@@ -40,6 +40,12 @@ func (s *Store) ReadIDS(ctx context.Context) (IDSSnapshot, error) {
 	return out, err
 }
 func (s *Store) SaveIDS(ctx context.Context, revision int64, c ids.Config) (IDSSnapshot, error) {
+	return s.saveIDS(ctx, revision, c, nil)
+}
+func (s *Store) SaveIDSUpdate(ctx context.Context, revision int64, c ids.Config, confirm func() error) (IDSSnapshot, error) {
+	return s.saveIDS(ctx, revision, c, confirm)
+}
+func (s *Store) saveIDS(ctx context.Context, revision int64, c ids.Config, confirm func() error) (IDSSnapshot, error) {
 	if err := ids.Validate(c); err != nil {
 		return IDSSnapshot{}, err
 	}
@@ -70,9 +76,18 @@ func (s *Store) SaveIDS(ctx context.Context, revision int64, c ids.Config) (IDSS
 	if n != 1 {
 		return IDSSnapshot{}, ErrConflict
 	}
-	_, err = tx.ExecContext(ctx, "INSERT INTO audit(at,actor,action,revision) VALUES(?,?,?,?)", now, "admin", "ids.draft.save", revision+1)
+	actor, action := "admin", "ids.draft.save"
+	if confirm != nil {
+		actor, action = "system", "ids.update.confirm"
+	}
+	_, err = tx.ExecContext(ctx, "INSERT INTO audit(at,actor,action,revision) VALUES(?,?,?,?)", now, actor, action, revision+1)
 	if err != nil {
 		return IDSSnapshot{}, err
+	}
+	if confirm != nil {
+		if err = confirm(); err != nil {
+			return IDSSnapshot{}, err
+		}
 	}
 	if err = tx.Commit(); err != nil {
 		return IDSSnapshot{}, err

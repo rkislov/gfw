@@ -16,7 +16,7 @@ func ipsSnapshot(c ids.Config) Snapshot {
 		return Snapshot{}
 	}
 	names := make([]string, 0, len(c.Interfaces))
-	for _, name := range c.Interfaces {
+	for _, name := range c.InlineInterfaces() {
 		names = append(names, strconv.Quote(name))
 	}
 	queue := fmt.Sprintf("counter queue num %d", ids.QueueNumber)

@@ -59,6 +59,9 @@ func (n Netplan) prepare(ctx context.Context, c, old Config) (Snapshot, Plan, er
 	if err := Validate(c); err != nil {
 		return s, Plan{}, err
 	}
+	if err := n.prepareQoS(c, old); err != nil {
+		return s, Plan{}, err
+	}
 	if err := n.prepareRuntime(c, old, &s); err != nil {
 		return s, Plan{}, err
 	}
@@ -287,7 +290,10 @@ func (n Netplan) Activate(c, old Config) error {
 	if err := n.waitNetwork(ctx, c, p.LAN); err != nil {
 		return err
 	}
-	return n.checkRemoved(old, c)
+	if err := n.checkRemoved(old, c); err != nil {
+		return err
+	}
+	return n.applyQoS(c.QoS, old.QoS)
 }
 
 func (n Netplan) reconfigure(ctx context.Context, c Config) error {
@@ -374,7 +380,13 @@ func (n Netplan) Restore(s Snapshot) error {
 	if err := n.waitNetwork(ctx, p.Before, p.LAN); err != nil {
 		return err
 	}
-	return n.checkRemoved(p.After, p.Before)
+	if err := n.checkRemoved(p.After, p.Before); err != nil {
+		return err
+	}
+	if err := n.applyQoS(s.QoSBefore, s.QoSAfter); err != nil {
+		return err
+	}
+	return n.verifyQoS(Config{QoS: s.QoSBefore})
 }
 
 func (n Netplan) checkRemoved(before, after Config) error {
@@ -408,7 +420,10 @@ func (n Netplan) Verify(c Config) error {
 	if !sameFile(f, expected) {
 		return errors.New("сохранённый профиль Netplan отличается от подтверждённого")
 	}
-	return n.waitNetwork(ctx, c, nil)
+	if err := n.waitNetwork(ctx, c, nil); err != nil {
+		return err
+	}
+	return n.verifyQoS(c)
 }
 
 func (n Netplan) waitNetwork(ctx context.Context, c Config, addresses []string) error {

@@ -11,6 +11,9 @@ import (
 	"github.com/rkislov/gfw/internal/netconfig"
 )
 
+// Includes base64 overhead of the packed IP projection and manual entries.
+const MaxProfileRequest = 6 << 20
+
 type Config struct {
 	Interfaces []string     `json:"interfaces"`
 	Mode       string       `json:"mode"`
@@ -89,13 +92,15 @@ type Counters struct {
 }
 
 type Port struct {
-	Name    string `json:"name"`
-	IfIndex int    `json:"ifindex"`
+	ProgramID uint32 `json:"program_id,omitempty"`
+	Name      string `json:"name"`
+	IfIndex   int    `json:"ifindex"`
 	Counters
 }
 
 type Backend interface {
 	Check(Config, string) error
+	Preflight(Config, string) error
 	Activate(Config, string) error
 	Verify(Config, string) error
 	Ports() ([]Port, error)

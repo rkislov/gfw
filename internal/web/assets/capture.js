@@ -155,6 +155,7 @@ captureForm.addEventListener('submit', async event => {
     if (captureGeneration !== generation) return;
     captureRunning = true;
     captureNotice('Захват запущен.');
+    if (location.hash === '#capture') location.hash = 'captures';
     await refreshCapture();
   } catch (err) {
     if (captureGeneration === generation) captureNotice(err.message);

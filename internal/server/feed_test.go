@@ -27,6 +27,13 @@ func (f *fixtureFeed) Catalog(_ context.Context, key string) (feed.Entry, error)
 	return feed.Entry{}, f.err
 }
 
+func (f *fixtureFeed) DownloadIPs(ctx context.Context, key string) ([]byte, error) {
+	if _, err := f.Catalog(ctx, key); err != nil {
+		return nil, err
+	}
+	return f.entries[0].Normalized, nil
+}
+
 func (f *fixtureFeed) Download(ctx context.Context, key string) ([]feed.Entry, error) {
 	_, err := f.Catalog(ctx, key)
 	return f.entries, err

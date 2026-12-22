@@ -17,10 +17,11 @@ type Zone struct {
 	Interfaces []string `json:"interfaces"`
 }
 type AddressGroup struct {
-	ID       string   `json:"id"`
-	Name     string   `json:"name"`
-	Family   string   `json:"family"`
-	Networks []string `json:"networks"`
+	ID       string          `json:"id"`
+	Name     string          `json:"name"`
+	Family   string          `json:"family"`
+	Networks []string        `json:"networks"`
+	Sources  []AddressSource `json:"sources,omitempty"`
 }
 type ServiceGroup struct {
 	ID       string   `json:"id"`
@@ -176,8 +177,11 @@ func validateObjects(c Config) error {
 		if g.Family != "ipv4" && g.Family != "ipv6" {
 			return errors.New("для группы адресов выберите IPv4 или IPv6")
 		}
-		if len(g.Networks) < 1 || len(g.Networks) > 10000 {
-			return errors.New("группа должна содержать 1–10000 сетей")
+		if err := g.validateSources(); err != nil {
+			return fmt.Errorf("%s: %w", g.Name, err)
+		}
+		if (len(g.Networks) == 0 && len(g.Sources) == 0) || len(g.Networks) > 10000 {
+			return errors.New("добавьте источник или укажите до 10 000 сетей вручную")
 		}
 		for _, s := range g.Networks {
 			if err := validPrefix(s, g.Family); err != nil {
@@ -325,6 +329,7 @@ func Canonical(c Config) Config {
 	for i := range c.AddressGroups {
 		g := &c.AddressGroups[i]
 		g.Networks = append([]string{}, g.Networks...)
+		g.Sources = cloneSources(g.Sources)
 		for j, n := range g.Networks {
 			if a, err := netip.ParseAddr(n); err == nil {
 				bits := 128

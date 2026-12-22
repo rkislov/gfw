@@ -24,7 +24,7 @@ function renderFlowDraft() {
   }));
   if (!ports.length) $('flow-interfaces').append(node('p', 'Добавьте интерфейсы в транзитные зоны.', 'text-sm text-slate-500'));
   const rules = config.rules.filter(rule => rule.enabled && rule.fast_path).length;
-  $('flow-draft').textContent = enabled ? `В черновике ${selected.length} интерфейсов и ${rules} правил с ускорением.` : 'Ускорение в черновике выключено.';
+  $('flow-draft').textContent = enabled ? `Выбрано ${selected.length} интерфейсов и ${rules} правил с ускорением.` : 'Ускорение в настройках выключено.';
 }
 
 flowForm.elements.enabled.addEventListener('change', () => { $('flow-ports').disabled = !flowForm.elements.enabled.checked; });
@@ -78,5 +78,5 @@ function resetFlow() {
 }
 
 setInterval(() => {
-  if (!$('page-firewall').hidden && !$('app').hidden) void refreshFlow();
+  if (!$('page-flow').hidden && !$('app').hidden) void refreshFlow();
 }, 3000);
