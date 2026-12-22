@@ -45,6 +45,7 @@ func Handler(m *Manager) http.Handler {
 	mux := http.NewServeMux()
 	registerTraffic(mux, m)
 	registerMonitor(mux, m)
+	registerDiagnostics(mux, m)
 	registerConnections(mux, m)
 	registerSchedules(mux, m)
 	registerLimits(mux, m)

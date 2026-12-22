@@ -72,6 +72,7 @@ const panelNav = (() => {
     states:['Состояния соединений',''], logsettings:['Журналирование в ClickHouse','']
   });
   const modules = {
+    netdiag:{ping:'Ping',traceroute:'Traceroute',dnslookup:'DNS Lookup',neighbors:'ARP / NDP',liveroutes:'Таблица маршрутов',vpncheck:'Диагностика VPN'},
     network:{assignments:'Назначения и адреса',network:'Обзор интерфейсов'},
     routing:{multiwan:'Шлюзы и Multi-WAN',routes:'Статические маршруты'},
     dns:{dns:'Настройки DNS',zones:'Локальные зоны',queries:'Запросы DNS'},
@@ -99,7 +100,7 @@ const panelNav = (() => {
       'Доверие':{pki:'Сертификаты и ACME'}, 'Журналы':{audit:'Аудит и SIEM'},
       'Диагностика':{running:'Состояние служб',incidents:'История событий',notifications:'Уведомления и восстановление'}
     }],
-    ['network','Интерфейсы',{...modules.network,'Диагностика':modules.capture}],
+    ['network','Интерфейсы',{...modules.network,'Диагностика':{...modules.netdiag,...modules.capture}}],
     ['firewall','Межсетевой экран',{
       'Объекты':{objects:'Зоны сети',addresses:'Группы адресов',ports:'Группы сервисов'},
       firewall:'Правила', NAT:{nat:'Исходящий NAT',redirect:'Проброс портов'},qos:'Управление полосой',

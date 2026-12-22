@@ -133,6 +133,7 @@ func (s *Server) Handler() http.Handler {
 	s.xdpRoutes(api)
 	s.siemRoutes(api)
 	s.monitorRoutes(api)
+	api.HandleFunc("POST /api/v1/diagnostics/run", s.networkDiagnostic)
 	s.backupRoutes(api)
 	s.updateRoutes(api)
 	s.openVPNRoutes(api)
@@ -371,7 +372,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, map[string]bool{"ok": true})
 }
 
-var version = "0.22.7-dev.20.6"
+var version = "0.22.7-dev.21"
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.Store.Read(r.Context())

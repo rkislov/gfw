@@ -10,6 +10,7 @@
   <script src="/assets/backups.js" defer></script>
   <script src="/assets/updates.js" defer></script>
   <script src="/assets/monitor.js" defer></script>
+  <script src="/assets/netdiag.js" defer></script>
   <script src="/assets/network.js" defer></script>
   <script src="/assets/address-sources.js" defer></script>
   <script src="/assets/policy.js" defer></script>
@@ -1139,6 +1140,49 @@
     </div>
     <p id="xdp-last-change" class="mt-3 text-xs text-slate-500"></p>
   </div>
+</section>
+<section id="page-netdiag" class="page" hidden>
+  <div class="module-panel">
+    <div class="module-title">
+      <h2 id="nd-title"></h2>
+      <span class="nd-note" id="nd-time"></span>
+      <button class="control" id="nd-export" data-icon="log" type="button">Скачать отчёт</button>
+    </div>
+    <p id="nd-hint" class="nd-note"></p>
+    <form id="nd-form" class="nd-bar" data-view="ping traceroute dnslookup">
+      <label id="nd-target-label"><span id="nd-target-caption">Узел</span><input id="nd-target" required maxlength="254" spellcheck="false" autocomplete="off" placeholder="IP-адрес или имя узла"></label>
+      <label data-view="ping traceroute">Интерфейс<select id="nd-interface"><option value="">По маршруту</option></select></label>
+      <label data-view="ping traceroute">Версия IP<select id="nd-ip"><option value="">Авто</option><option value="4">IPv4</option><option value="6">IPv6</option></select></label>
+      <label data-view="ping traceroute"><span id="nd-limit-label"></span><select id="nd-limit"></select></label>
+      <label data-view="dnslookup">Тип записи<select id="nd-record"><option>A</option><option>AAAA</option><option>MX</option><option>NS</option><option>CNAME</option><option>TXT</option><option>PTR</option></select></label>
+      <button class="control primary" id="nd-run" data-icon="inspect" type="submit">Запустить</button>
+      <button class="control" id="nd-stop" type="button" hidden>Остановить</button>
+    </form>
+    <div class="nd-bar" data-view="neighbors liveroutes vpncheck">
+      <label>Быстрый поиск<input type="search" id="nd-search" placeholder="По всем столбцам"></label>
+      <label><span id="nd-filter-label">Интерфейс</span><select id="nd-filter"></select></label>
+      <label data-view="neighbors liveroutes">Версия IP<select id="nd-family"><option value="">Все</option><option value="4">IPv4</option><option value="6">IPv6</option></select></label>
+      <button class="control" type="button" id="nd-clear">Сбросить</button>
+    </div>
+    <p id="nd-error" role="alert" hidden></p>
+  </div>
+  <div class="module-panel mt-4" id="nd-output" hidden>
+    <div class="module-title"><h2 id="nd-result-title">Результат</h2><span id="nd-summary" role="status" class="nd-note"></span></div>
+    <div class="table-wrap"><table class="grid-table"><thead id="nd-head"></thead><tbody id="nd-rows"></tbody></table></div>
+    <div class="nd-pager" id="nd-pager" hidden><span id="nd-range"></span><button type="button" class="control" id="nd-prev">Назад</button><button type="button" class="control" id="nd-next">Далее</button></div>
+  </div>
+  <nav class="nd-links" aria-label="Связанные инструменты">
+    <a href="#states">Состояния соединений</a><a href="#diagnose">Проверка правил</a><a href="#capture">Захват пакетов</a><a href="#running">Состояние служб</a>
+  </nav>
+  <dialog id="nd-dialog" class="module-dialog" aria-labelledby="nd-dialog-title">
+    <form method="dialog" class="space-y-4">
+      <h2 id="nd-dialog-title">Диагностический отчёт</h2>
+      <p>JSON содержит адреса интерфейсов, таблицы ARP/NDP, маршруты и сводку VPN без ключей и учётных данных. Проверьте адреса и MAC перед передачей файла.</p>
+      <label class="flex items-center gap-2"><input id="nd-include" type="checkbox">Добавить последние результаты Ping, Traceroute и DNS с именами узлов и ответами</label>
+      <p id="nd-export-error" role="alert"></p>
+      <div class="flex justify-end gap-3"><button class="control">Отмена</button><button class="control primary" type="button" id="nd-save">Скачать JSON</button></div>
+    </form>
+  </dialog>
 </section>
 <section id="page-monitor" class="page" hidden>
   <div class="module-panel">

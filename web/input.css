@@ -401,3 +401,29 @@ body:has(dialog[open]) { overflow: hidden; }
 #mon-message:empty { display: none; }
 #mon-form .module-panel:last-child { position: sticky; bottom: 0; z-index: 2; flex-wrap: wrap; }
 #app #mon-events td:last-child { position: static; white-space: normal; box-shadow: none; }
+
+/* Network diagnostics */
+#page-netdiag .nd-note { font-size: 13px; color: var(--muted); line-height: 1.55; }
+#page-netdiag .nd-bar, .nd-pager, .nd-links { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; margin-top: 16px; }
+#page-netdiag .nd-bar label { flex: 1 1 130px; min-width: 0; }
+#page-netdiag .nd-bar label:first-child { flex: 2 1 220px; }
+#page-netdiag .nd-bar :is(input,select) { width: 100%; height: 36px; }
+#page-netdiag .nd-bar button { min-height: 36px; }
+#page-netdiag :is(.nd-pager,.nd-links) { align-items: center; font-size: 13px; }
+#page-netdiag .nd-pager { justify-content: flex-end; }
+#page-netdiag .nd-links { gap: 8px 20px; }
+#page-netdiag a, #page-netdiag .nd-jump { color: var(--accent); font-weight: 500; }
+#page-netdiag :is(a,.nd-jump):hover { text-decoration: underline; }
+#nd-error, #nd-export-error { color: #b42318; margin-top: 10px; font-size: 13px; }
+#page-netdiag .nd-good, #page-netdiag .nd-warn { display: inline-flex; align-items: center; padding: 3px 8px; border-radius: 4px; background: #e6f7f3; color: #006963; white-space: nowrap; font-size: 12px; }
+#page-netdiag .nd-warn { background: #fff3dc; color: #874400; }
+#app #page-netdiag .grid-table :is(td,th):last-child { position: static; box-shadow: none; white-space: normal; width: auto; }
+#app #page-netdiag .grid-table td.nd-address { font-family: ui-monospace,monospace; white-space: nowrap; }
+#app #nd-dialog { max-width: min(94vw, 520px); }
+#app #nd-dialog form { display: block; padding: 22px; }
+#app #page-netdiag .grid-table td a { white-space: nowrap; }
+#app #page-netdiag .grid-table td { min-width: 90px; }
+@media (max-width: 780px) {
+  #app:has(#page-netdiag:not([hidden])) #related-pages { flex-wrap: wrap; }
+  #app:has(#page-netdiag:not([hidden])) #related-pages a { font-size: 12px; padding: 7px 9px; }
+}
