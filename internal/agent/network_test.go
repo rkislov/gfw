@@ -217,3 +217,57 @@ func TestAdvancedZoneGuards(t *testing.T) {
 		t.Fatal("DHCP enabled after relay")
 	}
 }
+
+type clockCheckBackend struct {
+	fakeNetwork
+	ready bool
+}
+
+func (b *clockCheckBackend) CheckClock(*netconfig.Clock) error {
+	if !b.ready {
+		return errors.New("waiting for chrony")
+	}
+	return nil
+}
+func TestNetworkClockNeedsSync(t *testing.T) {
+	m, _, _ := testManager(t)
+	b := &clockCheckBackend{}
+	m.SetNetworkBackend(b)
+	now := time.Now()
+	m.now = func() time.Time { return now }
+	r := networkReq("ntp-safety-check")
+	r.Config = netconfig.Empty()
+	r.Config.NTP = &netconfig.Clock{Servers: []string{"time.example.org"}}
+	if _, err := m.NetworkApply(r); err != nil {
+		t.Fatal(err)
+	}
+	if m.j.Version != 19 {
+		t.Fatal(m.j.Version)
+	}
+	if _, err := m.Confirm(r.ID); err == nil || m.j.Pending == nil {
+		t.Fatal("early confirmation accepted")
+	}
+	now = now.Add(time.Minute)
+	if err := m.Tick(); err != nil || m.j.Pending != nil || b.restores != 1 {
+		t.Fatal(err)
+	}
+	r.ID = "ntp-synced-confirm"
+	b.ready = true
+	if _, err := m.NetworkApply(r); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Confirm(r.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestClockChangeKeepsPacketPath(t *testing.T) {
+	n := &networkPending{Previous: netconfig.Snapshot{Extra: &netconfig.ExtraSnapshot{KeepBase: true}}, Target: netconfig.Empty()}
+	n.Target.NTP = &netconfig.Clock{Servers: []string{"time.example.org"}}
+	if !n.clockOnly() || affectsFlow(&pending{Network: n}) {
+		t.Fatal("unrelated packet path restart")
+	}
+	n.Target.Cards = []netconfig.Card{{Interface: "eth0"}}
+	if n.clockOnly() || !affectsFlow(&pending{Network: n}) {
+		t.Fatal("NIC change missed")
+	}
+}

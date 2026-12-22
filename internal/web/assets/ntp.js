@@ -70,8 +70,10 @@ function clockEditor(key, title, label, placeholder, limit) {
     add.disabled = rows.length >= limit || (key === 'subnets' && !data.servers.length);
     const empty = key === 'servers' ? 'Серверы GFW не заданы.' :
       data.servers.length ? 'Только синхронизация шлюза.' : 'Сначала добавьте сервер времени.';
-    policyTable(list.id, [label, 'Действия'], rows.map((value, i) => [
-      value, editActions(value, () => {
+    const servers = key === 'servers';
+    const headers = servers ? ['Сервер', 'Состояние', 'Уровень', 'Смещение', 'Действия'] : ['Подсеть', 'Действия'];
+    policyTable(list.id, headers, rows.map((value, i) => [
+      ...(servers ? [value, '—', '—', '—'] : [value]), editActions(value, () => {
         index = i;
         input.value = value;
         showEditor(form.id);
@@ -87,9 +89,38 @@ function renderNTP(config) {
   const data = clockLists(config);
   clockServers(data);
   clockSubnets(data);
+  drawClockSources(clockSample);
 }
 
-let clockBusy = false;
+let clockBusy = false, clockSample = null;
+const clockMS = value => value.toLocaleString('ru-RU', {maximumFractionDigits:4}) + ' мс';
+
+function drawClockSources(sample) {
+  const values = networkSnapshot?.config.ntp?.servers || [];
+  const rows = $('ntp-servers-list').querySelectorAll('tbody tr');
+  const states = {'+':'Участвует', '-':'Резерв', '?':'Ожидание', 'x':'Расхождение', '~':'Нестабилен'};
+  values.forEach((value,i) => {
+    const row = rows[i];
+    if (!row || row.cells.length !== 5) return;
+    const source = sample?.sources?.find(s => s.name.toLowerCase() === value.toLowerCase() || s.address === value);
+    const chosen = sample?.state === 'synced' && source?.selection === '*' && source.address === sample.source;
+    const label = chosen ? 'Выбран' : source ? (states[source.selection] || 'Ожидание') :
+      !sample?.sources?.length ? 'Нет данных' : 'Вне списка chrony';
+    row.classList.toggle('ntp-selected', chosen);
+    row.cells[0].replaceChildren(node('strong',value));
+    if (source && source.address !== value) row.cells[0].append(node('small',source.address));
+    const badge = node('span',label,'ntp-tag');
+    if (source) {
+      badge.dataset.state = chosen ? 'selected' : source.selection;
+      badge.title = 'Доступность за 8 опросов (reach) · ' + source.reach;
+    }
+    row.cells[1].replaceChildren(badge);
+    row.cells[2].textContent = source?.stratum || '—';
+    row.cells[3].textContent = source?.stratum && Number(source.reach) ? clockMS(source.offset_ms) : '—';
+  });
+}
+
+
 async function refreshClock() {
   if (clockBusy || !isAdmin() || $('app').hidden || location.hash !== '#ntp') return;
   clockBusy = true;
@@ -97,25 +128,30 @@ async function refreshClock() {
   try {
     const s = await api('/network/ntp');
     if ($('app').hidden || location.hash !== '#ntp') return;
+    clockSample = s;
+    drawClockSources(s);
     const synced = s.state === 'synced';
     badge.className = 'wan-badge' + (synced ? ' healthy' : '');
     badge.textContent = ({synced:'Синхронизировано', unsynced:'Нет синхронизации', local:'Локальные часы'})[s.state] || 'Нет данных';
     details.replaceChildren();
     if (synced) {
       for (const [label, value] of [
-        ['Активный источник', s.source], ['Уровень (stratum)', s.stratum],
-        ['Смещение', s.offset_ms.toLocaleString('ru-RU', {maximumFractionDigits:4}) + ' мс'],
+        ['Выбранный сервер', s.selected || s.source], ['Уровень шлюза', s.stratum],
+        ['Смещение', clockMS(s.offset_ms)],
         ['Последняя синхронизация', new Date(s.reference * 1000).toLocaleString('ru-RU')]
       ]) {
         const item = node('div', '');
         item.append(node('dt', label), node('dd', String(value)));
+        if (label === 'Выбранный сервер' && s.selected && s.selected !== s.source) item.append(node('small',s.source));
         details.append(item);
       }
     }
-    hint.textContent = s.state === 'unavailable' ? 'Не удалось получить состояние chrony. Проверьте chronyd и chronyc.' :
-      s.managed ? 'Службой управляет GFW. Ниже показаны настройки сетевого черновика.' :
-      'Часами управляет системная служба chrony. Списки ниже относятся к GFW. Пока работает системная служба, применить профиль NTP в GFW нельзя.';
+    $('ntp-provider').textContent = s.system ? 'Системная chrony' : 'Служба времени';
+    hint.textContent = s.state === 'unavailable' ? 'Проверьте доступность chronyd и chronyc.' :
+      s.managed ? '' : 'Сейчас действуют настройки ОС. После применения GFW будет управлять источниками и подсетями.';
   } catch (error) {
+    clockSample = null;
+    drawClockSources(null);
     details.replaceChildren();
     badge.className = 'wan-badge down';
     badge.textContent = 'Нет связи с агентом';

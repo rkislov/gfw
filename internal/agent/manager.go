@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -428,10 +429,10 @@ func (m *Manager) rollback(reason string) (Record, error) {
 			err = errors.New("network recovery backend is disabled")
 		} else {
 			err = m.network.Restore(p.Network.Previous)
-			if err == nil {
+			if err == nil && !p.Network.clockOnly() {
 				err = m.activateWAN(m.networkConfig(), p.Network.Target)
 			}
-			if err == nil {
+			if err == nil && !p.Network.clockOnly() {
 				err = m.restartNetworkConsumers()
 			}
 		}
@@ -560,6 +561,11 @@ func (m *Manager) confirm(id string) (Record, error) {
 		} else {
 			if checker, ok := m.network.(interface{ CheckUplink(netconfig.Config) error }); ok {
 				if e := checker.CheckUplink(p.Network.Target); e != nil {
+					return p.Record, e
+				}
+			}
+			if checker, ok := m.network.(interface{ CheckClock(*netconfig.Clock) error }); ok && !reflect.DeepEqual(m.networkConfig().NTP, p.Network.Target.NTP) {
+				if e := checker.CheckClock(p.Network.Target.NTP); e != nil {
 					return p.Record, e
 				}
 			}

@@ -45,6 +45,8 @@ contents:
     dst: /usr/lib/systemd/system/gfw-backup.service
   - src: ./deploy/systemd/gfwd.service
     dst: /usr/lib/systemd/system/gfwd.service
+  - src: __GFW_BIN_DIR__/50-gfw-clock.conf
+    dst: /usr/lib/systemd/system/__GFW_CHRONY_SERVICE__.service.d/50-gfw-clock.conf
   - src: __GFW_AGENT_UNIT__
     dst: /usr/lib/systemd/system/gfw-agent.service
   - src: ./deploy/agent.env.example

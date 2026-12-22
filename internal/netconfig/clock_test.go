@@ -77,3 +77,36 @@ func TestLiveClockReading(t *testing.T) {
 	}
 	t.Log(s.State, s.Stratum, s.Managed)
 }
+
+func TestClockSourcesAndOwnership(t *testing.T) {
+	s := ClockStatus{Managed: true, State: "synced", Source: "192.0.2.3"}
+	s.Sources = parseSources("^,+,192.0.2.2,2,6,377,33,0.000123,0.000456,0.011\n^,*,192.0.2.3,1,6,377,1,-0.00025,0,0.001\n^,?,invalid,0,6,0,0,0,0,0")
+	if len(s.Sources) != 2 || s.Sources[1].OffsetMS != -0.25 {
+		t.Fatal(s)
+	}
+	n := &Clock{Servers: []string{"ntp.example.org"}}
+	s.setNames("short")
+	if s.Matches(n) {
+		t.Fatal("incomplete sample")
+	}
+	s.setNames("reserve.example.org\nntp.example.org\n")
+	if s.Selected != "ntp.example.org" || !s.Matches(n) {
+		t.Fatal(s)
+	}
+	s.State = "unsynced"
+	if s.Matches(n) {
+		t.Fatal("must not confirm unsynchronized clock")
+	}
+}
+
+func TestOSChronyMerge(t *testing.T) {
+	base := "sourcedir /run/chrony-dhcp\nserver old\nPool old\npeer old\nport 0\ndeny all\nallow 0/0\nrtcsync\ndriftfile /var/lib/chrony/drift\n"
+	c := &Clock{Servers: []string{"s1.example.org", "192.0.2.1"}, Subnets: []string{"10.2.0.0/24"}}
+	got, err := clockConfig(base, clockDirectives(c))
+	if err != nil || got != clockHeader+"rtcsync\ndriftfile /var/lib/chrony/drift\nserver s1.example.org iburst\nserver 192.0.2.1 iburst\nallow 10.2.0.0/24\n" {
+		t.Fatal(got, err)
+	}
+	if _, err = clockConfig("local stratum 10", clockDirectives(c)); err == nil {
+		t.Fatal("local reference could mask sync failure")
+	}
+}

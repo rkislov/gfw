@@ -254,7 +254,7 @@ func parseJournal(data []byte) (journal, error) {
 	if len(data) == 0 {
 		return j, nil
 	}
-	if json.Unmarshal(data, &j) != nil || j.Version < 1 || j.Version > 18 {
+	if json.Unmarshal(data, &j) != nil || j.Version < 1 || j.Version > 19 {
 		return j, invalid
 	}
 	if len(j.Pending) > 0 && string(j.Pending) != "null" {

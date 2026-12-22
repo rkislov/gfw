@@ -20,7 +20,12 @@ type daemon struct {
 	args                []string
 }
 
-func (d daemon) unit() string { return "gfw-net-" + d.id + ".service" }
+func (d daemon) unit() string {
+	if d.id == "chrony" {
+		return d.program
+	}
+	return "gfw-net-" + d.id + ".service"
+}
 func (a Advanced) daemons(netplan bool) []daemon {
 	var jobs []daemon
 	if u := a.Uplink; u != nil {
@@ -40,16 +45,7 @@ func (a Advanced) daemons(netplan bool) []daemon {
 	if n := a.NTP; n != nil {
 		// Use chronyd's native directive arguments and default runtime directory.
 		// Ubuntu's chronyd profile cannot read files under /run/gfw-net.
-		args := []string{"-n", "cmdport 0"}
-		for _, server := range n.Servers {
-			args = append(args, "server "+server+" iburst")
-		}
-		for _, cidr := range n.clients() {
-			args = append(args, "allow "+cidr)
-		}
-		if len(n.clients()) == 0 {
-			args = append(args, "port 0")
-		}
+		args := append([]string{"-n", "cmdport 0"}, clockDirectives(n)...)
 		jobs = append(jobs, daemon{"ntp", "chronyd", "", args})
 	}
 	if len(a.RA) > 0 {
@@ -84,6 +80,10 @@ func unitActive(ctx context.Context, name string) bool {
 	return e == nil
 }
 func (d daemon) preflight(ctx context.Context) error {
+	if d.id == "chrony" {
+		_, e := d.systemProfile(ctx)
+		return e
+	}
 	for _, v := range []string{"systemctl", "systemd-run", d.program} {
 		if _, e := networkBinary(v); e != nil {
 			return e
@@ -111,6 +111,9 @@ func (d daemon) preflight(ctx context.Context) error {
 	return nil
 }
 func (d daemon) stop(ctx context.Context) error {
+	if d.id == "chrony" {
+		return d.applyClock(ctx, true)
+	}
 	// A unit may already have been collected after a crash or a reboot.
 	state, e := tool(ctx, "systemctl", "list-units", "--all", "--plain", "--no-pager", "--no-legend", d.unit())
 	if e != nil {
@@ -123,6 +126,9 @@ func (d daemon) stop(ctx context.Context) error {
 	return e
 }
 func (d daemon) start(ctx context.Context) error {
+	if d.id == "chrony" {
+		return d.applyClock(ctx, false)
+	}
 	program, e := networkBinary(d.program)
 	if e != nil {
 		return e

@@ -35,7 +35,19 @@ func (b ExtendedBackend) BackendName() string {
 	}
 	return "etcnet"
 }
-func (b ExtendedBackend) jobs(a Advanced) []daemon { return a.daemons(b.BackendName() == "netplan") }
+func (b ExtendedBackend) jobs(a Advanced) []daemon {
+	jobs := a.daemons(b.BackendName() == "netplan")
+	if a.NTP != nil {
+		if unit := clockUnit(); unit != "" {
+			for i, d := range jobs {
+				if d.id == "ntp" {
+					jobs[i] = daemon{id: "chrony", program: unit, args: clockDirectives(a.NTP)}
+				}
+			}
+		}
+	}
+	return jobs
+}
 func findCard(cards []Card, name string) (Card, bool) {
 	for _, v := range cards {
 		if v.Interface == name {
@@ -189,11 +201,20 @@ func (b ExtendedBackend) Prepare(c, old Config) (Snapshot, Plan, error) {
 		if e = d.preflight(ctx); e != nil {
 			return s, p, e
 		}
-		p.Actions = append(p.Actions, "Запустить "+d.unit())
+		if d.id == "chrony" {
+			p.Actions = append(p.Actions, "Системная "+d.unit()+" · применить источники и подсети GFW, сохранить файлы ОС")
+			p.Warnings = append(p.Warnings, "При удалении профиля NTP вернутся источники и настройки chrony из ОС.")
+		} else {
+			p.Actions = append(p.Actions, "Запустить "+d.unit())
+		}
 	}
 	for _, d := range b.jobs(old.Advanced) {
 		if !slices.ContainsFunc(b.jobs(c.Advanced), func(j daemon) bool { return j.id == d.id }) {
-			p.Actions = append(p.Actions, "Остановить "+d.unit())
+			if d.id == "chrony" {
+				p.Actions = append(p.Actions, "Вернуть системную конфигурацию chrony")
+			} else {
+				p.Actions = append(p.Actions, "Остановить "+d.unit())
+			}
 		}
 	}
 	links := c.Map()
@@ -311,6 +332,11 @@ func changedJobs(jobs, other []daemon, keep bool) []daemon {
 func (b ExtendedBackend) changeJobs(a, other Advanced, keep bool) []daemon {
 	return changedJobs(b.jobs(a), b.jobs(other), keep)
 }
+
+// Do not bounce the OS service through its original profile on edits.
+func (b ExtendedBackend) stopList(a, other Advanced, keep bool) []daemon {
+	return slices.DeleteFunc(b.changeJobs(a, other, keep), func(d daemon) bool { return d.id == "chrony" && other.NTP != nil })
+}
 func (b ExtendedBackend) Activate(c, old Config) error {
 	if !c.Extended() && !old.Extended() {
 		return b.Backend.Activate(c, old)
@@ -322,7 +348,7 @@ func (b ExtendedBackend) Activate(c, old Config) error {
 	defer cancel()
 	b.Host.ctx = ctx
 	keep := onlyServicesChanged(c, old)
-	if e := stopJobs(ctx, b.changeJobs(old.Advanced, c.Advanced, keep), nil); e != nil {
+	if e := stopJobs(ctx, b.stopList(old.Advanced, c.Advanced, keep), nil); e != nil {
 		return e
 	}
 	if keep {
@@ -376,7 +402,7 @@ func (b ExtendedBackend) Restore(s Snapshot) error {
 	b.Host.ctx = ctx
 	// Continue restoring the interface files and IPs even if a daemon is missing.
 	var problems []error
-	problems = append(problems, stopJobs(ctx, b.changeJobs(x.After, x.Before, x.KeepBase), b.changeJobs(x.Before, x.After, x.KeepBase)))
+	problems = append(problems, stopJobs(ctx, b.stopList(x.After, x.Before, x.KeepBase), slices.DeleteFunc(b.changeJobs(x.Before, x.After, x.KeepBase), func(d daemon) bool { return d.id == "chrony" })))
 	if x.KeepBase {
 		problems = append(problems, b.Host.neighbors(x.After.ARP, x.Before.ARP, false))
 	} else {
@@ -409,6 +435,12 @@ func (b ExtendedBackend) Verify(c Config) error {
 }
 func (b ExtendedBackend) verifyExtras(ctx context.Context, a Advanced) error {
 	for _, d := range b.jobs(a) {
+		if d.id == "chrony" {
+			profile, err := currentClockFile()
+			if err != nil || profile == nil || !strings.HasSuffix(profile.Body, strings.Join(d.args, "\n")+"\n") {
+				return errors.New("профиль системной chrony отличается от сетевой ревизии")
+			}
+		}
 		if !unitActive(ctx, d.unit()) {
 			return fmt.Errorf("служба %s не запущена, проверьте журнал systemd", d.unit())
 		}
@@ -427,6 +459,12 @@ func (b ExtendedBackend) verifyExtras(ctx context.Context, a Advanced) error {
 
 // Only gate confirmation on carrier/lease availability. On boot the agent
 // must remain usable while the provider is offline.
+func (b ExtendedBackend) CheckClock(n *Clock) error {
+	if n != nil && clockUnit() != "" && !ReadClock(context.Background()).Matches(n) {
+		return errors.New("NTP: дождитесь синхронизации с выбранными серверами перед подтверждением")
+	}
+	return nil
+}
 func (b ExtendedBackend) CheckUplink(c Config) error {
 	if c.Uplink == nil {
 		return nil

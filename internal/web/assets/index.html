@@ -361,15 +361,15 @@
 <section data-view="relay" id="advanced-relay" class="module-panel"></section>
 <section data-view="ntp" id="advanced-ntp">
   <section class="module-panel">
-    <div class="module-title"><h2>Синхронизация часов шлюза</h2><span id="ntp-health" class="wan-badge" role="status">Получаем данные…</span></div>
+    <div class="module-title"><h2 id="ntp-provider">Служба времени</h2><span id="ntp-health" class="wan-badge" role="status">Получаем данные…</span></div>
     <dl id="ntp-tracking"></dl>
     <p id="ntp-owner" class="wan-hint"></p>
   </section>
   <div class="ntp-lists">
     <section class="module-panel" id="ntp-servers"><h2>Серверы времени</h2>
-      <p class="wan-hint">Добавьте до восьми источников по имени или IP-адресу.</p></section>
+      <p class="wan-hint">До 8 источников. Chrony выбирает сервер автоматически.</p></section>
     <section class="module-panel" id="ntp-subnets"><h2>Подсети клиентов</h2>
-      <p class="wan-hint">Для клиентов разрешите UDP 123 со стороны LAN. Без подсетей время получает только шлюз.</p></section>
+      <p class="wan-hint">Доступ к UDP 123 регулируют правила LAN.</p></section>
   </div>
 </section>
 <section data-view="ra" id="advanced-ra" class="module-panel"></section>

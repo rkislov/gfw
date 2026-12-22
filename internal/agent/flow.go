@@ -107,7 +107,7 @@ func (m *Manager) flowConfigured() bool {
 }
 
 func affectsFlow(p *pending) bool {
-	return p.FirewallConfig != nil || p.Network != nil || p.IPsec != nil || p.XDP != nil ||
+	return p.FirewallConfig != nil || (p.Network != nil && !p.Network.clockOnly()) || p.IPsec != nil || p.XDP != nil ||
 		p.IDS != nil && (p.IDS.Previous.Inline() || p.IDS.Target.Inline())
 }
 

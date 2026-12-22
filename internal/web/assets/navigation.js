@@ -225,6 +225,8 @@ const panelNav = (() => {
       const service = Object.hasOwn(modules.netservices,key);
       $('network-heading').textContent = service ? 'Изменения общей сетевой конфигурации' : 'Настройка сети';
       $('network-lan').hidden = service;
+      $('page-network').classList.toggle('clock-view', key === 'ntp');
+      if (key === 'ntp') $('network-heading').textContent = 'Сетевая ревизия';
     }
     if (view === 'overview') $('page-overview').dataset.report = key;
     return view;

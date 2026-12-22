@@ -2,7 +2,7 @@
 set -eu
 cd "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 gfw_arch=${GFW_PACKAGE_ARCH:-$(go env GOARCH)}
-gfw_version=${GFW_PACKAGE_VERSION:-0.22.7-dev.23.1}
+gfw_version=${GFW_PACKAGE_VERSION:-0.22.7-dev.23.2}
 gfw_build=${GFW_PACKAGE_RELEASE:-1}
 case "$gfw_build" in ''|0*|*[!0-9]*) echo 'Invalid package release' >&2; exit 1;; esac
 gfw_target=${1:-altp10}
@@ -35,6 +35,8 @@ fi
 gfw_stage=$(mktemp -d /tmp/gfw-package.XXXXXX)
 trap 'rm -rf "$gfw_stage"' EXIT
 trap 'exit 1' HUP INT TERM
+gfw_clock_service=chronyd
+gfw_clock_config=/etc/chrony.conf
 gfw_unit=./deploy/systemd/gfw-agent.service
 case "$gfw_target" in
     altp11)
@@ -43,11 +45,14 @@ case "$gfw_target" in
             deploy/systemd/gfw-agent.service > "$gfw_unit"
         ;;
     ubuntu26.04)
+        gfw_clock_service=chrony
+        gfw_clock_config=/etc/chrony/chrony.conf
         gfw_unit=$gfw_stage/gfw-agent.service
         sed 's/^Wants=network-online.target$/Wants=network-online.target dbus.socket/; s/^After=network-online.target /After=network-online.target systemd-networkd.service dbus.socket /; s/ -enable-network / -enable-network -network-backend netplan /; s@ /etc/net/ifaces@ /etc/netplan@; s@ -nft /usr/sbin/nft @ -nft /usr/sbin/nft -ip /usr/sbin/ip -charon /usr/lib/ipsec/charon @' \
             deploy/systemd/gfw-agent.service > "$gfw_unit"
         ;;
 esac
+printf '[Service]\nBindReadOnlyPaths=-/var/lib/gfw-agent/chrony-gfw.conf:%s\n' "$gfw_clock_config" > "$gfw_stage/50-gfw-clock.conf"
 mkdir -p dist "bin/linux-$gfw_arch"
 for gfw_command in gfwd gfw-agent; do
     CGO_ENABLED=0 GOOS=linux GOARCH="$gfw_arch" go build -trimpath \
@@ -78,6 +83,7 @@ done < "$gfw_stage/go-modules-unique"
 sed -e "s/__GFW_ARCH__/$gfw_arch/g" \
     -e "s/__GFW_VERSION__/$gfw_version/g" \
     -e "s/__GFW_RELEASE__/$gfw_release/g" \
+    -e "s|__GFW_CHRONY_SERVICE__|$gfw_clock_service|g" \
     -e "s|__GFW_AGENT_UNIT__|$gfw_unit|g" \
     -e "s|__GFW_BIN_DIR__|$gfw_stage|g" \
     -e "s|__GFW_DEPENDENCIES__|$gfw_dependencies|g" \

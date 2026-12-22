@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"reflect"
 	"regexp"
 	"time"
 
@@ -34,6 +35,16 @@ type networkPending struct {
 	Previous netconfig.Snapshot `json:"previous"`
 	Target   netconfig.Config   `json:"target"`
 }
+
+func (n *networkPending) clockOnly() bool {
+	if n == nil || n.Previous.Extra == nil || !n.Previous.Extra.KeepBase {
+		return false
+	}
+	a, b := n.Previous.Extra.Before, n.Target.Advanced
+	a.NTP, b.NTP = nil, nil
+	return reflect.DeepEqual(a, b)
+}
+
 type NetworkRequest struct {
 	ID             string           `json:"id"`
 	Revision       int64            `json:"revision"`
@@ -169,6 +180,9 @@ func (m *Manager) NetworkApply(req NetworkRequest) (Record, error) {
 	if previous.Extra != nil || req.Config.Extended() {
 		m.j.Version = max(m.j.Version, 18)
 	}
+	if req.Config.NTP != nil || m.networkConfig().NTP != nil {
+		m.j.Version = max(m.j.Version, 19)
+	}
 	if previous.Netplan != nil {
 		m.j.Version = max(m.j.Version, 14)
 	}
@@ -185,7 +199,7 @@ func (m *Manager) NetworkApply(req NetworkRequest) (Record, error) {
 			return Record{}, errors.Join(err, rb)
 		}
 	}
-	if m.xdp != nil && len(m.xdpConfig().Interfaces) > 0 {
+	if !p.Network.clockOnly() && m.xdp != nil && len(m.xdpConfig().Interfaces) > 0 {
 		if err = m.xdp.Deactivate(); err != nil {
 			_, rb := m.rollback("suspending XDP failed: " + err.Error())
 			return Record{}, errors.Join(err, rb)
@@ -196,13 +210,15 @@ func (m *Manager) NetworkApply(req NetworkRequest) (Record, error) {
 		_, rb := m.rollback("network apply failed: " + err.Error())
 		return Record{}, errors.Join(err, rb)
 	}
-	if err = m.activateWAN(req.Config, m.networkConfig()); err != nil {
-		_, rb := m.rollback("Multi-WAN: " + err.Error())
-		return Record{}, errors.Join(err, rb)
-	}
-	if err = m.restartNetworkConsumers(); err != nil {
-		_, rb := m.rollback("service rebind after network change failed: " + err.Error())
-		return Record{}, errors.Join(err, rb)
+	if !p.Network.clockOnly() {
+		if err = m.activateWAN(req.Config, m.networkConfig()); err != nil {
+			_, rb := m.rollback("Multi-WAN: " + err.Error())
+			return Record{}, errors.Join(err, rb)
+		}
+		if err = m.restartNetworkConsumers(); err != nil {
+			_, rb := m.rollback("service rebind after network change failed: " + err.Error())
+			return Record{}, errors.Join(err, rb)
+		}
 	}
 	p.Record.Status = "pending"
 	if err = m.save(m.j); err != nil {
