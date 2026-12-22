@@ -32,12 +32,16 @@ import (
 	"github.com/rkislov/gfw/internal/policy"
 	"github.com/rkislov/gfw/internal/services"
 	"github.com/rkislov/gfw/internal/traffic"
+	"github.com/rkislov/gfw/internal/update"
 	"github.com/rkislov/gfw/internal/vpncred"
 	"github.com/rkislov/gfw/internal/wireguard"
 	"github.com/rkislov/gfw/internal/xdpguard"
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "updates" {
+		log.Fatal(update.Run())
+	}
 	if len(os.Args) == 2 && os.Args[1] == "backups" {
 		log.Fatal(backup.Run())
 	}

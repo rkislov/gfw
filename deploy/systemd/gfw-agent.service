@@ -1,5 +1,5 @@
 [Unit]
-Wants=gfw-backup.service
+Wants=gfw-backup.service gfw-update.service
 After=gfw-backup.service
 Description=GFW nftables agent and rollback watchdog
 Wants=network-online.target

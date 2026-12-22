@@ -94,7 +94,7 @@ const panelNav = (() => {
     ['home','Главная',{overview:'Дашборд',portal:'Личный кабинет'}],
     ['chart','Отчёты',{health:'Система',bandwidth:'Трафик и XDP',queries:'Запросы DNS'}],
     ['system','Система',{
-      'Доступ':{users:'Пользователи и вход'}, 'Конфигурация':{setup:'Мастер подключения',backups:'Резервные копии',backupSchedule:'Расписание копий',backupHistory:'История изменений'},
+      updates:'Обновления', 'Доступ':{users:'Пользователи и вход'}, 'Конфигурация':{setup:'Мастер подключения',backups:'Резервные копии',backupSchedule:'Расписание копий',backupHistory:'История изменений'},
       ...modules.routing, 'Настройки':{sysctl:'Производительность',logsettings:'Сбор и ClickHouse'},
       'Доверие':{pki:'Сертификаты и ACME'}, 'Журналы':{audit:'Аудит и SIEM'},
       'Диагностика':{running:'Состояние служб',incidents:'История событий',notifications:'Уведомления и восстановление'}

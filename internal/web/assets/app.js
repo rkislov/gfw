@@ -17,6 +17,7 @@ function canApplyRevision(config, state) {
   return !!config && state?.enabled && !state.pending && config.revision > (state.confirmed_revision || 0);
 }
 const titles = {
+  updates: ['Центр обновлений',''],
   backups: ['Резервные копии',''],
   backupSchedule: ['Расписание копий',''],
   backupHistory: ['История изменений',''],
@@ -66,6 +67,7 @@ async function api(path, options = {}) {
       for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close();
       $('login').hidden = false;
       $('app').hidden = true;
+      updates.reset();
       stopTrafficSearch();
       resetSIEM();
       if (typeof resetOverview === 'function') resetOverview();
@@ -82,6 +84,7 @@ function page(name) {
   stopTrafficSearch();
   const view = panelNav.show(name);
   serviceMonitor.page(name);
+  if (view === "updates") void updates.refresh(); else updates.leave();
   if (view === "backups") void backups.refresh();
   for (const el of document.querySelectorAll('.page')) el.hidden = el.id !== 'page-' + view;
   if (name === 'wgdevice') wgDeviceInit();
@@ -300,6 +303,7 @@ async function refreshAudit() {
 async function refresh() {
   $('message').hidden = true;
   if (!isAdmin()) return refreshPortal();
+  if (!$('page-updates').hidden) void updates.refresh();
   if (!$('page-backups').hidden) void backups.refresh();
   if (location.hash === '#portal' && currentAccount.personal) void refreshPortal();
   if (location.hash === '#states') void loadConnections();
@@ -361,6 +365,7 @@ async function enter() {
   $('platform').textContent = isAdmin() ? 'GFW' : 'Личный кабинет';
   panelNav.start(me);
   backups.start();
+  updates.start();
   $('login').hidden = true;
   $('app').hidden = false;
   page(location.hash.slice(1));
@@ -373,7 +378,7 @@ $('login-form').addEventListener('submit', async e => {
   finally { button.disabled = false; }
 });
 $('refresh').addEventListener('click', async e => { e.currentTarget.disabled = true; try { await refresh(); } catch (err) { message(err.message); } finally { $('refresh').disabled = false; } });
-$('logout').addEventListener('click', async () => { try { await api('/auth/logout', { method: 'POST', body: '{}' }); csrf = ''; currentAccount = null; backups.reset(); resetSIEM(); if (typeof resetOverview === 'function') resetOverview(); $('message').hidden = true; resetPortal(); if (typeof resetFlow === 'function') resetFlow(); if (typeof resetXDP === 'function') resetXDP(); if (typeof resetCapture === 'function') resetCapture(); if (typeof resetTraffic === 'function') resetTraffic(); if(typeof resetLimits==='function')resetLimits(); if (typeof resetFeed === 'function') resetFeed(); if (typeof resetIDS === 'function') resetIDS(); if (typeof resetFESS === 'function') resetFESS(); snapshot = null; dirty = false; if (typeof resetNetwork === 'function') resetNetwork(); if (typeof resetServices === 'function') resetServices(); if (typeof resetPKI === 'function') resetPKI(); if (typeof resetWireGuard === 'function') resetWireGuard(); if (typeof resetOpenVPN === 'function') resetOpenVPN(); $('dirty').textContent = 'Нет несохранённых изменений'; $('login').hidden = false; $('app').hidden = true; } catch (err) { message(err.message); } });
+$('logout').addEventListener('click', async () => { try { await api('/auth/logout', { method: 'POST', body: '{}' }); csrf = ''; currentAccount = null; backups.reset(); updates.reset(); resetSIEM(); if (typeof resetOverview === 'function') resetOverview(); $('message').hidden = true; resetPortal(); if (typeof resetFlow === 'function') resetFlow(); if (typeof resetXDP === 'function') resetXDP(); if (typeof resetCapture === 'function') resetCapture(); if (typeof resetTraffic === 'function') resetTraffic(); if(typeof resetLimits==='function')resetLimits(); if (typeof resetFeed === 'function') resetFeed(); if (typeof resetIDS === 'function') resetIDS(); if (typeof resetFESS === 'function') resetFESS(); snapshot = null; dirty = false; if (typeof resetNetwork === 'function') resetNetwork(); if (typeof resetServices === 'function') resetServices(); if (typeof resetPKI === 'function') resetPKI(); if (typeof resetWireGuard === 'function') resetWireGuard(); if (typeof resetOpenVPN === 'function') resetOpenVPN(); $('dirty').textContent = 'Нет несохранённых изменений'; $('login').hidden = false; $('app').hidden = true; } catch (err) { message(err.message); } });
 $('rule-form').addEventListener('submit', e => {
   e.preventDefault(); const f = new FormData(e.target);
   const rule = Object.fromEntries(f); rule.id = rule.id || crypto.randomUUID(); rule.source = rule.source || ''; rule.destination = rule.destination || ''; rule.protocol = rule.service ? 'any' : (rule.protocol || 'any'); rule.destination_port = rule.service ? 0 : Number(rule.destination_port || 0);

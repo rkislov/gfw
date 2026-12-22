@@ -257,3 +257,36 @@ func TestPreserveAuditAndRejectRevocationRollback(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestUpdateCheckpoint(t *testing.T) {
+	m := fixture(t)
+	dir := t.TempDir()
+	guard, e := lockDirectory(m.dir, true)
+	must(t, e)
+	defer guard.Close()
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/delete", strings.NewReader("{}"))
+	req.Header.Set("X-GFW-Actor", "admin")
+	m.ServeHTTP(w, req)
+	if w.Code != 409 {
+		t.Fatal(w.Code)
+	}
+	id, e := m.checkpoint(dir, "admin", password)
+	must(t, e)
+	if m.Entries[0].Kind != "update" {
+		t.Fatal("retention class")
+	}
+	f, e := m.readCheckpoint(dir, id)
+	must(t, e)
+	if string(f["panel/admin.token"]) != "before" {
+		t.Fatal("missing snapshot")
+	}
+	raw, e := m.load(id)
+	must(t, e)
+	_, e = unseal(raw, password, nil, m.trust...)
+	must(t, e)
+	must(t, os.Remove(filepath.Join(dir, "undo.key")))
+	if _, e = m.readCheckpoint(dir, id); e == nil {
+		t.Fatal("undo still works without key")
+	}
+}

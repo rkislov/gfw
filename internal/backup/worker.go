@@ -121,23 +121,31 @@ func agentReady() bool {
 	conn.Close()
 	return true
 }
-func Run() error {
+func systemManager() (*manager, error) {
 	account, err := user.Lookup("gfw")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	uid, err := strconv.Atoi(account.Uid)
 	if err != nil || uid == 0 {
-		return invalid
+		return nil, invalid
 	}
 	gid, err := strconv.Atoi(account.Gid)
 	if err != nil || gid == 0 {
-		return invalid
+		return nil, invalid
 	}
 	m, err := open("/var/lib/gfw-backup", layout{map[string]string{"agent": "/var/lib/gfw-agent", "etc": "/etc"}, gid, panelChild(uid, gid)})
 	if err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+func Run() error {
+	m, err := systemManager()
+	if err != nil {
 		return err
 	}
+	gid := m.layout.group
 	m.services = units
 	m.ready = agentReady
 	if m.Pending != nil {

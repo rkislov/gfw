@@ -277,6 +277,11 @@ func (m *manager) tick() error {
 	if m.Automatic == nil {
 		return nil
 	}
+	guard, lockErr := lockDirectory(m.dir, false)
+	if lockErr != nil {
+		return nil
+	}
+	defer guard.Close()
 	kind := "schedule"
 	if m.Schedule.Minutes == 0 || now.Before(m.Schedule.Next) {
 		if !m.Schedule.Changes || m.Changed.IsZero() || now.Before(m.Changed) {

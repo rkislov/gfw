@@ -39,6 +39,8 @@ contents:
     dst: /usr/sbin/gfw-setup
     file_info:
       mode: 0755
+  - src: ./deploy/systemd/gfw-update.service
+    dst: /usr/lib/systemd/system/gfw-update.service
   - src: ./deploy/systemd/gfw-backup.service
     dst: /usr/lib/systemd/system/gfw-backup.service
   - src: ./deploy/systemd/gfwd.service

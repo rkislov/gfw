@@ -1,0 +1,24 @@
+[Unit]
+Description=GFW signed package updater and rollback watchdog
+After=local-fs.target
+Before=gfw-backup.service gfw-agent.service gfwd.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/gfw-agent updates
+Restart=always
+RestartSec=5
+TimeoutStopSec=300
+StateDirectory=gfw-update
+StateDirectoryMode=0700
+RuntimeDirectory=gfw-update
+RuntimeDirectoryMode=0750
+UMask=0077
+PrivateTmp=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+
+[Install]
+WantedBy=multi-user.target

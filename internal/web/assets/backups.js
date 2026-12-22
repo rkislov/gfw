@@ -1,7 +1,7 @@
 'use strict';
 const backups = (() => {
   const dialog = $('backup-dialog'), action = $('backup-action'), schedule = $('backup-schedule');
-  const kinds = {manual:'Вручную',schedule:'По расписанию',change:'После изменений',import:'Из файла'};
+  const kinds = {update:'Перед обновлением',manual:'Вручную',schedule:'По расписанию',change:'После изменений',import:'Из файла'};
   let view, offset = 0, events = 20, timer, loading, busy = false, editing = false;
   const when = value => new Date(value).toLocaleString('ru-RU');
   const name = e => when(e.created) + ' · ' + e.id.slice(0,8);

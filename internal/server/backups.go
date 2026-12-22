@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"path"
 	"strings"
 	"time"
@@ -12,11 +13,13 @@ import (
 	"github.com/rkislov/gfw/internal/backup"
 )
 
-func (s *Server) EnableBackups(socket string) {
+func (s *Server) EnableBackups(socket string) { s.backups = controlClient(socket) }
+func (s *Server) EnableUpdates(socket string) { s.updates = controlClient(socket) }
+func controlClient(socket string) *http.Client {
 	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "unix", socket)
 	}}
-	s.backups = &http.Client{Transport: tr, Timeout: 120 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return &http.Client{Transport: tr, Timeout: 120 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 func (s *Server) backupRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/backups/state", s.backupRequest)
@@ -110,6 +113,12 @@ func configModule(r *http.Request) string {
 func (s *Server) watchChanges(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		module := configModule(r)
+		if module != "" && s.updates != nil {
+			if _, err := os.Stat("/run/gfw-update/locked"); err == nil {
+				fail(w, 409, "Подтвердите обновление или дождитесь отката")
+				return
+			}
+		}
 		if s.backups == nil || module == "" {
 			next.ServeHTTP(w, r)
 			return

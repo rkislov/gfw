@@ -8,6 +8,7 @@
   <script src="/assets/app.js" defer></script>
   <script src="/assets/navigation.js" defer></script>
   <script src="/assets/backups.js" defer></script>
+  <script src="/assets/updates.js" defer></script>
   <script src="/assets/monitor.js" defer></script>
   <script src="/assets/network.js" defer></script>
   <script src="/assets/address-sources.js" defer></script>
@@ -90,6 +91,50 @@
           <button id="dismiss-message" type="button" class="rounded-md px-2 py-1 hover:bg-teal-100">Закрыть</button>
         </div>
         <nav id="related-pages" class="tabs" aria-label="Соседние разделы" hidden></nav>
+        <div id="update-pending" class="module-panel mb-4 border-amber-400" role="alert" hidden>
+          <div class="module-title"><h2 id="update-progress"></h2><strong id="update-timer"></strong></div>
+          <p id="update-hint"></p>
+          <div id="update-actions" class="flex flex-wrap gap-2 mt-3" hidden>
+            <button class="control primary" id="update-confirm">Подтвердить доступ</button>
+            <button class="control" id="update-rollback">Откатить сейчас</button>
+          </div>
+          <p id="update-warning" role="status" class="text-red-700"></p>
+        </div>
+        <section id="page-updates" class="page space-y-4" hidden>
+          <div class="module-panel space-y-4">
+            <div class="module-title"><h2 id="update-current">Установленная версия</h2><span id="update-platform"></span></div>
+            <div class="flex flex-wrap items-end gap-3">
+              <label>Канал обновлений<select id="update-channel"><option value="stable">Стабильный</option><option value="preview">Стабильный и предварительные</option></select></label>
+              <button id="update-check" class="control primary" data-icon="refresh">Проверить на GitHub</button>
+            </div>
+            <p class="text-sm text-slate-600">Канал сохраняется при проверке. Установка запускается вручную. Переход на стабильный канал не понижает версию.</p>
+            <p id="update-status" role="status"></p>
+          </div>
+          <div id="update-release" class="module-panel space-y-4" hidden>
+            <div class="module-title"><h2 id="update-version"></h2><a id="update-url" target="_blank" rel="noopener noreferrer" class="text-teal-700">Выпуск на GitHub ↗</a></div>
+            <p id="update-package" class="text-sm break-all"></p>
+            <details><summary class="cursor-pointer text-teal-700">Что изменилось</summary><p id="update-notes" class="whitespace-pre-wrap break-words mt-3 text-sm"></p></details>
+            <form id="update-form" class="space-y-4">
+              <h3 class="font-semibold">Резервная копия перед установкой</h3>
+              <p class="text-sm text-slate-600">Сохраните пароль отдельно. После проверки обоих пакетов GFW остановит службы и создаст зашифрованную <a class="text-teal-700" href="#backups">копию настроек</a>. Во время установки связь с панелью и VPN может прерваться.</p>
+              <div class="grid md:grid-cols-3 gap-4">
+                <label>Пароль копии<input name="password" type="password" minlength="12" required autocomplete="new-password" placeholder="Не менее 12 символов"></label>
+                <label>Повторите пароль<input name="repeat" type="password" required autocomplete="new-password"></label>
+                <label>До отката, с<input name="seconds" type="number" min="60" max="900" required value="180"></label>
+              </div>
+              <p>После перезапуска войдите в панель и подтвердите доступ. Если время истечёт, GFW вернёт прежний пакет и конфигурацию.</p>
+              <button id="update-install" class="control primary">Создать копию и установить</button>
+            </form>
+          </div>
+          <div class="module-panel">
+            <div class="module-title"><h2>История обновлений</h2></div>
+            <p id="update-empty" class="text-slate-500">Обновлений из панели пока не было.</p>
+            <div class="table-wrap" id="update-log" hidden><table class="grid-table">
+              <thead><tr><th>Дата и время</th><th>Версия</th><th>Инициатор</th><th>Событие</th></tr></thead>
+              <tbody id="update-history"></tbody>
+            </table></div>
+          </div>
+        </section>
         <div id="backup-pending" class="module-panel mb-4 border-amber-400" role="alert" hidden>
           <div class="module-title"><h2>Проверьте доступ после восстановления</h2><strong id="backup-timer"></strong></div>
           <p>Проверьте SSH, доступ через нужные интерфейсы и работу служб. Без подтверждения шлюз вернёт прежние настройки.</p>

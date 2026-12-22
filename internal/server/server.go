@@ -39,6 +39,7 @@ const sessionLifetime = 30 * 24 * time.Hour
 
 type Server struct {
 	backups               *http.Client
+	updates               *http.Client
 	monitor               *monitor.Monitor
 	monitorMu             sync.Mutex
 	metricHistory         metricWindow
@@ -133,6 +134,7 @@ func (s *Server) Handler() http.Handler {
 	s.siemRoutes(api)
 	s.monitorRoutes(api)
 	s.backupRoutes(api)
+	s.updateRoutes(api)
 	s.openVPNRoutes(api)
 	api.HandleFunc("POST /api/v1/vpn/{protocol}/disconnect", s.disconnectVPN)
 	api.HandleFunc("GET /api/v1/auth/me", s.me)
@@ -369,7 +371,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, map[string]bool{"ok": true})
 }
 
-var version = "0.22.7-dev.19"
+var version = "0.22.7-dev.20"
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.Store.Read(r.Context())

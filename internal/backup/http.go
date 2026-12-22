@@ -42,6 +42,12 @@ func (m *manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(404, "Неизвестная операция")
 		return
 	}
+	guard, errLock := lockDirectory(m.dir, false)
+	if errLock != nil {
+		fail(409, "Выполняется обновление GFW")
+		return
+	}
+	defer guard.Close()
 	action := strings.TrimPrefix(r.URL.Path, "/")
 	if m.Pending != nil && action != "confirm" && action != "rollback" {
 		fail(409, "Сначала завершите восстановление")

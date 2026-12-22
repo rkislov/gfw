@@ -24,6 +24,7 @@ import (
 	"github.com/rkislov/gfw/internal/pki"
 	"github.com/rkislov/gfw/internal/server"
 	"github.com/rkislov/gfw/internal/store"
+	"github.com/rkislov/gfw/internal/update"
 )
 
 func main() {
@@ -85,6 +86,7 @@ func run() error {
 	api.PKI = vault
 	if *agent == "/run/gfw-agent/agent.sock" && *data == "/var/lib/gfw" {
 		api.EnableBackups(backup.Socket)
+		api.EnableUpdates(update.Socket)
 	}
 	if err = api.EnableIdentity(filepath.Join(*data, "identity")); err != nil {
 		return err
