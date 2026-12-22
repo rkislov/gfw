@@ -18,7 +18,7 @@ func testSpool(t *testing.T) (*Collector, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &Collector{db: db, reader: reader, run: "test", queue: make(chan Event, 16384), stop: func() {}}
+	c := &Collector{db: db, reader: reader, run: "test", queue: make(chan *Event, burstCapacity), stop: func() {}}
 	c.startWriter()
 	t.Cleanup(func() {
 		if err := c.Close(); err != nil {
@@ -132,7 +132,7 @@ func TestSpoolRetryAfterCommitAndAck(t *testing.T) {
 	c, _ := testSpool(t)
 	batch := []Event{{EventID: "e-1"}, {EventID: "e-2"}}
 	for range 2 {
-		if err := c.append(t.Context(), batch); err != nil {
+		if err := c.appendBatch(t.Context(), batch, true); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -143,7 +143,7 @@ func TestSpoolRetryAfterCommitAndAck(t *testing.T) {
 	if err = c.Ack(t.Context(), b.Cursor); err != nil {
 		t.Fatal(err)
 	}
-	if err = c.append(t.Context(), batch); err != nil {
+	if err = c.appendBatch(t.Context(), batch, true); err != nil {
 		t.Fatal(err)
 	}
 	if s := waitFlush(t, c); s.Queued != 0 {
@@ -170,7 +170,7 @@ func TestSpoolMigrationAndBurst(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &Collector{db: db, reader: reader, run: "burst", queue: make(chan Event, 16384), stop: func() {}}
+	c := &Collector{db: db, reader: reader, run: "burst", queue: make(chan *Event, burstCapacity), stop: func() {}}
 	c.startWriter()
 	defer c.Close()
 	done := make(chan bool, 2)
@@ -206,5 +206,93 @@ func TestSpoolMigrationAndBurst(t *testing.T) {
 		if err = c.Ack(t.Context(), b.Cursor); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// Reproduce a full NFLOG burst while the SQLite writer is stalled. The
+// configured disk limit is deliberately smaller than the burst.
+func TestBurstBeyondDiskLimit(t *testing.T) {
+	c, _ := testSpool(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	if err := c.SetQueueLimit(ctx, 10000); err != nil {
+		t.Fatal(err)
+	}
+	held, err := c.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	const count = 30000
+	for i := 1; i <= count; i++ {
+		kind := "rule"
+		if i%100 == 0 {
+			kind = "new"
+		}
+		c.enqueue(Event{At: int64(i), Kind: kind})
+	}
+	s, err := c.Status(ctx)
+	if err != nil || s.Buffered != count || s.BufferPeak != count || s.BufferOverflow != 0 || s.Lost != 0 || s.NFLOGReceived != 29700 || s.ConntrackReceived != 300 {
+		t.Fatal(s, err)
+	}
+	held.Close()
+	// Let the writer reach the limit before the first exporter poll.
+	for {
+		s, err = c.Status(ctx)
+		if err != nil || s.Evicted > 0 {
+			t.Fatal(s, err)
+		}
+		if s.Queued > 10000-burstBatch {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(250 * time.Millisecond)
+	for i := 1; i <= count; {
+		b, err := c.Peek(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(b.Events) == 0 {
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		for _, e := range b.Events {
+			if e.At != int64(i) || e.EventID != fmt.Sprintf("test-%d", i) {
+				t.Fatalf("expected %d, got %d %q", i, e.At, e.EventID)
+			}
+			i++
+		}
+		if err = c.Ack(ctx, b.Cursor); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s = waitFlush(t, c)
+	if s.Lost != 0 || s.Evicted != 0 || s.Queued != 0 || s.Capacity != 10000 || s.WriteRetries != 0 || s.Error != "" {
+		t.Fatal(s)
+	}
+}
+
+func TestBurstOfflineRetention(t *testing.T) {
+	c, _ := testSpool(t)
+	if err := c.SetQueueLimit(t.Context(), 10000); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 12000; i++ {
+		c.enqueue(Event{At: int64(i), Kind: "rule"})
+	}
+	s := waitFlush(t, c)
+	if s.Queued != 10000 || s.Evicted != 2000 || s.Oldest != 2001 || s.Lost != 0 {
+		t.Fatal(s)
+	}
+}
+
+func TestBurstOverflowAccounted(t *testing.T) {
+	c := &Collector{queue: make(chan *Event, 2)}
+	for range 4 {
+		c.enqueue(Event{Kind: "rule"})
+	}
+	if c.nflogReceived != 4 || c.peak != 2 || c.buffered.Load() != 2 || c.overflow != 2 || c.lost.Load() != 2 {
+		t.Fatal("overflow accounting")
 	}
 }

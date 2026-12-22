@@ -50,14 +50,29 @@ func (c *Collector) SetQueueLimit(ctx context.Context, limit int) error {
 	if n != 1 {
 		return ErrQueueLimit
 	}
+	c.notifySpace()
 	return nil
 }
+
+const (
+	// Reserve pointers only. Event payloads live until the writer consumes them.
+	burstCapacity = 1 << 17
+	normalBatch   = 512
+	burstBatch    = 2048
+	// RunTraffic polls an idle spool every two seconds.
+	exportGrace = 5 * time.Second
+)
+
+var errAwaitExport = errors.New("waiting for traffic ACK")
 
 type Collector struct {
 	db, reader                       *sql.DB
 	cancelWriter                     context.CancelFunc
+	spaceChanged, draining           chan struct{}
+	allowEviction                    bool   // writer only, after a stalled exporter
+	peak, overflow                   uint64 // guarded by mu
 	writerErr                        error
-	queue                            chan Event
+	queue                            chan *Event
 	stop                             context.CancelFunc
 	sources, writer                  sync.WaitGroup
 	lost                             atomic.Uint64
@@ -117,7 +132,7 @@ func Open(dir string) (*Collector, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	c := &Collector{db: db, reader: reader, queue: make(chan Event, 16384), stop: cancel, device: device, boot: strings.TrimSpace(string(boot)), namespace: ns, run: hex.EncodeToString(run[:])}
+	c := &Collector{db: db, reader: reader, queue: make(chan *Event, burstCapacity), stop: cancel, device: device, boot: strings.TrimSpace(string(boot)), namespace: ns, run: hex.EncodeToString(run[:])}
 	c.startWriter()
 	c.startSources(ctx)
 	return c, nil
@@ -159,6 +174,8 @@ func openSpool(path string) (*sql.DB, *sql.DB, error) {
 func (c *Collector) startWriter() {
 	ctx, cancel := context.WithCancel(context.Background())
 	c.cancelWriter = cancel
+	c.spaceChanged = make(chan struct{}, 1)
+	c.draining = make(chan struct{})
 	c.writer.Add(1)
 	go c.write(ctx)
 }
@@ -166,6 +183,7 @@ func (c *Collector) startWriter() {
 func (c *Collector) Close() error {
 	c.stop()
 	c.sources.Wait()
+	close(c.draining)
 	close(c.queue)
 	// Give queued events their own drain window after the netlink readers exit.
 	timer := time.AfterFunc(20*time.Second, c.cancelWriter)
@@ -200,11 +218,13 @@ func (c *Collector) enqueue(e Event) {
 		c.conntrackReceived++
 	}
 	e.EventID = c.run + "-" + strconv.FormatUint(c.nflogReceived+c.conntrackReceived, 10)
-	c.buffered.Add(1)
+	pending := c.buffered.Add(1)
 	select {
-	case c.queue <- e:
+	case c.queue <- &e:
+		c.peak = max(c.peak, uint64(pending))
 	default:
 		c.buffered.Add(-1)
+		c.overflow++
 		c.lost.Add(1)
 	}
 	c.mu.Unlock()
@@ -215,7 +235,26 @@ func (c *Collector) enqueue(e Event) {
 func (c *Collector) persist(ctx context.Context, batch []Event) error {
 	pause := 50 * time.Millisecond
 	for {
-		err := c.append(ctx, batch)
+		// Never wait inside a transaction. The exporter needs the same
+		// SQLite connection to delete the rows it has delivered.
+		select {
+		case <-c.spaceChanged:
+			c.allowEviction = false
+		default:
+		}
+		err := c.appendBatch(ctx, batch, !c.allowEviction)
+		if errors.Is(err, errAwaitExport) {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-c.spaceChanged: // Re-check the limit in the next transaction.
+			case <-c.draining:
+				c.allowEviction = true
+			case <-time.After(exportGrace):
+				c.allowEviction = true
+			}
+			continue
+		}
 		if err == nil {
 			c.note(spoolIssue, nil)
 			return nil
@@ -235,14 +274,14 @@ func (c *Collector) write(ctx context.Context) {
 	defer c.writer.Done()
 	t := time.NewTicker(250 * time.Millisecond)
 	defer t.Stop()
-	batch := make([]Event, 0, 512)
+	batch := make([]Event, 0, burstBatch)
 	for {
 		closed := false
 		select {
 		case e, open := <-c.queue:
 			if open {
-				batch = append(batch, e)
-				if len(batch) < cap(batch) {
+				batch = append(batch, *e)
+				if len(batch) < normalBatch || (len(batch) < burstBatch && len(c.queue) > 0) {
 					continue
 				}
 			} else {
@@ -267,7 +306,7 @@ func (c *Collector) write(ctx context.Context) {
 	}
 }
 
-func (c *Collector) append(ctx context.Context, batch []Event) error {
+func (c *Collector) appendBatch(ctx context.Context, batch []Event, protect bool) error {
 	if len(batch) == 0 {
 		return nil
 	}
@@ -285,6 +324,20 @@ func (c *Collector) append(ctx context.Context, batch []Event) error {
 		}
 		if n, err := res.RowsAffected(); err != nil || n == 0 {
 			return err
+		}
+	}
+	// FIFO ACKs and retention only remove a prefix. Check the sequence
+	// span using indexed endpoints, after the checkpoint took the write lock.
+	if protect {
+		var full bool
+		err := tx.QueryRowContext(ctx, `SELECT COALESCE(
+			(SELECT max(seq) FROM spool) - (SELECT min(seq) FROM spool) + 1, 0
+		) + ? > (SELECT capacity FROM queue_config WHERE id=1)`, len(batch)).Scan(&full)
+		if err != nil {
+			return err
+		}
+		if full {
+			return errAwaitExport
 		}
 	}
 	// Keep each statement below the legacy SQLite host-parameter limit.
@@ -351,13 +404,28 @@ func (c *Collector) Peek(ctx context.Context) (Batch, error) {
 }
 
 func (c *Collector) Ack(ctx context.Context, seq int64) error {
-	_, err := c.db.ExecContext(ctx, "DELETE FROM spool WHERE seq<=?", seq)
+	result, err := c.db.ExecContext(ctx, "DELETE FROM spool WHERE seq<=?", seq)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if n > 0 {
+		c.notifySpace()
+	}
 	return err
+}
+
+func (c *Collector) notifySpace() {
+	select {
+	case c.spaceChanged <- struct{}{}:
+	default:
+	}
 }
 
 func (c *Collector) Status(ctx context.Context) (Status, error) {
 	c.mu.Lock()
 	ct, nf := c.conntrackReceived, c.nflogReceived
+	peak, overflow, buffered := c.peak, c.overflow, c.buffered.Load()
 	var active []string
 	for _, issue := range c.issues {
 		if issue != "" {
@@ -369,7 +437,8 @@ func (c *Collector) Status(ctx context.Context) (Status, error) {
 	acct, _ := os.ReadFile("/proc/sys/net/netfilter/nf_conntrack_acct")
 	s := Status{
 		Run: c.run, ConntrackReceived: ct, NFLOGReceived: nf,
-		Buffered: c.buffered.Load(), WriteRetries: c.retries.Load(),
+		Buffered: buffered, BufferPeak: peak, BufferOverflow: overflow,
+		BufferLimit: cap(c.queue) + burstBatch, WriteRetries: c.retries.Load(),
 		NFLOGInvalid: c.nflogInvalid.Load(), Conntrack: c.conntrack.Load(), NFLOG: c.nflog.Load(),
 		NFLOGConntrack: c.nflogConntrack.Load(), Lost: c.lost.Load(), IncompleteSnapshots: c.incompleteSnapshots.Load(),
 		Error: message, Accounting: strings.TrimSpace(string(acct)) == "1",

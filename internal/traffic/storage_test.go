@@ -76,7 +76,7 @@ func TestQueueCapacity(t *testing.T) {
 	if err = c.SetQueueLimit(ctx, 10001); err != nil {
 		t.Fatal(err)
 	}
-	if err = c.append(ctx, make([]Event, 10002)); err != nil {
+	if err = c.appendBatch(ctx, make([]Event, 10002), false); err != nil {
 		t.Fatal(err)
 	}
 	if err = c.SetQueueLimit(ctx, 10000); err != ErrQueueLimit {

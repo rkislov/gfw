@@ -44,6 +44,9 @@ type Batch struct {
 }
 
 type Status struct {
+	BufferPeak          uint64  `json:"buffer_peak"`
+	BufferOverflow      uint64  `json:"buffer_overflow"`
+	BufferLimit         int     `json:"buffer_limit"`
 	Run                 string  `json:"run"`
 	ConntrackReceived   uint64  `json:"conntrack_received"`
 	Buffered            int64   `json:"buffered"`
