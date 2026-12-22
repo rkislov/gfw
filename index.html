@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GFW — межсетевой экран для Linux</title>
+<meta name="description" content="Управляйте правилами nftables, VPN, DNS, DHCP и Suricata из веб-панели GFW. Пакеты для ALT Linux и Ubuntu, документация и снимки интерфейса.">
+<meta name="theme-color" content="#071827">
+<link rel="icon" href="img/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="site.css">
+<script defer src="site.js"></script>
+</head>
+<body>
+<div class="top">
+<header class="wrap"><a class="brand" href="./"><img src="img/mark.svg" width="32" height="36" alt="">GFW</a>
+<nav aria-label="Основное меню"><a href="#panel">Интерфейс</a><a href="#download">Скачать</a><a href="#guide">Документация</a></nav>
+<a class="repo" href="https://github.com/rkislov/gfw">GitHub <span aria-hidden="true">↗</span></a>
+</header>
+<main class="wrap intro">
+<div class="copy">
+<a class="label" href="https://github.com/rkislov/gfw/releases/tag/v0.22.7-dev.17"><i></i> 0.22.7-dev.17 <span>Предварительный выпуск ↗</span></a>
+<h1>Межсетевой экран<br>для <em>Linux</em></h1>
+<p>Настраивайте правила nftables, подключайте VPN и следите за трафиком в одной веб-панели. Если после изменения правил пропадёт доступ, агент вернёт подтверждённую конфигурацию.</p>
+<div class="actions"><a class="button" href="#download">Скачать GFW <span aria-hidden="true">↓</span></a><a class="secondary" href="#panel">Посмотреть интерфейс <span aria-hidden="true">→</span></a></div>
+</div>
+<svg class="map" viewBox="0 0 570 414" role="img" aria-label="Схема прохождения трафика между WAN, локальной сетью и VPN через GFW">
+<defs>
+<pattern id="grid" width="22" height="22" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="#527e93" opacity=".35"/></pattern>
+<radialGradient id="fade"><stop offset=".58" stop-color="white"/><stop offset="1" stop-color="black"/></radialGradient>
+<mask id="m"><rect width="570" height="414" fill="url(#fade)"/></mask>
+<linearGradient id="surface" x2=".95" y2="1"><stop stop-color="#136766"/><stop offset="1" stop-color="#0a2132"/></linearGradient>
+<linearGradient id="edge" x2=".9" y2=".8"><stop stop-color="#bcfff0"/><stop offset=".45" stop-color="#46e7c8"/><stop offset="1" stop-color="#07959a"/></linearGradient>
+<path id="wan" d="M87 204H208"/>
+<path id="lan" d="M361 176H392Q406 176 406 162V116Q406 102 420 102H479"/>
+<path id="vpn" d="M361 236H392Q406 236 406 250V296Q406 310 420 310H479"/>
+<path id="shield" d="M280 82 374 123V203Q374 273 280 326Q186 273 186 203V123Z"/>
+</defs>
+<rect width="570" height="414" fill="url(#grid)" mask="url(#m)"/>
+<g fill="none" stroke="#20536a"><circle cx="280" cy="204" r="149" stroke-dasharray="3 7"/><circle cx="280" cy="204" r="177" opacity=".44"/>
+<g stroke="#2ea7a3" stroke-width="2"><use href="#wan"/><use href="#lan"/><use href="#vpn"/></g></g>
+<g fill="#adffef" class="packets">
+<circle r="4"><animateMotion dur="2.1s" repeatCount="indefinite"><mpath href="#wan"/></animateMotion></circle>
+<circle r="4"><animateMotion dur="2.6s" repeatCount="indefinite"><mpath href="#lan"/></animateMotion></circle>
+<circle r="4"><animateMotion dur="3s" repeatCount="indefinite"><mpath href="#vpn"/></animateMotion></circle>
+</g>
+<g fill="#0b2335" stroke="#26566a" stroke-width="1.5">
+<rect x="17" y="169" width="70" height="70" rx="17"/><rect x="479" y="67" width="70" height="70" rx="17"/><rect x="479" y="275" width="70" height="70" rx="17"/></g>
+<g fill="none" stroke="#78e6d8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+<circle cx="52" cy="204" r="16"/><ellipse cx="52" cy="204" rx="7" ry="16"/><path d="M36 204H68M40 194H64M40 214H64"/>
+<rect x="499" y="88" width="30" height="21" rx="3"/><path d="M514 109V116M505 116H523"/>
+<rect x="501" y="306" width="26" height="19" rx="4"/><path d="M506 306V301a8 8 0 0 1 16 0V306M514 314V318"/></g>
+<g fill="#a8c1d0" text-anchor="middle" font-family="monospace" font-size="14" letter-spacing="2"><text x="52" y="265">WAN</text><text x="514" y="163">LAN</text><text x="514" y="371">VPN</text></g>
+<use href="#shield" transform="translate(-28 0)" fill="#0d3641" stroke="#18616a"/>
+<use href="#shield" transform="translate(-14 0)" fill="#0c454b" stroke="#239399"/>
+<use href="#shield" fill="url(#surface)" stroke="url(#edge)" stroke-width="3"/>
+<use href="#shield" transform="translate(28 20.4) scale(.9)" fill="none" stroke="#59ffdf" opacity=".37"/>
+<g stroke="#72f5da" fill="none" stroke-width="4" stroke-linejoin="round"><rect x="238" y="153" width="84" height="55" rx="5"/><path d="M239 171H321M239 190H321M266 153V171M294 153V171M280 171V190M266 190V208M294 190V208"/></g>
+<text fill="#d4fff8" x="281" y="252" font-size="25" letter-spacing="4" text-anchor="middle" font-family="Arial, sans-serif" font-weight="bold">GFW</text>
+</svg></main></div>
+<section class="wrap view" id="panel">
+<p class="over">Панель администратора</p>
+<h2>Как устроен GFW</h2>
+<div class="tabs" role="group" aria-label="Выберите экран">
+<button aria-pressed="true" data-page="firewall">Правила</button><button aria-pressed="false" data-page="dashboard-xdp">Дашборд</button><button aria-pressed="false" data-page="et">Suricata</button><button aria-pressed="false" data-page="traffic">Журнал трафика</button></div>
+<p id="info" aria-live="polite">Фильтруйте правила по сетевым зонам, меняйте их порядок и проверяйте конфигурацию до применения.</p>
+<figure><a id="zoom" href="img/firewall.png" target="_blank" rel="noopener"><img src="img/firewall.png" id="screen" alt="Таблица правил GFW для LAN"></a>
+<figcaption>Демонстрационные данные <a id="full" href="img/firewall.png" target="_blank" rel="noopener">Открыть целиком ↗</a></figcaption></figure>
+</section>
+<section class="downloads" id="download"><div class="wrap">
+<p class="over">Сборка 2 · Предварительная версия</p><h2>Скачать GFW 0.22.7-dev.17</h2>
+<p>В каждом пакете есть веб-панель и Linux-агент. Выберите дистрибутив и архитектуру шлюза.</p>
+<div class="packages">
+<article><h3>ALT Linux p10</h3>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.17/gfw-0.22.7-dev.17-2.altp10.x86_64.rpm">x86-64 <span>RPM · 45 МиБ ↓</span></a>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.17/gfw-0.22.7-dev.17-2.altp10.aarch64.rpm">ARM64 <span>RPM · 43 МиБ ↓</span></a>
+</article>
+<article><h3>ALT Linux p11</h3>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.17/gfw-0.22.7-dev.17-2.altp11.x86_64.rpm">x86-64 <span>RPM · 45 МиБ ↓</span></a>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.17/gfw-0.22.7-dev.17-2.altp11.aarch64.rpm">ARM64 <span>RPM · 43 МиБ ↓</span></a>
+</article>
+<article><h3>Ubuntu 26.04 LTS</h3>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.17/gfw_0.22.7-dev.17-2.ubuntu26.04_amd64.deb">x86-64 <span>DEB · 44 МиБ ↓</span></a>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.17/gfw_0.22.7-dev.17-2.ubuntu26.04_arm64.deb">ARM64 <span>DEB · 42 МиБ ↓</span></a>
+</article>
+</div>
+<div class="links"><a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.17/SHA256SUMS">SHA256SUMS ↓</a><a href="https://github.com/rkislov/gfw/releases/tag/v0.22.7-dev.17">Что изменилось ↗</a><a href="https://github.com/rkislov/gfw/releases/latest">Стабильная версия ↗</a></div>
+</div></section>
+<section class="wrap docs" id="guide"><p class="over">Документация</p><h2>С чего начать</h2>
+<div class="guides">
+<a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.17/docs/single-package.md"><b>Установка и обновление ↗</b>Выбор пакета, резервная копия и запуск служб.</a>
+<a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.17/docs/administrator.md"><b>Администратору ↗</b>Сети, политики, мониторинг и доступ к панели.</a>
+<a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.17/docs/user.md"><b>Пользователю ↗</b>Личный кабинет, второй фактор и профили VPN.</a></div>
+</section>
+<footer><div class="wrap"><span>GFW · Кислов Роман Сергеевич</span><a href="https://github.com/rkislov/gfw/blob/main/LICENSE">Apache 2.0</a><a href="https://github.com/rkislov/gfw/issues">Сообщить о проблеме ↗</a></div></footer>
+</body></html>

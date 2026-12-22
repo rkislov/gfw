@@ -1,0 +1,17 @@
+const previews = {
+  firewall: ['Таблица правил GFW для LAN', document.querySelector('#info').textContent],
+  'dashboard-xdp': ['Дашборд GFW с графиком XDP', 'Следите за загрузкой шлюза, входящим и исходящим трафиком, блокировками XDP и подключениями VPN.'],
+  et: ['Подписки Emerging Threats', 'Выбирайте категории ET Open или ET Pro, задавайте действия и интервал обновления сигнатур и файловых IOC.'],
+  traffic: ['Поиск по журналу трафика', 'Ищите соединения и срабатывания правил по IP, сети, порту или протоколу. Объединяйте несколько условий поиска.']
+};
+const buttons = document.querySelectorAll('.tabs button');
+for (const tab of buttons) tab.addEventListener('click', () => {
+  for (const other of buttons) other.setAttribute('aria-pressed',String(tab===other));
+  const key=tab.dataset.page;
+  const url = 'img/'+key+'.png';
+  const picture=document.querySelector('#screen');
+  picture.alt=previews[key][0];
+  picture.src=url;
+  document.querySelector('#info').textContent=previews[key][1];
+  for (const a of document.querySelectorAll('#full,#zoom')) a.href=url;
+});
