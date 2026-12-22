@@ -35,8 +35,8 @@ em{font-style:normal;color:var(--lime)}
 section{padding:80px 0}
 .over{color:var(--teal);text-transform:uppercase;letter-spacing:1.6px}
 h2{font-size:clamp(32px,3vw,44px);line-height:1.2;letter-spacing:-.04em;margin:10px 0 22px}
-.tabs{display:flex;gap:12px;flex-wrap:wrap}
-.tabs button{background:white;border:1px solid var(--line);border-radius:7px;padding:7px 17px;font-size:15px;font-weight:600;color:var(--muted)}
+.tabs{display:flex;gap:8px;flex-wrap:wrap}
+.tabs button{background:white;border:1px solid var(--line);border-radius:7px;padding:7px 13px;font-size:15px;font-weight:600;color:var(--muted)}
 .tabs button:hover{background:#e8f7f5}
 .tabs [aria-pressed=true],.tabs [aria-pressed=true]:hover{color:white;background:var(--teal);border-color:var(--teal)}
 #info,.downloads p:not(.over){font-size:17px;color:var(--muted);max-width:900px;margin:17px 0 24px}
