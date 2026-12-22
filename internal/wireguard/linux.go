@@ -200,6 +200,24 @@ func (l *Linux) Activate(c, old Config) error {
 	if e := l.Vault.Validate(c); e != nil {
 		return e
 	}
+	// Recovery of an unchanged journal must not tear down established sessions
+	// for the old mirrored keepalive. Only patch a fully verified device set.
+	if reflect.DeepEqual(c, old) {
+		patches := make(map[string][]wgtypes.PeerConfig)
+		if err := l.verify(c, patches); err == nil && len(patches) > 0 {
+			client, err := wgctrl.New()
+			if err != nil {
+				return err
+			}
+			defer client.Close()
+			for name, peers := range patches {
+				if err := client.ConfigureDevice(name, wgtypes.Config{Peers: peers}); err != nil {
+					return fmt.Errorf("WireGuard %s: обновление keepalive: %w", name, err)
+				}
+			}
+			return l.Verify(c)
+		}
+	}
 	scope := map[string][]Tunnel{}
 	for _, x := range []Config{old, c} {
 		for _, t := range x.Tunnels {
@@ -288,7 +306,7 @@ func (l *Linux) Activate(c, old Config) error {
 				continue
 			}
 			pub, _ := wgtypes.ParseKey(p.PublicKey)
-			duration := time.Duration(p.Keepalive) * time.Second
+			duration := time.Duration(t.gatewayKeepalive(p)) * time.Second
 			pc := wgtypes.PeerConfig{PublicKey: pub, ReplaceAllowedIPs: true, PersistentKeepaliveInterval: &duration}
 			if p.PSKRef != "" {
 				k, e := l.Vault.Key(p.PSKRef, "psk")
@@ -331,6 +349,12 @@ func (l *Linux) Activate(c, old Config) error {
 	return l.Verify(c)
 }
 func (l *Linux) Verify(c Config) error {
+	return l.verify(c, nil)
+}
+
+// With a non-nil patches map, also accept the exact pre-dev.20.4 interval.
+// This method only inspects devices. No change is made on a failed check.
+func (l *Linux) verify(c Config, patches map[string][]wgtypes.PeerConfig) error {
 	for _, t := range c.Tunnels {
 		if !t.Enabled {
 			if link, e := netlink.LinkByName(t.Name); e == nil && claimable(link, t) {
@@ -403,8 +427,17 @@ func (l *Linux) Verify(c Config) error {
 			}
 			count++
 			got, ok := peers[p.PublicKey]
-			if !ok || got.PersistentKeepaliveInterval != time.Duration(p.Keepalive)*time.Second {
-				return errors.New("состав peers или keepalive изменён")
+			if !ok {
+				return errors.New("состав peers изменён")
+			}
+			want := time.Duration(t.gatewayKeepalive(p)) * time.Second
+			if got.PersistentKeepaliveInterval != want {
+				if patches == nil || got.PersistentKeepaliveInterval != time.Duration(p.Keepalive)*time.Second {
+					return errors.New("keepalive peer изменён")
+				}
+				patches[t.Name] = append(patches[t.Name], wgtypes.PeerConfig{
+					PublicKey: got.PublicKey, UpdateOnly: true, PersistentKeepaliveInterval: &want,
+				})
 			}
 			var psk wgtypes.Key
 			if p.PSKRef != "" {
@@ -481,7 +514,7 @@ func (l *Linux) Status(c Config) ([]TunnelStatus, error) {
 			return nil, e
 		}
 		for _, p := range d.Peers {
-			ps := PeerStatus{PublicKey: p.PublicKey.String(), RXBytes: p.ReceiveBytes, TXBytes: p.TransmitBytes}
+			ps := PeerStatus{GatewayKeepalive: int(p.PersistentKeepaliveInterval / time.Second), PublicKey: p.PublicKey.String(), RXBytes: p.ReceiveBytes, TXBytes: p.TransmitBytes}
 			for _, wanted := range t.Peers {
 				if wanted.PublicKey == ps.PublicKey {
 					ps.ID = wanted.ID

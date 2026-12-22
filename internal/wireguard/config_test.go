@@ -99,3 +99,34 @@ func TestTunnelKeyCannotBeExportedAsClient(t *testing.T) {
 		t.Fatal("tunnel private key exported as client")
 	}
 }
+
+func TestGatewayKeepalive(t *testing.T) {
+	c, v := testConfig(t)
+	tun := c.Tunnels[0]
+	peer := tun.Peers[0]
+	if n := tun.gatewayKeepalive(peer); n != 0 {
+		t.Fatalf("roaming client has gateway interval %d", n)
+	}
+	profile, err := v.ClientProfile(c, tun.ID, peer.ID)
+	if err != nil || !strings.Contains(profile, "PersistentKeepalive = 25\n") {
+		t.Fatal("client interval missing", err)
+	}
+	for _, change := range []func(*Tunnel, *Peer){
+		func(_ *Tunnel, p *Peer) { p.Endpoint = "192.0.2.9:51820" },
+		func(_ *Tunnel, p *Peer) { p.KeyRef = "" },
+		func(_ *Tunnel, p *Peer) { p.ClientAddresses = nil },
+		func(_ *Tunnel, p *Peer) { p.ClientRoutes = nil },
+		func(t *Tunnel, _ *Peer) { t.ClientEndpoint = "" },
+	} {
+		x, y := tun, peer
+		change(&x, &y)
+		if x.gatewayKeepalive(y) != 25 {
+			t.Error("gateway interval changed for fixed or unmanaged peer")
+		}
+	}
+	tun.Peers[0].Keepalive = 0
+	profile, err = v.ClientProfile(c, tun.ID, peer.ID)
+	if err != nil || strings.Contains(profile, "PersistentKeepalive") {
+		t.Fatal("disabled client interval", err)
+	}
+}

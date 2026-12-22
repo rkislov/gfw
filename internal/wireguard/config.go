@@ -40,19 +40,34 @@ type Peer struct {
 	ClientRoutes    []string `json:"client_routes"`
 	ClientDNS       []string `json:"client_dns"`
 }
+
+func (t Tunnel) hasClientProfile(p Peer) bool {
+	return p.KeyRef != "" && t.ClientEndpoint != "" && len(p.ClientAddresses) > 0 && len(p.ClientRoutes) > 0
+}
+
+// A managed roaming client maintains its own NAT mapping. Its last learned
+// endpoint may be stale, so do not initiate periodic traffic from the gateway.
+func (t Tunnel) gatewayKeepalive(p Peer) int {
+	if p.Endpoint == "" && t.hasClientProfile(p) {
+		return 0
+	}
+	return p.Keepalive
+}
+
 type Plan struct {
 	CanApply bool     `json:"can_apply"`
 	Actions  []string `json:"actions"`
 	Warnings []string `json:"warnings"`
 }
 type PeerStatus struct {
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	PublicKey     string `json:"public_key"`
-	Endpoint      string `json:"endpoint"`
-	LastHandshake string `json:"last_handshake,omitempty"`
-	RXBytes       int64  `json:"rx_bytes"`
-	TXBytes       int64  `json:"tx_bytes"`
+	GatewayKeepalive int    `json:"gateway_keepalive"`
+	ID               string `json:"id"`
+	Name             string `json:"name"`
+	PublicKey        string `json:"public_key"`
+	Endpoint         string `json:"endpoint"`
+	LastHandshake    string `json:"last_handshake,omitempty"`
+	RXBytes          int64  `json:"rx_bytes"`
+	TXBytes          int64  `json:"tx_bytes"`
 }
 type TunnelStatus struct {
 	Name  string       `json:"name"`

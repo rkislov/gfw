@@ -197,7 +197,7 @@ func (v *Vault) ClientProfile(c Config, tunnelID, peerID string) (string, error)
 			if p.ID != peerID {
 				continue
 			}
-			if p.KeyRef == "" || t.ClientEndpoint == "" || len(p.ClientAddresses) == 0 || len(p.ClientRoutes) == 0 {
+			if !t.hasClientProfile(p) {
 				return "", errors.New("для экспорта нужны ключ клиента, внешний endpoint, адреса и маршруты клиента")
 			}
 			k, e := v.Key(p.KeyRef, "client")

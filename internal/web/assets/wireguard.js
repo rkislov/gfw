@@ -45,6 +45,7 @@ function wgRenderList() {
       controls.prepend(wgAction('Скачать профиль',() => wgDownload(t.id,p.id),
         wgBusy || wgDirty || !p.key_ref || !!wgState?.pending || wgState?.confirmed_revision !== wgSnapshot.revision));
       peers.push([p.name,t.name,p.enabled ? 'Включён' : 'Выключен',p.allowed_ips.join(', '),live?.endpoint || p.endpoint || '—',
+        live?.gateway_keepalive == null ? '—' : live.gateway_keepalive ? live.gateway_keepalive + ' с' : 'Выкл.',
         live?.last_handshake ? new Date(live.last_handshake).toLocaleString('ru-RU') : '—',
         live ? live.rx_bytes + ' / ' + live.tx_bytes : '—',controls]);
     }
@@ -57,7 +58,7 @@ function wgRenderList() {
       node('code',t.public_key,'text-xs'),String(t.peers.length),editActions(t.name,() => edit('wg-tunnel-form',t),remove)];
   });
   policyTable('wg-tunnels',['Имя','Состояние','Порт','Адреса','Публичный ключ','Пиры','Действия'],tunnels,'Туннелей пока нет.');
-  policyTable('wg-peers',['Пир','Туннель','Состояние','Разрешённые сети','Узел','Рукопожатие','Байты ↓ / ↑','Действия'],peers,
+  policyTable('wg-peers',['Пир','Туннель','Состояние','Разрешённые сети','Узел','Keepalive шлюза','Рукопожатие','Байты ↓ / ↑','Действия'],peers,
     tunnels.length ? 'Пиров пока нет.' : 'Сначала добавьте туннель WireGuard.');
 }
 function wgRender(){wgRenderList();wgDeviceInit();const select=$('wg-peer-form').elements.tunnel_id,selected=select.value;select.replaceChildren();for(const t of wgSnapshot?.config.tunnels||[]){const o=node('option',t.name);o.value=t.id;select.append(o);}if([...select.options].some(x=>x.value===selected))select.value=selected;}
