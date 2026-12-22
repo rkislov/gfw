@@ -46,6 +46,16 @@ const updates = (() => {
     const pending=p.phase==='pending';
     $('update-progress').textContent=({download:'Загрузка и проверка пакетов',rollback:'Возврат предыдущей версии',pending:'Проверьте доступ после обновления'}[p.phase]||'Установка')+' · '+p.next.version;
     $('update-hint').textContent=pending?'Проверьте SSH, доступ к панели и работу служб. Без подтверждения вернутся прежняя версия и настройки.':'Дождитесь перезапуска служб и снова войдите в панель. Не выключайте шлюз.';
+    if (p.phase==='download') {
+      $('update-hint').textContent='При обрыве связи загрузка продолжится автоматически. Службы пока работают.';
+      const d=data.progress;
+      if (d) {
+        const part=d.name===p.next.name?'Новая версия':'Пакет для отката';
+        const mb=n=>(n/1048576).toLocaleString('ru-RU',{maximumFractionDigits:1});
+        const amount=mb(d.bytes)+(d.total>0?' из '+mb(d.total):'')+' МиБ';
+        $('update-progress').textContent=part+' · '+amount+(d.retry?' · повтор № '+d.retry:'');
+      }
+    }
     $('update-actions').hidden=!pending;
     $('update-timer').textContent='';
     if (pending) {

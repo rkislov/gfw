@@ -45,7 +45,14 @@ type state struct {
 	History []event      `json:"history"`
 	Pending *transaction `json:"pending"`
 }
+type progress struct {
+	Name  string `json:"name"`
+	Bytes int64  `json:"bytes"`
+	Total int64  `json:"total"`
+	Retry int    `json:"retry"`
+}
 type view struct {
+	Progress *progress `json:"progress,omitempty"`
 	state
 	Current   Platform   `json:"current"`
 	Candidate *Candidate `json:"candidate"`
@@ -219,9 +226,16 @@ func (m *manager) apply(p transaction, actor, password string, seconds int) {
 	m.Lock()
 	current := m.Current
 	m.Unlock()
-	previous, e := m.host.prepare(m.gh, current, p.Next)
+	gh := m.gh
+	gh.report = func(v progress) {
+		m.Lock()
+		m.Progress = &v
+		m.Unlock()
+	}
+	previous, e := m.host.prepare(gh, current, p.Next)
 	m.Lock()
 	defer m.Unlock()
+	m.Progress = nil
 	if e == nil {
 		p.Previous = previous
 		e = m.activate(p, actor, password, seconds)

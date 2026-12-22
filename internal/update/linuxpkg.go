@@ -40,6 +40,10 @@ func atomic(path string, b []byte) error {
 	if e = os.Rename(f.Name(), path); e != nil {
 		return e
 	}
+	return syncDir(dir)
+}
+
+func syncDir(dir string) error {
 	d, e := os.Open(dir)
 	if e != nil {
 		return e
@@ -177,7 +181,7 @@ func (s system) prepare(g github, old Platform, next Candidate) (Candidate, erro
 	if e := enoughSpace(s.dir, "/var/lib/gfw-backup", "/usr"); e != nil {
 		return Candidate{}, e
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), downloadBudget)
 	defer cancel()
 	prev := Candidate{Version: old.Version, Name: old.name(old.Version)}
 	var e error
@@ -185,18 +189,28 @@ func (s system) prepare(g github, old Platform, next Candidate) (Candidate, erro
 	if e != nil {
 		return prev, fmt.Errorf("пакет для отката недоступен: %w", e)
 	}
+	if e = prune(s.dir, prev, next); e != nil {
+		return prev, e
+	}
 	for _, c := range []Candidate{prev, next} {
-		data, e := g.download(ctx, c)
-		if e != nil {
+		if e = g.download(ctx, c, s.dir); e != nil {
 			return prev, e
 		}
+	}
+	if e = ctx.Err(); e != nil {
+		return prev, e
+	}
+	for _, c := range []Candidate{prev, next} {
 		path := filepath.Join(s.dir, c.Name)
-		if e = atomic(path, data); e != nil {
+		if e = os.Rename(partial(s.dir, c), path); e != nil {
 			return prev, e
 		}
 		if e = verifyPackage(path, c); e != nil {
 			return prev, e
 		}
+	}
+	if e = syncDir(s.dir); e != nil {
+		return prev, e
 	}
 	if e = packageCommand(filepath.Join(s.dir, next.Name), false, true); e != nil {
 		return prev, e

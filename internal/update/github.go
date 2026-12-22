@@ -4,7 +4,6 @@ package update
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/sha256"
 	"crypto/x509"
 	_ "embed"
 	"encoding/hex"
@@ -102,37 +101,47 @@ type release struct {
 type github struct {
 	client *http.Client
 	key    ed25519.PublicKey
+	report func(progress)
 }
 
 func githubClient() github {
-	return github{&http.Client{Timeout: 4 * time.Minute, CheckRedirect: func(r *http.Request, via []*http.Request) error {
+	return github{client: &http.Client{CheckRedirect: func(r *http.Request, via []*http.Request) error {
 		u := r.URL
 		if len(via) > 4 || u.Scheme != "https" || u.User != nil || (u.Host != "release-assets.githubusercontent.com" && u.Host != "objects.githubusercontent.com" && u.Host != "github.com") {
 			return errors.New("redirect denied")
 		}
 		return nil
-	}}, publicKey()}
+	}}, key: publicKey()}
 }
 
 func (g github) get(ctx context.Context, url string, limit int64) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", "GFW-Update")
-	res, err := g.client.Do(req)
-	if err != nil {
-		return nil, errors.New("не удалось подключиться к GitHub")
-	}
-	defer res.Body.Close()
-	if res.StatusCode != 200 {
-		return nil, fmt.Errorf("GitHub вернул HTTP %d", res.StatusCode)
-	}
-	b, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
-	if err != nil || int64(len(b)) > limit || len(b) == 0 {
-		return nil, errors.New("неверный размер или ошибка загрузки")
-	}
-	return b, nil
+	var b []byte
+	err := retry(ctx, 2, time.Second, func() (bool, error) {
+		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return false, err
+		}
+		req.Header.Set("User-Agent", "GFW-Update")
+		res, err := g.client.Do(req)
+		if err != nil {
+			return true, errors.New("не удалось подключиться к GitHub")
+		}
+		defer res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			return transient(res.StatusCode), fmt.Errorf("GitHub вернул HTTP %d", res.StatusCode)
+		}
+		b, err = io.ReadAll(io.LimitReader(res.Body, limit+1))
+		if int64(len(b)) > limit {
+			return false, errors.New("превышен размер ответа GitHub")
+		}
+		if err != nil || len(b) == 0 {
+			return true, errors.New("неполный ответ GitHub")
+		}
+		return false, nil
+	})
+	return b, err
 }
 func asset(v, name string) string { return repository + "download/v" + v + "/" + name }
 func (g github) checksum(ctx context.Context, v, name string) (string, error) {
@@ -209,14 +218,4 @@ func (g github) check(ctx context.Context, channel string, p Platform) (*Candida
 		return nil, e
 	}
 	return best, nil
-}
-func (g github) download(ctx context.Context, c Candidate) ([]byte, error) {
-	b, e := g.get(ctx, asset(c.Version, c.Name), packageLimit)
-	if e != nil {
-		return nil, e
-	}
-	if fmt.Sprintf("%x", sha256.Sum256(b)) != c.SHA {
-		return nil, errors.New("SHA-256 пакета не совпадает с подписанным списком")
-	}
-	return b, nil
 }

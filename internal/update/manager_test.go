@@ -25,7 +25,7 @@ func (rt roundTrip) RoundTrip(r *http.Request) (*http.Response, error) {
 	if !ok {
 		code = 404
 	}
-	return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(b)), Header: make(http.Header)}, nil
+	return &http.Response{StatusCode: code, ContentLength: int64(len(b)), Body: io.NopCloser(strings.NewReader(b)), Header: make(http.Header)}, nil
 }
 func signed(t *testing.T, rt roundTrip, p Platform, key ed25519.PrivateKey) {
 	t.Helper()
@@ -43,7 +43,7 @@ func TestCatalog(t *testing.T) {
 	p := Platform{"altp11", "aarch64", "0.22.7-dev.19", "1"}
 	pub, priv, _ := ed25519.GenerateKey(nil)
 	rt := roundTrip{apiURL + "/latest": `{"tag_name":"v0.22.6"}`, apiURL + "?per_page=100": `[{"tag_name":"v0.22.7-dev.9","prerelease":true},{"tag_name":"v0.22.7-dev.20","prerelease":true},{"tag_name":"v0.22.7-dev.19.1","prerelease":true},{"tag_name":"v9.0.0","draft":true},{"tag_name":"v../bad"}]`}
-	g := github{&http.Client{Transport: rt}, pub}
+	g := github{client: &http.Client{Transport: rt}, key: pub}
 	ctx := context.Background()
 	if c, e := g.check(ctx, "stable", p); e != nil || c != nil {
 		t.Fatal("downgrade", e)
@@ -58,11 +58,11 @@ func TestCatalog(t *testing.T) {
 	if e != nil || c.Version != n.Version || c.Name != "gfw-0.22.7-dev.20-1.altp11.aarch64.rpm" {
 		t.Fatal(c, e)
 	}
-	if _, e = g.download(ctx, *c); e != nil {
+	if e = g.download(ctx, *c, t.TempDir()); e != nil {
 		t.Fatal(e)
 	}
 	rt[asset(c.Version, c.Name)] += "x"
-	if _, e = g.download(ctx, *c); e == nil {
+	if e = g.download(ctx, *c, t.TempDir()); e == nil {
 		t.Fatal("tampered package")
 	}
 	rt[asset(c.Version, "SHA256SUMS")] += "x"
