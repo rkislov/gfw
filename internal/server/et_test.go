@@ -199,3 +199,29 @@ func TestIDSUpdateTransaction(t *testing.T) {
 		t.Fatal("unexpected download after success or unconfirmed draft", downloads)
 	}
 }
+
+func TestRebuildLegacyETOnlyWithSameArchive(t *testing.T) {
+	s := etServer(t)
+	raw := etArchive(t, 1)
+	cat, err := ids.ParseET("et-open", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := cat.Pin(map[string]string{"example": "alert"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.Dependencies = nil
+	for _, tc := range []struct {
+		archive []byte
+		rebuild bool
+	}{{etArchive(t, 2), false}, {raw, true}} {
+		if err = s.feed.et.vault.Put("et-open", etCache{Archive: tc.archive}); err != nil {
+			t.Fatal(err)
+		}
+		out, err := s.resolveET(old, old)
+		if err != nil || out.Digest != old.Digest || (out.Dependencies != nil) != tc.rebuild {
+			t.Fatal(err, tc.rebuild)
+		}
+	}
+}

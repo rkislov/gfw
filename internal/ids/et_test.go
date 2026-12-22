@@ -71,3 +71,54 @@ func TestETImportAndSplit(t *testing.T) {
 		}
 	}
 }
+
+func TestETFlowbitClosure(t *testing.T) {
+	cat := Catalog{Source: "et-open", rules: map[string][]etRule{
+		"policy": {{1, `alert tcp any any -> any any (msg:"quoted; flowbits:isset,fake;"; flowbits:isset,a|b; sid:1;)`}},
+		"other": {
+			{2, `alert tcp any any -> any any (flowbits:set,a; flowbits:isset,c; sid:2;)`},
+			{3, `alert tcp any any -> any any (flowbits:set,b; flowbits:set,a; flowbits:noalert; sid:3;)`},
+			{4, `alert tcp any any -> any any (flowbits:toggle,c; flowbits:isnotset,a; sid:4;)`},
+			{5, `alert tcp any any -> any any (flowbits:set,unused; sid:5;)`},
+		},
+	}}
+	actions := map[string]string{"policy": "drop"}
+	s, err := cat.Pin(actions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Count != 4 || s.Dependencies == nil || *s.Dependencies != 3 || len(s.Categories) != 1 {
+		t.Fatal("wrong selection")
+	}
+	rules, err := s.render(true, "")
+	if err != nil || !strings.HasPrefix(rules, "drop tcp") || strings.Count(rules, "drop tcp") != 1 || strings.Count(rules, "flowbits:noalert;") != 3 || strings.Contains(rules, "sid:5;") {
+		t.Fatal(err, rules)
+	}
+	if _, err = s.render(false, "alert tcp any any -> any any (sid:2;)"); err == nil {
+		t.Fatal("duplicate local SID accepted")
+	}
+	again, err := cat.Pin(actions)
+	if err != nil || !bytes.Equal(s.Packed, again.Packed) {
+		t.Fatal("unstable dependency order", err)
+	}
+	delete(cat.rules, "other")
+	if _, err = cat.Pin(actions); err == nil {
+		t.Fatal("missing setter accepted")
+	}
+}
+
+func TestETFlowbitsKeepSelectedPolicy(t *testing.T) {
+	cat := Catalog{Source: "et-open", rules: map[string][]etRule{
+		"one":   {{1, `alert tcp any any -> any any (flowbits:isset,one; sid:1;)`}},
+		"two":   {{2, `alert tcp any any -> any any (flowbits:set,one; sid:2;)`}},
+		"three": {{3, `alert tcp any any -> any any (flowbits:set,one; sid:3;)`}},
+	}}
+	s, err := cat.Pin(map[string]string{"one": "alert", "two": "drop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules, err := s.render(true, "")
+	if err != nil || s.Count != 2 || *s.Dependencies != 0 || !strings.Contains(rules, "drop tcp") || strings.Contains(rules, "noalert") {
+		t.Fatal(err, rules)
+	}
+}

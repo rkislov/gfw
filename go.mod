@@ -10,6 +10,7 @@ require (
 	github.com/jackc/pgx/v5 v5.11.0
 	github.com/miekg/dns v1.1.73
 	github.com/prometheus/client_golang v1.25.0
+	github.com/safchain/ethtool v0.7.0
 	github.com/semihalev/sdns v1.9.1
 	github.com/stretchr/testify v1.12.1
 	github.com/strongswan/govici v0.8.2

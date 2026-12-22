@@ -125,6 +125,9 @@ func NewRuntime(path, work, state string, uid, gid uint32) (*Runtime, error) {
 	if err = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		return fail(errors.New("IDS runtime is owned by another agent"))
 	}
+	if err = restoreOffloads(work); err != nil {
+		return fail(err)
+	}
 	entries, err := os.ReadDir(work)
 	if err != nil {
 		return fail(err)
@@ -254,6 +257,8 @@ vars:
     DNP3_PORTS: 20000
     MODBUS_PORTS: 502
     FILE_DATA_PORTS: "[$HTTP_PORTS,110,143]"
+capture:
+  disable-offloading: false
 default-log-dir: %q
 default-rule-path: %q
 rule-files: [local.rules]
@@ -525,6 +530,13 @@ func (r *Runtime) stop() error {
 	return nil
 }
 
+func (r *Runtime) stopSensors() error {
+	if err := errors.Join(r.stop(), r.passive.stop()); err != nil {
+		return err
+	}
+	return restoreOffloads(r.work)
+}
+
 func (r *Runtime) Activate(c Config) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -532,7 +544,10 @@ func (r *Runtime) Activate(c Config) error {
 		return err
 	}
 	main, passive := c.split()
-	err := errors.Join(r.stop(), r.passive.stop())
+	err := r.stopSensors()
+	if err == nil {
+		err = r.configureOffloads(c)
+	}
 	if err == nil {
 		err = r.start(main)
 	}
@@ -541,7 +556,7 @@ func (r *Runtime) Activate(c Config) error {
 	}
 	r.error = ""
 	if err != nil {
-		err = errors.Join(err, r.stop(), r.passive.stop())
+		err = errors.Join(err, r.stopSensors())
 		r.error = err.Error()
 	}
 	return err
@@ -711,7 +726,7 @@ func (r *Runtime) Logs() []string {
 func (r *Runtime) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if err := errors.Join(r.stop(), r.passive.stop()); err != nil {
+	if err := r.stopSensors(); err != nil {
 		return err
 	}
 	return errors.Join(r.db.Close(), r.lock.Close())

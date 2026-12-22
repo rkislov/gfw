@@ -34,8 +34,12 @@ const idsStarterRule = 'alert icmp any any -> $HOME_NET any (msg:"GFW ICMP echo 
 let etRequest = 0, etLoading = false, etCatalog = null, etSelection = {}, etDigest = '';
 function etSummary() {
   const names = Object.keys(etSelection);
-  const total = etCatalog?.digest === etDigest ? names.reduce((n,k) => n + (etCatalog?.counts[k] || 0), 0) : idsDraft?.config.et?.count;
-  $('et-count').textContent = 'Выбрано категорий · ' + names.length + '   /   Сигнатур · ' + (total?.toLocaleString('ru-RU') || '—');
+  const saved = idsDraft?.config.et;
+  const same = saved?.digest === etDigest && names.length === Object.keys(saved.categories).length &&
+    names.every(k => saved.categories[k] === etSelection[k]);
+  const total = same ? saved.count : etCatalog?.digest === etDigest ? names.reduce((n,k) => n + (etCatalog?.counts[k] || 0), 0) : null;
+  $('et-count').textContent = 'Выбрано категорий · ' + names.length + '   /   Сигнатур · ' + (total?.toLocaleString('ru-RU') || '—') +
+    (same && saved.dependencies ? ' · из них вспомогательных без оповещений — ' + saved.dependencies : '');
 }
 function etRender() {
   const rows = $('et-rows');

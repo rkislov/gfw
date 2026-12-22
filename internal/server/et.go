@@ -154,18 +154,27 @@ func (s *Server) resolveET(selection, old *ids.Subscription) (*ids.Subscription,
 	if selection.Source == "" {
 		return nil, nil
 	}
-	if old != nil && old.Source == selection.Source && old.Digest == selection.Digest && maps.Equal(old.Categories, selection.Categories) {
+	same := old != nil && old.Source == selection.Source && old.Digest == selection.Digest && maps.Equal(old.Categories, selection.Categories)
+	// Rebuild legacy selections only from the identical cached archive. Keep
+	// offline pins usable even when the catalog has moved on.
+	if same && (old.Dependencies != nil || s.feed == nil) {
 		return old, nil
 	}
 	if s.feed == nil {
 		return nil, errors.New("Хранилище подписок недоступно")
 	}
 	data, err := s.feed.et.load(selection.Source)
+	if same && err != nil {
+		return old, nil
+	}
 	if err != nil {
 		return nil, err
 	}
 	cat, err := ids.ParseET(selection.Source, data.Archive)
 	if err != nil || cat.Digest != selection.Digest {
+		if same {
+			return old, nil
+		}
 		return nil, errors.New("Загрузите актуальный каталог ET и проверьте категории")
 	}
 	return cat.Pin(selection.Categories)

@@ -218,6 +218,9 @@ func Preview(c Config) Plan {
 	}
 	if c.Enabled && c.ET != nil {
 		p.Actions = append(p.Actions, fmt.Sprintf("%s · категорий %d, сигнатур %d", c.ET.Source, len(c.ET.Categories), c.ET.Count))
+		if c.ET.Dependencies != nil && *c.ET.Dependencies > 0 {
+			p.Actions = append(p.Actions, fmt.Sprintf("Из них вспомогательных правил flowbits без оповещений и блокировок — %d", *c.ET.Dependencies))
+		}
 	}
 	if c.Enabled && c.FileIOC != nil {
 		p.Actions = append(p.Actions, fmt.Sprintf("Файловые IOC HTTP: %d хэшей, снимок %s", c.FileIOC.Count(), c.FileIOC.Snapshot))

@@ -7,7 +7,8 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-User=root
+# Keep the system default UID. Explicit User=root can lose CAP_SETUID
+# on systemd 259 with sandboxing. Sensors run under their own UID.
 Group=gfw
 UMask=0077
 Environment=GFW_CAPTURE_QUOTA_MIB=512

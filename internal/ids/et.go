@@ -25,11 +25,12 @@ const (
 )
 
 type Subscription struct {
-	Source     string            `json:"source"`
-	Categories map[string]string `json:"categories"`
-	Digest     string            `json:"digest"`
-	Count      int               `json:"count"`
-	Packed     []byte            `json:"packed,omitempty"`
+	Dependencies *int              `json:"dependencies,omitempty"` // nil on snapshots built before flowbit resolution
+	Source       string            `json:"source"`
+	Categories   map[string]string `json:"categories"`
+	Digest       string            `json:"digest"`
+	Count        int               `json:"count"`
+	Packed       []byte            `json:"packed,omitempty"`
 }
 type etRule struct {
 	sid  uint64
@@ -149,13 +150,23 @@ func (c *Catalog) Pin(actions map[string]string) (*Subscription, error) {
 			}
 		}
 	}
+	deps, err := c.dependencies(actions, seen)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range deps {
+		if _, err = io.WriteString(writer, r.line+"\n"); err != nil {
+			return nil, err
+		}
+	}
+	n := len(deps)
 	if err := writer.Close(); err != nil {
 		return nil, err
 	}
 	if out.Len() > 16<<20 {
 		return nil, errors.New("ET: выберите меньше категорий, превышен лимит 16 МиБ после сжатия")
 	}
-	return &Subscription{Source: c.Source, Categories: maps.Clone(actions), Digest: c.Digest, Count: len(seen), Packed: out.Bytes()}, nil
+	return &Subscription{Source: c.Source, Categories: maps.Clone(actions), Digest: c.Digest, Count: len(seen), Dependencies: &n, Packed: out.Bytes()}, nil
 }
 
 // Recheck the received snapshot on the agent, including after journal recovery.
