@@ -427,3 +427,13 @@ body:has(dialog[open]) { overflow: hidden; }
   #app:has(#page-netdiag:not([hidden])) #related-pages { flex-wrap: wrap; }
   #app:has(#page-netdiag:not([hidden])) #related-pages a { font-size: 12px; padding: 7px 9px; }
 }
+
+.wan-hint { color:var(--muted); font-size:13px; margin:12px 0; line-height:1.55 }
+.wan-options { display:flex; flex-wrap:wrap; align-items:center; gap:16px; padding-top:14px; border-top:1px solid var(--line); font-size:13px }
+.wan-options details { flex-basis:100% }
+.wan-options summary { cursor:pointer; color:var(--teal); font-weight:600 }
+.wan-badge { display:inline-flex; border-radius:5px; padding:3px 8px; background:#fff3d3; color:#804d09; font-weight:600; white-space:nowrap }
+.wan-badge.healthy { color:#00665d; background:#dcf6ec }
+.wan-badge.down { color:#a61b32; background:#fee6ea }
+#app :is(#multiwan-status,#overview-wan) .grid-table td:last-child {width:auto; min-width:90px;white-space:nowrap}
+#app :is(#multiwan-status,#overview-wan) .grid-table td {font-variant-numeric:tabular-nums}

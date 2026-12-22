@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -62,6 +63,7 @@ type record struct {
 	Attempts []time.Time
 }
 type snapshot struct {
+	WANLast  int64
 	Config   Config
 	Records  map[string]record
 	Seq      int64
@@ -205,7 +207,7 @@ func (m *Monitor) Observe(now time.Time, checks []Check, siemRev int64) ([]Check
 		if c.NIC != nil {
 			c.observeNIC(prev[c.ID].NIC)
 		}
-		if c.State == "unknown" {
+		if c.State == "unknown" || strings.HasPrefix(c.ID, "gateway/") {
 			continue
 		}
 		if prev[c.ID].State != "error" && !m.Records[c.ID].Open {
@@ -331,6 +333,27 @@ func (m *Monitor) Finish(j Job, now time.Time, success, obsolete bool) error {
 			m.Delivery[j.Channel] = "Ошибка, ожидается повтор"
 		}
 		return m.vault.Put("monitor", m.snapshot)
+	}
+	return nil
+}
+
+func (m *Monitor) WANTransitions(events []Event, siemRev int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	before := m.snapshot
+	for _, e := range events {
+		if e.ID <= m.WANLast {
+			continue
+		}
+		m.event(e.At, e.Kind, e.Name, e.Detail, siemRev, true)
+		m.WANLast = e.ID
+	}
+	if before.WANLast == m.WANLast {
+		return nil
+	}
+	if err := m.vault.Put("monitor", m.snapshot); err != nil {
+		m.snapshot = before
+		return err
 	}
 	return nil
 }

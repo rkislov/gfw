@@ -1,0 +1,35 @@
+package netconfig
+
+import "testing"
+
+func TestGatewayPolicies(t *testing.T) {
+	c := topology()
+	c.MultiWAN = &MultiWAN{Enabled: true, Mode: "failover", IntervalSeconds: 5, TimeoutMillis: 1000, FailureCount: 2, RecoveryCount: 3,
+		WANs:     []WAN{{Interface: "br100", Gateway: "192.0.2.254", Metric: 100, Weight: 1, Targets: []string{"203.0.113.2:443"}}},
+		Groups:   []GatewayGroup{{Name: "Office", Family: 4, Members: []GatewayMember{{Interface: "br100", Tier: 1}}}},
+		Policies: []WANPolicy{{Interface: "lan0", Group: "Office", Source: "10.0.0.0/8", Protocol: "tcp", Port: 443}},
+	}
+	if err := Validate(c); err != nil {
+		t.Fatal(err)
+	}
+	for i, mutate := range []func(*MultiWAN){
+		func(m *MultiWAN) { m.Policies[0].Source = "10.0.0.1/8" },
+		func(m *MultiWAN) { m.Policies[0].Destination = "::/0" },
+		func(m *MultiWAN) { m.Policies[0].Group = "absent" },
+		func(m *MultiWAN) { m.Policies[0].Protocol = "any" },
+		func(m *MultiWAN) { m.Policies[0].Interface = "br100" },
+		func(m *MultiWAN) { m.Groups[0].Members[0].Tier = 9 },
+		func(m *MultiWAN) { m.Groups[0].Family = 6 },
+		func(m *MultiWAN) { m.WANs[0].Targets[0] = "192.0.2.1:443" },
+		func(m *MultiWAN) { m.WANs[0].MaxLatency = 1001 },
+	} {
+		copy := Canonical(c)
+		mutate(copy.MultiWAN)
+		if Validate(copy) == nil {
+			t.Fatalf("invalid policy %d accepted", i)
+		}
+		if Validate(c) != nil {
+			t.Fatal("aliased configuration")
+		}
+	}
+}

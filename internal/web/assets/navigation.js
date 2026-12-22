@@ -74,7 +74,7 @@ const panelNav = (() => {
   const modules = {
     netdiag:{ping:'Ping',traceroute:'Traceroute',dnslookup:'DNS Lookup',neighbors:'ARP / NDP',liveroutes:'Таблица маршрутов',vpncheck:'Диагностика VPN'},
     network:{assignments:'Назначения и адреса',network:'Обзор интерфейсов'},
-    routing:{multiwan:'Шлюзы и Multi-WAN',routes:'Статические маршруты'},
+    routing:{multiwan:'Шлюзы',wanGroups:'Группы шлюзов',wanRules:'Правила маршрутизации',routes:'Статические маршруты'},
     dns:{dns:'Настройки DNS',zones:'Локальные зоны',queries:'Запросы DNS'},
     dhcp:{dhcp:'Настройки DHCP',pools:'Пулы и резервации',leases:'Аренды DHCP'},
     wireguard:{wireguard:'Туннели WireGuard',peers:'Пиры и трафик',wgdevice:'Подключить устройство'},
@@ -96,7 +96,7 @@ const panelNav = (() => {
     ['chart','Отчёты',{health:'Система',bandwidth:'Трафик и XDP',queries:'Запросы DNS'}],
     ['system','Система',{
       updates:'Обновления', 'Доступ':{users:'Пользователи и вход'}, 'Конфигурация':{setup:'Мастер подключения',backups:'Резервные копии',backupSchedule:'Расписание копий',backupHistory:'История изменений'},
-      ...modules.routing, 'Настройки':{sysctl:'Производительность',logsettings:'Сбор и ClickHouse'},
+      'Маршрутизация':modules.routing, 'Настройки':{sysctl:'Производительность',logsettings:'Сбор и ClickHouse'},
       'Доверие':{pki:'Сертификаты и ACME'}, 'Журналы':{audit:'Аудит и SIEM'},
       'Диагностика':{running:'Состояние служб',incidents:'История событий',notifications:'Уведомления и восстановление'}
     }],

@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/rkislov/gfw/internal/metrics"
 	"github.com/rkislov/gfw/internal/monitor"
@@ -13,6 +14,7 @@ import (
 )
 
 type MonitorState struct {
+	WANEvents   []monitor.Event `json:"wan_events,omitempty"`
 	Checks      []monitor.Check `json:"checks"`
 	Pending     bool            `json:"pending"`
 	Collector   bool            `json:"collector"`
@@ -60,6 +62,17 @@ func (m *Manager) monitorState() MonitorState {
 		c.Revision = rev
 		c.Restart = active && restart
 		s.Checks = append(s.Checks, c)
+	}
+	s.WANEvents = slices.Clone(m.wanEvents)
+	if len(m.wanStatus) > 0 || m.wanError != "" {
+		add("wan-routing", "Маршрутизация Multi-WAN", true, m.wanError == "", m.wanError, m.j.NetworkRevision, false)
+		for _, w := range m.wanStatus {
+			check := monitor.Probe("gateway/"+w.Interface+"/"+w.Gateway, "Шлюз "+w.Name, true, w.State != "down", wanDetail(w))
+			if w.State == "checking" || w.State == "degraded" {
+				check.State = "unknown"
+			}
+			s.Checks = append(s.Checks, check)
+		}
 	}
 	sc := m.servicesConfig()
 	active := sc.DNS.Enabled || sc.DHCP.Enabled
@@ -243,4 +256,46 @@ func sameDropCounts(a, b []xdpguard.Port) bool {
 		}
 	}
 	return true
+}
+
+func wanDetail(w WANStatus) string {
+	state := w.Error
+	if state == "" {
+		state = fmt.Sprintf("%.1f мс", w.LatencyMS)
+	}
+	return fmt.Sprintf("%s · %s · %s · потери TCP %.1f%%", w.Interface, w.Gateway, state, w.Loss)
+}
+
+// Preserve short failovers between polls. The monitor persists its cursor
+// together with the delivery queue, allowing retries without duplicate alerts.
+func (m *Manager) recordWANChanges(before []WANStatus) {
+	var active []string
+	for _, w := range m.wanStatus {
+		if w.Active {
+			active = append(active, w.Interface)
+		}
+	}
+	path := strings.Join(active, ", ")
+	if path == "" {
+		path = "нет доступных каналов"
+	}
+	for i, w := range m.wanStatus {
+		wasDown := i < len(before) && before[i].State == "down"
+		if wasDown == (w.State == "down") {
+			continue
+		}
+		kind := "incident"
+		if wasDown {
+			kind = "recovered"
+		}
+		at := m.now().UTC()
+		id := at.UnixNano()
+		if n := len(m.wanEvents); n > 0 {
+			id = max(id, m.wanEvents[n-1].ID+1)
+		}
+		m.wanEvents = append(m.wanEvents, monitor.Event{ID: id, At: at, Kind: kind, Name: "Шлюз " + w.Name, Detail: wanDetail(w) + " · Выход по умолчанию — " + path})
+		if len(m.wanEvents) > 128 {
+			m.wanEvents = m.wanEvents[1:]
+		}
+	}
 }

@@ -65,6 +65,9 @@ func (m *Manager) restoreTransition() error {
 		} else if e = m.network.Activate(to, from); e != nil {
 			return errors.Join(e, m.network.Restore(previous))
 		}
+		if e = m.activateWAN(to, from); e != nil {
+			return e
+		}
 	}
 	if !reflect.DeepEqual(old.WireGuardConfirmed, m.j.WireGuardConfirmed) {
 		if m.wireguard == nil {

@@ -297,6 +297,11 @@ func (s *Server) serviceChecks(ctx context.Context, c monitor.Config, siem store
 		default:
 			add(monitor.Probe("agent", "Linux-агент", true, true, "На связи"))
 			add(st.Checks...)
+			if len(st.WANEvents) > 0 && s.monitor != nil {
+				if err := s.monitor.WANTransitions(st.WANEvents, siem.Revision); err != nil {
+					slog.Error("monitor cannot persist gateway transitions")
+				}
+			}
 		}
 	} else {
 		add(monitor.Probe("agent", "Linux-агент", false, false, ""))

@@ -17,6 +17,7 @@ import (
 	"github.com/rkislov/gfw/internal/feed"
 	"github.com/rkislov/gfw/internal/ids"
 	"github.com/rkislov/gfw/internal/ipsec"
+	"github.com/rkislov/gfw/internal/monitor"
 	"github.com/rkislov/gfw/internal/netconfig"
 	"github.com/rkislov/gfw/internal/openvpn"
 	"github.com/rkislov/gfw/internal/policy"
@@ -118,6 +119,8 @@ type Manager struct {
 	ipsec        ipsec.Backend
 	stopping     bool
 	wanStatus    []WANStatus
+	wanEvents    []monitor.Event
+	wanError     string
 	wanRuntime   wanRuntime
 	openvpn      openvpn.Backend
 	wireguard    wireguard.Backend
@@ -422,6 +425,9 @@ func (m *Manager) rollback(reason string) (Record, error) {
 		} else {
 			err = m.network.Restore(p.Network.Previous)
 			if err == nil {
+				err = m.activateWAN(m.networkConfig(), p.Network.Target)
+			}
+			if err == nil {
 				err = m.restartNetworkConsumers()
 			}
 		}
@@ -452,9 +458,6 @@ func (m *Manager) rollback(reason string) (Record, error) {
 		p.Record.Status = "rollback_failed"
 		p.Record.Error = "rules restored, but completion was not persisted: " + err.Error()
 		return p.Record, err
-	}
-	if p.Network != nil {
-		m.wanRuntime = wanRuntime{}
 	}
 	return r, nil
 }
@@ -552,6 +555,9 @@ func (m *Manager) confirm(id string) (Record, error) {
 			err = errors.New("network backend disabled")
 		} else {
 			err = m.network.Verify(p.Network.Target)
+			if err == nil {
+				err = m.maintainMultiWAN()
+			}
 			if err == nil && m.j.OpenVPNConfirmed != nil {
 				if m.openvpn == nil {
 					err = errors.New("OpenVPN disabled")
@@ -623,9 +629,6 @@ func (m *Manager) confirm(id string) (Record, error) {
 	if err = m.save(m.j); err != nil {
 		m.j = old
 		return Record{}, fmt.Errorf("confirmation not durable: %w", err)
-	}
-	if p.Network != nil {
-		m.wanRuntime = wanRuntime{}
 	}
 	if p.IDS != nil {
 		m.ipsConfirmed = nil

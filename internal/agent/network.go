@@ -14,6 +14,11 @@ import (
 )
 
 type WANStatus struct {
+	Name      string    `json:"name"`
+	LatencyMS float64   `json:"latency_ms"`
+	Loss      float64   `json:"loss_percent"`
+	Samples   int       `json:"samples"`
+	Groups    []string  `json:"groups,omitempty"`
 	Interface string    `json:"interface"`
 	Gateway   string    `json:"gateway"`
 	State     string    `json:"state"`
@@ -35,6 +40,7 @@ type NetworkRequest struct {
 	Config         netconfig.Config `json:"config"`
 }
 type NetworkState struct {
+	WANError          string           `json:"wan_error,omitempty"`
 	Backend           string           `json:"backend,omitempty"`
 	Enabled           bool             `json:"enabled"`
 	ConfirmedRevision int64            `json:"confirmed_revision"`
@@ -66,7 +72,7 @@ func (m *Manager) networkMode() string {
 func (m *Manager) NetworkState() NetworkState {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s := NetworkState{Backend: m.networkMode(), Enabled: m.network != nil, ConfirmedRevision: m.j.NetworkRevision, Confirmed: m.networkConfig(), History: append([]Record{}, m.j.History...), LAN: m.safety.LANInterface, WANs: append([]WANStatus{}, m.wanStatus...)}
+	s := NetworkState{WANError: m.wanError, Backend: m.networkMode(), Enabled: m.network != nil, ConfirmedRevision: m.j.NetworkRevision, Confirmed: m.networkConfig(), History: append([]Record{}, m.j.History...), LAN: m.safety.LANInterface, WANs: append([]WANStatus{}, m.wanStatus...)}
 	if m.j.Pending != nil {
 		r := m.j.Pending.Record
 		s.Pending = &r
@@ -88,7 +94,7 @@ func (m *Manager) NetworkPlan(c netconfig.Config) (netconfig.Plan, error) {
 		plan.Warnings = append(plan.Warnings, "После изменения интерфейсов слушатели DNS/DHCP будут привязаны заново; возможна краткая пауза.")
 	}
 	if c.MultiWAN != nil && c.MultiWAN.Enabled {
-		plan.Warnings = append(plan.Warnings, "Multi-WAN проверяет каналы TCP-подключением к числовым IP и динамически удаляет недоступные default routes. Балансировка работает через ECMP; существующие соединения могут оборваться при отказе канала.")
+		plan.Warnings = append(plan.Warnings, "Multi-WAN проверяет каналы TCP-подключением к числовым IP и переключает маршруты в отдельных таблицах. Балансировка работает через ECMP; существующие соединения могут оборваться при отказе канала.")
 	}
 	if c.QoS != nil && len(c.QoS.Interfaces) > 0 {
 		plan.Warnings = append(plan.Warnings, "QoS заменяет корневой qdisc выбранных интерфейсов на управляемый HTB/fq_codel. При откате исходный стандартный qdisc будет восстановлен; пользовательские qdisc заранее защищены проверкой.")
@@ -143,6 +149,10 @@ func (m *Manager) NetworkApply(req NetworkRequest) (Record, error) {
 	// Older agents must refuse the journal instead of silently discarding the
 	// network recovery fields on a downgrade.
 	m.j.Version = max(m.j.Version, 2)
+	if req.Config.MultiWAN != nil && req.Config.MultiWAN.Enabled {
+		// Older agents do not know how to remove the tagged routing tables.
+		m.j.Version = max(m.j.Version, 17)
+	}
 	if previous.Netplan != nil {
 		m.j.Version = max(m.j.Version, 14)
 	}
@@ -170,6 +180,10 @@ func (m *Manager) NetworkApply(req NetworkRequest) (Record, error) {
 		_, rb := m.rollback("network apply failed: " + err.Error())
 		return Record{}, errors.Join(err, rb)
 	}
+	if err = m.activateWAN(req.Config, m.networkConfig()); err != nil {
+		_, rb := m.rollback("Multi-WAN: " + err.Error())
+		return Record{}, errors.Join(err, rb)
+	}
 	if err = m.restartNetworkConsumers(); err != nil {
 		_, rb := m.rollback("service rebind after network change failed: " + err.Error())
 		return Record{}, errors.Join(err, rb)
@@ -187,6 +201,16 @@ func (m *Manager) NetworkApply(req NetworkRequest) (Record, error) {
 }
 
 func (m *Manager) checkZoneDependencies(c netconfig.Config) error {
+	if mw := c.MultiWAN; mw != nil && mw.Enabled {
+		for _, w := range mw.WANs {
+			if w.Interface == m.safety.LANInterface {
+				return errors.New("Multi-WAN: защищённый LAN нельзя назначить внешним шлюзом")
+			}
+		}
+		if err := preflightWAN(); err != nil {
+			return err
+		}
+	}
 	if err := m.checkIDSNetwork(c); err != nil {
 		return err
 	}

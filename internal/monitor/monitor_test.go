@@ -265,3 +265,24 @@ func TestSMTP(t *testing.T) {
 		})
 	}
 }
+
+func TestWANShortOutageAndReplay(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	m := openTest(t, dir)
+	c := m.View().Settings
+	c.SIEM = true
+	if err := m.Save(c, false, false); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	batch := []Event{{ID: 1, At: now, Kind: "incident", Name: "WAN A"}, {ID: 2, At: now.Add(time.Second), Kind: "recovered", Name: "WAN A"}}
+	for range 2 {
+		if err := m.WANTransitions(batch, 5); err != nil {
+			t.Fatal(err)
+		}
+		m = openTest(t, dir)
+		if v := m.View(); v.Queued != 2 || len(v.Events) != 2 || v.Events[0].Kind != "recovered" {
+			t.Fatal(v)
+		}
+	}
+}

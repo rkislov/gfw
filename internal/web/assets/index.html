@@ -33,6 +33,7 @@
   <script src="/assets/identity.js" defer></script>
   <script src="/assets/sysctl.js" defer></script>
   <script src="/assets/editors.js" defer></script>
+  <script src="/assets/multiwan.js" defer></script>
 </head>
 <body class="bg-slate-50 text-slate-900 antialiased">
   <section id="login" class="min-h-screen grid place-items-center p-6">
@@ -286,7 +287,11 @@
               <canvas id="overview-link-chart" class="block h-36 w-full" role="img" aria-label="Входящий и исходящий трафик за две минуты"></canvas>
               <p id="overview-link-note" class="mt-2 text-xs text-slate-500">Собираем замеры…</p>
             </section>
-            <section data-widget="xdp" data-title="Фильтрация XDP" class="min-w-0 rounded-xl border border-slate-200 bg-white p-5 xl:col-span-2">
+            <section data-widget="wan" data-title="Шлюзы и Multi-WAN" class="min-w-0 rounded-xl border border-slate-200 bg-white p-5 xl:col-span-2">
+ <div class="module-title"><h2>Шлюзы и Multi-WAN</h2><a class="text-link" href="#multiwan">Настроить ↗</a></div>
+ <div id="overview-wan" class="table-wrap"></div>
+ </section>
+ <section data-widget="xdp" data-title="Фильтрация XDP" class="min-w-0 rounded-xl border border-slate-200 bg-white p-5 xl:col-span-2">
               <div class="flex flex-wrap items-center justify-between gap-3">
                 <div class="flex flex-wrap items-center gap-3"><h2 class="font-semibold"><a href="#xdp" class="hover:underline">Фильтрация XDP</a></h2><span id="overview-xdp-status" class="xdp-badge">Загрузка…</span></div>
                 <div class="flex items-center gap-3"><select id="overview-xdp-interface" aria-label="Интерфейс XDP" class="w-auto max-w-full py-1 text-sm" hidden></select><a href="#xdp" class="text-sm text-teal-800 hover:underline">Настроить</a></div>
@@ -346,7 +351,58 @@
 <label>Порты моста или агрегации<input name="members" placeholder="enp2s0, enp3s0"></label><label>IP-адреса с маской<textarea name="addresses" rows="3" placeholder="192.168.10.1/24&#10;2001:db8:10::1/64"></textarea></label><label>Состояние<select name="up" aria-label="Состояние интерфейса"><option value="yes">Включён</option><option value="no">Выключен</option></select></label>
 <label class="flex items-start gap-3 sm:col-span-2"><input name="adopt" type="checkbox" class="mt-1 size-4 w-4"><span>Передать существующий интерфейс под управление GFW. Его статические IP, маршруты и поддерживаемые файлы etcnet будут заменены по этому черновику.</span></label><div class="flex gap-3 items-end"><button class="rounded-lg border border-teal-700 px-4 py-2.5 text-sm text-teal-800">Добавить / обновить</button><button id="network-link-reset" type="button" class="text-sm text-slate-500">Очистить форму</button></div></form>
 </div><div data-view="routes" class="module-panel"><h2 class="mt-8 text-lg font-semibold">Статические маршруты</h2><div id="network-routes" class="mt-4 rounded-xl border border-slate-200 bg-white divide-y divide-slate-100"></div><form id="network-route-form" class="mt-4 grid gap-4 rounded-xl border border-slate-200 bg-white p-6 sm:grid-cols-2 xl:grid-cols-4"><label>Сеть назначения<input name="destination" required placeholder="0.0.0.0/0 или 10.20.0.0/16"></label><label>Шлюз<input name="gateway" placeholder="192.168.10.254"></label><label>Интерфейс<input name="interface" required maxlength="15" placeholder="vlan100"></label><label>Метрика<input name="metric" required type="number" value="100" min="1" max="65535"></label><button class="rounded-lg border border-teal-700 px-4 py-2.5 text-sm text-teal-800">Добавить маршрут</button></form>
-</div><section data-view="multiwan" class="mt-8 rounded-xl border border-slate-200 bg-white p-5"><h2 class="text-lg font-semibold">Multi-WAN · резервирование и балансировка</h2><p class="mt-2 text-sm leading-6 text-slate-600">Каналы проверяются TCP-подключением к указанным IP:портам с привязкой к интерфейсу. В режиме резервирования используется канал с наименьшей метрикой. В режиме балансировки Linux устанавливает ECMP-маршрут с заданными весами; распределение зависит от ECMP-хеширования ядра. Маршруты переключаются агентом; настройки вступают в силу после подтверждения сетевых изменений.</p><label class="mt-4 flex items-center gap-3"><input id="multiwan-enabled" type="checkbox" class="w-4">Включить мониторинг каналов</label><div class="mt-4 grid gap-4 sm:grid-cols-3"><label>Режим<select id="multiwan-mode"><option value="failover">Резервирование</option><option value="balance">Балансировка потоков</option></select></label><label>Интервал проверки, сек.<input id="multiwan-interval" type="number" min="5" max="300" value="10"></label><label>Таймаут проверки, мс<input id="multiwan-timeout" type="number" min="100" max="5000" value="1500"></label><label>Ошибок до отключения канала<input id="multiwan-failures" type="number" min="1" max="10" value="3"></label><label>Успешных проверок до возврата<input id="multiwan-recoveries" type="number" min="1" max="10" value="2"></label></div><div id="multiwan-status" role="status" class="mt-4 text-sm text-slate-600"></div><div id="multiwan-list" class="mt-3 divide-y divide-slate-100"></div><form id="multiwan-form" class="mt-4 grid gap-4 rounded-lg border border-slate-200 p-4 sm:grid-cols-2 xl:grid-cols-3"><label>WAN-интерфейс<input name="interface" required maxlength="15" placeholder="wan0"></label><label>Шлюз IP<input name="gateway" required placeholder="198.51.100.1"></label><label>Метрика канала<input name="metric" type="number" min="1" max="65535" value="100" required></label><label>Вес для ECMP<input name="weight" type="number" min="1" max="256" value="1" required></label><label class="sm:col-span-2">Проверки доступности IP:порт, по одной на строке<textarea name="targets" rows="2" required placeholder="1.1.1.1:443&#10;8.8.8.8:443"></textarea></label><button class="rounded-lg border border-teal-700 px-4 py-2 text-sm text-teal-800">Добавить WAN</button></form><p class="mt-3 text-xs leading-6 text-slate-500">Для каждого канала создаётся default route через указанный шлюз. Проверки используют числовые IP и не зависят от DNS. При недоступности всех каналов управляемые внешние default routes снимаются. При включённой балансировке соединения используют ECMP; гарантировать сохранение активных сессий при потере WAN нельзя.</p></section>
+</div><section data-view="multiwan" class="module-panel">
+ <div class="module-title"><h2>Состояние каналов</h2><a class="text-link" href="#notifications">Уведомления ↗</a></div>
+ <div id="multiwan-status" class="table-wrap"></div>
+ <p class="wan-hint">Задержка до первого ответа TCP и доля проверок без ответа за последние 20 циклов. Показаны данные агента.</p>
+</section>
+<section data-view="multiwan" class="module-panel">
+ <h2>Шлюзы</h2><div id="multiwan-list"></div>
+ <p class="wan-hint">Для шлюза нужен <a class="text-link" href="#assignments">управляемый интерфейс</a> с адресом. Добавление шлюза создаёт статический маршрут по умолчанию. При удалении шлюза маршрут сохраняется.</p>
+ <div class="wan-options">
+ <label class="flex items-center gap-2"><input type="checkbox" id="multiwan-enabled"> Включить Multi-WAN</label>
+ <label>Выход по умолчанию<select id="multiwan-mode"><option value="failover">Резервирование по метрике</option><option value="balance">Балансировка по весу</option></select></label>
+ <details><summary>Параметры проверки</summary>
+ <div class="grid gap-3 sm:grid-cols-4 mt-3">
+ <label>Интервал, с<input id="multiwan-interval" type="number" min="5" max="300" value="10" required></label>
+ <label>Таймаут, мс<input id="multiwan-timeout" type="number" min="100" max="5000" value="1500" required></label>
+ <label>Сбоев до отключения<input id="multiwan-failures" type="number" min="1" max="10" value="3" required></label>
+ <label>Успехов до возврата<input id="multiwan-recoveries" type="number" min="1" max="10" value="2" required></label>
+ </div></details>
+ </div>
+ <form id="multiwan-form" class="grid gap-4 sm:grid-cols-2">
+ <label>Название<input name="name" maxlength="48" placeholder="Основной канал"></label>
+ <label>Интерфейс<select name="interface" required></select></label>
+ <label>IP шлюза<input name="gateway" required placeholder="192.0.2.1"></label>
+ <label>Метрика · меньше означает выше приоритет<input name="metric" type="number" min="1" max="65535" value="100" required></label>
+ <label>Вес при балансировке<input name="weight" type="number" min="1" max="256" value="1" required></label>
+ <label>Узлы проверки TCP · по одному на строку<textarea name="targets" rows="2" required placeholder="192.0.2.10:443"></textarea></label>
+ <label>Порог задержки, мс<input name="max_latency_ms" type="number" min="0" max="5000" value="0" required></label>
+ <label>Порог потерь, %<input name="max_loss" type="number" min="0" max="100" value="0" required></label>
+ <p class="sm:col-span-2 wan-hint">Нулевой порог отключает проверку качества. Доступность проверяется всегда. Потери учитываются с пятого цикла.</p>
+ <button class="control primary">Готово</button></form>
+</section>
+<section data-view="wanGroups" class="module-panel">
+ <h2>Группы шлюзов</h2><div id="wan-groups"></div>
+ <p class="wan-hint">Сначала используется уровень 1. Внутри уровня трафик распределяется по весу. Если все шлюзы уровня недоступны, подключается следующий уровень. Без доступных шлюзов группы выход через неё закрыт.</p>
+ <form id="wan-group-form" class="grid gap-4 sm:grid-cols-2">
+ <label>Группа<input name="name" required maxlength="48" placeholder="Каналы офиса"></label>
+ <label>Семейство<select name="family"><option value="4">IPv4</option><option value="6">IPv6</option></select></label>
+ <div id="wan-members" class="sm:col-span-2 grid gap-3 sm:grid-cols-2"></div>
+ <button class="control primary">Готово</button></form>
+</section>
+<section data-view="wanRules" class="module-panel">
+ <h2>Правила маршрутизации</h2><div id="wan-rules"></div>
+ <p class="wan-hint">Действует первое совпадение сверху вниз. Локальные сети и более точные маршруты имеют приоритет. Разрешение трафика и NAT настраиваются отдельно в <a class="text-link" href="#firewall">межсетевом экране</a>.</p>
+ <form id="wan-rule-form" class="grid gap-4 sm:grid-cols-2">
+ <label>Входной интерфейс<select name="interface" required></select></label>
+ <label>Группа шлюзов<select name="group" required></select></label>
+ <label>Источник, CIDR<input name="source" placeholder="Любой"></label>
+ <label>Назначение, CIDR<input name="destination" placeholder="Любое"></label>
+ <label>Протокол<select name="protocol"><option value="any">Любой</option><option value="tcp">TCP</option><option value="udp">UDP</option></select></label>
+ <label>Порт назначения<input name="port" type="number" min="1" max="65535" placeholder="Любой"></label>
+ <button class="control primary">Готово</button></form>
+</section>
 <section data-view="qos" class="mt-8 rounded-xl border border-slate-200 bg-white p-5"><h2 class="text-lg font-semibold">QoS · приоритеты и ограничения скорости</h2><p class="mt-2 text-sm leading-6 text-slate-600">Формируйте классы исходящего трафика на выбранном интерфейсе. HTB задаёт гарантированную и максимальную скорость, fq_codel обслуживает очередь. Для загрузки выбирайте LAN-интерфейс, для отдачи — WAN. Фильтры проверяются после маршрутизации и NAT.</p><div id="qos-interface-list" class="mt-4 divide-y divide-slate-100"></div><form id="qos-interface-form" class="mt-4 grid gap-4 rounded-lg border border-slate-200 p-4 sm:grid-cols-3"><label>Интерфейс выхода<input name="name" required maxlength="15" placeholder="wan0"></label><label>Общая скорость, Мбит/с<input name="rate_mbit" type="number" min="0.01" max="100000" step="0.01" required></label><button class="rounded-lg border border-teal-700 px-4 py-2 text-sm text-teal-800">Добавить / изменить интерфейс</button></form><div id="qos-class-list" class="mt-4 divide-y divide-slate-100"></div><form id="qos-class-form" class="mt-4 grid gap-4 rounded-lg border border-slate-200 p-4 sm:grid-cols-2 xl:grid-cols-4"><label>Интерфейс<select name="interface" required></select></label><label>Название класса<input name="name" required maxlength="100" placeholder="Голосовая связь"></label><label>Сеть источника, необязательно<input name="source" placeholder="192.168.10.0/24"></label><label>Сеть назначения, необязательно<input name="destination" placeholder="198.51.100.20/32"></label><label>Протокол<select name="protocol"><option value="any">Любой</option><option value="tcp">TCP</option><option value="udp">UDP</option></select></label><label>Порт назначения, необязательно<input name="destination_port" type="number" min="1" max="65535"></label><label>Гарантированная скорость, Мбит/с<input name="min_rate_mbit" type="number" min="0.01" max="100000" step="0.01" required></label><label>Максимальная скорость, Мбит/с<input name="max_rate_mbit" type="number" min="0.01" max="100000" step="0.01" required></label><label>Приоритет 1–7 (1 выше)<input name="priority" type="number" min="1" max="7" value="3" required></label><button class="rounded-lg border border-teal-700 px-4 py-2 text-sm text-teal-800">Добавить класс QoS</button></form><p class="mt-3 text-xs leading-6 text-slate-500">Гарантии классов в сумме не могут превышать скорость интерфейса; максимум класса не может превышать общую скорость. Если условия нескольких классов совпали, раньше применяется класс с меньшим числом приоритета. Интерфейс должен быть управляемым GFW и использовать стандартный корневой qdisc, чтобы агент мог безопасно восстановить его при откате.</p></section>
 <section id="network-preview" hidden class="mt-8"><h2 class="text-lg font-semibold">План и файлы конфигурации</h2><pre id="network-preview-text" class="mt-4 overflow-auto rounded-xl bg-slate-950 p-6 text-xs leading-6 text-slate-200"></pre></section></section>
         <div id="policy-bar" hidden>

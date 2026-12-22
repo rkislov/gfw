@@ -25,8 +25,8 @@ async function networkPoll() {
     $('network-confirm').hidden = !own; $('network-rollback').hidden = !own;
     if (s.pending) $('network-pending-text').textContent = `${own ? 'Изменение сети' : (s.pending.kind === 'wireguard' ? 'Изменение VPN — откройте WireGuard' : s.pending.kind === 'services' ? 'Изменение DNS/DHCP — откройте раздел сервисов' : 'Изменение firewall — откройте межсетевой экран')}: ${changeLabels[s.pending.status] || s.pending.status} · ревизия ${s.pending.revision}${s.pending.error ? ' · '+s.pending.error : ''}`;
     $('network-history').replaceChildren(...s.history.filter(r => r.kind === 'network').slice(-5).reverse().map(r => node('p', `${changeLabels[r.status] || r.status} · ревизия ${r.revision}${r.error ? ' · '+r.error : ''}`)));
-    const wans=s.multi_wan||[];$('multiwan-status').replaceChildren(...(wans.length?wans.map(w=>node('p',`${w.interface} · ${w.gateway}: ${{healthy:'доступен',degraded:'проверяется после ошибки',down:'недоступен',checking:'проверяется'}[w.state]||w.state}${w.active?' · участвует в маршрутизации':''}${w.checked_at?' · проверено '+new Date(w.checked_at).toLocaleTimeString():''}${w.error?' · '+w.error:''}`,'py-1')):[node('p',networkSnapshot?.config?.multi_wan?.enabled?'Ожидается первая проверка канала.':'Монитор Multi-WAN выключен.') ]));
-  } catch (err) { networkState = null; $('network-state').textContent = err.message + '. Таймер незавершённого изменения продолжает работать в агенте.'; }
+    renderWANStatus(s);
+  } catch (err) { networkState = null; renderWANStatus(null); $('network-state').textContent = err.message + '. Таймер незавершённого изменения продолжает работать в агенте.'; }
   networkButtons(); networkCount();
 }
 async function refreshNetwork() {
@@ -37,9 +37,7 @@ function networkRender() {
   if (!networkSnapshot) return;
   const mw=networkSnapshot.config.multi_wan||{enabled:false,mode:'failover',interval_seconds:10,timeout_millis:1500,failure_count:3,recovery_count:2,wans:[]};
   $('multiwan-enabled').checked=!!mw.enabled;$('multiwan-mode').value=mw.mode||'failover';$('multiwan-interval').value=mw.interval_seconds||10;$('multiwan-timeout').value=mw.timeout_millis||1500;$('multiwan-failures').value=mw.failure_count||3;$('multiwan-recoveries').value=mw.recovery_count||2;
-  $('multiwan-list').replaceChildren();
-  for(const w of mw.wans||[]){const row=node('div','','flex flex-wrap items-center justify-between gap-3 py-3 text-sm');row.append(node('span',`${w.interface} · ${w.gateway} · метрика ${w.metric} · вес ${w.weight} · проверки ${w.targets.join(', ')}`));const del=node('button','Удалить WAN','text-xs text-slate-500');del.addEventListener('click',()=>{networkSnapshot.config.multi_wan.wans=networkSnapshot.config.multi_wan.wans.filter(x=>!(x.interface===w.interface&&x.gateway===w.gateway));networkSnapshot.config.routes=networkSnapshot.config.routes.filter(r=>!(r.interface===w.interface&&r.gateway===w.gateway&&['0.0.0.0/0','::/0'].includes(r.destination)));networkMarkDirty();networkRender();});row.append(del);$('multiwan-list').append(row);}
-  if(!(mw.wans||[]).length)$('multiwan-list').append(node('p','WAN-каналы не добавлены.','py-3 text-sm text-slate-500'));
+  renderWANConfig(mw);
   const qos=networkSnapshot.config.qos||{interfaces:[]};$('qos-interface-list').replaceChildren();$('qos-class-list').replaceChildren();
   const select=$('qos-class-form').elements.interface;select.replaceChildren(...qos.interfaces.map(q=>{const o=document.createElement('option');o.value=q.name;o.textContent=q.name;return o;}));
   for(const q of qos.interfaces){const row=node('div','','flex flex-wrap items-center justify-between gap-3 py-3 text-sm');row.append(node('span',`${q.name} · ${(q.rate_bps/1e6).toFixed(2)} Мбит/с · классов ${q.classes.length}`));const del=node('button','Удалить интерфейс QoS','text-xs text-slate-500');del.addEventListener('click',()=>{networkSnapshot.config.qos.interfaces=networkSnapshot.config.qos.interfaces.filter(x=>x.name!==q.name);networkMarkDirty();networkRender();});row.append(del);$('qos-interface-list').append(row);for(const cl of q.classes){const item=node('div','','flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 py-2 text-xs');item.append(node('span',`${q.name} · ${cl.name} · ${cl.source||'любой источник'} → ${cl.destination||'любое назначение'} · ${cl.protocol.toUpperCase()}${cl.destination_port?':'+cl.destination_port:''} · гарантия ${(cl.min_rate_bps/1e6).toFixed(2)} / максимум ${(cl.max_rate_bps/1e6).toFixed(2)} Мбит/с · приоритет ${cl.priority}`));const remove=node('button','Удалить класс','text-teal-800');remove.addEventListener('click',()=>{const iface=networkSnapshot.config.qos.interfaces.find(x=>x.name===q.name);iface.classes=iface.classes.filter(x=>x.id!==cl.id);networkMarkDirty();networkRender();});item.append(remove);$('qos-class-list').append(item);}}
@@ -69,10 +67,8 @@ function networkRender() {
   policyTable('network-links',['Имя','Тип','Состояние','Адреса','Родитель / порты','MTU','Действия'],links,'Интерфейсы под управлением GFW пока не добавлены.');
   const routes = config.routes.map(r => {
     const remove = () => {
+      if (config.multi_wan?.wans?.some(w=>wanRoute(r,w))) return message('Сначала удалите шлюз на вкладке «Шлюзы».');
       config.routes = config.routes.filter(item => item !== r);
-      if (config.multi_wan && ['0.0.0.0/0','::/0'].includes(r.destination)) {
-        config.multi_wan.wans = config.multi_wan.wans.filter(w => w.interface !== r.interface || w.gateway !== r.gateway);
-      }
       networkMarkDirty();
       networkRender();
     };
@@ -83,13 +79,6 @@ function networkRender() {
 function ensureQoS(){if(!networkSnapshot.config.qos)networkSnapshot.config.qos={interfaces:[]};return networkSnapshot.config.qos;}
 $('qos-interface-form').addEventListener('submit',e=>{e.preventDefault();if(!networkSnapshot)return;const f=new FormData(e.target),name=f.get('name').trim(),rate=Math.round(Number(f.get('rate_mbit'))*1e6),qos=ensureQoS();let q=qos.interfaces.find(x=>x.name===name);if(q)q.rate_bps=rate;else qos.interfaces.push({name,rate_bps:rate,classes:[]});networkMarkDirty();networkRender();finishEditor(e.target);e.target.reset();});
 $('qos-class-form').addEventListener('submit',e=>{e.preventDefault();if(!networkSnapshot)return;const f=new FormData(e.target),qos=ensureQoS(),iface=qos.interfaces.find(x=>x.name===f.get('interface'));if(!iface){message('Сначала добавьте интерфейс QoS.');return;}iface.classes.push({id:crypto.randomUUID().replaceAll('-',''),name:f.get('name').trim(),source:f.get('source').trim(),destination:f.get('destination').trim(),protocol:f.get('protocol'),destination_port:Number(f.get('destination_port')||0),min_rate_bps:Math.round(Number(f.get('min_rate_mbit'))*1e6),max_rate_bps:Math.round(Number(f.get('max_rate_mbit'))*1e6),priority:Number(f.get('priority'))});networkMarkDirty();networkRender();finishEditor(e.target);e.target.reset();});
-function saveMultiWANFields(){
- if(!networkSnapshot)return;
- const f=$('multiwan-enabled'),old=networkSnapshot.config.multi_wan||{};
- networkSnapshot.config.multi_wan={enabled:f.checked,mode:$('multiwan-mode').value,interval_seconds:Number($('multiwan-interval').value),timeout_millis:Number($('multiwan-timeout').value),failure_count:Number($('multiwan-failures').value),recovery_count:Number($('multiwan-recoveries').value),wans:old.wans||[]};
-}
-for(const id of ['multiwan-enabled','multiwan-mode','multiwan-interval','multiwan-timeout','multiwan-failures','multiwan-recoveries'])$(id).addEventListener('change',()=>{saveMultiWANFields();networkMarkDirty();});
-$('multiwan-form').addEventListener('submit',e=>{e.preventDefault();if(!networkSnapshot)return;saveMultiWANFields();const f=new FormData(e.target),wan={interface:f.get('interface').trim(),gateway:f.get('gateway').trim(),metric:Number(f.get('metric')),weight:Number(f.get('weight')),targets:f.get('targets').split(/[\n,]+/).map(x=>x.trim()).filter(Boolean)};networkSnapshot.config.multi_wan.wans.push(wan);const family=wan.gateway.includes(':')?'::/0':'0.0.0.0/0';if(!networkSnapshot.config.routes.some(r=>r.destination===family&&r.interface===wan.interface&&r.gateway===wan.gateway&&r.metric===wan.metric))networkSnapshot.config.routes.push({destination:family,gateway:wan.gateway,interface:wan.interface,metric:wan.metric});networkMarkDirty();networkRender();finishEditor(e.target);e.target.reset();});
 $('network-link-form').addEventListener('submit',e=>{
   e.preventDefault();if(!networkSnapshot)return;
   const f=new FormData(e.target),type=f.get('type');

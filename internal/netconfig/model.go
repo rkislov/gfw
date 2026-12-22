@@ -34,20 +34,25 @@ type Route struct {
 	Metric      int    `json:"metric"`
 }
 type MultiWAN struct {
-	Enabled         bool   `json:"enabled"`
-	Mode            string `json:"mode"`
-	IntervalSeconds int    `json:"interval_seconds"`
-	TimeoutMillis   int    `json:"timeout_millis"`
-	FailureCount    int    `json:"failure_count"`
-	RecoveryCount   int    `json:"recovery_count"`
-	WANs            []WAN  `json:"wans"`
+	Groups          []GatewayGroup `json:"groups,omitempty"`
+	Policies        []WANPolicy    `json:"policies,omitempty"`
+	Enabled         bool           `json:"enabled"`
+	Mode            string         `json:"mode"`
+	IntervalSeconds int            `json:"interval_seconds"`
+	TimeoutMillis   int            `json:"timeout_millis"`
+	FailureCount    int            `json:"failure_count"`
+	RecoveryCount   int            `json:"recovery_count"`
+	WANs            []WAN          `json:"wans"`
 }
 type WAN struct {
-	Interface string   `json:"interface"`
-	Gateway   string   `json:"gateway"`
-	Metric    int      `json:"metric"`
-	Weight    int      `json:"weight"`
-	Targets   []string `json:"targets"`
+	Name       string   `json:"name,omitempty"`
+	MaxLatency int      `json:"max_latency_ms,omitempty"`
+	MaxLoss    int      `json:"max_loss,omitempty"`
+	Interface  string   `json:"interface"`
+	Gateway    string   `json:"gateway"`
+	Metric     int      `json:"metric"`
+	Weight     int      `json:"weight"`
+	Targets    []string `json:"targets"`
 }
 type QoSConfig struct {
 	Interfaces []QoSInterface `json:"interfaces"`
@@ -86,6 +91,11 @@ func Canonical(c Config) Config {
 	}
 	if c.MultiWAN != nil {
 		copy := *c.MultiWAN
+		copy.Groups = append([]GatewayGroup(nil), copy.Groups...)
+		for i, g := range copy.Groups {
+			copy.Groups[i].Members = append([]GatewayMember(nil), g.Members...)
+		}
+		copy.Policies = append([]WANPolicy(nil), copy.Policies...)
 		copy.WANs = append([]WAN{}, c.MultiWAN.WANs...)
 		for i := range copy.WANs {
 			copy.WANs[i].Targets = append([]string{}, copy.WANs[i].Targets...)
@@ -285,9 +295,12 @@ func Validate(c Config) error {
 	}
 	if c.MultiWAN != nil {
 		m := c.MultiWAN
+		if err := m.validatePolicy(); err != nil {
+			return err
+		}
 		if m.Enabled {
-			if m.Mode != "failover" && m.Mode != "balance" || len(m.WANs) < 2 || len(m.WANs) > 8 || m.IntervalSeconds < 5 || m.IntervalSeconds > 300 || m.TimeoutMillis < 100 || m.TimeoutMillis > 5000 || m.FailureCount < 1 || m.FailureCount > 10 || m.RecoveryCount < 1 || m.RecoveryCount > 10 {
-				return errors.New("Multi-WAN: проверьте режим, 2–8 каналов, интервал и пороги проверок")
+			if m.Mode != "failover" && m.Mode != "balance" || len(m.WANs) < 1 || len(m.WANs) > 8 || m.IntervalSeconds < 5 || m.IntervalSeconds > 300 || m.TimeoutMillis < 100 || m.TimeoutMillis > 5000 || m.FailureCount < 1 || m.FailureCount > 10 || m.RecoveryCount < 1 || m.RecoveryCount > 10 {
+				return errors.New("Multi-WAN: проверьте режим, 1–8 каналов, интервал и пороги проверок")
 			}
 			wanKeys, routeKeys := map[string]bool{}, map[string]bool{}
 			families := map[bool]int{}
@@ -326,7 +339,7 @@ func Validate(c Config) error {
 				}
 				routeKeys[routeKey] = true
 				if m.Mode == "failover" && priorities[g.Is4()][w.Metric] {
-					return errors.New("Multi-WAN: в режиме резервирования метрики каналов одного семейства должны различаться")
+					return errors.New("Multi-WAN: метрики каналов одного семейства должны различаться")
 				}
 				priorities[g.Is4()][w.Metric] = true
 				families[g.Is4()]++
@@ -335,7 +348,7 @@ func Validate(c Config) error {
 					ip, ipErr := netip.ParseAddr(host)
 					_, portErr := strconv.Atoi(port)
 					portNumber, _ := strconv.Atoi(port)
-					if err != nil || ipErr != nil || portErr != nil || portNumber < 1 || portNumber > 65535 || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLoopback() || ip.Is4() != g.Is4() {
+					if err != nil || ipErr != nil || portErr != nil || portNumber < 1 || portNumber > 65535 || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLoopback() || ip.Is4In6() || ip.Zone() != "" || ips[ip] != "" || ip.Is4() != g.Is4() {
 						return fmt.Errorf("Multi-WAN: проверка %q должна быть числовым IP:порт того же семейства", target)
 					}
 				}
