@@ -145,6 +145,9 @@ func (m *Manager) ServicesApply(req ServicesRequest) (Record, error) {
 }
 
 func (m *Manager) serviceSafety(c services.Config) error {
+	if c.DHCP.Enabled && m.networkConfig().Relay != nil {
+		return errors.New("сначала отключите DHCP Relay в настройках сети")
+	}
 	for _, t := range m.ipsecConfig().Tunnels {
 		if t.Enabled && (c.DNS.Enabled && ikePort(c.DNS.Port) || c.DHCP.Enabled && ikePort(c.DHCP.Port)) {
 			return errors.New("UDP-порт занят IKE")

@@ -145,3 +145,75 @@ func TestNetworkCrashRecoveryAlsoRestoresConfirmedFirewall(t *testing.T) {
 		t.Fatal("recovery did not restore both subsystems", err)
 	}
 }
+
+type leaseCheckBackend struct {
+	fakeNetwork
+	ready bool
+}
+
+func (b *leaseCheckBackend) CheckUplink(netconfig.Config) error {
+	if !b.ready {
+		return errors.New("waiting for lease")
+	}
+	return nil
+}
+func TestUplinkRollbackAndReadiness(t *testing.T) {
+	m, _, _ := testManager(t)
+	b := &leaseCheckBackend{}
+	m.SetNetworkBackend(b)
+	now := time.Now()
+	m.now = func() time.Time { return now }
+	r := networkReq("advanced-wan-rollback")
+	r.Config.Uplink = &netconfig.Uplink{Interface: "v100", Mode: "dhcp", Metric: 101}
+	if _, err := m.NetworkApply(r); err != nil {
+		t.Fatal(err)
+	}
+	if m.j.Version != 18 {
+		t.Fatal("old agent could discard recovery state")
+	}
+	if _, err := m.Confirm(r.ID); err == nil || m.j.Pending == nil {
+		t.Fatal("empty lease should wait for DHCP")
+	}
+	now = now.Add(time.Minute)
+	if err := m.Tick(); err != nil || m.j.Pending != nil || b.restores != 1 {
+		t.Fatal("lease timeout", err)
+	}
+	r.ID = "advanced-wan-ready"
+	if _, err := m.NetworkApply(r); err != nil {
+		t.Fatal(err)
+	}
+	b.ready = true
+	if _, err := m.Confirm(r.ID); err != nil || !m.NetworkState().Confirmed.DHCP("v100") {
+		t.Fatal("ready", err)
+	}
+}
+func TestAdvancedZoneGuards(t *testing.T) {
+	m, _, _ := testManager(t)
+	c := netconfig.Empty()
+	c.Uplink = &netconfig.Uplink{Interface: "lan0", Mode: "dhcp", Metric: 100}
+	if m.checkZoneDependencies(c) == nil {
+		t.Fatal("accepted protected LAN as uplink")
+	}
+	f := &policy.Config{Zones: []policy.Zone{{ID: "wan", Name: "WAN", Kind: "wan", Interfaces: []string{"wan0"}}}}
+	c.Uplink = nil
+	c.RA = []netconfig.Advertisement{{Interface: "wan0", Prefix: "2001:db8:1::/64"}}
+	if validateNetworkZones(c, f) == nil {
+		t.Fatal("broadcast RA on WAN")
+	}
+	c.RA = nil
+	c.Relay = &netconfig.Relay{Interface: "wan0", Upstream: "srv0", Server: "192.0.2.3"}
+	if validateNetworkZones(c, f) == nil {
+		t.Fatal("relay on WAN")
+	}
+	c.Relay.Interface = "lan0"
+	svc := m.servicesConfig()
+	svc.DHCP.Enabled = true
+	m.j.ServicesConfirmed = &svc
+	if m.checkZoneDependencies(c) == nil {
+		t.Fatal("relay and DHCP enabled")
+	}
+	m.j.NetworkConfirmed = &c
+	if m.serviceSafety(svc) == nil {
+		t.Fatal("DHCP enabled after relay")
+	}
+}

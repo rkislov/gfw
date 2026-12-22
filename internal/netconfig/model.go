@@ -16,16 +16,17 @@ var Name = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_.-]{0,14}$`)
 var qosIdentifier = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 
 type Link struct {
-	Name      string   `json:"name"`
-	Type      string   `json:"type"`
-	Parent    string   `json:"parent"`
-	VLAN      int      `json:"vlan"`
-	Members   []string `json:"members"`
-	BondMode  string   `json:"bond_mode"`
-	MTU       int      `json:"mtu"`
-	Up        bool     `json:"up"`
-	Addresses []string `json:"addresses"`
-	Adopt     bool     `json:"adopt"`
+	VirtualIPs []string `json:"virtual_ips,omitempty"`
+	Name       string   `json:"name"`
+	Type       string   `json:"type"`
+	Parent     string   `json:"parent"`
+	VLAN       int      `json:"vlan"`
+	Members    []string `json:"members"`
+	BondMode   string   `json:"bond_mode"`
+	MTU        int      `json:"mtu"`
+	Up         bool     `json:"up"`
+	Addresses  []string `json:"addresses"`
+	Adopt      bool     `json:"adopt"`
 }
 type Route struct {
 	Destination string `json:"destination"`
@@ -74,6 +75,7 @@ type QoSClass struct {
 	Priority        int    `json:"priority"`
 }
 type Config struct {
+	Advanced
 	Interfaces []Link     `json:"interfaces"`
 	Routes     []Route    `json:"routes"`
 	MultiWAN   *MultiWAN  `json:"multi_wan,omitempty"`
@@ -83,6 +85,7 @@ type Config struct {
 func Empty() Config { return Config{Interfaces: []Link{}, Routes: []Route{}} }
 
 func Canonical(c Config) Config {
+	c.Advanced = c.Advanced.clone()
 	if c.Interfaces != nil {
 		c.Interfaces = append([]Link{}, c.Interfaces...)
 	}
@@ -112,6 +115,12 @@ func Canonical(c Config) Config {
 	}
 	for i := range c.Interfaces {
 		l := &c.Interfaces[i]
+		l.VirtualIPs = append([]string(nil), l.VirtualIPs...)
+		for j, a := range l.VirtualIPs {
+			if p, err := netip.ParsePrefix(a); err == nil {
+				l.VirtualIPs[j] = p.String()
+			}
+		}
 		l.Members = append([]string{}, l.Members...)
 		l.Addresses = append([]string{}, l.Addresses...)
 		for j, a := range l.Addresses {
@@ -239,6 +248,9 @@ func Validate(c Config) error {
 			}
 			ips[p.Addr()] = l.Name
 		}
+	}
+	if err := c.validateAdvanced(members); err != nil {
+		return err
 	}
 	if _, err := Order(c.Interfaces); err != nil {
 		return err

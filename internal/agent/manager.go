@@ -78,6 +78,7 @@ type journal struct {
 	ServicesConfirmed  *services.Config       `json:"services_confirmed,omitempty"`
 	ServicesRevision   int64                  `json:"services_revision"`
 	FirewallConfig     *policy.Config         `json:"firewall_config,omitempty"`
+	CardDefaults       []netconfig.Card       `json:"card_defaults,omitempty"`
 	NetworkBackend     string                 `json:"network_backend,omitempty"`
 	NetworkConfirmed   *netconfig.Config      `json:"network_confirmed,omitempty"`
 	NetworkRevision    int64                  `json:"network_revision"`
@@ -191,6 +192,9 @@ func (m *Manager) State() State {
 	return s
 }
 func (m *Manager) plan(c policy.Config, revision int64) (Plan, error) {
+	if err := validateNetworkZones(m.networkConfig(), &c); err != nil {
+		return Plan{}, err
+	}
 	if err := m.checkXDPZones(m.xdpConfig(), &c); err != nil {
 		return Plan{}, err
 	}
@@ -554,6 +558,11 @@ func (m *Manager) confirm(id string) (Record, error) {
 		if m.network == nil {
 			err = errors.New("network backend disabled")
 		} else {
+			if checker, ok := m.network.(interface{ CheckUplink(netconfig.Config) error }); ok {
+				if e := checker.CheckUplink(p.Network.Target); e != nil {
+					return p.Record, e
+				}
+			}
 			err = m.network.Verify(p.Network.Target)
 			if err == nil {
 				err = m.maintainMultiWAN()
@@ -612,6 +621,9 @@ func (m *Manager) confirm(id string) (Record, error) {
 		m.j.ServicesRevision = p.Record.Revision
 	} else if p.Network != nil {
 		m.j.NetworkConfirmed = &p.Network.Target
+		if x := p.Network.Previous.Extra; x != nil {
+			m.j.CardDefaults = x.Defaults
+		}
 		if p.Network.Previous.Netplan != nil {
 			m.j.NetworkBackend = "netplan"
 		}

@@ -4,6 +4,7 @@ set -eu
 case "${1:-0}" in
     0|remove)
         if [ -d /run/systemd/system ]; then
+            systemctl stop "gfw-net-*.service" || true
             systemctl disable --now gfwd.service gfw-agent.service gfw-backup.service gfw-update.service || true
         fi
         ;;

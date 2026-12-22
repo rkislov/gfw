@@ -29,6 +29,7 @@ type RuntimeRoute struct {
 	Onlink   bool   `json:"onlink"`
 }
 type Snapshot struct {
+	Extra     *ExtraSnapshot       `json:"extra,omitempty"`
 	Netplan   *NetplanSnapshot     `json:"netplan,omitempty"`
 	QoSBefore *QoSConfig           `json:"qos_before,omitempty"`
 	QoSAfter  *QoSConfig           `json:"qos_after,omitempty"`

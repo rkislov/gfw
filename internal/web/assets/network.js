@@ -43,6 +43,7 @@ function networkRender() {
   for(const q of qos.interfaces){const row=node('div','','flex flex-wrap items-center justify-between gap-3 py-3 text-sm');row.append(node('span',`${q.name} · ${(q.rate_bps/1e6).toFixed(2)} Мбит/с · классов ${q.classes.length}`));const del=node('button','Удалить интерфейс QoS','text-xs text-slate-500');del.addEventListener('click',()=>{networkSnapshot.config.qos.interfaces=networkSnapshot.config.qos.interfaces.filter(x=>x.name!==q.name);networkMarkDirty();networkRender();});row.append(del);$('qos-interface-list').append(row);for(const cl of q.classes){const item=node('div','','flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 py-2 text-xs');item.append(node('span',`${q.name} · ${cl.name} · ${cl.source||'любой источник'} → ${cl.destination||'любое назначение'} · ${cl.protocol.toUpperCase()}${cl.destination_port?':'+cl.destination_port:''} · гарантия ${(cl.min_rate_bps/1e6).toFixed(2)} / максимум ${(cl.max_rate_bps/1e6).toFixed(2)} Мбит/с · приоритет ${cl.priority}`));const remove=node('button','Удалить класс','text-teal-800');remove.addEventListener('click',()=>{const iface=networkSnapshot.config.qos.interfaces.find(x=>x.name===q.name);iface.classes=iface.classes.filter(x=>x.id!==cl.id);networkMarkDirty();networkRender();});item.append(remove);$('qos-class-list').append(item);}}
   if(!qos.interfaces.length)$('qos-interface-list').append(node('p','Интерфейсы QoS не настроены.','py-3 text-sm text-slate-500'));
   const config = networkSnapshot.config;
+  renderAdvanced(config);
   const links = config.interfaces.map(link => {
     const edit = () => {
       const form = $('network-link-form');
@@ -50,7 +51,7 @@ function networkRender() {
       form.elements.bond_mode.value = link.bond_mode || 'active-backup';
       form.elements.vlan.value = link.vlan || '';
       form.elements.up.value = link.up ? 'yes' : 'no';
-      form.elements.addresses.value = link.addresses.join('\n');
+      form.elements.addresses.value = link.addresses.filter(a=>!link.virtual_ips?.includes(a)).join('\n');
       form.elements.members.value = link.members.join(', ');
       form.elements.adopt.checked = link.adopt;
       showEditor('network-link-form');
@@ -61,7 +62,7 @@ function networkRender() {
       networkRender();
     };
     return [link.name,linkTypes[link.type],link.up ? 'Включён' : 'Выключен',
-      link.addresses.join(', ') || '—',link.parent ? link.parent + ' / VLAN ' + link.vlan : link.members.join(', ') || '—',
+      link.addresses.join(', ') || (config.uplink?.interface===link.name ? config.uplink.mode.toUpperCase() : '—'),link.parent ? link.parent + ' / VLAN ' + link.vlan : link.members.join(', ') || '—',
       String(link.mtu),editActions(link.name,edit,remove)];
   });
   policyTable('network-links',['Имя','Тип','Состояние','Адреса','Родитель / порты','MTU','Действия'],links,'Интерфейсы под управлением GFW пока не добавлены.');
@@ -83,7 +84,9 @@ $('network-link-form').addEventListener('submit',e=>{
   e.preventDefault();if(!networkSnapshot)return;
   const f=new FormData(e.target),type=f.get('type');
   const l={name:f.get('name').trim(),type,parent:type==='vlan'?f.get('parent').trim():'',vlan:type==='vlan'?Number(f.get('vlan')):0,members:['bridge','bond'].includes(type)?f.get('members').split(/[\s,]+/).filter(Boolean):[],bond_mode:type==='bond'?f.get('bond_mode'):'',mtu:Number(f.get('mtu')),up:f.get('up')==='yes',addresses:f.get('addresses').split(/[\s,]+/).filter(Boolean),adopt:f.has('adopt')};
-  const i=networkSnapshot.config.interfaces.findIndex(x=>x.name===l.name);if(i<0)networkSnapshot.config.interfaces.push(l);else networkSnapshot.config.interfaces[i]=l;networkMarkDirty();networkRender();finishEditor(e.target);e.target.reset();
+  const i=networkSnapshot.config.interfaces.findIndex(x=>x.name===l.name);const vip=networkSnapshot.config.interfaces[i]?.virtual_ips;
+  if(vip?.length){l.virtual_ips=vip;l.addresses.push(...vip);}
+  if(i<0)networkSnapshot.config.interfaces.push(l);else networkSnapshot.config.interfaces[i]=l;networkMarkDirty();networkRender();finishEditor(e.target);e.target.reset();
 });
 $('network-link-reset').addEventListener('click',()=>$('network-link-form').reset());
 $('network-route-form').addEventListener('submit',e=>{e.preventDefault();if(!networkSnapshot)return;const f=new FormData(e.target);networkSnapshot.config.routes.push({destination:f.get('destination').trim(),gateway:f.get('gateway').trim(),interface:f.get('interface').trim(),metric:Number(f.get('metric'))});networkMarkDirty();networkRender();finishEditor(e.target);e.target.reset();});

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/rkislov/gfw/internal/netconfig"
+	"github.com/rkislov/gfw/internal/policy"
 )
 
 type WANStatus struct {
@@ -52,7 +53,19 @@ type NetworkState struct {
 }
 
 // SetNetworkBackend is called during startup, before Recover or HTTP serving.
-func (m *Manager) SetNetworkBackend(b netconfig.Backend) { m.network = b }
+func (m *Manager) SetNetworkBackend(b netconfig.Backend) {
+	m.network = b
+	var host netconfig.Linux
+	switch v := b.(type) {
+	case netconfig.Linux:
+		host = v
+	case netconfig.Netplan:
+		host = v.Linux
+	default:
+		return
+	}
+	m.network = netconfig.ExtendedBackend{Backend: b, Host: host, Defaults: func() []netconfig.Card { return m.j.CardDefaults }}
+}
 func (m *Manager) networkConfig() netconfig.Config {
 	if m.j.NetworkConfirmed != nil {
 		return *m.j.NetworkConfirmed
@@ -153,6 +166,9 @@ func (m *Manager) NetworkApply(req NetworkRequest) (Record, error) {
 		// Older agents do not know how to remove the tagged routing tables.
 		m.j.Version = max(m.j.Version, 17)
 	}
+	if previous.Extra != nil || req.Config.Extended() {
+		m.j.Version = max(m.j.Version, 18)
+	}
 	if previous.Netplan != nil {
 		m.j.Version = max(m.j.Version, 14)
 	}
@@ -201,6 +217,15 @@ func (m *Manager) NetworkApply(req NetworkRequest) (Record, error) {
 }
 
 func (m *Manager) checkZoneDependencies(c netconfig.Config) error {
+	if c.Relay != nil && m.servicesConfig().DHCP.Enabled {
+		return errors.New("сначала отключите локальный DHCP-сервер для использования DHCP Relay")
+	}
+	if c.Uplink != nil && c.Uplink.Interface == m.safety.LANInterface {
+		return errors.New("защищённый LAN нельзя назначить внешним каналом")
+	}
+	if err := validateNetworkZones(c, m.j.FirewallConfig); err != nil {
+		return err
+	}
 	if mw := c.MultiWAN; mw != nil && mw.Enabled {
 		for _, w := range mw.WANs {
 			if w.Interface == m.safety.LANInterface {
@@ -269,6 +294,29 @@ func (m *Manager) checkZoneDependencies(c netconfig.Config) error {
 			if _, managed := old[name]; managed {
 				if _, kept := next[name]; !kept {
 					return fmt.Errorf("интерфейс %s используется подтверждённой зоной %s; сначала измените политику firewall", name, z.Name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func validateNetworkZones(c netconfig.Config, zones *policy.Config) error {
+	if zones != nil {
+		for _, zone := range zones.Zones {
+			for _, name := range zone.Interfaces {
+				if zone.Kind == "wan" {
+					if c.Relay != nil && c.Relay.Interface == name {
+						return errors.New("DHCP Relay нельзя слушать на WAN")
+					}
+					for _, r := range c.RA {
+						if r.Interface == name {
+							return errors.New("рассылка IPv6 RA на WAN запрещена")
+						}
+					}
+				}
+				if c.Uplink != nil && c.Uplink.Interface == name && zone.Kind != "wan" {
+					return fmt.Errorf("интерфейс %s уже в зоне %s, для DHCP/PPPoE нужна зона WAN", name, zone.Name)
 				}
 			}
 		}

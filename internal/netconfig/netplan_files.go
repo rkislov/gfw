@@ -37,6 +37,10 @@ func renderNetplan(c Config) (*File, error) {
 			network[group] = groups[group]
 		}
 		cfg := map[string]any{"renderer": "networkd", "mtu": l.MTU, "dhcp4": false, "dhcp6": false, "accept-ra": false, "optional": true, "ignore-carrier": true}
+		if c.DHCP(l.Name) {
+			cfg["dhcp4"] = true
+			cfg["dhcp4-overrides"] = map[string]any{"route-metric": c.Uplink.Metric, "use-dns": false, "use-ntp": false, "use-mtu": false, "use-hostname": false}
+		}
 		if !l.Up {
 			cfg["activation-mode"] = "off"
 		}

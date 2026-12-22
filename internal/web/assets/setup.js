@@ -40,18 +40,73 @@ function setupPickSubnet() {
 async function refreshSetup() {
   if (!isAdmin() || $('app').hidden) return;
   $('setup-status').textContent = 'Считываем интерфейсы и защиту доступа…';
+  setupLoaded=false;
   try {
     const [interfaces, network] = await Promise.all([api('/interfaces'), api('/network/state')]);
     setupInterfaces = interfaces || []; setupLan = network.lan_interface || '';
     const lan = setupInterfaces.find(item => item.name === setupLan);
     $('setup-lan-info').textContent = lan ? `LAN защищён anti-lockout: ${setupLan}. Текущий адрес управления будет сохранён.` : `Агент не сообщил защищённый LAN (${setupLan || 'не настроен'}). Мастер остановлен во избежание потери доступа.`;
-    const wans = setupInterfaces.filter(item => item.name !== setupLan && !item.loopback && item.up && (item.addresses || []).some(address => setupIPv4(address) || String(address).includes(':')));
-    $('setup-wan').replaceChildren(...wans.map(item => new Option(`${item.name} · ${item.addresses.join(', ')}`, item.name)));
-    if (!wans.length) $('setup-status').textContent = 'Не найден активный интерфейс WAN с IP-адресом. Сначала подключите uplink и настройте его в ОС.';
-    else $('setup-status').textContent = `Обнаружено интерфейсов: ${setupInterfaces.length}. Выберите внешний канал, уже подключённый к интернету.`;
+    const active=network.confirmed?.uplink;
+    $('setup-method').value='existing';
+    $('setup-user').value='';
+    $('setup-metric').value='100';
+    if(active) {
+      $('setup-method').value=active.mode;
+      $('setup-user').value=active.user||'';
+      $('setup-metric').value=active.metric;
+    }
+    setupWANChoices(active?.interface);
+    $('setup-status').textContent = 'Выберите способ подключения. Проверьте внешний и внутренний интерфейсы перед сохранением.';
     setupPickAddress(); setupLoaded = true;
   } catch (error) { $('setup-status').textContent = `Не удалось загрузить инвентаризацию: ${error.message}`; setupLoaded = false; }
 }
+function setupWANChoices(selected) {
+  const method=$('setup-method').value, existing=method==='existing';
+  $('setup-dynamic').hidden=existing;
+  $('setup-login').hidden=method!=='pppoe';
+  $('setup-adopt').checked=false;
+  $('setup-wan-result').textContent='';
+  const wans=setupInterfaces.filter(i=>i.name!==setupLan&&!i.loopback&&(existing?
+    i.up&&(i.addresses||[]).some(v=>setupIPv4(v)||(!v.includes(':')&&/\/3[12]$/.test(v))):i.name!=='gfwppp0'));
+  const opts=wans.map(i=>new Option(i.name+' · '+((i.addresses||[]).join(', ')||'без адреса'),i.name));
+  if(!existing||!opts.length) opts.unshift(new Option(wans.length?'Выберите свободный порт':'Нет подходящих интерфейсов',''));
+  $('setup-wan').replaceChildren(...opts);
+  if(selected&&wans.some(i=>i.name===selected)) $('setup-wan').value=selected;
+}
+$('setup-method').onchange=()=>setupWANChoices();
+$('setup-wan').onchange=()=>{$('setup-adopt').checked=false;$('setup-wan-result').textContent='';};
+function setupUplink() {
+  const mode=$('setup-method').value;
+  return {interface:$('setup-wan').value,mode,metric:Number($('setup-metric').value),user:mode==='pppoe'?$('setup-user').value.trim():''};
+}
+$('setup-stage').onclick=async()=>{
+  const output=$('setup-wan-result');
+  if (setupBusy||networkBusy) return;
+  const u=setupUplink(),port=setupInterfaces.find(v=>v.name===u.interface);
+  if (!setupLoaded||!setupLan||!port||port.loopback||u.interface===setupLan||u.mode==='existing') {output.textContent='Выберите внешний порт.';return;}
+  if (networkDirty) {output.textContent='Сохраните изменения сети перед работой с мастером.';return;}
+  setupBusy=true;$('setup-stage').disabled=true;
+  try {
+    const [snap,state]=await Promise.all([api('/network/config'),api('/network/state')]);
+    if (state.pending||state.lan_interface!==setupLan) throw new Error('Проверьте LAN и завершите ожидающие изменения.');
+    if (snap.revision>Math.max(1,state.confirmed_revision)) throw new Error('Сначала завершите сохранённые изменения сети.');
+    const cfg=snap.config, link=cfg.interfaces.find(v=>v.name===port.name);
+    if(cfg.uplink) throw new Error('Подключение уже задано. Для его изменения откройте «Подключение WAN».');
+    if(!link) {
+      if(!($('setup-adopt').checked)) throw new Error('Подтвердите передачу свободного порта под управление GFW.');
+      if((port.addresses||[]).some(v=>!v.toLowerCase().startsWith('fe80:'))) throw new Error('На порту уже настроен адрес. Мастер его не заменяет.');
+      cfg.interfaces.push({name:port.name,type:'physical',mtu:port.mtu,up:true,addresses:[],members:[],adopt:true});
+    }
+    cfg.uplink=u;
+    const plan=await api('/network/plan',{method:'POST',body:JSON.stringify(cfg)});
+    if(!plan.can_apply)throw new Error('Агент не готов применить WAN. Проверьте план сети.');
+    if(networkDirty)throw new Error('Сеть изменена. Повторите после сохранения.');
+    networkSnapshot=await api('/network/config',{method:'PUT',headers:{'If-Match':JSON.stringify(String(snap.revision))},body:JSON.stringify(cfg)});
+    networkRender();networkButtons();
+    output.textContent='Черновик WAN сохранён. Проверьте, примените и подтвердите сеть, затем вернитесь к шагу 2.';
+  } catch(e) {output.textContent=e.message;}
+  finally {setupBusy=false;$('setup-stage').disabled=false;}
+};
 $('setup-lan-address').addEventListener('change', setupPickSubnet);
 function setupRule(id, name, chain, protocol, port, sourceZone, destinationZone = '') {
   return {id, name, chain, family:'ipv4', source:'', destination:'', protocol, destination_port:port, action:'accept', enabled:true, source_zone:sourceZone, ...(destinationZone ? {destination_zone:destinationZone} : {})};
@@ -75,7 +130,13 @@ $('setup-prepare').addEventListener('click', async () => {
     const special = new Set(['setup-internet-forward','setup-lan-dns-udp','setup-lan-dns-tcp','setup-lan-dhcp']);
     const existingRules = cfg.rules.filter(rule => !special.has(rule.id));
     if (existingRules.some(rule => rule.enabled)) throw new Error('Найдены активные пользовательские правила. Чтобы мастер не изменил их порядок или смысл, настройте разрешение LAN → WAN вручную в разделе «Межсетевой экран».');
-    const iface = $('setup-wan').value;
+    const u=setupUplink();
+    if(u.mode!=='existing'){
+      const state=await api('/network/state'), active=state.confirmed?.uplink;
+      if(state.pending||!active||active.interface!==u.interface||active.mode!==u.mode||active.metric!==u.metric||(active.user||'')!==u.user)
+        throw new Error('Сначала примените и подтвердите выбранное подключение WAN.');
+    }
+    const iface=u.mode==='pppoe'?'gfwppp0':u.interface;
     cfg.zones = cfg.zones.map(zone => ({...zone, interfaces:(zone.interfaces || []).filter(name => name !== setupLan && name !== iface)}));
     const preparedLAN = cfg.zones.find(zone => zone.id === 'lan'), preparedWAN = cfg.zones.find(zone => zone.id === 'wan');
     preparedLAN.interfaces = [...new Set([...(preparedLAN.interfaces || []), setupLan])];

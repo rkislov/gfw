@@ -94,6 +94,12 @@ func rejectManagers(managers []string) error {
 		}
 		b, _ := os.ReadFile("/proc/" + d.Name() + "/comm")
 		name := strings.TrimSpace(string(b))
+		if name == "dhcpcd" {
+			group, _ := os.ReadFile("/proc/" + d.Name() + "/cgroup")
+			if strings.Contains(string(group), ":/system.slice/gfw-net-dhcp.service\n") {
+				continue
+			}
+		}
 		if slices.Contains(managers, name) {
 			return fmt.Errorf("работает %s: сначала освободите интерфейсы для GFW", name)
 		}
@@ -153,7 +159,7 @@ func (l Linux) Prepare(c, old Config) (Snapshot, Plan, error) {
 			actions = append(actions, "Удалить управляемый виртуальный интерфейс "+n)
 		}
 	}
-	return s, Plan{Files: Render(c), Actions: actions, Protected: s.Protected, CanApply: true, Warnings: []string{"LAN и его зависимости не удаляются и не перестраиваются. На LAN сохраняется существующий IP.", "Настраиваются только статические IP и маршруты основной таблицы. Потребуется подтверждение доступа.", "Изменения нескольких интерфейсов не атомарны; при ошибке или отсутствии подтверждения восстанавливаются файлы etcnet и состояние сети."}}, nil
+	return s, Plan{Files: Render(c), Actions: actions, Protected: s.Protected, CanApply: true, Warnings: []string{"LAN и его зависимости не удаляются и не перестраиваются. На LAN сохраняется существующий IP.", "Адреса и маршруты основной таблицы применяются вместе с профилем WAN. Потребуется подтверждение доступа.", "Изменения нескольких интерфейсов не атомарны; при ошибке или отсутствии подтверждения восстанавливаются файлы etcnet и состояние сети."}}, nil
 }
 
 func (l Linux) prepareRuntime(c, old Config, s *Snapshot) error {
@@ -170,6 +176,11 @@ func (l Linux) prepareRuntime(c, old Config, s *Snapshot) error {
 	for _, n := range s.Scope {
 		current, exists := live[n]
 		if exists {
+			if old.DHCP(n) {
+				// Restore the client, never install an expired DHCP address as static.
+				current.Link.Addresses = slices.DeleteFunc(slices.Clone(current.Link.Addresses), func(v string) bool { return family(v) == "-4" })
+				current.Dynamic = len(current.Link.Addresses) > 0
+			}
 			s.Links = append(s.Links, current)
 			if current.Dynamic || (current.Tentative && current.Link.Up) {
 				return fmt.Errorf("%s: динамические/непроверенные адреса пока не поддержаны", n)
@@ -265,6 +276,9 @@ func (l Linux) prepareRuntime(c, old Config, s *Snapshot) error {
 			return errors.New("расширенные маршруты main (multipath/blackhole/nexthop) требуют отдельного управления")
 		}
 		if affected[r.Route.Interface] {
+			if old.DHCP(r.Route.Interface) && family(r.Route.Destination) == "-4" && (r.Protocol == "dhcp" || r.Protocol == "16") {
+				continue
+			}
 			if r.Protocol == "dhcp" || r.Protocol == "ra" {
 				return errors.New("динамические маршруты на управляемом интерфейсе не поддержаны")
 			}
@@ -635,6 +649,9 @@ func (l Linux) verifyRuntime(c Config) (bool, error) {
 	wantedMasters := masters(c)
 	for _, want := range c.Interfaces {
 		r, ok := live[want.Name]
+		if c.DHCP(want.Name) {
+			r.Link.Addresses = slices.DeleteFunc(slices.Clone(r.Link.Addresses), func(v string) bool { return family(v) == "-4" })
+		}
 		if !ok || r.Link.Type != want.Type || r.Link.Up != want.Up || r.Link.MTU != want.MTU || r.Link.Parent != want.Parent || r.Link.VLAN != want.VLAN || r.Link.BondMode != want.BondMode || r.Master != wantedMasters[want.Name] || !equalStrings(r.Link.Members, want.Members) || !equalStrings(r.Link.Addresses, want.Addresses) {
 			return false, fmt.Errorf("проверка конфигурации %s не пройдена", want.Name)
 		}
@@ -653,6 +670,9 @@ func (l Linux) verifyRuntime(c Config) (bool, error) {
 	}
 	wantedLinks := c.Map()
 	for _, r := range routes {
+		if c.DHCP(r.Route.Interface) && (r.Protocol == "dhcp" || r.Protocol == "16") && family(r.Route.Destination) == "-4" {
+			continue
+		}
 		if _, managed := wantedLinks[r.Route.Interface]; managed {
 			found := false
 			for _, want := range c.Routes {

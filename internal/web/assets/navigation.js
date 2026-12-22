@@ -73,7 +73,8 @@ const panelNav = (() => {
   });
   const modules = {
     netdiag:{ping:'Ping',traceroute:'Traceroute',dnslookup:'DNS Lookup',neighbors:'ARP / NDP',liveroutes:'Таблица маршрутов',vpncheck:'Диагностика VPN'},
-    network:{assignments:'Назначения и адреса',network:'Обзор интерфейсов'},
+    network:{assignments:'Назначения и адреса',uplink:'Подключение WAN',vip:'Виртуальные IP',arp:'Статический ARP',cards:'Сетевые карты',network:'Обзор интерфейсов'},
+    netservices:{relay:'DHCP Relay',ntp:'Служба времени NTP',ra:'IPv6 RA'},
     routing:{multiwan:'Шлюзы',wanGroups:'Группы шлюзов',wanRules:'Правила маршрутизации',routes:'Статические маршруты'},
     dns:{dns:'Настройки DNS',zones:'Локальные зоны',queries:'Запросы DNS'},
     dhcp:{dhcp:'Настройки DHCP',pools:'Пулы и резервации',leases:'Аренды DHCP'},
@@ -87,7 +88,7 @@ const panelNav = (() => {
   for (const [key,label] of Object.entries({health:'Загрузка системы',bandwidth:'Трафик и XDP',running:'Состояние служб',incidents:'История событий',notifications:'Уведомления и восстановление'})) titles[key]=[label,''];
   for (const [module,items] of Object.entries(modules)) {
     for (const [key,label] of Object.entries(items)) {
-      views[key] = ['dns','dhcp'].includes(module) ? 'services' : module === 'routing' ? 'network' : module;
+      views[key] = ['dns','dhcp'].includes(module) ? 'services' : ['routing','netservices'].includes(module) ? 'network' : module;
       if (!titles[key]) titles[key] = [label,''];
     }
   }
@@ -110,7 +111,7 @@ const panelNav = (() => {
     }],
     ['vpn','VPN',{IPsec:modules.ipsec,OpenVPN:modules.openvpn,WireGuard:modules.wireguard}],
     ['services','Службы',{
-      'DHCP · GoDHCP':modules.dhcp, 'DNS · GoDNS':{dns:modules.dns.dns,zones:modules.dns.zones},
+      'DHCP · GoDHCP':modules.dhcp,...modules.netservices, 'DNS · GoDNS':{dns:modules.dns.dns,zones:modules.dns.zones},
       'Suricata · IDS / IPS':modules.ids, feed:'Security Feed',fess:'Reverse proxy и WAF'
     }]
   ];
