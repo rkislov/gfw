@@ -53,6 +53,7 @@ h3{margin-bottom:13px}
 article a{display:flex;justify-content:space-between;padding:12px 0;border-top:1px solid #e0eaef}
 article span{font-size:14px;color:var(--muted)}
 .links{gap:30px;flex-wrap:wrap;margin-top:25px}
+.verify{color:var(--teal);font-weight:600;text-decoration:underline;text-underline-offset:3px}
 article a:hover,.links a:hover,figcaption a:hover,footer a:hover{text-decoration:underline}
 .guides a{color:var(--muted);border-top:2px solid #addbd3;padding:18px 24px 0 0}
 .guides b{display:block;color:var(--ink);margin-bottom:6px}
