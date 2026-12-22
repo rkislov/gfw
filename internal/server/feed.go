@@ -28,7 +28,16 @@ type feedSource interface {
 	Download(context.Context, string) ([]feed.Entry, error)
 }
 
+const feedBudget = 30 * time.Minute
+const refreshRetry = 5 * time.Minute
+
+type feedRun struct {
+	done     chan struct{}
+	err      error
+	revision int64
+}
 type feedManager struct {
+	active   *feedRun
 	et       *etManager
 	mu       sync.Mutex
 	refresh  sync.Mutex
@@ -45,7 +54,7 @@ func (s *Server) EnableFeed(dir string) error {
 		return err
 	}
 	m := &feedManager{
-		et:       &etManager{vault: vault, client: &http.Client{Timeout: 60 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}},
+		et:       &etManager{vault: vault, client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}},
 		vault:    vault,
 		settings: feedSettings{Revision: 1},
 		client:   feed.NewClient(),
@@ -162,17 +171,46 @@ var (
 	errFeedNoKey = errors.New("Сначала сохраните API-ключ")
 )
 
-func (s *Server) refreshFeed(ctx context.Context, actor string, acceptShrink bool) error {
+// The IDS and subscription timers can fire together. Join a running
+// background fetch for the same settings, without accepting a manual override.
+func (s *Server) refreshFeed(ctx context.Context, actor string, acceptShrink bool) (result error) {
 	m := s.feed
-	if !m.refresh.TryLock() {
-		return errFeedBusy
-	}
-	defer m.refresh.Unlock()
-	settings := m.current()
+	m.mu.Lock()
+	settings := m.settings
 	if settings.Key == "" || (actor == "system" && settings.Hours == 0) {
+		m.mu.Unlock()
 		return errFeedNoKey
 	}
-	ctx, cancel := context.WithTimeout(ctx, 75*time.Second)
+	if run := m.active; run != nil {
+		m.mu.Unlock()
+		if actor == "admin" || run.revision != settings.Revision {
+			return errFeedBusy
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-run.done:
+			return run.err
+		}
+	}
+	if !m.refresh.TryLock() {
+		m.mu.Unlock()
+		return errFeedBusy
+	}
+	run := &feedRun{done: make(chan struct{}), revision: settings.Revision}
+	if !acceptShrink {
+		m.active = run
+	}
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		run.err = result
+		m.active = nil
+		m.refresh.Unlock()
+		close(run.done)
+		m.mu.Unlock()
+	}()
+	ctx, cancel := context.WithTimeout(ctx, feedBudget)
 	defer cancel()
 	entries, err := m.client.Download(ctx, settings.Key)
 
@@ -218,6 +256,7 @@ func (s *Server) feedRefresh(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "Некорректные параметры обновления")
 		return
 	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(feedBudget + time.Minute))
 	if err := s.refreshFeed(r.Context(), "admin", in.AcceptShrink); err != nil {
 		code := 502
 		switch {
@@ -280,7 +319,7 @@ func (s *Server) RunFeed(ctx context.Context) {
 			if err == nil {
 				delay := time.Duration(settings.Hours) * time.Hour
 				if status.Error != "" {
-					delay = min(delay, 15*time.Minute)
+					delay = min(delay, refreshRetry)
 				}
 				last, _ := time.Parse(time.RFC3339Nano, status.AttemptAt)
 				if time.Since(last) >= delay {

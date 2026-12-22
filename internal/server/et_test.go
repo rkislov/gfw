@@ -135,7 +135,8 @@ func TestIDSUpdateTransaction(t *testing.T) {
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(raw))}, nil
 	})
 	source.err = errors.New("offline")
-	if changed, e := s.refreshIDS(ctx, initial); e == nil || changed {
+	var result idsUpdate
+	if changed, e := s.refreshIDS(ctx, initial, &result); e == nil || changed || result.ET.Error != "" || !result.ET.Checked || result.IOC.Error == "" {
 		t.Fatal("updated despite failed IOC fetch")
 	}
 	source.err = nil
@@ -177,7 +178,7 @@ func TestIDSUpdateTransaction(t *testing.T) {
 	})}
 	go srv.Serve(ln)
 	defer srv.Close()
-	if changed, e := s.refreshIDS(ctx, initial); e == nil || changed || !rollback.Load() {
+	if changed, e := s.refreshIDS(ctx, initial, &idsUpdate{}); e == nil || changed || !rollback.Load() {
 		t.Fatal("confirmation failure did not roll back")
 	}
 	prior, e := s.Store.ReadIDS(ctx)

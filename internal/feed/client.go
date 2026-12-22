@@ -44,54 +44,42 @@ func NewClient() *Client {
 func newClient(origin string, transport http.RoundTripper) *Client {
 	return &Client{origin: origin, http: &http.Client{
 		Transport:     transport,
-		Timeout:       60 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
 }
 
 func (c *Client) fetch(ctx context.Context, key, name string, limit int64) (Entry, error) {
 	e := Entry{Name: name}
-	// Keep the short budget for small projections. The full IOC feed can
-	// approach 96 MiB and is still bounded by the overall refresh deadline.
-	if name != "iocs.json" {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 20*time.Second)
-		defer cancel()
+	budget := 20 * time.Second
+	switch name {
+	case "ips.txt", "domains.txt":
+		budget = 5 * time.Minute
+	case "iocs.json":
+		budget = 20 * time.Minute
 	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.origin+"/feeds/v1/"+name, nil)
 	if err != nil {
 		return e, errors.New("не удалось создать запрос Security Feed")
 	}
 	req.Header.Set("X-Api-Key", key)
 	req.Header.Set("User-Agent", "GFW/1")
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return e, fmt.Errorf("%s: ошибка соединения HTTPS (сеть, сертификат или тайм-аут)", name)
-	}
-	defer resp.Body.Close()
-	switch resp.StatusCode {
-	case http.StatusOK:
-	case http.StatusUnauthorized, http.StatusForbidden:
+	raw, header, err := Fetch(ctx, c.http, req, limit)
+	switch err {
+	case nil:
+		e.Raw = raw
+	case HTTPError(http.StatusUnauthorized), HTTPError(http.StatusForbidden):
 		return e, errors.New("Security Feed отклонил ключ или подписку")
-	case http.StatusServiceUnavailable:
-		return e, fmt.Errorf("%s: данные временно недоступны", name)
-	default:
-		return e, fmt.Errorf("%s: Security Feed вернул HTTP %d", name, resp.StatusCode)
-	}
-	e.Raw, err = io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if errors.Is(err, context.DeadlineExceeded) {
+	case context.DeadlineExceeded:
 		return e, fmt.Errorf("%s: истекло время загрузки", name)
-	}
-	if err != nil {
-		return e, fmt.Errorf("%s: неполный ответ", name)
-	}
-	if int64(len(e.Raw)) > limit {
-		return e, fmt.Errorf("%s: превышен лимит %d КиБ", name, limit>>10)
+	default:
+		return e, fmt.Errorf("%s: %w", name, err)
 	}
 	sum := sha256.Sum256(e.Raw)
 	e.SHA256 = hex.EncodeToString(sum[:])
 	// The service labels its projections with a short source identifier.
-	if source := resp.Header.Get("X-Feed-Source"); sourcePattern.MatchString(source) && !strings.Contains(source, key) {
+	if source := header.Get("X-Feed-Source"); sourcePattern.MatchString(source) && !strings.Contains(source, key) {
 		e.Source = source
 	}
 	return e, nil

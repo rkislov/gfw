@@ -340,20 +340,35 @@ func (s *Server) serviceChecks(ctx context.Context, c monitor.Config, siem store
 		fresh := err == nil && status.Error == "" && !last.IsZero() && time.Since(last) < time.Duration(max(24, fc.Hours*2))*time.Hour
 		msg := "Снимок актуален"
 		if !fresh {
-			msg = "Ошибка обновления или устаревший снимок"
+			msg = "Снимок устарел или отсутствует"
+			if err != nil {
+				msg = "Не удалось проверить снимок"
+			} else if status.Error != "" {
+				msg = status.Error
+			}
 		}
 		add(monitor.Probe("feed", "Security Feed", fc.Key != "", fresh, msg))
 		if !st.Pending && st.IDSRevision > 0 {
 			var u idsUpdate
-			valid := s.feed.vault.Get("ids-update", &u) == nil && u.Revision == st.IDSRevision && !u.Failed && time.Since(u.At) < time.Duration(max(1, st.Hours))*time.Hour+15*time.Minute
+			interval := time.Duration(max(1, st.Hours))*time.Hour + 15*time.Minute
+			valid := s.feed.vault.Get("ids-update", &u) == nil && u.Revision == st.IDSRevision && time.Since(u.At) < interval
+			etOK, etMsg := u.sourceHealth(u.ET, valid)
+			iocOK, iocMsg := u.sourceHealth(u.IOC, valid)
 			available := false
 			for _, e := range status.Entries {
 				if e.Name == "iocs.json" && e.Count > 0 {
 					available = true
 				}
 			}
-			add(monitor.Probe("et", "Сигнатуры ET", st.AutoET, valid, "Плановое обновление Suricata"),
-				monitor.Probe("ioc", "Файловые IOC", st.AutoIOC, valid && available && err == nil && status.Error == "" && time.Since(last) < time.Duration(max(1, st.Hours))*time.Hour+15*time.Minute, "Обновление Suricata и снимок Security Feed"))
+			if iocOK && (err != nil || !available || time.Since(last) >= interval) {
+				iocOK = false
+				iocMsg = "Нет актуального снимка файловых IOC"
+				if status.Error != "" {
+					iocMsg = status.Error
+				}
+			}
+			add(monitor.Probe("et", "Сигнатуры ET", st.AutoET, etOK, etMsg),
+				monitor.Probe("ioc", "Файловые IOC", st.AutoIOC, iocOK, iocMsg))
 		}
 	} else {
 		add(monitor.Probe("feed", "Security Feed", true, false, "Модуль недоступен"))
@@ -378,4 +393,27 @@ func (s *Server) serviceChecks(ctx context.Context, c monitor.Config, siem store
 	s.siemMu.Unlock()
 	add(monitor.Probe("siem", "SIEM", siem.Enabled || c.SIEM, ok, "Экспорт событий CEF"))
 	return checks
+}
+
+// A failed batch must not turn a successfully checked, unchanged source red.
+func (u idsUpdate) sourceHealth(src idsSourceResult, fresh bool) (bool, string) {
+	if !fresh {
+		return false, "Нет недавней проверки этой ревизии"
+	}
+	if !src.Checked {
+		return !u.Failed, u.Message
+	} // Older persisted results.
+	if src.Error != "" {
+		return false, src.Error
+	}
+	if !src.Changed {
+		return true, "Проверено, изменений нет"
+	}
+	if u.Failed {
+		if u.ET.Error != "" || u.IOC.Error != "" {
+			return false, "Загрузка прошла успешно. Применение отложено до обновления второго источника"
+		}
+		return false, u.Message
+	}
+	return true, "Изменения применены"
 }

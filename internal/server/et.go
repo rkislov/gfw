@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"maps"
 	"net/http"
@@ -12,9 +11,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rkislov/gfw/internal/feed"
 	"github.com/rkislov/gfw/internal/ids"
 	"github.com/rkislov/gfw/internal/vpncred"
 )
+
+const etBudget = 15 * time.Minute
 
 type etCache struct {
 	Summary *ids.Catalog
@@ -78,18 +80,11 @@ func (m *etManager) download(ctx context.Context, source, key string) (etCache, 
 		return empty, nil, errors.New("Не удалось создать запрос ET")
 	}
 	req.Header.Set("Accept-Encoding", "identity")
-	response, err := m.client.Do(req)
-	// The request URL contains the license. Never propagate transport errors.
+	ctx, cancel := context.WithTimeout(ctx, etBudget)
+	defer cancel()
+	raw, _, err := feed.Fetch(ctx, m.client, req, ids.MaxArchive)
 	if err != nil {
-		return empty, nil, errors.New("ET: ошибка защищённого соединения или истекло время ожидания")
-	}
-	defer response.Body.Close()
-	if response.StatusCode != 200 {
-		return empty, nil, fmt.Errorf("ET: сервер ответил HTTP %d", response.StatusCode)
-	}
-	raw, err := io.ReadAll(io.LimitReader(response.Body, ids.MaxArchive+1))
-	if err != nil || len(raw) > ids.MaxArchive {
-		return empty, nil, errors.New("ET: ошибка чтения или архив больше 32 МиБ")
+		return empty, nil, fmt.Errorf("ET: %w", err)
 	}
 	cat, err := ids.ParseET(source, raw)
 	if err != nil {
@@ -129,6 +124,7 @@ func (s *Server) etCatalog(w http.ResponseWriter, r *http.Request) {
 			s.internal(w, err)
 			return
 		}
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(etBudget + time.Minute))
 		data, cat, err = m.download(r.Context(), source, in.Key)
 	} else {
 		data, err = m.load(source)

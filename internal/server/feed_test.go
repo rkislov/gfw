@@ -158,3 +158,61 @@ func TestStageFeedUsesPinnedProjectionAndDraftRevision(t *testing.T) {
 		t.Fatal("DNS draft did not disable the filter", err)
 	}
 }
+
+type slowFeedFixture struct {
+	fixtureFeed
+	started, finish chan struct{}
+}
+
+func (f *slowFeedFixture) Download(ctx context.Context, key string) ([]feed.Entry, error) {
+	close(f.started)
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-f.finish:
+		return f.fixtureFeed.Download(ctx, key)
+	}
+}
+
+func TestIDSJoinsFeedRefresh(t *testing.T) {
+	s := etServer(t)
+	f := &slowFeedFixture{started: make(chan struct{}), finish: make(chan struct{})}
+	f.entries = []feed.Entry{{Name: "iocs.json", Count: 1, Raw: []byte("test"), SHA256: "ok"}}
+	s.feed.client = f
+	s.feed.settings = feedSettings{Revision: 1, Hours: 12, Key: "fixture-secret"}
+	done := make(chan error, 1)
+	go func() { done <- s.refreshFeed(t.Context(), "system", false) }()
+	<-f.started
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := s.refreshFeed(canceled, "ids", false); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if err := s.refreshFeed(t.Context(), "admin", true); !errors.Is(err, errFeedBusy) {
+		t.Fatal(err)
+	}
+	close(f.finish)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if status, err := s.Store.FeedStatus(t.Context()); err != nil || status.Error != "" || len(status.Entries) != 1 {
+		t.Fatal(err, status)
+	}
+}
+
+func TestIndependentSourceHealth(t *testing.T) {
+	u := idsUpdate{Failed: true, ET: idsSourceResult{Checked: true}, IOC: idsSourceResult{Checked: true, Error: "IOC offline"}}
+	if ok, _ := u.sourceHealth(u.ET, true); !ok {
+		t.Fatal("unmodified ET should remain healthy")
+	}
+	if ok, detail := u.sourceHealth(u.IOC, true); ok || detail != "IOC offline" {
+		t.Fatal(ok, detail)
+	}
+	u.ET.Changed = true
+	if ok, detail := u.sourceHealth(u.ET, true); ok || !strings.Contains(detail, "отложено") {
+		t.Fatal(ok, detail)
+	}
+	if ok, _ := u.sourceHealth(u.ET, false); ok {
+		t.Fatal("expired state")
+	}
+}

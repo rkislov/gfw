@@ -93,7 +93,14 @@ async function etLoad(download = false) {
     $('et-key').value = '';
     $('et-key').placeholder = data.has_key ? 'Ключ сохранён' : 'Oinkcode';
     const u = data.update;
-    $('et-update').textContent = u?.message ? new Date(u.at).toLocaleString('ru-RU') + ' · ' + u.message : 'По расписанию ещё не запускалось';
+    const results = [];
+    for (const [label, result] of [['ET',u?.et],['Файловые IOC',u?.ioc]]) {
+      if (!result?.checked) continue;
+      const state = result.error || (!result.changed ? 'без изменений' : u.failed ? 'обновление не применено' : 'обновлено');
+      results.push(label + ' — ' + state);
+    }
+    if (!results.length || (u.failed && !u.et?.error && !u.ioc?.error)) results.push(u?.message);
+    $('et-update').textContent = u?.message ? new Date(u.at).toLocaleString('ru-RU') + ' · ' + results.join(' · ') : 'По расписанию ещё не запускалось';
     $('et-update').classList.toggle('text-red-700',!!u?.failed);
     if (!source) return;
     etCatalog = data.catalog || null;

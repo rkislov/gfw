@@ -15,11 +15,19 @@ import (
 	"github.com/rkislov/gfw/internal/store"
 )
 
+type idsSourceResult struct {
+	Checked bool   `json:"checked"`
+	Error   string `json:"error,omitempty"`
+	Changed bool   `json:"changed,omitempty"`
+}
+
 type idsUpdate struct {
-	Revision int64     `json:"revision"`
-	At       time.Time `json:"at"`
-	Message  string    `json:"message"`
-	Failed   bool      `json:"failed"`
+	ET       idsSourceResult `json:"et"`
+	IOC      idsSourceResult `json:"ioc"`
+	Revision int64           `json:"revision"`
+	At       time.Time       `json:"at"`
+	Message  string          `json:"message"`
+	Failed   bool            `json:"failed"`
 }
 
 func (s *Server) RunIDSUpdates(ctx context.Context) {
@@ -49,7 +57,7 @@ func (s *Server) checkIDSUpdate(ctx context.Context) {
 	_ = vault.Get("ids-update", &last)
 	delay := time.Duration(c.Hours) * time.Hour
 	if last.Failed {
-		delay = min(delay, 15*time.Minute)
+		delay = min(delay, refreshRetry)
 	}
 	if last.Revision == draft.Revision && time.Since(last.At) < delay {
 		return
@@ -59,7 +67,10 @@ func (s *Server) checkIDSUpdate(ctx context.Context) {
 		return
 	}
 	u := idsUpdate{Revision: draft.Revision, Message: "Изменений нет"}
-	changed, err := s.refreshIDS(ctx, draft)
+	changed, err := s.refreshIDS(ctx, draft, &u)
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		u.Failed = true
 		u.Message = err.Error()
@@ -72,58 +83,90 @@ func (s *Server) checkIDSUpdate(ctx context.Context) {
 	_ = vault.Put("ids-update", u)
 }
 
-// Download outside the change lock. Never apply part of a failed update.
-func (s *Server) refreshIDS(ctx context.Context, draft store.IDSSnapshot) (bool, error) {
+func (s *Server) nextET(ctx context.Context, current *ids.Subscription) (*ids.Subscription, error) {
+	_, cat, err := s.feed.et.download(ctx, current.Source, "")
+	if err != nil {
+		return nil, err
+	}
+	next, err := cat.Pin(current.Categories)
+	if err != nil {
+		return nil, err
+	}
+	if current.Count >= 100 && next.Count < current.Count/2 {
+		return nil, errors.New("ET: число сигнатур сократилось более чем вдвое. Проверьте каталог вручную")
+	}
+	if bytes.Equal(current.Packed, next.Packed) {
+		return nil, nil
+	}
+	return next, nil
+}
+
+func (s *Server) nextIOC(ctx context.Context, current *ids.FileIOC, hours int) (*ids.FileIOC, error) {
+	status, err := s.Store.FeedStatus(ctx)
+	if err != nil {
+		return nil, errors.New("Не удалось проверить Security Feed")
+	}
+	last, _ := time.Parse(time.RFC3339Nano, status.SuccessAt)
+	if time.Since(last) >= time.Duration(hours)*time.Hour {
+		if err = s.refreshFeed(ctx, "ids", false); err != nil {
+			return nil, fmt.Errorf("Security Feed: %w", err)
+		}
+	}
+	if !s.fileIOCMu.TryLock() {
+		return nil, errors.New("Выполняется проверка IOC")
+	}
+	defer s.fileIOCMu.Unlock()
+	sha, _, raw, err := s.Store.ReadIOCFile(ctx)
+	if err != nil {
+		return nil, errors.New("Не удалось прочитать снимок файловых IOC")
+	}
+	if sha == current.Snapshot {
+		return nil, nil
+	}
+	next, err := pinFileIOC(ctx, sha, raw)
+	if err != nil {
+		return nil, fmt.Errorf("Файловые IOC: %w", err)
+	}
+	if current.Count() >= 100 && next.Count() < current.Count()/2 {
+		return nil, errors.New("IOC: резкое уменьшение списка")
+	}
+	if maps.Equal(current.Lists, next.Lists) {
+		return nil, nil
+	}
+	return next, nil
+}
+
+// Check both sources independently. Only commit the pair when all requested
+// downloads and validation steps succeeded and the draft is still current.
+func (s *Server) refreshIDS(ctx context.Context, draft store.IDSSnapshot, u *idsUpdate) (bool, error) {
 	c := draft.Config
-	changed := false
+	var fetchErr error
 	if c.AutoET {
-		_, cat, err := s.feed.et.download(ctx, c.ET.Source, "")
+		next, err := s.nextET(ctx, c.ET)
+		u.ET.Checked = true
 		if err != nil {
-			return false, err
-		}
-		next, err := cat.Pin(c.ET.Categories)
-		if err != nil {
-			return false, err
-		}
-		if c.ET.Count >= 100 && next.Count < c.ET.Count/2 {
-			return false, errors.New("ET: число сигнатур сократилось более чем вдвое. Проверьте каталог вручную")
-		}
-		if !bytes.Equal(c.ET.Packed, next.Packed) {
+			u.ET.Error = err.Error()
+			fetchErr = err
+		} else if next != nil {
 			c.ET = next
-			changed = true
+			u.ET.Changed = true
 		}
 	}
 	if c.AutoIOC {
-		status, err := s.Store.FeedStatus(ctx)
+		next, err := s.nextIOC(ctx, c.FileIOC, c.Hours)
+		u.IOC.Checked = true
 		if err != nil {
-			return false, errors.New("Не удалось проверить Security Feed")
-		}
-		last, _ := time.Parse(time.RFC3339Nano, status.SuccessAt)
-		if time.Since(last) >= time.Duration(c.Hours)*time.Hour {
-			if err = s.refreshFeed(ctx, "ids", false); err != nil {
-				return false, errors.New("Не удалось обновить Security Feed. Проверьте подписку")
-			}
-		}
-		if !s.fileIOCMu.TryLock() {
-			return false, errors.New("Выполняется проверка IOC")
-		}
-		sha, _, raw, err := s.Store.ReadIOCFile(ctx)
-		if err == nil && sha != c.FileIOC.Snapshot {
-			var next *ids.FileIOC
-			next, err = pinFileIOC(ctx, sha, raw)
-			if err == nil && c.FileIOC.Count() >= 100 && next.Count() < c.FileIOC.Count()/2 {
-				err = errors.New("IOC: резкое уменьшение списка")
-			}
-			if err == nil && !maps.Equal(c.FileIOC.Lists, next.Lists) {
-				c.FileIOC = next
-				changed = true
-			}
-		}
-		s.fileIOCMu.Unlock()
-		if err != nil {
-			return false, errors.New("Не удалось проверить новый снимок файловых IOC")
+			u.IOC.Error = err.Error()
+			fetchErr = errors.Join(fetchErr, err)
+		} else if next != nil {
+			c.FileIOC = next
+			u.IOC.Changed = true
 		}
 	}
+	if fetchErr != nil {
+		return false, fetchErr
+	}
+	changed := u.ET.Changed || u.IOC.Changed
 	if !changed {
 		return false, nil
 	}
