@@ -390,3 +390,14 @@ body:has(dialog[open]) { overflow: hidden; }
 #app #et-picker td { padding-block: 6px; }
 #app #et-picker, #app #ids-form, #app #ids-form > div { min-width: 0; }
 #app #ids-interfaces label { display: grid; grid-template-columns: minmax(75px,1fr) minmax(0,2fr); }
+
+#mon-form fieldset { min-width: 0; }
+#mon-form label { font-size: 13px; }
+#mon-form label:has(input[type=checkbox]) { display: inline-flex; align-items: center; gap: 7px; }
+.mon-channel { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+.mon-channel > label { margin-top: 10px; }
+.mon-channel [data-test-channel] { color: #006e67; font-size: 13px; }
+.mon-channel [data-test-channel]:disabled { color: var(--muted); opacity: .7; }
+#mon-message:empty { display: none; }
+#mon-form .module-panel:last-child { position: sticky; bottom: 0; z-index: 2; flex-wrap: wrap; }
+#app #mon-events td:last-child { position: static; white-space: normal; box-shadow: none; }

@@ -14,7 +14,9 @@
 
 [Правила межсетевого экрана](docs/screenshots/firewall-table.png) · [Настройка захвата пакетов](docs/screenshots/packet-capture.png) · [Сертификаты и ACME](docs/screenshots/certificates.png). Скриншоты сделаны на изолированном тестовом узле с демонстрационными данными.
 
-В предварительном выпуске **0.22.7-dev.17.1** доступны [подписки ET Open и ET Pro](docs/ids.md), выбор категорий и обновление файловых IOC. Режимы IDS и IPS задаются по интерфейсам. [Экран настройки подписок](docs/screenshots/suricata-et.png).
+В **0.22.7-dev.18** добавлены [мониторинг служб, автоматическое восстановление и уведомления](docs/monitor.md) через Telegram, SMTP и SIEM.
+
+Для Suricata доступны [подписки ET Open и ET Pro](docs/ids.md), выбор категорий и обновление файловых IOC. Режимы IDS и IPS задаются по интерфейсам. [Экран настройки подписок](docs/screenshots/suricata-et.png).
 
 Об ошибках и предложениях сообщайте в [Issues](https://github.com/rkislov/gfw/issues). Изменения кода предлагайте через pull request из своего форка. Запись в основной репозиторий и слияние PR выполняет владелец.
 

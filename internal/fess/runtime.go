@@ -195,7 +195,14 @@ func (r *Runtime) Set(p *Publication) error {
 		e.server = &http.Server{Handler: http.HandlerFunc(e.serve), ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout: 15 * time.Second, WriteTimeout: 40 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 32 << 10}
 		r.endpoints[p.Listen] = e
-		go func() { _ = e.server.Serve(e) }()
+		go func() {
+			_ = e.server.Serve(e)
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if r.endpoints[e.address] == e {
+				delete(r.endpoints, e.address)
+			}
+		}()
 	}
 	if previous := r.current.Swap(p); previous != nil && previous.transport != nil {
 		previous.transport.CloseIdleConnections()
@@ -320,4 +327,11 @@ func (r *Runtime) record(event Event) {
 		event.Path = event.Path[:256]
 	}
 	r.log(event)
+}
+
+// Listening checks the live endpoint, including unexpected exits of Serve.
+func (r *Runtime) Listening(addr string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.endpoints[addr] != nil
 }

@@ -11,7 +11,7 @@ const [syncOverview, resetOverview] = (() => {
   let preferences, account, polling, metricsTimer, runtimeTimer, runtimeBusy = false;
   let samples = [], points = [];
 
-  const reports = {health:['system'],bandwidth:['interface','xdp'],running:['modules','vpn','ioc']};
+  const reports = {health:['system'],bandwidth:['interface','xdp']};
   let report;
   const enabled = key => report ? report.includes(key) : !preferences.hidden.includes(key);
   const visibleSession = () => isAdmin() && !$('app').hidden && !document.hidden;

@@ -103,6 +103,9 @@ func run() error {
 	if err := api.EnableFeed(filepath.Join(*data, "feed")); err != nil {
 		slog.Error("Security Feed disabled", "error", err)
 	}
+	if err := api.EnableMonitor(filepath.Join(*data, "monitor")); err != nil {
+		slog.Error("Service monitor disabled", "error", err)
+	}
 	srv := &http.Server{Addr: *listen, Handler: api.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 95 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
 	listener, err := net.Listen("tcp", *listen)
 	if err != nil {
@@ -153,7 +156,8 @@ func run() error {
 		slog.Error("traffic logging unavailable", "error", err)
 	}
 	var workers sync.WaitGroup
-	workers.Add(11)
+	workers.Add(12)
+	go func() { defer workers.Done(); api.RunMonitor(ctx) }()
 	go func() { defer workers.Done(); api.RunIDSUpdates(ctx) }()
 	go func() { defer workers.Done(); api.RunMetrics(ctx) }()
 	go func() { defer workers.Done(); api.RunAddressSources(ctx) }()

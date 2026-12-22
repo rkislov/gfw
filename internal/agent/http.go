@@ -44,6 +44,7 @@ func jsonRequestLimit(w http.ResponseWriter, r *http.Request, v any, limit int64
 func Handler(m *Manager) http.Handler {
 	mux := http.NewServeMux()
 	registerTraffic(mux, m)
+	registerMonitor(mux, m)
 	registerConnections(mux, m)
 	registerSchedules(mux, m)
 	registerLimits(mux, m)

@@ -82,8 +82,8 @@ const panelNav = (() => {
     ids:{ids:'Настройки IDS / IPS',idset:'Подписки ET',idspolicy:'Правила и IOC',alerts:'События',ioc:'Проверка файла',idslog:'Журнал Suricata'},
     capture:{capture:'Новый захват',captures:'Сеансы и файлы PCAP'}
   };
-  const views = {qos:'network',redirect:'nat',health:'overview',bandwidth:'overview',running:'overview'};
-  for (const [key,label] of Object.entries({health:'Загрузка системы',bandwidth:'Трафик и XDP',running:'Состояние служб'})) titles[key]=[label,''];
+  const views = {qos:'network',redirect:'nat',health:'overview',bandwidth:'overview',running:'monitor',notifications:'monitor',incidents:'monitor'};
+  for (const [key,label] of Object.entries({health:'Загрузка системы',bandwidth:'Трафик и XDP',running:'Состояние служб',incidents:'История событий',notifications:'Уведомления и восстановление'})) titles[key]=[label,''];
   for (const [module,items] of Object.entries(modules)) {
     for (const [key,label] of Object.entries(items)) {
       views[key] = ['dns','dhcp'].includes(module) ? 'services' : module === 'routing' ? 'network' : module;
@@ -97,7 +97,7 @@ const panelNav = (() => {
       'Доступ':{users:'Пользователи и вход'}, 'Конфигурация':{setup:'Мастер подключения'},
       ...modules.routing, 'Настройки':{sysctl:'Производительность',logsettings:'Сбор и ClickHouse'},
       'Доверие':{pki:'Сертификаты и ACME'}, 'Журналы':{audit:'Аудит и SIEM'},
-      'Диагностика':{running:'Состояние служб'}
+      'Диагностика':{running:'Состояние служб',incidents:'История событий',notifications:'Уведомления и восстановление'}
     }],
     ['network','Интерфейсы',{...modules.network,'Диагностика':modules.capture}],
     ['firewall','Межсетевой экран',{
@@ -115,7 +115,7 @@ const panelNav = (() => {
   ];
   const related = [
     ...Object.values(modules).map(items => Object.keys(items)),
-    ['health','bandwidth'], ['objects','addresses','ports'], ['redirect','nat'], ['diagnose','limits'],
+    ['running','incidents','notifications'], ['health','bandwidth'], ['objects','addresses','ports'], ['redirect','nat'], ['diagnose','limits'],
     ['processing','flow','xdp','qos'], ['traffic','states','logsettings']
   ];
   const policyPages = new Set(['firewall','objects','addresses','ports','nat','redirect','processing','changes','flow','diagnose']);

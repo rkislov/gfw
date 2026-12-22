@@ -19,9 +19,10 @@ type CPU struct {
 }
 
 type Interface struct {
-	Name string `json:"name"`
-	RX   uint64 `json:"rx_bytes,string"`
-	TX   uint64 `json:"tx_bytes,string"`
+	Drops uint64 `json:"drops,string"`
+	Name  string `json:"name"`
+	RX    uint64 `json:"rx_bytes,string"`
+	TX    uint64 `json:"tx_bytes,string"`
 }
 
 // XDPPort identifies a counter lifetime by program and interface.
@@ -135,7 +136,15 @@ func parse(stat, mem, dev, uptime []byte) (Sample, error) {
 		if err != nil {
 			return sample, err
 		}
-		sample.Interfaces = append(sample.Interfaces, Interface{
+		rxDrop, e := strconv.ParseUint(fields[3], 10, 64)
+		if e != nil {
+			return sample, e
+		}
+		txDrop, e := strconv.ParseUint(fields[11], 10, 64)
+		if e != nil {
+			return sample, e
+		}
+		sample.Interfaces = append(sample.Interfaces, Interface{Drops: rxDrop + txDrop,
 			Name: strings.TrimSpace(line[:separator]), RX: rx, TX: tx,
 		})
 	}

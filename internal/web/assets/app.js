@@ -78,6 +78,7 @@ function page(name) {
   if (name === 'services') name = 'dns';
   stopTrafficSearch();
   const view = panelNav.show(name);
+  serviceMonitor.page(name);
   for (const el of document.querySelectorAll('.page')) el.hidden = el.id !== 'page-' + view;
   if (name === 'wgdevice') wgDeviceInit();
   if (name === 'queries' || name === 'leases') $('services-observe').click();
@@ -150,6 +151,7 @@ let siemRevision = 0;
 let siemDirty = false;
 
 function resetSIEM() {
+  serviceMonitor.reset();
   siemRevision = 0;
   siemDirty = false;
   siemForm.reset();

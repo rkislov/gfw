@@ -15,7 +15,7 @@ func TestLinuxSample(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got.CPU != (CPU{Total: 36, Idle: 9}) || got.MemoryTotal != 1024000 || got.MemoryAvailable != 256000 ||
-		got.UptimeMS != 123250 || len(got.Interfaces) != 1 || got.Interfaces[0] != (Interface{Name: "lan0", RX: 9007199254740993, TX: 42}) {
+		got.UptimeMS != 123250 || len(got.Interfaces) != 1 || got.Interfaces[0] != (Interface{Name: "lan0", RX: 9007199254740993, TX: 42, Drops: 16}) {
 		t.Fatalf("unexpected metrics: %+v", got)
 	}
 	b, err := json.Marshal(got)

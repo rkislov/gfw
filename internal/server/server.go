@@ -21,6 +21,7 @@ import (
 	"github.com/rkislov/gfw/internal/agent"
 	"github.com/rkislov/gfw/internal/agentclient"
 	"github.com/rkislov/gfw/internal/identity"
+	"github.com/rkislov/gfw/internal/monitor"
 	"github.com/rkislov/gfw/internal/network"
 	"github.com/rkislov/gfw/internal/pki"
 	"github.com/rkislov/gfw/internal/policy"
@@ -37,6 +38,8 @@ type session struct {
 const sessionLifetime = 30 * 24 * time.Hour
 
 type Server struct {
+	monitor               *monitor.Monitor
+	monitorMu             sync.Mutex
 	metricHistory         metricWindow
 	identity              *identity.Store
 	traffic               *trafficManager
@@ -127,6 +130,7 @@ func (s *Server) Handler() http.Handler {
 	s.captureRoutes(api)
 	s.xdpRoutes(api)
 	s.siemRoutes(api)
+	s.monitorRoutes(api)
 	s.openVPNRoutes(api)
 	api.HandleFunc("POST /api/v1/vpn/{protocol}/disconnect", s.disconnectVPN)
 	api.HandleFunc("GET /api/v1/auth/me", s.me)
@@ -363,7 +367,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, map[string]bool{"ok": true})
 }
 
-var version = "0.22.7-dev.17.1"
+var version = "0.22.7-dev.18"
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.Store.Read(r.Context())

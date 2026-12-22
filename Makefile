@@ -14,6 +14,7 @@ test:
 check:
 	go vet ./...
 	node --check internal/web/assets/app.js
+	node --check internal/web/assets/monitor.js
 	node --check internal/web/assets/overview.js
 	node --check internal/web/assets/network.js
 	node --check internal/web/assets/policy.js
