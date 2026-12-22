@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -21,7 +22,8 @@ import (
 const spoolSchema = `PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=2500;
 	PRAGMA max_page_count=65536; PRAGMA wal_autocheckpoint=256;
 	CREATE TABLE IF NOT EXISTS spool(seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, body BLOB NOT NULL);
-	CREATE TABLE IF NOT EXISTS totals(id INTEGER PRIMARY KEY CHECK(id=1), evicted INTEGER NOT NULL);
+	CREATE TABLE IF NOT EXISTS writer_checkpoint(id INTEGER PRIMARY KEY CHECK(id=1), last_event TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS totals(id INTEGER PRIMARY KEY CHECK(id=1), evicted INTEGER NOT NULL);
 	INSERT OR IGNORE INTO totals VALUES(1,0);
  CREATE TABLE IF NOT EXISTS queue_config(id INTEGER PRIMARY KEY CHECK(id=1), capacity INTEGER NOT NULL CHECK(capacity BETWEEN 10000 AND 200000));
  INSERT OR IGNORE INTO queue_config VALUES(1,50000);`
@@ -52,20 +54,24 @@ func (c *Collector) SetQueueLimit(ctx context.Context, limit int) error {
 }
 
 type Collector struct {
-	db                           *sql.DB
-	queue                        chan Event
-	stop                         context.CancelFunc
-	sources, writer              sync.WaitGroup
-	lost                         atomic.Uint64
-	nflogReceived, nflogInvalid  atomic.Uint64
-	incompleteSnapshots          atomic.Uint64
-	conntrack                    atomic.Bool
-	nflog                        atomic.Bool
-	nflogConntrack               atomic.Bool
-	mu                           sync.Mutex
-	lastError                    string
-	device, boot, namespace, run string
-	serial                       atomic.Uint64
+	db, reader                       *sql.DB
+	cancelWriter                     context.CancelFunc
+	writerErr                        error
+	queue                            chan Event
+	stop                             context.CancelFunc
+	sources, writer                  sync.WaitGroup
+	lost                             atomic.Uint64
+	nflogInvalid                     atomic.Uint64
+	retries                          atomic.Uint64
+	buffered                         atomic.Int64
+	incompleteSnapshots              atomic.Uint64
+	conntrack                        atomic.Bool
+	nflog                            atomic.Bool
+	nflogConntrack                   atomic.Bool
+	mu                               sync.Mutex
+	issues                           [3]string
+	conntrackReceived, nflogReceived uint64
+	device, boot, namespace, run     string
 }
 
 func deviceID(dir string) (string, error) {
@@ -106,88 +112,181 @@ func Open(dir string) (*Collector, error) {
 	if _, err = rand.Read(run[:]); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "spool.db"))
+	db, reader, err := openSpool(filepath.Join(dir, "spool.db"))
 	if err != nil {
-		return nil, err
-	}
-	db.SetMaxOpenConns(1)
-	_, err = db.Exec(spoolSchema)
-	if err != nil {
-		db.Close()
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	c := &Collector{db: db, queue: make(chan Event, 16384), stop: cancel, device: device, boot: strings.TrimSpace(string(boot)), namespace: ns, run: hex.EncodeToString(run[:])}
-	c.writer.Add(1)
-	go c.write()
+	c := &Collector{db: db, reader: reader, queue: make(chan Event, 16384), stop: cancel, device: device, boot: strings.TrimSpace(string(boot)), namespace: ns, run: hex.EncodeToString(run[:])}
+	c.startWriter()
 	c.startSources(ctx)
 	return c, nil
+}
+
+// Peek and health probes use a read-only WAL connection. Reading or decoding
+// a ClickHouse batch must not occupy the only SQLite writer connection.
+func openSpool(path string) (*sql.DB, *sql.DB, error) {
+	filename, err := filepath.Abs(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	u := url.URL{Scheme: "file", Path: filename, RawQuery: "_pragma=busy_timeout(2500)&_pragma=synchronous(FULL)&_pragma=wal_autocheckpoint(256)&_pragma=max_page_count(65536)"}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return nil, nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if _, err = db.Exec(spoolSchema); err != nil {
+		db.Close()
+		return nil, nil, err
+	}
+	u.RawQuery = "mode=ro&_pragma=busy_timeout(2500)"
+	reader, err := sql.Open("sqlite", u.String())
+	if err == nil {
+		reader.SetMaxOpenConns(2)
+		err = reader.Ping()
+		if err != nil {
+			reader.Close()
+		}
+	}
+	if err != nil {
+		db.Close()
+		return nil, nil, err
+	}
+	return db, reader, nil
+}
+
+func (c *Collector) startWriter() {
+	ctx, cancel := context.WithCancel(context.Background())
+	c.cancelWriter = cancel
+	c.writer.Add(1)
+	go c.write(ctx)
 }
 
 func (c *Collector) Close() error {
 	c.stop()
 	c.sources.Wait()
 	close(c.queue)
+	// Give queued events their own drain window after the netlink readers exit.
+	timer := time.AfterFunc(20*time.Second, c.cancelWriter)
+	defer timer.Stop()
 	c.writer.Wait()
-	return c.db.Close()
+	c.cancelWriter()
+	return errors.Join(c.writerErr, c.reader.Close(), c.db.Close())
 }
 
-func (c *Collector) note(err error) {
+const (
+	spoolIssue = iota
+	conntrackIssue
+	nflogIssue
+)
+
+func (c *Collector) note(component int, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.lastError = err.Error()
-}
-
-func (c *Collector) enqueue(e Event) {
-	e.EventID = c.run + "-" + strconv.FormatUint(c.serial.Add(1), 10)
-	e.Device, e.Boot, e.Namespace = c.device, c.boot, c.namespace
-	select {
-	case c.queue <- e:
-	default:
-		c.lost.Add(1)
+	c.issues[component] = ""
+	if err != nil {
+		c.issues[component] = [...]string{"SQLite", "conntrack", "NFLOG"}[component] + ": " + err.Error()
 	}
 }
 
-func (c *Collector) write() {
+func (c *Collector) enqueue(e Event) {
+	e.Device, e.Boot, e.Namespace = c.device, c.boot, c.namespace
+	// Snapshot both input counters at the same sequence boundary as the event ID.
+	c.mu.Lock()
+	if e.Kind == "rule" {
+		c.nflogReceived++
+	} else {
+		c.conntrackReceived++
+	}
+	e.EventID = c.run + "-" + strconv.FormatUint(c.nflogReceived+c.conntrackReceived, 10)
+	c.buffered.Add(1)
+	select {
+	case c.queue <- e:
+	default:
+		c.buffered.Add(-1)
+		c.lost.Add(1)
+	}
+	c.mu.Unlock()
+}
+
+// The writer owns this batch until commit. A transient lock or slow fsync
+// must not discard it or allow a later batch to overtake it.
+func (c *Collector) persist(ctx context.Context, batch []Event) error {
+	pause := 50 * time.Millisecond
+	for {
+		err := c.append(ctx, batch)
+		if err == nil {
+			c.note(spoolIssue, nil)
+			return nil
+		}
+		c.note(spoolIssue, err)
+		select {
+		case <-ctx.Done():
+			return errors.Join(ctx.Err(), err)
+		case <-time.After(pause):
+			c.retries.Add(1)
+			pause = min(pause*2, time.Second)
+		}
+	}
+}
+
+func (c *Collector) write(ctx context.Context) {
 	defer c.writer.Done()
 	t := time.NewTicker(250 * time.Millisecond)
 	defer t.Stop()
 	batch := make([]Event, 0, 512)
-	flush := func() {
-		if len(batch) == 0 {
-			return
-		}
-		op, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		if err := c.append(op, batch); err != nil {
-			c.lost.Add(uint64(len(batch)))
-			c.note(err)
-		}
-		batch = batch[:0]
-	}
 	for {
+		closed := false
 		select {
 		case e, open := <-c.queue:
-			if !open {
-				flush()
-				return
-			}
-			batch = append(batch, e)
-			if len(batch) == cap(batch) {
-				flush()
+			if open {
+				batch = append(batch, e)
+				if len(batch) < cap(batch) {
+					continue
+				}
+			} else {
+				closed = true
 			}
 		case <-t.C:
-			flush()
+		}
+		if len(batch) > 0 {
+			if err := c.persist(ctx, batch); err != nil {
+				// Only Close cancels this context, after producers and the queue stop.
+				c.writerErr = err
+				c.lost.Add(uint64(c.buffered.Swap(0)))
+				return
+			}
+			c.buffered.Add(-int64(len(batch)))
+			clear(batch)
+			batch = batch[:0]
+		}
+		if closed {
+			return
 		}
 	}
 }
 
 func (c *Collector) append(ctx context.Context, batch []Event) error {
+	if len(batch) == 0 {
+		return nil
+	}
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	// A commit can be reported as failed even if its data is visible. The
+	// checkpoint survives ACKs and is atomic with both insertion and eviction.
+	if id := batch[len(batch)-1].EventID; id != "" {
+		res, err := tx.ExecContext(ctx, "INSERT INTO writer_checkpoint(id,last_event) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET last_event=excluded.last_event WHERE last_event<>excluded.last_event", id)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
+			return err
+		}
+	}
 	// Keep each statement below the legacy SQLite host-parameter limit.
 	// Only the last rowid of the transaction is needed for FIFO eviction.
 	const rows = 128
@@ -232,7 +331,7 @@ func (c *Collector) append(ctx context.Context, batch []Event) error {
 
 func (c *Collector) Peek(ctx context.Context) (Batch, error) {
 	out := Batch{Events: []Event{}}
-	rows, err := c.db.QueryContext(ctx, "SELECT seq,body FROM spool ORDER BY seq LIMIT ?", BatchSize)
+	rows, err := c.reader.QueryContext(ctx, "SELECT seq,body FROM spool ORDER BY seq LIMIT ?", BatchSize)
 	if err != nil {
 		return out, err
 	}
@@ -258,10 +357,23 @@ func (c *Collector) Ack(ctx context.Context, seq int64) error {
 
 func (c *Collector) Status(ctx context.Context) (Status, error) {
 	c.mu.Lock()
-	message := c.lastError
+	ct, nf := c.conntrackReceived, c.nflogReceived
+	var active []string
+	for _, issue := range c.issues {
+		if issue != "" {
+			active = append(active, issue)
+		}
+	}
+	message := strings.Join(active, " · ")
 	c.mu.Unlock()
 	acct, _ := os.ReadFile("/proc/sys/net/netfilter/nf_conntrack_acct")
-	s := Status{NFLOGReceived: c.nflogReceived.Load(), NFLOGInvalid: c.nflogInvalid.Load(), Conntrack: c.conntrack.Load(), NFLOG: c.nflog.Load(), NFLOGConntrack: c.nflogConntrack.Load(), Lost: c.lost.Load(), IncompleteSnapshots: c.incompleteSnapshots.Load(), Error: message, Accounting: strings.TrimSpace(string(acct)) == "1"}
-	err := c.db.QueryRowContext(ctx, "SELECT (SELECT COUNT(*) FROM spool),COALESCE((SELECT at FROM spool ORDER BY seq LIMIT 1),0),evicted,(SELECT capacity FROM queue_config WHERE id=1) FROM totals WHERE id=1").Scan(&s.Queued, &s.Oldest, &s.Evicted, &s.Capacity)
+	s := Status{
+		Run: c.run, ConntrackReceived: ct, NFLOGReceived: nf,
+		Buffered: c.buffered.Load(), WriteRetries: c.retries.Load(),
+		NFLOGInvalid: c.nflogInvalid.Load(), Conntrack: c.conntrack.Load(), NFLOG: c.nflog.Load(),
+		NFLOGConntrack: c.nflogConntrack.Load(), Lost: c.lost.Load(), IncompleteSnapshots: c.incompleteSnapshots.Load(),
+		Error: message, Accounting: strings.TrimSpace(string(acct)) == "1",
+	}
+	err := c.reader.QueryRowContext(ctx, "SELECT (SELECT COUNT(*) FROM spool),COALESCE((SELECT at FROM spool ORDER BY seq LIMIT 1),0),evicted,(SELECT capacity FROM queue_config WHERE id=1) FROM totals WHERE id=1").Scan(&s.Queued, &s.Oldest, &s.Evicted, &s.Capacity)
 	return s, err
 }

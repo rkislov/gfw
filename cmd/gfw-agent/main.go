@@ -266,7 +266,11 @@ func run() error {
 				slog.Error("traffic collection unavailable", "error", e)
 			} else {
 				manager.SetTraffic(collector)
-				defer collector.Close()
+				defer func() {
+					if err := collector.Close(); err != nil {
+						slog.Error("traffic collector shutdown", "error", err)
+					}
+				}()
 			}
 		}
 		if *captureEnabled {

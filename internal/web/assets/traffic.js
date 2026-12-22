@@ -136,6 +136,9 @@ async function refreshTraffic() {
       if (agent.nflog && !agent.nflog_conntrack) parts.push('NFLOG передаёт адреса и порты');
       parts.push(`Учёт пакетов и байтов ${agent.accounting ? 'включён' : 'выключен'}`);
       parts.push(`Вытеснено за всё время ${trafficNumber(agent.evicted)}`, `Потери коллектора ${agent.lost}`);
+      if (agent.conntrack_received != null) parts.push(`Принято conntrack с запуска агента ${trafficNumber(agent.conntrack_received)}`);
+      if (agent.buffered) parts.push(`Ожидают записи на диск ${trafficNumber(agent.buffered)}`);
+      if (agent.write_retries) parts.push(`Повторов записи в SQLite ${trafficNumber(agent.write_retries)}`);
       if (agent.nflog_received != null) parts.push(`Принято NFLOG с запуска агента ${trafficNumber(agent.nflog_received)}`);
       if (agent.nflog_invalid) parts.push(`Не распознано NFLOG ${trafficNumber(agent.nflog_invalid)}`);
       if (agent.rate_limited != null) parts.push(`Пропущено по лимиту правил ${trafficNumber(agent.rate_limited)}`);

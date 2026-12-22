@@ -68,7 +68,7 @@ func TestQueueCapacity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &Collector{db: db}
+	c := &Collector{db: db, reader: db}
 	ctx := context.Background()
 	if c.SetQueueLimit(ctx, 9999) == nil || c.SetQueueLimit(ctx, 200001) == nil {
 		t.Fatal("bounds")

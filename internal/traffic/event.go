@@ -44,6 +44,10 @@ type Batch struct {
 }
 
 type Status struct {
+	Run                 string  `json:"run"`
+	ConntrackReceived   uint64  `json:"conntrack_received"`
+	Buffered            int64   `json:"buffered"`
+	WriteRetries        uint64  `json:"write_retries"`
 	NFLOGReceived       uint64  `json:"nflog_received"`
 	NFLOGInvalid        uint64  `json:"nflog_invalid"`
 	Capacity            int     `json:"capacity"`

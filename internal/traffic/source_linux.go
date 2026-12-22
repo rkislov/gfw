@@ -34,7 +34,11 @@ func (c *Collector) source(ctx context.Context, logging bool) {
 	defer c.sources.Done()
 	for ctx.Err() == nil {
 		if err := c.receive(ctx, logging); err != nil && ctx.Err() == nil {
-			c.note(err)
+			if logging {
+				c.note(nflogIssue, err)
+			} else {
+				c.note(conntrackIssue, err)
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -72,10 +76,12 @@ func (c *Collector) receive(ctx context.Context, logging bool) error {
 			return fmt.Errorf("NFLOG: %w", err)
 		}
 		c.nflogConntrack.Store(withConntrack)
+		c.note(nflogIssue, nil)
 		c.nflog.Store(true)
 		defer c.nflog.Store(false)
 		defer c.nflogConntrack.Store(false)
 	} else {
+		c.note(conntrackIssue, nil)
 		c.conntrack.Store(true)
 		defer c.conntrack.Store(false)
 	}
@@ -148,7 +154,6 @@ func (c *Collector) receive(ctx context.Context, logging bool) error {
 					seenSeq, logSeq = true, current
 				}
 				if event, ok := c.parseLog(attrs, at); ok {
-					c.nflogReceived.Add(1)
 					c.enqueue(event)
 				} else {
 					c.nflogInvalid.Add(1)
