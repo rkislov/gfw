@@ -3,10 +3,13 @@ package agent
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"slices"
 
 	"github.com/rkislov/gfw/internal/metrics"
 	"github.com/rkislov/gfw/internal/monitor"
+	"github.com/rkislov/gfw/internal/xdpguard"
 )
 
 type MonitorState struct {
@@ -30,13 +33,6 @@ func registerMonitor(mux *http.ServeMux, m *Manager) {
 	}
 	mux.HandleFunc("GET /v1/monitor", func(w http.ResponseWriter, r *http.Request) {
 		s := m.monitorState()
-		if sample, err := metrics.Read(); err == nil {
-			for _, i := range sample.Interfaces {
-				if i.Name != "lo" {
-					s.Checks = append(s.Checks, monitor.Loss("nic-"+i.Name, "Интерфейс "+i.Name, i.Drops))
-				}
-			}
-		}
 		jsonResponse(w, 200, s)
 	})
 	mux.HandleFunc("POST /v1/monitor/restart", func(w http.ResponseWriter, r *http.Request) {
@@ -122,7 +118,9 @@ func (m *Manager) monitorState() MonitorState {
 	add("ipsec", "IPsec", active, active && m.ipsec != nil && m.ipsec.Verify(ip) == nil, "Контроль IKE агентом", 0, false)
 	x := m.xdpConfig()
 	active = len(x.Interfaces) > 0
-	add("xdp", "XDP", active, active && m.verifyXDP(x) == nil, fmt.Sprintf("Интерфейсов · %d", len(x.Interfaces)), 0, false)
+	verified := active && m.verifyXDP(x) == nil
+	add("xdp", "XDP", active, verified, fmt.Sprintf("Интерфейсов · %d", len(x.Interfaces)), 0, false)
+	s.Checks = append(s.Checks, m.nicChecks(x, verified)...)
 	return s
 }
 
@@ -164,4 +162,85 @@ func (m *Manager) restartMonitored(in RestartRequest) error {
 		return m.ids.Verify(c)
 	}
 	return errors.New("unknown service")
+}
+
+func virtioOverlap(stats map[string]uint64, rx uint64) *uint64 {
+	total, ok := stats["rx_drops"]
+	xdp, found := stats["rx_xdp_drops"]
+	if !ok || !found || xdp > total || total > rx {
+		return nil
+	}
+	return &xdp
+}
+
+func interfaceChecks(cfg xdpguard.Config, ports []xdpguard.Port) []monitor.Check {
+	links, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	indices := map[string]int{}
+	for _, link := range links {
+		indices[link.Name] = link.Index
+	}
+	sample, err := metrics.Read()
+	if err != nil {
+		return nil
+	}
+	var checks []monitor.Check
+	for _, i := range sample.Interfaces {
+		if i.Name == "lo" || indices[i.Name] == 0 {
+			continue
+		}
+		n := monitor.NIC{Index: indices[i.Name], RX: i.RXDrops, TX: i.TXDrops}
+		for _, p := range ports {
+			if p.Name != i.Name || p.IfIndex != n.Index || p.ProgramID == 0 || !slices.Contains(cfg.Interfaces, p.Name) {
+				continue
+			}
+			n.Program, n.Feed, n.Manual = p.ProgramID, p.FeedDrops, p.ManualDrops
+			if cfg.Mode == "native" {
+				n.DriverXDP = driverXDP(i.Name, n.RX)
+			}
+			break
+		}
+		checks = append(checks, monitor.Interface(i.Name, n))
+	}
+	return checks
+}
+
+// The BPF map and kernel NIC stats are read separately. Retry a sample
+// crossed by a policy drop, but bound the work under continuous load.
+// Called under the manager lock so the agent cannot swap profiles mid-read.
+func (m *Manager) nicChecks(cfg xdpguard.Config, verified bool) []monitor.Check {
+	if !verified {
+		return interfaceChecks(cfg, nil)
+	}
+	ports, err := m.xdp.Ports()
+	if err != nil {
+		return interfaceChecks(cfg, nil)
+	}
+	for attempt := 0; ; attempt++ {
+		checks := interfaceChecks(cfg, ports)
+		if attempt == 2 || cfg.Mode != "native" {
+			return checks
+		}
+		after, err := m.xdp.Ports()
+		if err != nil || sameDropCounts(ports, after) {
+			return checks
+		}
+		ports = after
+	}
+}
+
+func sameDropCounts(a, b []xdpguard.Port) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for _, p := range a {
+		if !slices.ContainsFunc(b, func(q xdpguard.Port) bool {
+			return p.IfIndex == q.IfIndex && p.ProgramID == q.ProgramID && p.ManualDrops == q.ManualDrops && p.FeedDrops == q.FeedDrops
+		}) {
+			return false
+		}
+	}
+	return true
 }

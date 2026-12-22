@@ -15,13 +15,15 @@ import (
 )
 
 type Check struct {
-	ID       string  `json:"id"`
-	Name     string  `json:"name"`
-	State    string  `json:"state"`
-	Detail   string  `json:"detail"`
-	Revision int64   `json:"revision,omitempty"`
-	Restart  bool    `json:"restart,omitempty"`
-	Counter  *uint64 `json:"counter,omitempty"`
+	NIC      *NIC      `json:"nic,omitempty"`
+	Delta    *NICDelta `json:"nic_delta,omitempty"`
+	ID       string    `json:"id"`
+	Name     string    `json:"name"`
+	State    string    `json:"state"`
+	Detail   string    `json:"detail"`
+	Revision int64     `json:"revision,omitempty"`
+	Restart  bool      `json:"restart,omitempty"`
+	Counter  *uint64   `json:"counter,omitempty"`
 }
 
 func Probe(id, name string, enabled, healthy bool, detail string) Check {
@@ -200,6 +202,9 @@ func (m *Monitor) Observe(now time.Time, checks []Check, siemRev int64) ([]Check
 	dirty := false
 	for i := range checks {
 		c := &checks[i]
+		if c.NIC != nil {
+			c.observeNIC(prev[c.ID].NIC)
+		}
 		if c.State == "unknown" {
 			continue
 		}
@@ -226,7 +231,7 @@ func (m *Monitor) Observe(now time.Time, checks []Check, siemRev int64) ([]Check
 			r.Bad = 0
 		} else {
 			r.Bad = min(2, r.Bad+1)
-			if c.Counter != nil {
+			if c.Counter != nil || c.NIC != nil {
 				r.Bad = 2
 			}
 			if r.Bad >= 2 && !r.Open {

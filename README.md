@@ -14,6 +14,8 @@
 
 [Правила межсетевого экрана](docs/screenshots/firewall-table.png) · [Настройка захвата пакетов](docs/screenshots/packet-capture.png) · [Сертификаты и ACME](docs/screenshots/certificates.png). Скриншоты сделаны на изолированном тестовом узле с демонстрационными данными.
 
+В **0.22.7-dev.18.1** мониторинг показывает потери RX и TX отдельно от блокировок XDP. На virtio_net подтверждённые блокировки исключаются из потерь RX.
+
 В **0.22.7-dev.18** добавлены [мониторинг служб, автоматическое восстановление и уведомления](docs/monitor.md) через Telegram, SMTP и SIEM.
 
 Для Suricata доступны [подписки ET Open и ET Pro](docs/ids.md), выбор категорий и обновление файловых IOC. Режимы IDS и IPS задаются по интерфейсам. [Экран настройки подписок](docs/screenshots/suricata-et.png).

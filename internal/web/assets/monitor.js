@@ -37,7 +37,13 @@ const serviceMonitor = (() => {
           }
         };
       } else if (['openvpn','ipsec','xdp'].includes(check.id) && check.state !== 'off') mode = 'Linux-агент';
-      row(body,check.name,badge(states[check.state],check.state),check.detail || '—',mode,action);
+      const detail = node('span',check.detail || '—');
+      const delta = check.nic_delta;
+      if (delta?.xdp_valid) {
+        const blocks = node('div','XDP · фид ' + delta.feed + ' · вручную ' + delta.manual + ' · исключено из RX ' + delta.excluded,'text-xs text-slate-500');
+        detail.append(blocks);
+      }
+      row(body,check.name,badge(states[check.state],check.state),detail,mode,action);
     }
     if (!body.rows.length) { row(body,'Нет показателей для отображения'); body.rows[0].cells[0].colSpan = 5; }
   }

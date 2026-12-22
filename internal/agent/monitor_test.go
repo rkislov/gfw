@@ -62,3 +62,14 @@ func TestMonitorLeavesIPSClosed(t *testing.T) {
 		t.Fatal("changed inline rules", err)
 	}
 }
+
+func TestVirtioRequiresConsistentDriverCounters(t *testing.T) {
+	for _, bad := range []map[string]uint64{nil, {"rx_drops": 9}, {"rx_xdp_drops": 0}, {"rx_drops": 9, "rx_xdp_drops": 10}, {"rx_drops": 14, "rx_xdp_drops": 8}} {
+		if virtioOverlap(bad, 12) != nil {
+			t.Fatal(bad)
+		}
+	}
+	if n := virtioOverlap(map[string]uint64{"rx_drops": 11, "rx_xdp_drops": 7}, 12); n == nil || *n != 7 {
+		t.Fatal(n)
+	}
+}
