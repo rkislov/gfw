@@ -389,13 +389,32 @@ func (s *Server) serviceChecks(ctx context.Context, c monitor.Config, siem store
 	if s.PKI != nil {
 		certs, err := s.PKI.List()
 		expiry := time.Now().Add(time.Duration(c.CertDays) * 24 * time.Hour)
+		profiles, profileErr := s.PKI.Profiles()
+		if err == nil {
+			err = profileErr
+		}
+		uses := s.certificateAssignments(profiles)
+		latest := map[string]string{}
+		for _, p := range profiles {
+			latest[p.ID] = p.LatestID
+		}
 		count := 0
+		var names []string
 		for _, cert := range certs {
+			if cert.Kind == "acme" && latest[cert.ProfileID] != "" && latest[cert.ProfileID] != cert.ID && len(uses[cert.ID]) == 0 {
+				continue
+			}
 			if cert.RevokedAt == nil && !cert.NotAfter.After(expiry) {
 				count++
+				if len(names) < 3 {
+					names = append(names, cert.Name+" ("+cert.NotAfter.UTC().Format("2006-01-02")+")")
+				}
 			}
 		}
 		msg := fmt.Sprintf("Истекли или истекают в течение %d дн. · %d", c.CertDays, count)
+		if len(names) > 0 {
+			msg += " · " + strings.Join(names, ", ")
+		}
 		if err != nil {
 			msg = "Не удалось проверить сроки"
 		}

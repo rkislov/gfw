@@ -59,8 +59,8 @@ async function refreshFESS() {
     const [draft, pki] = await Promise.all([api('/fess/config'), api('/pki')]);
     if (session !== fessGeneration || fessBusy || fessDirty) return;
     fessDraft = draft;
-    fessForm.elements.certificate.replaceChildren(new Option('Выберите сертификат', ''), ...(pki.certificates || [])
-      .filter(c => !c.revoked_at && c.kind !== 'ca').map(c => new Option(c.name, c.id)));
+    fessForm.elements.certificate.replaceChildren(new Option('Выберите сертификат', ''), ...(pki.profiles||[]).filter(p=>p.latest_id).map(p=>new Option('ACME · '+p.name+' · последняя версия','acme:'+p.id)), ...(pki.certificates || [])
+      .filter(c => !c.revoked_at && c.kind !== 'ca').map(c => new Option(c.name+' · до '+new Date(c.not_after).toLocaleDateString('ru'), c.id)));
     fessRender(draft.config.sites.length ? 0 : '');
     await fessUpdateState();
   } catch (error) {

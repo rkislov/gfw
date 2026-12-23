@@ -58,7 +58,7 @@ func (s *Server) pkiRoutes(mux *http.ServeMux) {
 			s.internal(w, e)
 			return
 		}
-		respond(w, 200, map[string]any{"certificates": certs, "profiles": profiles, "jobs": jobs, "tls": s.PKI.TLSStatus(), "http01_enabled": s.PKI.ChallengesEnabled(), "audit": events})
+		respond(w, 200, map[string]any{"assignments": s.certificateAssignments(profiles), "certificates": certs, "profiles": profiles, "jobs": jobs, "tls": s.PKI.TLSStatus(), "http01_enabled": s.PKI.ChallengesEnabled(), "audit": events})
 	})
 	mux.HandleFunc("POST /api/v1/pki/ca", func(w http.ResponseWriter, r *http.Request) {
 		if !enabled(w) {
@@ -251,4 +251,35 @@ func (s *Server) pkiRoutes(mux *http.ServeMux) {
 		}
 		result(w, map[string]bool{"ok": true}, s.PKI.RollbackTLS())
 	})
+}
+
+// Report active bindings only, including a publication awaiting confirmation.
+func (s *Server) certificateAssignments(profiles []pki.Profile) map[string][]string {
+	uses := map[string][]string{}
+	if id := s.PKI.TLSStatus().ActiveID; id != "" {
+		uses[id] = []string{"Панель HTTPS"}
+	}
+	if m := s.fess; m != nil {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		c := m.confirmed.Config
+		if m.pending != nil {
+			c = m.pending.Draft.Config
+		}
+		if c.Enabled && c.TLS && m.startError == "" {
+			for _, site := range c.Sites {
+				id := site.Certificate
+				for _, p := range profiles {
+					if id == "acme:"+p.ID {
+						id = p.LatestID
+						break
+					}
+				}
+				if id != "" {
+					uses[id] = append(uses[id], "FESS · "+site.Host)
+				}
+			}
+		}
+	}
+	return uses
 }

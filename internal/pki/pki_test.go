@@ -335,6 +335,14 @@ func TestACMERenewalPreservesPreviousOnFailure(t *testing.T) {
 	if m.TLSStatus().ActiveID != second.LatestID {
 		t.Fatal("renewed certificate not deployed to assigned panel")
 	}
+	site, e := m.SiteCertificate("acme:"+p.ID, "renew.example.org")
+	renewed, _ := m.get(second.LatestID)
+	if e != nil || fingerprint(site.Certificate[0]) != renewed.Fingerprint {
+		t.Fatal("site renewal", e)
+	}
+	if _, e = m.SiteCertificate("acme:"+p.ID, "other.example.org"); e == nil {
+		t.Fatal("site name mismatch")
+	}
 	previous, _ := m.get(first.LatestID)
 	if previous.Fingerprint == "" {
 		t.Fatal("old version lost")
@@ -345,6 +353,10 @@ func TestACMERenewalPreservesPreviousOnFailure(t *testing.T) {
 		t.Fatal(e)
 	}
 	m.execute(ctx, j)
+	site, e = m.SiteCertificate("acme:"+p.ID, "renew.example.org")
+	if e != nil || fingerprint(site.Certificate[0]) != renewed.Fingerprint {
+		t.Fatal("lost deployed site certificate", e)
+	}
 	failed, _, _ := m.profile(p.ID)
 	jobs, _ := m.Jobs()
 	if failed.LatestID != second.LatestID || jobs[0].Status != "queued" || jobs[0].Error == "" || !jobs[0].RetryAt.After(m.now()) {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -272,6 +273,14 @@ func (m *Manager) SiteCertificate(id, hostname string) (*tls.Certificate, error)
 	defer m.mu.Unlock()
 	if id == "" {
 		return nil, errors.New("выберите сертификат сайта")
+	}
+	if profile, ok := strings.CutPrefix(id, "acme:"); ok {
+		// Resolve the latest validated version without decrypting the ACME account key.
+		var latest string
+		if err := m.db.QueryRow("SELECT json_extract(body,'$.latest_id') FROM acme_profiles WHERE id=?", profile).Scan(&latest); err != nil || latest == "" {
+			return nil, errors.New("у профиля ACME нет выпущенного сертификата")
+		}
+		id = latest
 	}
 	cert, err := m.pair(id, true)
 	if err != nil {
