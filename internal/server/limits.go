@@ -25,3 +25,19 @@ func (s *Server) policyLimits(w http.ResponseWriter, r *http.Request) {
 	}
 	respond(w, 200, result)
 }
+
+func (s *Server) policyHits(w http.ResponseWriter, r *http.Request) {
+	if s.AgentSocket == "" {
+		fail(w, 503, "Linux-агент не подключён")
+		return
+	}
+	var result agent.RuleHits
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	if err := agentclient.Call(ctx, s.AgentSocket, "GET", "/v1/firewall/hits", nil, &result); err != nil {
+		s.agentError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	respond(w, 200, result)
+}

@@ -7,11 +7,16 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/rkislov/gfw/internal/feed"
 )
 
 type Rule struct {
+	Groups           []string  `json:"groups,omitempty"`
+	Separator        string    `json:"separator,omitempty"`
 	Limits           *Limits   `json:"limits,omitempty"`
 	Schedule         *Schedule `json:"schedule,omitempty"`
 	FastPath         bool      `json:"fast_path,omitempty"`
@@ -52,6 +57,10 @@ func Default() Config {
 
 var identifier = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 
+func validCaption(value string, length int) bool {
+	return value != "" && strings.TrimSpace(value) == value && utf8.RuneCountInString(value) <= length && strings.IndexFunc(value, unicode.IsControl) == -1
+}
+
 func Validate(c Config) error {
 	if err := c.SecurityFeed.Validate("ip"); err != nil {
 		return err
@@ -80,6 +89,20 @@ func Validate(c Config) error {
 			return fmt.Errorf("правило %d: ускорение несовместимо с расписанием", i+1)
 		}
 		fail := func(s string) error { return fmt.Errorf("правило %d: %s", i+1, s) }
+		if r.Separator != "" && !validCaption(r.Separator, 100) {
+			return fail("укажите до 100 символов в заголовке разделителя")
+		}
+		if len(r.Groups) > 8 {
+			return fail("можно выбрать до 8 групп")
+		}
+		seen := map[string]bool{}
+		for _, group := range r.Groups {
+			key := strings.ToLower(group)
+			if !validCaption(group, 40) || strings.Contains(group, ",") || seen[key] {
+				return fail("нужны разные имена групп до 40 символов без запятых")
+			}
+			seen[key] = true
+		}
 		if !identifier.MatchString(r.ID) || ids[r.ID] {
 			return fail("нужен уникальный ID из букв, цифр, _ и -")
 		}

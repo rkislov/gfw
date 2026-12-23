@@ -138,7 +138,7 @@ func emitLimits(b *strings.Builder, c Config, tag string, revision *int64) {
 				if revision != nil {
 					fmt.Fprintln(b, "   ", logRule("", *revision, r.Chain, "drop", LimitEventID(r.ID, stage.kind)))
 				}
-				b.WriteString("    drop\n  }\n")
+				fmt.Fprintf(b, "    counter name %s drop\n  }\n", RuleCounterName(r.ID))
 			}
 			fmt.Fprintf(b, "  chain %s {\n", guard)
 			for _, value := range r.Limits.Exemptions {

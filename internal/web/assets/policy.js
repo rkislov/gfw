@@ -203,13 +203,13 @@ function readRuleSchedule(form) {
  const start=minute(f.schedule_start.value),end=minute(f.schedule_end.value);
  const duration=Number(f.schedule_duration.value);
  const expires=duration?new Date(Math.floor(Date.now()/1000)*1000+duration*60000).toISOString():(f.schedule_expires.value?new Date(f.schedule_expires.value+'Z').toISOString():null);
- return {reset_states:f.schedule_reset_states.checked,timezone:f.schedule_timezone.value.trim(),days:Array.from(f.schedule_days.selectedOptions).map(o=>Number(o.value)),
+ return {reset_states:f.schedule_reset_states.checked,timezone:f.schedule_timezone.value.trim(),days:Array.from(f.schedule_days).filter(o=>o.checked).map(o=>Number(o.value)),
   start_minute:start,end_minute:end===0?1440:end,
   not_before:f.schedule_not_before.value?new Date(f.schedule_not_before.value+'Z').toISOString():null,
   expires};
 }
-function editRuleSchedule(schedule) {
- const f=$('rule-form').elements;
+function editRuleSchedule(schedule, form=$('rule-form')) {
+ const f=form.elements;
  f.schedule_enabled.checked=!!schedule;
  f.schedule_duration.value='';
  f.schedule_reset_states.checked=!!schedule?.reset_states;
@@ -217,13 +217,14 @@ function editRuleSchedule(schedule) {
  const clock=n=>String(Math.floor((n%1440)/60)).padStart(2,'0')+':'+String(n%60).padStart(2,'0');
  f.schedule_start.value=clock(schedule?.start_minute||0);
  f.schedule_end.value=clock(schedule?.end_minute||0);
- for(const option of f.schedule_days.options)option.selected=(schedule?.days||[]).includes(Number(option.value));
+ for(const day of f.schedule_days)day.checked=!schedule?.days?.length || schedule.days.includes(Number(day.value));
  f.schedule_not_before.value=schedule?.not_before?new Date(schedule.not_before).toISOString().slice(0,19):'';
  f.schedule_expires.value=schedule?.expires?new Date(schedule.expires).toISOString().slice(0,19):'';
 }
 function scheduleSummary(schedule) {
  const clock=n=>String(Math.floor(n/60)).padStart(2,'0')+':'+String(n%60).padStart(2,'0');
- return schedule.timezone+' · '+clock(schedule.start_minute)+'–'+clock(schedule.end_minute)+(schedule.expires?' · до '+new Date(schedule.expires).toLocaleString('ru-RU'):'');
+ const days = schedule.days?.length === 7 ? '' : (schedule.days || []).map(day=>['Вс','Пн','Вт','Ср','Чт','Пт','Сб'][day]).join(', ');
+ return (days || 'Ежедневно')+' · '+schedule.timezone+' · '+clock(schedule.start_minute)+'–'+clock(schedule.end_minute)+(schedule.expires?' · до '+new Date(schedule.expires).toLocaleString('ru-RU'):'');
 }
 
 function renderScheduleStates(state) {
@@ -232,7 +233,7 @@ function renderScheduleStates(state) {
   if(!rule?.schedule)continue;
   let text=scheduleSummary(rule.schedule);
   const status=state.schedules?.find(s=>s.rule_id===rule.id);
-  if(!dirty && state.confirmed_revision===snapshot.revision && status) {
+  if(!dirty && !state.pending && state.confirmed_revision===snapshot.revision && status) {
    text+=' · '+(status.active?'Сейчас действует':'Сейчас не действует');
    if(Date.parse(status.next)>0)text+=' · Следующее переключение '+new Date(status.next).toLocaleString('ru-RU');
   }else{text+=' · Черновик';}
@@ -240,14 +241,14 @@ function renderScheduleStates(state) {
  }
 }
 
-$('rule-form').elements.schedule_duration.addEventListener('change',event=>{
- const f=$('rule-form').elements;
+function updateScheduleDuration(event) {
+ const f=event.target.form.elements;
  const minutes=Number(event.target.value);
  if(minutes) {
   f.schedule_enabled.checked=true;
   f.schedule_expires.value=new Date(Math.floor(Date.now()/1000)*1000+minutes*60000).toISOString().slice(0,19);
  }
-});
+}
 
 function readRuleLimits(form) {
  const f=form.elements;

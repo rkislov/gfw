@@ -55,7 +55,7 @@ function message(text) {
 }
 $('dismiss-message').addEventListener('click', () => { $('message').hidden = true; });
 $('dismiss-default-password').addEventListener('click', () => { $('default-password-notice').hidden = true; });
-function markDirty() { dirty = true; editVersion++; if (typeof renderFeedConsumers === "function") renderFeedConsumers(); $('dirty').textContent = 'Есть несохранённые изменения'; $('preview-section').close(); updateApplyButtons(); }
+function markDirty() { dirty = true; syncHitState(); editVersion++; if (typeof renderFeedConsumers === "function") renderFeedConsumers(); $('dirty').textContent = 'Есть несохранённые изменения'; $('preview-section').close(); updateApplyButtons(); }
 async function api(path, options = {}) {
   const headers = { 'Content-Type': 'application/json', ...options.headers };
   if (csrf) headers['X-GFW-CSRF'] = csrf;
@@ -100,6 +100,7 @@ function page(name) {
   }
   if (name === 'addresses') void addressSources.poll();
   if (name === 'states') void loadConnections();
+  if (name === 'firewall') void refreshHits();
   if (name === 'limits') $('limits-refresh').click();
   if (name === 'logsettings') void refreshTraffic();
   if (view === 'nat' && snapshot) renderNAT();
@@ -344,6 +345,7 @@ async function refresh() {
   renderAudit(audit);
   renderRules();
   await pollChanges();
+  if (!$('page-firewall').hidden) void refreshHits();
   if (location.hash === '#traffic' && trafficSearchForm.elements.q.value) void searchTraffic(1);
   if (typeof refreshNetwork === "function") await refreshNetwork();
   if (typeof refreshServices === "function") await refreshServices();
@@ -382,14 +384,23 @@ $('login-form').addEventListener('submit', async e => {
   finally { button.disabled = false; }
 });
 $('refresh').addEventListener('click', async e => { e.currentTarget.disabled = true; try { if (!$('page-netdiag').hidden) await netDiagnostics.refresh(); else await refresh(); } catch (err) { message(err.message); } finally { $('refresh').disabled = false; } });
-$('logout').addEventListener('click', async () => { try { await api('/auth/logout', { method: 'POST', body: '{}' }); csrf = ''; currentAccount = null; netDiagnostics.reset(); backups.reset(); updates.reset(); resetSIEM(); if (typeof resetOverview === 'function') resetOverview(); $('message').hidden = true; resetPortal(); if (typeof resetFlow === 'function') resetFlow(); if (typeof resetXDP === 'function') resetXDP(); if (typeof resetCapture === 'function') resetCapture(); if (typeof resetTraffic === 'function') resetTraffic(); if(typeof resetLimits==='function')resetLimits(); if (typeof resetFeed === 'function') resetFeed(); if (typeof resetIDS === 'function') resetIDS(); if (typeof resetFESS === 'function') resetFESS(); snapshot = null; dirty = false; if (typeof resetNetwork === 'function') resetNetwork(); if (typeof resetServices === 'function') resetServices(); if (typeof resetPKI === 'function') resetPKI(); if (typeof resetWireGuard === 'function') resetWireGuard(); if (typeof resetOpenVPN === 'function') resetOpenVPN(); $('dirty').textContent = 'Нет несохранённых изменений'; $('login').hidden = false; $('app').hidden = true; } catch (err) { message(err.message); } });
+$('logout').addEventListener('click', async () => { try { await api('/auth/logout', { method: 'POST', body: '{}' }); csrf = ''; currentAccount = null; netDiagnostics.reset(); backups.reset(); updates.reset(); resetSIEM(); if (typeof resetOverview === 'function') resetOverview(); $('message').hidden = true; resetPortal(); if (typeof resetFlow === 'function') resetFlow(); if (typeof resetXDP === 'function') resetXDP(); if (typeof resetCapture === 'function') resetCapture(); if (typeof resetTraffic === 'function') resetTraffic(); if(typeof resetLimits==='function')resetLimits(); if (typeof resetFeed === 'function') resetFeed(); if (typeof resetIDS === 'function') resetIDS(); if (typeof resetFESS === 'function') resetFESS(); snapshot = null; dirty = false; resetHits(); if (typeof resetNetwork === 'function') resetNetwork(); if (typeof resetServices === 'function') resetServices(); if (typeof resetPKI === 'function') resetPKI(); if (typeof resetWireGuard === 'function') resetWireGuard(); if (typeof resetOpenVPN === 'function') resetOpenVPN(); $('dirty').textContent = 'Нет несохранённых изменений'; $('login').hidden = false; $('app').hidden = true; } catch (err) { message(err.message); } });
 $('rule-form').addEventListener('submit', e => {
   e.preventDefault(); const f = new FormData(e.target);
   const rule = Object.fromEntries(f); rule.id = rule.id || crypto.randomUUID(); rule.source = rule.source || ''; rule.destination = rule.destination || ''; rule.protocol = rule.service ? 'any' : (rule.protocol || 'any'); rule.destination_port = rule.service ? 0 : Number(rule.destination_port || 0);
   rule.fast_path = rule.flow_policy === 'fast';
   rule.log_required = rule.flow_policy === 'required';
   delete rule.flow_policy;
-  rule.schedule = readRuleSchedule(e.target);
+  try {
+    rule.groups = parseGroups(rule.groups);
+    rule.separator = rule.separator.trim();
+    rule.schedule = readRuleSchedule(e.target);
+    checkRuleSchedule(rule,rule.schedule);
+  } catch (error) {
+    $('rule-error').textContent = error.message;
+    $('rule-error').scrollIntoView({block:'center'});
+    return;
+  }
  rule.limits=readRuleLimits(e.target);
  for (const key of Object.keys(rule)) if (key.startsWith("limits_")) delete rule[key];
   for (const key of Object.keys(rule)) if (key.startsWith("schedule_")) delete rule[key];
@@ -452,6 +463,7 @@ function updateCountdown() {
 }
 function renderChanges(state) {
   firewallState = state;
+  syncHitState();
   updateSetupProgress();
   if (snapshot) renderSystemRules();
   if (typeof renderFeedConsumers === "function") renderFeedConsumers();
@@ -488,7 +500,7 @@ async function pollChanges() {
     renderChanges(state);
     renderScheduleStates(state);
   }
-  catch (err) { if (outdated()) return; firewallState = null; if (typeof renderFeedConsumers === "function") renderFeedConsumers(); updateApplyButtons(); $('apply-status').textContent = err.message + '. Если изменение уже применено, таймер отката продолжает работать в агенте.'; $('countdown').textContent = 'Нет связи с агентом. Состояние правил не подтверждено.'; }
+  catch (err) { if (outdated()) return; firewallState = null; syncHitState(); if (typeof renderFeedConsumers === "function") renderFeedConsumers(); updateApplyButtons(); $('apply-status').textContent = err.message + '. Если изменение уже применено, таймер отката продолжает работать в агенте.'; $('countdown').textContent = 'Нет связи с агентом. Состояние правил не подтверждено.'; }
 }
 $('apply').onclick = () => applyPolicy(false);
 $('policy-reload').onclick = () => applyPolicy(true);

@@ -25,11 +25,12 @@ for (const kind of ['input','forward','output']) {
   };
   $('direction-filter').append(button);
 }
-const ruleView = {zone:'',page:1,selected:new Set(),drag:null};
+const ruleView = {zone:'',usage:'',page:1,selected:new Set(),drag:null};
 const ruleVerdicts = {accept:'Разрешить',drop:'Блокировать',reject:'Отклонить'};
-const ruleFilters = ['rule-interface','rule-search','rule-status','rule-direction'];
+const ruleFilters = ['rule-interface','rule-search','rule-status','rule-direction','rule-time','rule-group'];
 
 function resetRuleTable() {
+  resetHits();
   ruleView.zone = '';
   ruleView.page = 1;
   ruleView.selected.clear();
@@ -44,17 +45,23 @@ function ruleZone(r) {
   return r.chain === 'output' ? r.destination_zone : r.source_zone;
 }
 function ruleMatches(r) {
+  return (!ruleView.usage || matchesHits(r)) && inRuleScope(r);
+}
+function inRuleScope(r) {
   const zone = ruleZone(r);
   const iface = $('rule-interface').value;
   if (iface && zone && !snapshot.config.zones.some(z => z.id === zone && z.interfaces?.includes(iface))) return false;
   if (ruleView.zone && (ruleView.zone === '*' ? !!zone : zone !== ruleView.zone)) return false;
   const direction = $('rule-direction').value, status = $('rule-status').value;
   if (direction && r.chain !== direction || status && r.enabled !== (status === 'on')) return false;
+  const group = $('rule-group').value, scheduled = $('rule-time').value;
+  if (group && !(r.groups || []).includes(group)) return false;
+  if (scheduled && !!r.schedule !== (scheduled === 'yes')) return false;
   const q = $('rule-search').value.trim().toLowerCase();
   if (!q) return true;
   const c = snapshot.config;
   const service = r.service && c.service_groups.find(x => x.id === r.service);
-  const values = [r.name,r.id,r.family,ruleVerdicts[r.action],directions[r.chain],policyRuleAddresses(r),
+  const values = [r.name,r.groups,r.separator,r.id,r.family,ruleVerdicts[r.action],directions[r.chain],policyRuleAddresses(r),
     policyRuleService(r),service?.protocol,service?.ports];
   for (const id of [r.source_group,r.destination_group]) {
     if (id) values.push(c.address_groups.find(x => x.id === id)?.networks);
@@ -69,6 +76,7 @@ function changeRuleFilter(zone = ruleView.zone) {
 for (const id of [...ruleFilters,'rule-size']) $(id).oninput = () => changeRuleFilter();
 $('rule-clear').onclick = () => {
   for (const id of ruleFilters) $(id).value = '';
+  ruleView.usage = '';
   changeRuleFilter('');
 };
 $('rule-prev').onclick = () => { ruleView.page--; renderRuleTable(); };
@@ -90,7 +98,10 @@ function openRule(rule, copy = false) {
   form.reset();
   fields.id.value = '';
   fields.action.value = 'accept';
-  form.querySelector('details').open = !!(rule?.limits || rule?.schedule || rule?.fast_path || rule?.log_required);
+  $('rule-error').textContent = '';
+  $('schedule-details').open = !!rule?.schedule;
+  form.querySelector('details:not(#schedule-details)').open = !!(rule?.limits || rule?.fast_path || rule?.log_required);
+  setupSchedule(form);
   editRuleSchedule(rule?.schedule);
   editRuleLimits(rule?.limits);
   if (rule) {
@@ -109,6 +120,9 @@ function openRule(rule, copy = false) {
     if (iface && !zone) return message('Сначала назначьте интерфейс зоне в разделе «Объекты → Зоны сети».');
     fields[fields.chain.value === 'output' ? 'destination_zone' : 'source_zone'].value = zone;
   }
+  fields.groups.value = (rule?.groups || ($('rule-group').value ? [$('rule-group').value] : [])).join(', ');
+  fields.separator.value = copy ? '' : rule?.separator || '';
+  groupChoices(form);
   $('rule-enabled').checked = rule?.enabled ?? true;
   $('editor-title').textContent = copy ? 'Копия правила' : rule ? 'Изменить правило' : 'Новое правило';
   form.querySelector('[type="submit"]').textContent = 'Внести в черновик';
@@ -136,13 +150,13 @@ for (const action of ['enable','disable','delete']) {
   $('bulk-' + action).onclick = () => modifyRules(ruleView.selected,action);
 }
 
-function moveSelectedBefore(target) {
+function moveSelected(target,after=false) {
   const {rules} = snapshot.config;
   const chosen = rules.filter(r => ruleView.selected.has(r.id));
   const rest = rules.filter(r => !ruleView.selected.has(r.id));
   const before = rest.findIndex(r => r.id === target);
   if (!chosen.length || before < 0) return;
-  rest.splice(before,0,...chosen);
+  rest.splice(before+Number(after),0,...chosen);
   snapshot.config.rules = rest;
   markDirty();
   revealRule(chosen[0].id);
@@ -176,7 +190,7 @@ function wireDrag(row,handle,id) {
   };
   const after = e => e.clientY > row.getBoundingClientRect().top + row.offsetHeight / 2;
   row.ondragover = e => {
-    if (!ruleView.drag || ruleView.drag === id) return;
+    if (!ruleView.drag || ruleView.drag === id || (ruleView.selected.has(ruleView.drag) && ruleView.selected.has(id))) return;
     e.preventDefault();
     clear();
     row.classList.add(after(e) ? 'insert-after' : 'insert-before');
@@ -186,7 +200,8 @@ function wireDrag(row,handle,id) {
     if (!ruleView.drag) return;
     e.preventDefault();
     clear();
-    moveRule(ruleView.drag,id,after(e));
+    if (ruleView.selected.size > 1 && ruleView.selected.has(ruleView.drag)) moveSelected(id,after(e));
+    else moveRule(ruleView.drag,id,after(e));
     ruleView.drag = null;
   };
 }
@@ -234,6 +249,14 @@ function ruleRow(r,i,filtered,pos) {
   name.onclick = () => openRule(r);
   const description = row.insertCell();
   description.append(name);
+  if (r.groups?.length) {
+    const tags = node('div','','rule-tags');
+    for (const group of r.groups) tags.append(groupButton(group,() => {
+      $('rule-group').value = group;
+      changeRuleFilter();
+    }));
+    description.append(tags);
+  }
   if (r.schedule) {
     const schedule = node('small',scheduleSummary(r.schedule));
     schedule.dataset.scheduleRule = r.id;
@@ -241,6 +264,9 @@ function ruleRow(r,i,filtered,pos) {
   }
   const flags = [r.limits && 'Лимиты',r.fast_path && 'Ускорение',r.log_required && 'Журнал'].filter(Boolean);
   if (flags.length) description.append(node('small',flags.join(' · ')));
+  const hit = row.insertCell();
+  hit.className = 'rule-hit';
+  paintHit(hit,r);
   const controls = node('div','','row-actions');
   const action = (icon,title,handler,disabled) => iconButton(icon,title+' · '+r.name,handler,disabled);
   controls.append(
@@ -252,7 +278,7 @@ function ruleRow(r,i,filtered,pos) {
     action('log','События',() => { location.hash = 'traffic'; filterTraffic({rule:r.id}); }),
     action('delete','Удалить',() => modifyRules(new Set([r.id]),'delete'))
   );
-  const insert = action('up','Перенести выбранные перед этим правилом',() => moveSelectedBefore(r.id));
+  const insert = action('up','Перенести выбранные перед этим правилом',() => moveSelected(r.id));
   insert.classList.add('insert-selected');
   controls.prepend(insert);
   row.insertCell().append(controls);
@@ -260,7 +286,8 @@ function ruleRow(r,i,filtered,pos) {
 }
 function updateRuleSelection() {
   const count = ruleView.selected.size;
-  $('rule-count').textContent = 'Выбрано ' + count + ' · Бирюзовая стрелка переносит выбранные строки перед другой строкой';
+  $('rule-count').textContent = 'Выбрано ' + count + (count > 1 ? ' · Перетащите за ⠿' : '');
+  $('bulk-separator').hidden = count !== 1;
   $('rule-bulk').hidden = !count;
   const boxes = $('rules').querySelectorAll('input');
   $('rules-all').checked = count > 0 && count === boxes.length;
@@ -275,7 +302,7 @@ function updateRuleSelection() {
 }
 $('rules-all').onchange = e => {
   ruleView.selected.clear();
-  if (e.target.checked) for (const row of $('rules').rows) ruleView.selected.add(row.dataset.ruleId);
+  if (e.target.checked) for (const row of $('rules').querySelectorAll('tr[data-rule-id]')) ruleView.selected.add(row.dataset.ruleId);
   updateRuleSelection();
 };
 function renderRuleTable() {
@@ -306,21 +333,31 @@ function renderRuleTable() {
   for (const b of $('direction-filter').children) {
     b.setAttribute('aria-pressed',String(directionFilter.value === b.dataset.filter));
   }
+  const group = $('rule-group').value;
+  $('rule-group').replaceChildren(new Option('Все группы',''), ...allGroups().map(g=>new Option(g,g)));
+  $('rule-group').value = group;
+  if ($('rule-group').selectedIndex < 0) $('rule-group').selectedIndex = 0;
+  updateHitsToolbar();
   renderSystemRules();
   $('rule-scope').hidden = !ruleView.zone && !picker.value;
   $('rule-scope').textContent = ruleView.zone === '*' ? 'Правила без входной зоны, для исходящих — без выходной зоны.' :
     'Фильтр по входной зоне, для исходящих — по выходной. Правила без привязки тоже могут влиять на трафик. Для проверки приоритета откройте «Все правила».';
   if (picker.value) $('rule-scope').textContent = 'Показаны правила зоны интерфейса и общие правила. Новое правило будет действовать на всю зону.';
-  $('rule-clear').hidden = !ruleView.zone && !ruleFilters.some(id => $(id).value);
+  $('rule-clear').hidden = !ruleView.zone && !ruleView.usage && !ruleFilters.some(id => $(id).value);
   const filtered = c.rules.filter(ruleMatches), size = Number($('rule-size').value);
   const pages = Math.max(1,Math.ceil(filtered.length/size));
   ruleView.page = Math.max(1,Math.min(pages,ruleView.page));
   const start = (ruleView.page-1)*size, end = Math.min(start+size,filtered.length);
   const positions = new Map(c.rules.map((r,i) => [r.id,i]));
-  $('rules').replaceChildren(...filtered.slice(start,end).map((r,i) => ruleRow(r,positions.get(r.id),filtered,start+i)));
+  const rows = [];
+  for (const [i,r] of filtered.slice(start,end).entries()) {
+    if (r.separator) rows.push(separatorRow(r));
+    rows.push(ruleRow(r,positions.get(r.id),filtered,start+i));
+  }
+  $('rules').replaceChildren(...rows);
   if (!filtered.length) {
     const cell = $('rules').insertRow().insertCell();
-    cell.colSpan = 10;
+    cell.colSpan = 11;
     cell.className = 'empty';
     cell.textContent = c.rules.length ? 'По этим условиям пользовательских правил нет. Измените фильтр или добавьте правило.' : 'Пользовательских правил пока нет. Нажмите «Добавить», чтобы создать первое.';
   }
@@ -344,6 +381,7 @@ function renderSystemRules() {
   const rows = [[],[]];
   function add(stage, chain, action, iface, proto, port, description) {
     if (direction && direction !== chain || $('rule-status').value === 'off') return;
+    if (ruleView.usage || $('rule-group').value || $('rule-time').value === 'yes') return;
     if (iface && !includes(iface)) return;
     const label = iface || scope || zone?.name || 'Любой';
     const values = [directions[chain],proto,chain === 'output' ? 'Устройство' : label,
@@ -379,6 +417,7 @@ function renderSystemRules() {
       row.insertCell().append(label);
       row.insertCell().append(directionIcon(chain));
       for (const value of values.slice(1)) row.append(node('td',value));
+      row.append(node('td','—','rule-hit'));
       row.append(node('td',index ? 'После правил' : 'До правил'));
       if (values[1] === 'ICMPv6') row.title = 'Обнаружение соседей и маршрутизаторов, сообщения об ошибках IPv6';
     }

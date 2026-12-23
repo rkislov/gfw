@@ -18,7 +18,22 @@ func symbol(kind, id string) string {
 	sum := sha256.Sum256([]byte(id))
 	return kind + "_" + hex.EncodeToString(sum[:8])
 }
+
+// RuleCounterName is shared by all terminal matches of a single rule.
+func RuleCounterName(id string) string { return symbol("hit", id) }
+
 func generation(c Config, s *Safety) string {
+	// Organizing the table must not invalidate existing conntrack labels.
+	for i, r := range c.Rules {
+		if len(r.Groups) > 0 || r.Separator != "" {
+			c.Rules = append([]Rule(nil), c.Rules...)
+			for j := i; j < len(c.Rules); j++ {
+				c.Rules[j].Groups = nil
+				c.Rules[j].Separator = ""
+			}
+			break
+		}
+	}
 	raw, _ := json.Marshal(struct {
 		Config Config
 		Safety *Safety
@@ -188,7 +203,7 @@ func ruleLines(c Config, r Rule, tag string, revision *int64) []string {
 			if revision != nil {
 				out = append(out, logRule(strings.Join(nd, " "), *revision, r.Chain, r.Action, r.ID))
 			}
-			nd = append(nd, "counter accept comment "+strconv.Quote("gfw:nd:"+r.ID))
+			nd = append(nd, "counter name "+RuleCounterName(r.ID)+" accept comment "+strconv.Quote("gfw:nd:"+r.ID))
 			out = append(out, strings.Join(nd, " "))
 		}
 		if c.Stateful && r.Action == "accept" {
@@ -201,7 +216,7 @@ func ruleLines(c Config, r Rule, tag string, revision *int64) []string {
 			stampTag := ruleTag(c, r, tag)
 			p = append(p, stamp(stampTag))
 		}
-		p = append(p, "counter", r.Action, strconv.Quote("gfw:"+r.ID))
+		p = append(p, "counter name "+RuleCounterName(r.ID), r.Action, strconv.Quote("gfw:"+r.ID))
 		p[len(p)-1] = "comment " + p[len(p)-1]
 		out = append(out, strings.Join(p, " "))
 	}
@@ -346,6 +361,11 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 	b.WriteString("# Generated GFW table; transactional application through gfw-agent only.\n# Reserve low 64 conntrack label bits for GFW; high bits are preserved.\n# Future IPS inspection must precede the stateful reply rule.\ntable inet gfw {\n  comment \"" + Owner + "\"\n")
 	if revision != nil {
 		fmt.Fprintf(&b, "  counter %s { }\n  counter %s { }\n", traffic.SeenCounter, traffic.LoggedCounter)
+	}
+	for _, rule := range c.Rules {
+		if rule.Enabled {
+			fmt.Fprintf(&b, "  counter %s { }\n", RuleCounterName(rule.ID))
+		}
 	}
 	emitSets(&b, c)
 	emitLimits(&b, c, tag, revision)

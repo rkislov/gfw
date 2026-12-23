@@ -465,3 +465,38 @@ body:has(dialog[open]) { overflow: hidden; }
 @media (max-width:1280px) { .ntp-lists { grid-template-columns:minmax(0,1fr);gap:0 } }
 @media (max-width:850px) { #ntp-tracking { grid-template-columns:1fr 1fr } }
 @media (max-width:500px) { #ntp-tracking { grid-template-columns:1fr } }
+
+/* Rule categories, separators and the last confirmed counter sample */
+.rule-insights { border-top: 1px solid var(--line); background: #f9fbfd; }
+#rule-time { margin-left:auto; }
+#hits-status { font-size:12px; color:var(--muted); }
+#rule-usage,.rule-tags,.group-choices,.schedule-shortcuts { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
+#rule-usage button { padding:6px 9px; color:#465c74; font-size:12px; border-radius:5px; }
+#rule-usage button[aria-pressed=true] { background:#d8f3ed; color:#00655f; font-weight:600; }
+#rule-group { max-width:175px; }
+.rule-tags { margin-top:5px; }
+.rule-tag { padding:2px 6px; font-size:11px; font-weight:500; border-radius:4px; overflow-wrap:anywhere; text-align:left; }
+.rule-tag:hover,.rule-tag[aria-pressed=true] { box-shadow:inset 0 0 0 1px currentColor; }
+.tint-0 { color:#00655f; background:#daf5ee; }
+.tint-1 { color:#2853a2; background:#e4eeff; }
+.tint-2 { color:#74470b; background:#ffefd0; }
+.tint-3 { color:#704297; background:#f0e9fb; }
+.tint-4 { color:#924260; background:#fce8ef; }
+#app #page-firewall #rules .rule-separator td:last-child:not(.empty) { position:static; box-shadow:none; background:#e2edf3; border-left:3px solid var(--accent); padding:0; white-space:normal; }
+.rule-separator button { display:flex; align-items:center; gap:8px; padding:7px 12px; width:100%; text-align:left; font-size:12px; font-weight:600; color:#254a63; }
+.rule-separator button:hover { color:var(--accent); }
+.rule-separator .glyph { width:13px; height:13px; }
+#app .grid-table .rule-hit { white-space:nowrap; text-align:right; font-variant-numeric:tabular-nums; }
+.group-choices { max-height:108px; overflow:auto; }
+.schedule-shortcuts { margin:8px 0; }
+#app .schedule-from { width:auto; min-width:0; max-width:100%; flex:1 1 200px; }
+#app #rule-batch { width:min(780px,96vw); }
+#rule-batch-form fieldset { margin:14px 0; min-width:0; }
+#rule-batch-form .editor-footer { justify-content:flex-end; margin-bottom:-18px; }
+#app .group-choices[hidden],#app fieldset[hidden] { display:none; }
+.schedule-days { display:grid; grid-template-columns:repeat(7,1fr); gap:5px; }
+.schedule-days label { position:relative; cursor:pointer; }
+.schedule-days label span { display:block; text-align:center; font-size:13px; padding:7px 0; border-radius:5px; border:1px solid var(--line); }
+#app .schedule-days label input { position:absolute; width:1px; height:1px; opacity:0; }
+.schedule-days input:checked + span { background:#dcf6ef; border-color:#81cdc3; color:#005c55; font-weight:600; }
+.schedule-days input:focus-visible + span { outline:2px solid var(--accent); }

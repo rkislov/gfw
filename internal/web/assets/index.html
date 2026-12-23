@@ -15,6 +15,7 @@
   <script src="/assets/address-sources.js" defer></script>
   <script src="/assets/policy.js" defer></script>
   <script src="/assets/rules.js" defer></script>
+  <script src="/assets/rule-tools.js" defer></script>
   <script src="/assets/services.js" defer></script>
   <script src="/assets/setup.js" defer></script>
  <script src="/assets/pki.js" defer></script>
@@ -455,13 +456,29 @@
               <select id="rule-interface" aria-label="Интерфейс"><option value="">Все интерфейсы</option></select>
               <div id="direction-filter" role="group" aria-label="Фильтр по направлению"></div><input id="rule-direction" type="hidden">
               <select id="rule-status" aria-label="Состояние правил"><option value="">Все состояния</option><option value="on">Включены</option><option value="off">Выключены</option></select>
+              <select id="rule-group" aria-label="Группа правил"><option value="">Все группы</option></select>
               <button class="control" id="rule-clear" hidden>Сбросить</button>
               <a class="control" href="#diagnose" data-icon="inspect">Диагностика</a>
               <button class="control primary" id="rule-add" data-icon="add" disabled>Добавить</button>
             </div>
+            <div class="tools rule-insights">
+              <button class="control" id="hits-refresh" data-icon="refresh">Счётчики</button>
+              <div id="rule-usage" role="group" aria-label="Фильтр по срабатываниям">
+                <button data-usage="" aria-pressed="true">Все</button>
+                <button data-usage="used" aria-pressed="false">Есть трафик</button>
+                <button data-usage="unused" aria-pressed="false">Без срабатываний</button>
+              </div>
+              <span id="hits-status" role="status"></span>
+              <select id="rule-time" aria-label="Расписание правил"><option value="">Любое расписание</option><option value="yes">По расписанию</option><option value="no">Без расписания</option></select>
+            </div>
             <p id="rule-scope" class="px-4 pb-3 text-xs text-slate-500" hidden></p>
             <div id="rule-bulk" class="tools" hidden>
-              <span id="rule-count"></span><button class="control" id="bulk-enable">Включить</button><button class="control" id="bulk-disable">Выключить</button><button class="control danger" id="bulk-delete">Удалить</button>
+              <span id="rule-count"></span>
+              <button class="control" id="bulk-groups">Группы</button>
+              <button class="control" id="bulk-separator">Разделитель</button>
+              <button class="control" id="bulk-schedule">Расписание</button>
+              <button class="control" id="bulk-copy">Копировать</button>
+              <button class="control" id="bulk-enable">Включить</button><button class="control" id="bulk-disable">Выключить</button><button class="control danger" id="bulk-delete">Удалить</button>
             </div>
             <details class="system-rules"><summary>Системные правила и порядок обработки</summary>
               <p id="anti-lockout"></p><p id="stateful-summary"></p><p><a href="#feed">Security Feed</a> · <span id="firewall-feed-draft"></span></p>
@@ -470,7 +487,7 @@
             <div class="table-wrap">
               <table class="grid-table" aria-label="Правила в порядке обработки">
                 <thead><tr><th><input type="checkbox" id="rules-all" aria-label="Выбрать текущую страницу"></th>
-                <th>№</th><th>Действие</th><th title="Направление">Напр.</th><th>Протокол</th><th>Источник</th><th>Назначение</th><th>Порт</th><th>Описание</th><th>Управление</th></tr></thead>
+                <th>№</th><th>Действие</th><th title="Направление">Напр.</th><th>Протокол</th><th>Источник</th><th>Назначение</th><th>Порт</th><th>Описание</th><th class="rule-hit" title="С загрузки таблицы nftables. Ноль может означать, что расписание ещё не действовало.">Пакеты / байты</th><th>Управление</th></tr></thead>
                 <tbody id="rules-before"></tbody>
                 <tbody id="rules"></tbody>
                 <tbody id="rules-after"></tbody>
@@ -483,11 +500,30 @@
             </footer>
           </div>
           <p class="grid-note">Приоритет задаётся сверху вниз. Перетащите строку за маркер или используйте стрелки. Номера соответствуют полному списку.</p>
+          <dialog id="rule-batch" aria-labelledby="rule-batch-title">
+            <div class="dialog-heading"><h2 id="rule-batch-title"></h2><button class="icon-btn" data-icon="close" aria-label="Закрыть" data-close></button></div>
+            <form id="rule-batch-form">
+              <p class="grid-note" id="batch-note"></p>
+              <fieldset id="batch-groups" class="space-y-3">
+                <label>Действие<select name="mode"><option value="add">Добавить в группы</option><option value="remove">Убрать из групп</option><option value="set">Заменить все группы</option></select></label>
+                <label>Названия через запятую<input name="groups" placeholder="Офис, Веб-сервисы" autocomplete="off"></label>
+                <div class="group-choices"></div>
+              </fieldset>
+              <fieldset id="batch-separator">
+                <label>Заголовок перед правилом<input name="separator" maxlength="100" placeholder="Например, Доступ сотрудников"></label>
+                <p class="grid-note">Очистите заголовок, чтобы убрать разделитель.</p>
+              </fieldset>
+              <p class="text-sm text-red-700" role="alert" id="batch-error"></p>
+              <div class="editor-footer"><button class="control" type="button" data-close>Отмена</button><button type="submit" class="control primary">Внести в черновик</button></div>
+            </form>
+          </dialog>
           <dialog id="rule-editor" aria-labelledby="editor-title">
             <div class="dialog-heading"><h2 id="editor-title">Новое правило</h2><button class="icon-btn" data-icon="close" aria-label="Закрыть" data-close></button></div>
             <form id="rule-form" class="mt-4 space-y-5 rounded-xl border border-slate-200 bg-white p-5">
 <input name="id" type="hidden">
 <div class="grid gap-4 sm:grid-cols-2"><label>Название правила<input name="name" required maxlength="100" placeholder="Например, Интернет для сотрудников"></label><div><span class="text-sm font-medium">Какой трафик?</span><select name="chain" class="sr-only" aria-label="Направление трафика"><option value="forward">Между сетями</option><option value="input">К шлюзу</option><option value="output">От шлюза</option></select><div class="mt-1 flex flex-wrap gap-2"><button type="button" data-rule-chain="forward" class="rounded-lg border px-3 py-2 text-sm"></button><button type="button" data-rule-chain="input" class="rounded-lg border px-3 py-2 text-sm"></button><button type="button" data-rule-chain="output" class="rounded-lg border px-3 py-2 text-sm"></button></div></div></div>
+<div class="grid gap-4 sm:grid-cols-2"><label>Группы через запятую<input name="groups" autocomplete="off" placeholder="Офис, Веб-сервисы"></label><label>Разделитель перед правилом<input name="separator" maxlength="100" placeholder="Заголовок раздела"></label></div>
+<div class="group-choices"></div>
 <div><p class="mb-2 text-sm font-medium">Источник и назначение</p><div class="grid items-stretch gap-3 md:grid-cols-[1fr_auto_1fr]">
 <section class="rounded-xl border border-slate-200 bg-slate-50 p-4"><h3 class="font-semibold">Откуда</h3><p class="mt-1 text-xs text-slate-500">Сеть или устройство, которое начинает соединение</p><div class="mt-3 space-y-3"><label>Сетевая зона<select name="source_zone" data-policy-zone aria-label="Зона источника"></select></label><label>Группа адресов<select name="source_group" data-policy-address aria-label="Группа адресов источника"></select></label><label>Или IP/CIDR<input name="source" placeholder="Например, 192.168.10.0/24" spellcheck="false"></label></div></section>
 <div class="grid place-items-center text-3xl text-teal-700" aria-hidden="true">→</div>
@@ -495,20 +531,21 @@
 </div></div>
 <div class="grid gap-4 lg:grid-cols-[1fr_auto]"><section class="rounded-xl border border-slate-200 p-4"><h3 class="font-semibold">Сервис</h3><div class="mt-3 flex flex-wrap gap-2"><button type="button" data-service-preset="any" class="rounded-full border px-3 py-1.5 text-sm hover:bg-slate-50">Любой сервис</button><button type="button" data-service-preset="https" class="rounded-full border px-3 py-1.5 text-sm hover:bg-slate-50">HTTPS · 443</button><button type="button" data-service-preset="http" class="rounded-full border px-3 py-1.5 text-sm hover:bg-slate-50">HTTP · 80</button><button type="button" data-service-preset="dns" class="rounded-full border px-3 py-1.5 text-sm hover:bg-slate-50">DNS · 53</button><button type="button" data-service-preset="ssh" class="rounded-full border px-3 py-1.5 text-sm hover:bg-slate-50">SSH · 22</button></div><div class="mt-4 grid gap-3 sm:grid-cols-3"><label>Готовая группа сервисов<select name="service" data-policy-service aria-label="Группа сервисов"></select></label><label>Протокол<select name="protocol"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="any">Любой</option><option value="icmp">ICMP (IPv4)</option><option value="icmpv6">ICMPv6</option></select></label><label>Порт назначения<input name="destination_port" type="number" min="1" max="65535" placeholder="Любой порт"></label></div></section>
 <div><p class="mb-2 text-sm font-medium">Действие</p><input name="action" type="hidden" value="accept"><div class="grid gap-2"><button type="button" data-rule-action="accept" class="min-w-36 rounded-lg border px-4 py-2 text-sm">✓ Разрешить</button><button type="button" data-rule-action="drop" class="min-w-36 rounded-lg border px-4 py-2 text-sm">× Блокировать</button><button type="button" data-rule-action="reject" class="min-w-36 rounded-lg border px-4 py-2 text-sm">↩ Отклонить</button></div></div></div>
-<details class="rounded-lg border border-slate-200 p-4"><summary class="cursor-pointer text-sm font-medium">Дополнительные параметры</summary><div class="mt-4 grid gap-4 sm:grid-cols-2"><label>IP-версии<select name="family"><option value="ipv4">IPv4</option><option value="ipv6">IPv6</option><option value="any">IPv4 и IPv6</option></select></label><label>Обработка трафика<select name="flow_policy"><option value="normal">Обычная</option><option value="required">Обязательно журналировать</option><option value="fast">Разрешить ускорение TCP/UDP</option></select></label></div>
-<fieldset class="space-y-3 sm:col-span-2 xl:col-span-3"><legend class="font-medium">Расписание и временный доступ</legend>
+<details class="rounded-lg border border-slate-200 p-4" id="schedule-details"><summary class="cursor-pointer text-sm font-medium">Расписание и временный доступ</summary><fieldset id="schedule-fields" class="space-y-3 sm:col-span-2 xl:col-span-3"><div class="schedule-shortcuts"><button type="button" class="control" data-preset="week">Пн–Пт · 09:00–18:00</button><button type="button" class="control" data-preset="weekend">Выходные</button><button type="button" class="control" data-preset="daily">Каждый день</button><select aria-label="Взять расписание правила" class="schedule-from"></select></div>
 <label class="flex items-center gap-3"><input name="schedule_enabled" type="checkbox" class="w-4">Включить расписание</label>
 <label class="flex items-center gap-3"><input name="schedule_reset_states" type="checkbox" class="w-4">Сбросить состояния при окончании доступа</label>
 <div class="grid gap-4 sm:grid-cols-3">
 <label>Часовой пояс<input name="schedule_timezone" required value="Europe/Moscow" placeholder="Europe/Moscow"></label>
 <label>Начало дня<input name="schedule_start" required type="time" value="00:00"></label>
 <label>Окончание дня<input name="schedule_end" required type="time" value="00:00"></label>
-<label>Дни недели<select name="schedule_days" multiple size="7"><option value="1">Понедельник</option><option value="2">Вторник</option><option value="3">Среда</option><option value="4">Четверг</option><option value="5">Пятница</option><option value="6">Суббота</option><option value="0">Воскресенье</option></select></label>
+<div class="schedule-days sm:col-span-3" role="group" aria-label="Дни недели"><label><input type="checkbox" name="schedule_days" value="1" checked><span>Пн</span></label><label><input type="checkbox" name="schedule_days" value="2" checked><span>Вт</span></label><label><input type="checkbox" name="schedule_days" value="3" checked><span>Ср</span></label><label><input type="checkbox" name="schedule_days" value="4" checked><span>Чт</span></label><label><input type="checkbox" name="schedule_days" value="5" checked><span>Пт</span></label><label><input type="checkbox" name="schedule_days" value="6" checked><span>Сб</span></label><label><input type="checkbox" name="schedule_days" value="0" checked><span>Вс</span></label></div>
 <label>Доступ на срок<select name="schedule_duration"><option value="">Указать даты вручную</option><option value="15">15 минут</option><option value="60">1 час</option><option value="1440">24 часа</option></select></label>
 <label>Начало доступа (UTC)<input name="schedule_not_before" type="datetime-local" step="1"></label>
 <label>Окончание доступа (UTC)<input name="schedule_expires" type="datetime-local" step="1"></label>
-</div><p class="text-xs text-slate-500">Пустой выбор дней — каждый день. 00:00–00:00 — полный день. Окончание раньше начала — переход через полночь. Даты доступа указаны в UTC. Расписание применяется после сохранения и подтверждения правил. Для расписания выберите обычный путь обработки.</p>
-</fieldset>
+</div><p class="text-xs text-slate-500">00:00–00:00 — полный день. Окончание раньше начала — переход через полночь. Даты доступа указаны в UTC. Расписание применяется после сохранения и подтверждения правил. Для расписания выберите обычный путь обработки.</p>
+</fieldset></details>
+<details class="rounded-lg border border-slate-200 p-4"><summary class="cursor-pointer text-sm font-medium">Дополнительные параметры</summary><div class="mt-4 grid gap-4 sm:grid-cols-2"><label>IP-версии<select name="family"><option value="ipv4">IPv4</option><option value="ipv6">IPv6</option><option value="any">IPv4 и IPv6</option></select></label><label>Обработка трафика<select name="flow_policy"><option value="normal">Обычная</option><option value="required">Обязательно журналировать</option><option value="fast">Разрешить ускорение TCP/UDP</option></select></label></div>
+
 <fieldset class="space-y-3 sm:col-span-2 xl:col-span-3"><legend class="font-medium">Лимиты для каждого IP источника</legend>
 <label class="flex items-center gap-3"><input name="limits_enabled" type="checkbox" class="w-4">Включить ограничения соединений</label>
 <div class="grid gap-4 sm:grid-cols-3">
@@ -521,6 +558,7 @@
 </div><p class="text-xs text-slate-500">Все пороги считаются отдельно для каждого IP источника; доверенные CIDR обходят все три порога. 0 отключает соответствующий лимит. Счётчик одновременных соединений использует conntrack и проверяется только при создании нового соединения. Настройка доступна для разрешающих TCP/UDP-правил в stateful-режиме на обычном пути; включение лимитов отключает fast path для этого правила. Превышение отбрасывается и попадает в NFLOG/ClickHouse. Порт управления на LAN проходит через системное anti-lockout-правило.</p>
 </fieldset>
 </details>
+<p class="text-sm text-red-700" id="rule-error" role="alert"></p>
 <div class="editor-footer"><label><input id="rule-enabled" type="checkbox" checked> Включено</label><button type="submit" class="rounded-lg bg-teal-700 px-5 py-2.5 text-sm font-medium text-white">Добавить правило в черновик</button><button id="rule-reset" type="button" class="rounded-lg border px-4 py-2 text-sm">Отмена</button></div>
 </form>
 

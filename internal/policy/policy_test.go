@@ -20,7 +20,7 @@ func TestCompilePreservesOrderAndFamily(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, "meta nfproto ipv4 ip saddr 192.168.1.0/24 meta l4proto udp udp dport 53 counter accept") {
+	if !strings.Contains(out, "meta nfproto ipv4 ip saddr 192.168.1.0/24 meta l4proto udp udp dport 53 counter name "+RuleCounterName(a.ID)+" accept") {
 		t.Fatalf("wrong compile: %s", out)
 	}
 	if strings.Index(out, "gfw:dns_1") > strings.Index(out, "gfw:deny") {
@@ -111,5 +111,53 @@ func TestNFLOGDoesNotLimitEventsOrChangeConnectionLimits(t *testing.T) {
 		if strings.Contains(line, "log prefix") && (strings.Contains(line, "limit rate") || !strings.Contains(line, `counter name "gfw_traffic_seen" counter name "gfw_traffic_logged"`)) {
 			t.Fatal(line)
 		}
+	}
+}
+
+func TestRuleOrganizationDoesNotChangeTraffic(t *testing.T) {
+	c := Default()
+	c.Rules = []Rule{validRule()}
+	s := Safety{LANInterface: "lan0", ManagementPort: 8443}
+	before, err := CompileLogged(c, s, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Rules[0].Groups = []string{"Офис", "Сервисы"}
+	c.Rules[0].Separator = "Внешние подключения"
+	after, err := CompileLogged(c, s, 5)
+	if err != nil || before != after || len(c.Rules[0].Groups) != 2 || c.Rules[0].Separator == "" {
+		t.Fatalf("metadata changed policy or compiler mutated input: %v", err)
+	}
+	for _, bad := range [][]string{{""}, {"A", "a"}, {" x"}, {"a,b"}, {"x\ny"}, {strings.Repeat("ж", 41)}, {"1", "2", "3", "4", "5", "6", "7", "8", "9"}} {
+		c.Rules[0].Groups = bad
+		if Validate(c) == nil {
+			t.Errorf("accepted invalid groups: %q", bad)
+		}
+	}
+	c.Rules[0].Groups = nil
+	c.Rules[0].Separator = "test\ninvalid"
+	if Validate(c) == nil {
+		t.Error("accepted a multiline separator")
+	}
+}
+
+func TestCounterSharedAcrossRuleVariants(t *testing.T) {
+	c := Default()
+	a := validRule()
+	a.Service = "both"
+	a.Protocol = "any"
+	a.DestinationPort = 0
+	b := a
+	b.ID = "off"
+	b.Enabled = false
+	c.ServiceGroups = []ServiceGroup{{ID: "both", Name: "Both", Protocol: "tcp_udp", Ports: []string{"53"}}}
+	c.Rules = []Rule{a, b}
+	out, err := CompileLogged(c, Safety{LANInterface: "lan0", ManagementPort: 8443}, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := RuleCounterName(a.ID)
+	if strings.Count(out, "counter "+name+" { }") != 1 || strings.Count(out, "counter name "+name+" accept") != 2 || strings.Contains(out, RuleCounterName(b.ID)) {
+		t.Fatal("wrong counter bindings", out)
 	}
 }

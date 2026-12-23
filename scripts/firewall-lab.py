@@ -72,14 +72,35 @@ try:
         r=api('POST','/apply',{'id':id,'revision':revision,'timeout_seconds':120,'config':config})
         assert r['status']=='pending'
         return r
+    c['rules'][0].update(groups=['Office', 'Web'], separator='LAN access')
+    c['rules'].append(rule('inactive', enabled=False))
     apply(c,'adv-masq')
+    api('GET','/hits',expected=409)
     result=request('lan','http://198.51.100.2:8080/');assert result['peer']=='198.51.100.1',(result,sh('nft','list','table','inet','gfw'))
     request('wan','http://192.0.2.2:8080/',False)
     assert request('lan','http://[2001:db8:2::2]:8080/')['peer']=='2001:db8:1::2'
     api('POST','/adv-masq/confirm')
+    hits=api('GET','/hits')
+    assert hits['revision']==revision
+    counters=hits['counters']
+    assert int(counters['lan-web']['packets'])>0 and int(counters['lan-web']['bytes'])>0
+    assert int(counters['lan-v6-web']['packets'])>0
+    assert counters['both-protocols']=={'packets':'0','bytes':'0'}
+    assert 'inactive' not in counters and len(counters)==4
+    print('PASS: confirmed rule counters for IPv4/IPv6, zero hits, disabled and pending rules',flush=True)
     print('PASS: nft sets/ranges, zone filtering, IPv4 masquerade, IPv6 stateful reply, unsolicited WAN denied',flush=True)
 
     servers.append(subprocess.Popen(['python3','-m','http.server','8443','--bind','192.0.2.1'], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE))
+    timed=copy.deepcopy(c)
+    timed['rules'][0]['schedule']={'timezone':'UTC','start_minute':0,'end_minute':1440}
+    timed['rules'][2]['schedule']={**timed['rules'][0]['schedule'],'expires':'2020-01-01T00:00:00Z'}
+    apply(timed,'schedule-web')
+    assert request('lan','http://198.51.100.2:8080/')['peer']=='198.51.100.1'
+    request('lan','http://[2001:db8:2::2]:8080/',False)
+    probe('gfw-lan','http://192.0.2.1:8443/',True)
+    api('POST','/schedule-web/rollback')
+    assert request('lan','http://[2001:db8:2::2]:8080/')['peer']=='2001:db8:1::2'
+    print('PASS: active and expired schedules, LAN access and rollback',flush=True)
     with_feed=copy.deepcopy(c)
     with_feed['security_feed']={'sha256':'a'*64,
       'values':['192.0.2.0/24','198.51.100.2/32','198.51.100.0/24','2001:db8:2::/64'],
