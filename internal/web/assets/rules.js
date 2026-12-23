@@ -361,6 +361,8 @@ function renderRuleTable() {
     cell.className = 'empty';
     cell.textContent = c.rules.length ? 'По этим условиям пользовательских правил нет. Измените фильтр или добавьте правило.' : 'Пользовательских правил пока нет. Нажмите «Добавить», чтобы создать первое.';
   }
+  $('rule-columns').replaceChildren();
+  tableColumns('rule',$('rules').closest('table'),$('rule-columns'),[0,1,2,5,6,10])();
   $('rules-range').textContent = filtered.length ? (start+1)+'–'+end+' из '+filtered.length : 'Нет пользовательских правил';
   $('rule-page').textContent = ruleView.page + ' / ' + pages;
   $('rule-prev').disabled = ruleView.page === 1;

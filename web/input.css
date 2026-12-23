@@ -613,3 +613,19 @@ body:has(dialog[open]) { overflow: hidden; }
   font-size: 12px;
   font-weight: 600;
 }
+
+/* Table preferences and selection across pages */
+#app .column-dialog { max-width:min(420px,96vw); }
+.column-options { display:grid; gap:4px; padding:12px 18px; }
+.column-options label { display:flex; align-items:center; gap:10px; padding:7px; cursor:pointer; }
+.column-options label:hover { background:#f1f5f9; }
+.column-dialog .editor-footer { justify-content:flex-end; flex-wrap:wrap; gap:6px; }
+.list-columns:empty { display:none; }
+.list-columns:has(+table) { display:flex; justify-content:flex-end; margin-bottom:8px; }
+#app .column-picker { white-space:nowrap; }
+#app .list-tools .select-filtered { color:var(--accent); }
+#app #page-quarantine .live-tools { padding:0; gap:12px; }
+#app #ban-settings .live-tools label { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+#app #ban-settings [name=minutes] { width:82px; }
+#app #ban-manual input { flex:0 1 345px; min-width:0; }
+#app #ban-settings .live-tools label:has(input[type=checkbox]) { cursor:pointer; }

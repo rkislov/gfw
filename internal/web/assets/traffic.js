@@ -380,6 +380,8 @@ async function searchTraffic(page = trafficPage, background = false) {
     trafficHasNext = events.length > 100 && page < 10000;
     const visible = events.slice(0,100);
     $('traffic-rows').replaceChildren(...visible.map(trafficRow));
+    $('traffic-columns').replaceChildren();
+    tableColumns('traffic',$('traffic-rows').closest('table'),$('traffic-columns'),[0,4,5,7])();
     $('traffic-results').hidden = !visible.length;
     $('traffic-results-note').textContent = (visible.length ? 'Событий на странице · ' + visible.length : 'Нет событий') +
       ' · ' + new Date().toLocaleTimeString('ru-RU') + (page > 1 ? ' · автообновление приостановлено' : '');

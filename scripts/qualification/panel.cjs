@@ -52,11 +52,50 @@ await p.evaluate(()=>{
  c.service_groups=Array.from({length:34},(_,i)=>({id:'s'+i,name:'Сервис '+(i+1),protocol:'tcp',ports:[String(i+3000)]}));
  renderRules();
 });
+await click('#rule-columns .column-picker');
+await p.locator('.column-dialog').getByLabel('Описание',{exact:true}).uncheck();
+await shot('rule-columns');
+await click('.column-dialog .primary');
+assert.equal(await p.locator('#rules tr:first-child td:nth-child(9)').isVisible(),false);
+await p.evaluate(()=>renderRules());
+assert.equal(await p.locator('#rules tr:first-child td:nth-child(9)').isVisible(),false);
+assert.ok(await p.locator('#rules-after tr:first-child td:last-child').isVisible());
+await click('#rule-columns .column-picker');
+await click('.column-dialog .editor-footer button:first-child');
+await click('.column-dialog .primary');
+assert.ok(await p.locator('#rules tr:first-child td:nth-child(9)').isVisible());
+await p.route('**/api/v1/policy/quarantine',r=>r.fulfill({json:{enabled:true,active:[{ip:'203.0.113.1',sid:101,until:new Date().toISOString()}]}}));
+await go('quarantine');
+await p.waitForSelector('#ban-active tbody button');
+assert.match(await p.innerText('#ban-active'),/SID 101/);
+await click('#ban-settings [name=enabled]');
+await click('#ban-settings [name=auto]');
+await fill('#ban-settings [name=exceptions]','192.0.2.0/24');
+await click('#ban-settings button');
+assert.deepEqual(await p.evaluate(()=>snapshot.config.quarantine),{minutes:15,auto:true,severity:1,exceptions:['192.0.2.0/24']});
+await shot('quarantine');
+await p.evaluate(()=>delete snapshot.config.quarantine);
+await go('addresses');
+await click('[data-new=address]');
+await p.selectOption('#source-kind','geoip');
+await fill('#source-country','RU');
+assert.ok(!await p.isVisible('#source-url'));
+await p.keyboard.press('Escape');
 await go('ports');
 assert.equal(await p.locator('#service-list tbody tr').count(),25);
 await click('#service-list .list-pages button:last-child');
 assert.equal(await p.locator('#service-list tbody tr').count(),9);
 await click('#service-list thead input');
+await click('#service-list .select-filtered');
+assert.match(await p.innerText('#service-list .list-tools'),/Выбрано 34/);
+await click('#service-list .list-pages button:first-of-type');
+assert.equal(await p.locator('#service-list tbody input:checked').count(),25);
+await shot('bulk-groups');
+await click('#service-list .column-picker');
+await p.locator('.column-dialog input').first().uncheck();
+await click('.column-dialog .primary');
+await click('#service-list .list-pages button:last-child');
+assert.equal(await p.locator('#service-list thead th:visible').count(),3);
 await fill('#service-list [type=search]','Сервис 32');
 assert.equal(await p.locator('#service-list tbody tr').count(),1);
 assert.equal(await p.locator('#service-list tbody input:checked').count(),0);
@@ -94,17 +133,23 @@ await go('readiness');await p.waitForSelector('#ready-checks table');await shot(
 // The local panel has no privileged updater. Exercise both click paths
 // against the same contract without installing software on the test host.
 const nativePlugins=new Set();
+let upgraded=false;
 await p.route('**/api/v1/updates/plugins**',async route=>{
  const req=route.request();
  if(req.method()==='POST'){
   const {id}=req.postDataJSON();
   assert.ok(['nginx','prometheus'].includes(id));
+  if(req.url().endsWith('/upgrade')){
+   assert.ok(id==='nginx'&&nativePlugins.has(id));
+   upgraded=true;
+   return route.fulfill({status:202,json:{running:true}});
+  }
   assert.ok(req.url().endsWith(nativePlugins.has(id)?'/remove':'/install'));
   if(nativePlugins.has(id))nativePlugins.delete(id);else nativePlugins.add(id);
   return route.fulfill({status:202,json:{running:true}});
  }
- return route.fulfill({json:{task:{message:''},release:'0.22.7-dev.40',entries:['nginx','haproxy','prometheus'].map(id=>({
-  id,release:id==='prometheus'?'0.22.7-dev.41':'0.22.7-dev.40',engine:id==='haproxy'?'3.2':'',installed:nativePlugins.has(id)?(id==='prometheus'?'0.22.7~dev.41':'0.22.7~dev.40'):''
+ return route.fulfill({json:{task:{message:''},release:'0.22.7-dev.45',entries:['nginx','haproxy','prometheus'].map(id=>({
+  id,release:'0.22.7-dev.45',upgradeable:id==='nginx'&&nativePlugins.has(id)&&!upgraded,engine:id==='haproxy'?'3.2':'',installed:nativePlugins.has(id)?(id==='nginx'&&!upgraded?'0.22.7~dev.40':'0.22.7~dev.45'):''
  }))}});
 });
 await go('plugins');
@@ -114,6 +159,9 @@ for(const title of ['Nginx','Prometheus Exporter']){
 }
 assert.equal(await p.locator('#plugin-list .system-plugin').count(),3);
 assert.match(await p.innerText('#plugin-installed'),/127.0.0.1:9797/);
+await p.locator('#plugin-installed').getByText('Обновить до 0.22.7-dev.45').click();
+await p.locator('#plugin-installed').getByText('Обновить до 0.22.7-dev.45').waitFor({state:'hidden'});
+assert.ok(upgraded);
 await shot('service-plugins');
 for(const title of ['Nginx','Prometheus Exporter']){
  await p.locator('#plugin-installed tr').filter({hasText:title}).getByText('Удалить').click();
@@ -143,7 +191,7 @@ await p.route('**/api/v1/network/queues',r=>r.fulfill({json:{revision:1,sampled_
 await go('qos');await p.waitForSelector('#queue-table table');await click('#queue-refresh');await p.waitForFunction(()=>document.querySelector('#queue-table').innerText.includes('2.667'));
 await click('[aria-label="Добавить · Канал QoS"]');await fill('#qos-interface-form [name=name]','eth0');await fill('#qos-interface-form [name=rate_mbit]','10');await click('#qos-interface-form button');
 await click('[aria-label="Добавить · Класс QoS"]');for (const [k,v] of Object.entries({name:'Видео',min_rate_mbit:'1',max_rate_mbit:'4'}))await fill('#qos-class-form [name='+k+']',v);
-await click('#qos-class-form button');await p.waitForSelector('#qos-class-list button');await click('#qos-class-list button');await fill('#qos-class-form [name=max_rate_mbit]','6');await click('#qos-class-form button');
+await click('#qos-class-form button');await p.waitForSelector('#qos-class-list tbody button');await click('#qos-class-list tbody button');await fill('#qos-class-form [name=max_rate_mbit]','6');await click('#qos-class-form button');
 assert.equal(await p.evaluate(()=>networkSnapshot.config.qos.interfaces[0].classes[0].max_rate_bps),6000000);
 await shot('qos');
 await click('#compact-mode');
@@ -184,7 +232,7 @@ for(const engine of ['nginx','haproxy']){
  await click('#proxy-cancel');
 }
 await p.setViewportSize({width:390,height:844});
-for (const key of ['nginx','haproxy','vrrp','setup','pki','security','access','journal','readiness','plugins','traffic','qos','analytics','diagnose','ports','nat','peers','zones','pools']){
+for (const key of ['firewall','quarantine','nginx','haproxy','vrrp','setup','pki','security','access','journal','readiness','plugins','traffic','qos','analytics','diagnose','ports','nat','peers','zones','pools']){
  await go(key);
  await p.waitForTimeout(140);
  const width=await p.evaluate(()=>document.documentElement.scrollWidth);console.log(key,width);
@@ -199,6 +247,7 @@ await op.fill('#personal-login [name=password]','isolated test observer');
 await op.click('#personal-login button');await op.waitForSelector('#report-form');
 assert.equal(await op.isVisible('#geo-form'),false);
 assert.equal(await op.locator('#navigation a[data-page=plugins]').count(),0);
+assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/policy/quarantine')).status),403);
 assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/plugins')).status),403);
 assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/updates/plugins')).status),403);
 assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/proxies/nginx')).status),403);
