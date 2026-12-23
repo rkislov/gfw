@@ -30,25 +30,34 @@ const pluginsView=(()=>{
       if(seq===id)void page('plugins');
     }catch(e){if(id===seq)$('plugin-error').textContent=e.message;}
   }
-  let serviceTimer;
-  const services={nginx:'Nginx',haproxy:'HAProxy'};
-  async function changeService(entry,release){
+  let serviceTimer, catalog, native;
+  const services={nginx:'Nginx',haproxy:'HAProxy',prometheus:'Prometheus Exporter'};
+  const descriptions={
+    nginx:'Обратный прокси для HTTP и HTTPS.',
+    haproxy:'Балансировка HTTP, HTTPS и TCP.',
+    prometheus:'Метрики GFW, XDP, GeoIP и IOC · 127.0.0.1:9797/metrics'
+  };
+  async function changeService(entry){
     const remove=!!entry.installed;
-    const prompt=remove?
-      'Остановить и удалить gfw-'+entry.id+'? Активные подключения этого плагина прервутся. Профиль и TLS останутся на диске.'+
-      (entry.dependencies?.length?' Из установленных GFW зависимостей будут удалены только ненужные ('+entry.dependencies.join(', ')+').':' Ранее установленные пакеты ОС останутся.') :
-      'Установить gfw-'+entry.id+' '+release+' и недостающие зависимости через APT?'+
-      (entry.engine?' Уже установленный '+services[entry.id]+' сохранится.':'')+
-      ' Если на диске остался подтверждённый профиль, он снова запустится.';
+    let prompt=remove?'Удалить gfw-'+entry.id+'?':'Установить gfw-'+entry.id+' через APT?';
+    if(entry.id==='prometheus'){
+      prompt+=remove?' Сбор метрик Prometheus прекратится.':' Метрики будут доступны на шлюзе по адресу 127.0.0.1:9797/metrics.';
+    }else if(remove){
+      prompt+=' Соединения прервутся. Профиль и TLS останутся на диске.';
+      if(entry.dependencies?.length)prompt+=' GFW проверит, какие из этих зависимостей можно удалить: '+entry.dependencies.join(', ')+'.';
+    }else{
+      prompt+=' Недостающие зависимости будут установлены. Сохранённый профиль запустится снова.';
+    }
     if(!confirm(prompt))return;
-    const id=++seq;
+    const id=seq;
     clearTimeout(serviceTimer);
-    $('service-plugins').replaceChildren();
+    native.task.running=true;
     $('service-result').textContent='Запуск операции…';
+    draw();
     try{
       await api('/updates/plugins/'+(remove?'remove':'install'),{method:'POST',body:JSON.stringify({id:entry.id})});
       if(id===seq)void loadServices(id);
-    }catch(e){if(id===seq)$('service-result').textContent=e.message;}
+    }catch(e){if(id===seq){native.task.running=false;draw();$('service-result').textContent=e.message;}}
   }
   async function loadServices(id){
     clearTimeout(serviceTimer);
@@ -56,35 +65,60 @@ const pluginsView=(()=>{
     try{
       const data=await api('/updates/plugins');
       if(id!==seq)return;
+      if(!data.entries&&native)data.entries=native.entries;
+      native=data;
       result.classList.toggle('text-red-700',data.task.failed);
       result.textContent=data.pending?'Дождитесь завершения обновления GFW.':data.task.message;
-      if(data.task.running||data.pending){
-        $('service-plugins').replaceChildren();
-        serviceTimer=setTimeout(()=>{if(id===seq)void loadServices(id);},2000);
-        return;
-      }
-      policyTable('service-plugins',['Плагин','Пакет GFW','Пакет ОС','Действия'],data.entries.map(entry=>{
-        const actions=node('div','','ops-tools');
-        if(entry.installed)actions.append(btn('Настроить',()=>{location.hash=entry.id;}));
-        actions.append(btn(entry.installed?'Удалить':'Установить',()=>changeService(entry,data.release)));
-        return [services[entry.id],entry.installed||'Доступен '+data.release,entry.engine||'Будет установлен',actions];
-      }),'Нет доступных системных плагинов');
+      draw();
+      if(data.task.running||data.pending)serviceTimer=setTimeout(()=>{if(id===seq)void loadServices(id);},2000);
     }catch(e){
       if(id!==seq)return;
       result.textContent=e.message;
-      $('service-plugins').replaceChildren();
+      native=null;draw();
     }
   }
-  $('service-refresh').onclick=()=>loadServices(seq);
   const headers=['Название','Тип','Версия','Назначение','Действия'];
   const row=(m,buttons)=>[m.name,m.kind==='report'?'Отчёт':'Фильтр',String(m.version),m.description,buttons];
+  function draw(){
+    const data=catalog||{installed:[],available:[]};
+    const installed=data.installed.map(m=>{
+      const actions=node('div','','ops-tools');
+      actions.append(btn('Открыть',()=>open(m)),btn('Удалить',()=>change('DELETE',m,m)));
+      return row(m,actions);
+    });
+    const available=data.available.map(m=>{
+      const prev=data.installed.find(p=>p.id===m.id);
+      const missing=Object.entries(m.requires||{}).filter(([dep,min])=>!data.installed.some(p=>p.id===dep&&p.version>=min));
+      if(prev&&prev.version>=m.version)return row(m,prev.version===m.version&&prev.digest!==m.digest?'Содержимое версии отличается':'Установлена v'+prev.version);
+      return row(m,missing.length?'Требуется '+missing.map(([dep,min])=>dep+' ≥ '+min).join(', '):btn(prev?'Обновить с v'+prev.version:'Установить',()=>change('PUT',m,prev)));
+    });
+    // Only the local updater can provide executable plugins.
+    for(const entry of native?.entries||[]){
+      if(!Object.hasOwn(services,entry.id))continue;
+      const label=()=>node('span','Системный','system-plugin');
+      const name=services[entry.id],release=entry.release;
+      const description=descriptions[entry.id]+(entry.engine?' Версия в ОС — '+entry.engine+'.':'');
+      const busy=native.pending||native.task.running;
+      if(entry.installed){
+        const actions=node('div','','ops-tools');
+        if(entry.id!=='prometheus')actions.append(btn('Настроить',()=>{location.hash=entry.id;}));
+        if(!busy)actions.append(btn('Удалить',()=>changeService(entry)));
+        installed.push([name,label(),entry.installed,description,actions]);
+      }
+      available.push([name,label(),release,description,entry.installed?'Установлен':busy?'Ожидание':btn('Установить',()=>changeService(entry))]);
+    }
+    policyTable('plugin-installed',headers,installed,'Выберите плагин в каталоге');
+    policyTable('plugin-list',headers,available,'Нет доступных плагинов');
+  }
   async function page(key,force=false){
     const id=++seq;
     clearTimeout(serviceTimer);
     if(key!=='plugins')return;
-    void loadServices(id);
+    catalog=native=null;
     $('plugin-error').textContent='';$('plugin-source').textContent='Загрузка…';
+    $('service-result').textContent='';
     $('plugin-list').replaceChildren();$('plugin-installed').replaceChildren();
+    void loadServices(id);
     try{
       const data=await api(force?'/plugins/refresh':'/plugins',force?{method:'POST',body:'{}'}:{});
       if(id!==seq)return;
@@ -93,18 +127,8 @@ const pluginsView=(()=>{
       for(const [k,v] of Object.entries(data.source))fields.namedItem(k).value=v;
       fields.mode.onchange();
       if(data.external)$('plugin-source').textContent+=' · Проверка '+new Date(data.checked).toLocaleString('ru');
-      policyTable('plugin-installed',headers,data.installed.map(m=>{
-        const actions=node('div','','ops-tools');
-        actions.append(btn('Открыть',()=>open(m)),btn('Удалить',()=>change('DELETE',m,m)));
-        return row(m,actions);
-      }),'Выберите плагин в каталоге');
-      policyTable('plugin-list',headers,data.available.map(m=>{
-        const prev=data.installed.find(p=>p.id===m.id);
-        const missing=Object.entries(m.requires||{}).filter(([dep,min])=>!data.installed.some(p=>p.id===dep&&p.version>=min));
-        if(prev&&prev.version>=m.version)return row(m,prev.version===m.version&&prev.digest!==m.digest?'Содержимое версии отличается':'Установлена v'+prev.version);
-        return row(m,missing.length?'Требуется '+missing.map(([dep,min])=>dep+' ≥ '+min).join(', '):btn(prev?'Обновить с v'+prev.version:'Установить',()=>change('PUT',m,prev)));
-      }),'Нет доступных плагинов');
-    }catch(e){if(id===seq)$('plugin-error').textContent=e.message;}
+      catalog=data;draw();
+    }catch(e){if(id===seq){$('plugin-error').textContent=e.message;$('plugin-source').textContent='';}}
   }
   $('plugin-refresh').onclick=()=>page('plugins',true);
   return {page};

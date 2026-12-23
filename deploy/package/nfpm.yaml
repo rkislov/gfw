@@ -13,6 +13,8 @@ vendor: 'Кислов Роман Сергеевич'
 license: Apache-2.0
 depends: __GFW_DEPENDENCIES__
 contents:
+  - src: __GFW_BIN_DIR__/gfw-prometheus.__GFW_FORMAT__
+    dst: /usr/share/gfw/plugins/gfw-prometheus.__GFW_FORMAT__
   - src: ./deploy/clickhouse/geoip.sql
     dst: /usr/share/gfw/geoip.sql
   - src: ./deploy/gfw-flow.conf

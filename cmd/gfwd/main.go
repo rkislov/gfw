@@ -22,6 +22,7 @@ import (
 
 	"github.com/rkislov/gfw/internal/backup"
 	"github.com/rkislov/gfw/internal/pki"
+	"github.com/rkislov/gfw/internal/promexport"
 	"github.com/rkislov/gfw/internal/server"
 	"github.com/rkislov/gfw/internal/store"
 	"github.com/rkislov/gfw/internal/update"
@@ -34,6 +35,9 @@ func main() {
 	}
 }
 func run() error {
+	if len(os.Args) == 2 && os.Args[1] == "-prometheus-exporter" {
+		return promexport.Serve()
+	}
 	listen := flag.String("listen", "127.0.0.1:8088", "HTTP(S) listen address")
 	data := flag.String("data-dir", "./data", "private state directory")
 	agent := flag.String("agent-socket", "", "optional gfw-agent Unix socket; otherwise inventory is local")

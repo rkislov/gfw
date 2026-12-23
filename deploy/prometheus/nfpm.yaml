@@ -1,0 +1,16 @@
+name: gfw-prometheus
+arch: __GFW_ARCH__
+platform: linux
+version: __GFW_VERSION__
+release: __GFW_RELEASE__
+section: net
+maintainer: 'Кислов Роман Сергеевич'
+description: Local Prometheus exporter for GFW
+license: Apache-2.0
+depends: [gfw, systemd]
+contents:
+  - src: ./deploy/prometheus/gfw-prometheus.service
+    dst: /usr/lib/systemd/system/gfw-prometheus.service
+scripts:
+  postinstall: ./deploy/prometheus/postinstall
+  preremove: ./deploy/prometheus/preremove

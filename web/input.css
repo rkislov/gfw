@@ -603,3 +603,13 @@ body:has(dialog[open]) { overflow: hidden; }
 #proxy-tabs { border-bottom:1px solid var(--line); padding-bottom:12px; }
 #proxy-fields label { font-size:14px; font-weight:500; }
 #proxy-fields .control { margin-top:5px; }
+
+#page-plugins .system-plugin {
+  display: inline-block;
+  padding: 2px 8px;
+  color: #00665e;
+  background: #e2f5f1;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 600;
+}

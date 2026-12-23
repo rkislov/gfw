@@ -1,0 +1,21 @@
+[Unit]
+Description=GFW Prometheus Exporter
+After=gfwd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/gfwd -prometheus-exporter
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+InaccessiblePaths=-/etc/gfw -/var/lib/gfw -/run/gfw-agent -/run/gfw-auth -/run/gfw-update
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

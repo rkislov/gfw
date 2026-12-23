@@ -284,6 +284,7 @@ func (m *fessManager) restoreMonitor(rev int64, manual bool) bool {
 
 func (s *Server) serviceChecks(ctx context.Context, c monitor.Config, siem store.SIEM) []monitor.Check {
 	var checks []monitor.Check
+	var snapshot monitorMetrics
 	add := func(v ...monitor.Check) { checks = append(checks, v...) }
 	if s.dataDir != "" {
 		add(spaceCheck(s.dataDir))
@@ -317,6 +318,7 @@ func (s *Server) serviceChecks(ctx context.Context, c monitor.Config, siem store
 		if agentclient.Call(ctx, s.AgentSocket, "GET", "/v1/traffic/status", nil, &t) != nil {
 			add(monitor.Probe("collector", "Коллектор трафика", true, false, "Не удалось получить состояние"))
 		} else {
+			snapshot.collector = &t
 			add(monitor.Probe("collector", "Коллектор трафика", true, t.Error == "", "Сбор событий"),
 				monitor.Probe("conntrack", "Conntrack", true, t.Conntrack, "Журнал соединений"),
 				monitor.Probe("nflog", "NFLOG", true, t.NFLOG, "Журнал правил"),
@@ -350,6 +352,10 @@ func (s *Server) serviceChecks(ctx context.Context, c monitor.Config, siem store
 	if s.feed != nil {
 		fc := s.feed.current()
 		status, err := s.Store.FeedStatus(ctx)
+		snapshot.feed = status
+		snapshot.feedReady = err == nil
+		snapshot.feedHours = fc.Hours
+		snapshot.subscribed = fc.Key != ""
 		last, _ := time.Parse(time.RFC3339Nano, status.SuccessAt)
 		fresh := err == nil && status.Error == "" && !last.IsZero() && time.Since(last) < time.Duration(max(24, fc.Hours*2))*time.Hour
 		msg := "Снимок актуален"
@@ -366,6 +372,9 @@ func (s *Server) serviceChecks(ctx context.Context, c monitor.Config, siem store
 			var u idsUpdate
 			interval := time.Duration(max(1, st.Hours))*time.Hour + 15*time.Minute
 			valid := s.feed.vault.Get("ids-update", &u) == nil && u.Revision == st.IDSRevision && time.Since(u.At) < interval
+			if u.Revision == st.IDSRevision {
+				snapshot.update = u
+			}
 			etOK, etMsg := u.sourceHealth(u.ET, valid)
 			iocOK, iocMsg := u.sourceHealth(u.IOC, valid)
 			available := false
@@ -425,6 +434,13 @@ func (s *Server) serviceChecks(ctx context.Context, c monitor.Config, siem store
 	ok := siem.Enabled && (siem.Revision != s.siemRevision || s.siemError == "") && (siem.Traffic == nil || !siem.Traffic.Enabled() || s.siemTrafficQueueError == "" && (siem.Revision != s.siemTrafficRevision || s.siemTrafficError == ""))
 	s.siemMu.Unlock()
 	add(monitor.Probe("siem", "SIEM", siem.Enabled || c.SIEM, ok, "Экспорт событий CEF"))
+	snapshot.sampled = time.Now()
+	snapshot.agent = st
+	snapshot.checks = append([]monitor.Check(nil), checks...)
+	if exporterInstalled() && s.Store != nil {
+		snapshot.sources, _ = s.Store.SourceStatuses(ctx)
+	}
+	s.promMonitor.Store(&snapshot)
 	return checks
 }
 

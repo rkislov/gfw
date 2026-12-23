@@ -1225,11 +1225,7 @@
  </dialog>
 </section>
 <section class="page" hidden id="page-plugins">
- <div class="ops-card">
-  <div class="ops-tools"><h2>Системные плагины</h2><button class="control" id="service-refresh">Обновить состояние</button></div>
-  <p>Пакеты GFW загружаются из подписанного выпуска на GitHub. Зависимости устанавливает APT из репозиториев этой системы.</p>
-  <p id="service-result" role="status"></p><div id="service-plugins"></div>
- </div>
+ <p id="service-result" role="status"></p>
  <details class="ops-card"><summary>Зеркало и автообновление каталога</summary>
  <form id="mirror-form" class="grid gap-3">
  <label>Источник<select class="control" name="mode"><option value="system">Из настроек службы</option><option value="builtin">Встроенный каталог</option><option value="official">GFW · rkislov.github.io</option><option value="custom">Своё зеркало HTTPS</option></select></label>
@@ -1239,7 +1235,7 @@
  <p>Плагины обновляются только после подтверждения. При ошибке используется последний проверенный каталог до истечения подписи.</p>
  <div><button class="control">Проверить и сохранить</button> <span id="mirror-result" role="status"></span></div></form></details>
  <div class="ops-card"><h2>Установленные плагины</h2><div id="plugin-installed"></div></div>
- <div class="ops-card"><div class="ops-tools"><h2>Каталог</h2><button class="control" id="plugin-refresh">Обновить каталог</button></div><p id="plugin-source" role="status"></p><p id="plugin-error" class="text-red-700" role="alert"></p><div id="plugin-list"></div></div>
+ <div class="ops-card"><div class="ops-tools"><h2>Каталог плагинов</h2><button class="control" id="plugin-refresh">Обновить каталог</button></div><p id="plugin-source" role="status"></p><p id="plugin-error" class="text-red-700" role="alert"></p><div id="plugin-list"></div></div>
 </section>
 <section id="page-analytics" class="page" hidden>
   <div class="mb-4 rounded-xl border border-slate-200 bg-white p-5">

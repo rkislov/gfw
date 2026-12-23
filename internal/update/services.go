@@ -18,6 +18,8 @@ import (
 
 // Native integrations have their own release cycle. Only trusted, pinned
 // binaries can be installed. Declarative mirrors cannot supply these IDs.
+var exporterSHA string // digest of the package bundled with gfw-agent
+
 const proxyRelease = "0.22.7-dev.40"
 const apt = "/usr/bin/apt-get"
 const systemctl = "/usr/bin/systemctl"
@@ -28,6 +30,7 @@ type serviceTask struct {
 	Failed  bool   `json:"failed"`
 }
 type serviceEntry struct {
+	Release      string   `json:"release"`
 	ID           string   `json:"id"`
 	Installed    string   `json:"installed"`
 	Engine       string   `json:"engine"`
@@ -36,8 +39,8 @@ type serviceEntry struct {
 type serviceView struct {
 	Task    serviceTask    `json:"task"`
 	Entries []serviceEntry `json:"entries"`
-	Release string         `json:"release"`
-	Pending bool           `json:"pending"`
+
+	Pending bool `json:"pending"`
 }
 
 type packageManager struct {
@@ -91,7 +94,7 @@ func (pm packageManager) owned(id string) (map[string]string, error) {
 }
 
 func (m *manager) serviceInfo() (serviceView, error) {
-	view := serviceView{Task: m.pluginTask, Release: proxyRelease, Pending: m.Pending != nil}
+	view := serviceView{Task: m.pluginTask, Pending: m.Pending != nil}
 	if view.Task.Running || view.Pending {
 		return view, nil
 	}
@@ -100,8 +103,12 @@ func (m *manager) serviceInfo() (serviceView, error) {
 	if err != nil {
 		return view, err
 	}
-	for _, id := range []string{"nginx", "haproxy"} {
-		entry := serviceEntry{ID: id, Installed: pkgs["gfw-"+id], Engine: pkgs[id]}
+	for _, id := range []string{"nginx", "haproxy", "prometheus"} {
+		entry := serviceEntry{ID: id, Installed: pkgs["gfw-"+id], Engine: pkgs[id], Release: proxyRelease}
+		if id == "prometheus" {
+			entry.Release = m.Current.Version
+			entry.Engine = ""
+		}
 		deps, e := pm.owned(id)
 		if e != nil {
 			return view, e
@@ -118,7 +125,7 @@ func (m *manager) serviceInfo() (serviceView, error) {
 }
 
 func (m *manager) startServiceTask(id string, remove bool, actor string) error {
-	if !proxy.ValidEngine(id) {
+	if id != "prometheus" && !proxy.ValidEngine(id) {
 		return errors.New("неизвестный плагин службы")
 	}
 	if m.Pending != nil || m.pluginTask.Running {
@@ -145,7 +152,9 @@ func (m *manager) startServiceTask(id string, remove bool, actor string) error {
 			path, err = pm.fetch(g, platform, id)
 			if err == nil {
 				msg, err = pm.install(id, path)
-				_ = os.Remove(path)
+				if id != "prometheus" {
+					_ = os.Remove(path)
+				}
 			}
 		}
 		if err != nil {
@@ -162,6 +171,17 @@ func (m *manager) startServiceTask(id string, remove bool, actor string) error {
 }
 
 func (pm packageManager) fetch(g github, p Platform, id string) (string, error) {
+	if id == "prometheus" {
+		path := "/usr/share/gfw/plugins/gfw-prometheus.rpm"
+		if pm.ubuntu {
+			path = "/usr/share/gfw/plugins/gfw-prometheus.deb"
+		}
+		c := Candidate{SHA: exporterSHA, Version: p.Version, Name: "gfw-prometheus" + strings.TrimPrefix(p.name(p.Version), "gfw")}
+		if err := verifyNamedPackage(path, c, "gfw-prometheus"); err != nil {
+			return "", err
+		}
+		return path, nil
+	}
 	if !proxy.ValidEngine(id) {
 		return "", errors.New("неизвестная служба")
 	}
@@ -244,7 +264,7 @@ func (pm packageManager) install(id, path string) (string, error) {
 	}
 	unit := id + ".service"
 	masked := false
-	if before[id] == "" {
+	if id != "prometheus" && before[id] == "" {
 		state, err := pm.run(systemctl, "show", "--property=LoadState", "--value", unit)
 		if err != nil || state != "not-found" && state != "masked" {
 			return "", errors.New("проверьте существующую службу " + unit)
@@ -290,7 +310,7 @@ func (pm packageManager) install(id, path string) (string, error) {
 	if installErr != nil {
 		return "", installErr
 	}
-	if after[plugin] == "" || after[id] == "" {
+	if after[plugin] == "" || (id != "prometheus" && after[id] == "") {
 		return "", errors.New("установка не завершена")
 	}
 	if _, e = pm.run(systemctl, "is-active", "--quiet", plugin+".service"); e != nil {
@@ -391,5 +411,5 @@ func (pm packageManager) remove(id string) (string, error) {
 	if e = os.Remove(pm.receipt(id)); e != nil && !os.IsNotExist(e) {
 		return "", e
 	}
-	return "Удалены пакеты · " + strings.Join(names, ", ") + ". Профиль и TLS сохранены.", nil
+	return "Удалены пакеты · " + strings.Join(names, ", "), nil
 }

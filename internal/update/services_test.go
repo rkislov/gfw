@@ -153,3 +153,50 @@ func TestNativePluginOnlyFixedIDsAndIdleUpdater(t *testing.T) {
 		}
 	}
 }
+
+// The exporter is a unit backed by gfwd. A host Prometheus server, when
+// present, is not its engine or dependency and must remain untouched.
+func TestExporterPackageLifecycle(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		installed := false
+		pm := packageManager{dir: t.TempDir(), ubuntu: true}
+		pm.run = func(cmd string, args ...string) (string, error) {
+			switch cmd {
+			case "/usr/bin/dpkg-query":
+				text := "gfw 41 installed\n"
+				if existing {
+					text += "prometheus 3 installed\n"
+				}
+				if installed {
+					text += "gfw-prometheus 41 installed\n"
+				}
+				return text, nil
+			case apt:
+				if args[0] == "-s" {
+					return "Inst gfw-prometheus (41 local)\n", nil
+				}
+				installed = true
+			case systemctl:
+				if strings.Join(args, " ") != "is-active --quiet gfw-prometheus.service" {
+					t.Fatal(args)
+				}
+			case "/usr/bin/dpkg":
+				if args[len(args)-1] != "gfw-prometheus" || slices.Contains(args, "prometheus") {
+					t.Fatal(args)
+				}
+				if args[0] == "--remove" {
+					installed = false
+				}
+			default:
+				t.Fatal(cmd, args)
+			}
+			return "", nil
+		}
+		if _, err := pm.install("prometheus", "/usr/share/gfw/plugins/gfw-prometheus.deb"); err != nil || !installed {
+			t.Fatal(err)
+		}
+		if _, err := pm.remove("prometheus"); err != nil || installed {
+			t.Fatal(err)
+		}
+	}
+}

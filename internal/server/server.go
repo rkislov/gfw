@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rkislov/gfw/internal/agent"
@@ -47,6 +48,7 @@ type Server struct {
 	monitor               *monitor.Monitor
 	monitorMu             sync.Mutex
 	metricHistory         metricWindow
+	promMonitor           atomic.Pointer[monitorMetrics]
 	identity              *identity.Store
 	traffic               *trafficManager
 	fess                  *fessManager

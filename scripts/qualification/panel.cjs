@@ -93,28 +93,33 @@ await go('journal');await p.waitForSelector('#op-journal table');
 await go('readiness');await p.waitForSelector('#ready-checks table');await shot('readiness');
 // The local panel has no privileged updater. Exercise both click paths
 // against the same contract without installing software on the test host.
-let installedProxy=false;
+const nativePlugins=new Set();
 await p.route('**/api/v1/updates/plugins**',async route=>{
  const req=route.request();
  if(req.method()==='POST'){
-  assert.deepEqual(req.postDataJSON(),{id:'nginx'});
-  assert.ok(req.url().endsWith(installedProxy?'/remove':'/install'));
-  installedProxy=!installedProxy;
+  const {id}=req.postDataJSON();
+  assert.ok(['nginx','prometheus'].includes(id));
+  assert.ok(req.url().endsWith(nativePlugins.has(id)?'/remove':'/install'));
+  if(nativePlugins.has(id))nativePlugins.delete(id);else nativePlugins.add(id);
   return route.fulfill({status:202,json:{running:true}});
  }
- return route.fulfill({json:{task:{message:''},release:'0.22.7-dev.40',entries:[
-  {id:'nginx',engine:installedProxy?'1.28':'',installed:installedProxy?'0.22.7~dev.40':'',dependencies:['nginx']},
-  {id:'haproxy',engine:'3.2',installed:''}
- ]}});
+ return route.fulfill({json:{task:{message:''},release:'0.22.7-dev.40',entries:['nginx','haproxy','prometheus'].map(id=>({
+  id,release:id==='prometheus'?'0.22.7-dev.41':'0.22.7-dev.40',engine:id==='haproxy'?'3.2':'',installed:nativePlugins.has(id)?(id==='prometheus'?'0.22.7~dev.41':'0.22.7~dev.40'):''
+ }))}});
 });
 await go('plugins');
-await click('#service-plugins tr:first-child button:has-text("Установить")');
-await p.waitForSelector('#service-plugins button:has-text("Настроить")');
-assert.ok(installedProxy);
+for(const title of ['Nginx','Prometheus Exporter']){
+ await p.locator('#plugin-list tr').filter({hasText:title}).getByText('Установить',{exact:true}).click();
+ await p.locator('#plugin-installed tr').filter({hasText:title}).getByText('Системный').waitFor();
+}
+assert.equal(await p.locator('#plugin-list .system-plugin').count(),3);
+assert.match(await p.innerText('#plugin-installed'),/127.0.0.1:9797/);
 await shot('service-plugins');
-await click('#service-plugins button:has-text("Удалить")');
-await p.waitForSelector('#service-plugins tr:first-child button:has-text("Установить")');
-assert.ok(!installedProxy);
+for(const title of ['Nginx','Prometheus Exporter']){
+ await p.locator('#plugin-installed tr').filter({hasText:title}).getByText('Удалить').click();
+ await p.locator('#plugin-list tr').filter({hasText:title}).getByText('Установить',{exact:true}).waitFor();
+}
+assert.equal(nativePlugins.size,0);
 await click('#plugin-list tbody tr:first-child button');
 if(process.env.GFW_PLUGIN_MIRROR)assert.match(await p.innerText('#plugin-source'),/Подпись проверена/);
 await p.waitForSelector('#plugin-installed tbody button');

@@ -12,7 +12,7 @@ Group=gfw
 UMask=0077
 Environment=GFW_ACME_LISTEN=
 EnvironmentFile=-/etc/gfw/controller.env
-RuntimeDirectory=gfw-auth
+RuntimeDirectory=gfw-auth gfw-metrics
 RuntimeDirectoryMode=0750
 StateDirectory=gfw
 StateDirectoryMode=0700

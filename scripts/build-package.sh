@@ -54,9 +54,20 @@ case "$gfw_target" in
 esac
 printf '[Service]\nBindReadOnlyPaths=-/var/lib/gfw-agent/chrony-gfw.conf:%s\n' "$gfw_clock_config" > "$gfw_stage/50-gfw-clock.conf"
 mkdir -p dist "bin/linux-$gfw_arch"
+# Ship the optional exporter unit inside the signed base package. It runs
+# the read-only exporter subcommand of the currently installed controller.
+sed -e "s/__GFW_ARCH__/$gfw_arch/g" -e "s/__GFW_VERSION__/$gfw_version/g" -e "s/__GFW_RELEASE__/$gfw_release/g" \
+    deploy/prometheus/nfpm.yaml > "$gfw_stage/exporter.yaml"
+gfw_exporter="$gfw_stage/gfw-prometheus.$gfw_format"
+"$gfw_nfpm" package -p "$gfw_format" -f "$gfw_stage/exporter.yaml" -t "$gfw_exporter"
+if command -v sha256sum >/dev/null; then
+    digest=$(sha256sum "$gfw_exporter")
+else
+    digest=$(shasum -a 256 "$gfw_exporter")
+fi
 for gfw_command in gfwd gfw-agent; do
     CGO_ENABLED=0 GOOS=linux GOARCH="$gfw_arch" go build -trimpath \
-        -ldflags "-X github.com/rkislov/gfw/internal/server.version=$gfw_version" \
+        -ldflags "-X github.com/rkislov/gfw/internal/server.version=$gfw_version -X github.com/rkislov/gfw/internal/update.exporterSHA=${digest%% *}" \
         -o "$gfw_stage/$gfw_command" "./cmd/$gfw_command"
 done
 # Use the release manifest even when building outside a Git checkout.
@@ -90,6 +101,7 @@ sed -e "s/__GFW_ARCH__/$gfw_arch/g" \
     -e "s/__GFW_RELEASE__/$gfw_release/g" \
     -e "s|__GFW_CHRONY_SERVICE__|$gfw_clock_service|g" \
     -e "s|__GFW_AGENT_UNIT__|$gfw_unit|g" \
+    -e "s|__GFW_FORMAT__|$gfw_format|g" \
     -e "s|__GFW_BIN_DIR__|$gfw_stage|g" \
     -e "s|__GFW_DEPENDENCIES__|$gfw_dependencies|g" \
     deploy/package/nfpm.yaml > "$gfw_stage/nfpm.yaml"

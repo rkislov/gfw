@@ -73,7 +73,9 @@ func (s *Server) RunMetrics(ctx context.Context) {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {
-		s.metricHistory.add(s.readMetrics(ctx))
+		sample, err := s.readMetrics(ctx)
+		s.metricHistory.add(sample, err)
+		s.writePrometheus(sample, err)
 		select {
 		case <-ctx.Done():
 			return

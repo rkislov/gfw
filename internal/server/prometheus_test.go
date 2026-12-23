@@ -1,0 +1,55 @@
+package server
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/rkislov/gfw/internal/agent"
+	"github.com/rkislov/gfw/internal/feed"
+	"github.com/rkislov/gfw/internal/metrics"
+	"github.com/rkislov/gfw/internal/monitor"
+	"github.com/rkislov/gfw/internal/store"
+	"github.com/rkislov/gfw/internal/traffic"
+)
+
+func TestPrometheusGFW(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	e := exposition{}
+	e.host(metrics.Sample{Interfaces: []metrics.Interface{{Name: "eth0", RXDrops: 4}}, XDP: &metrics.XDP{Ports: []metrics.XDPPort{{Name: "eth0", Passed: 100, Manual: 2, Feed: 30}}}})
+	e.geo(geoState{GeoSnapshot: traffic.GeoSnapshot{Prefixes: 123, Edition: "secret"}, Error: "secret", Updated: now}, false)
+	m := &monitorMetrics{
+		sampled: now, feedReady: true, subscribed: true,
+		agent:     agent.MonitorState{IDSRevision: 1, ETSource: "et-open", ETRules: 4096, IOCFiles: 300},
+		feed:      store.FeedStatus{SuccessAt: now.Format(time.RFC3339), Error: "secret", Entries: []feed.Entry{{Name: "iocs.json", Count: 55, Source: "secret"}}},
+		sources:   []store.SourceStatus{{Name: "https://secret", Error: "secret"}},
+		checks:    []monitor.Check{{ID: "ids", State: "ok", Detail: "secret"}, {ID: "gateway/secret", State: "off"}},
+		collector: &traffic.Status{NFLOGReceived: 9821, ConntrackReceived: 120, Lost: 1},
+	}
+	e.health(m, now)
+	b := string(e.render())
+	for _, line := range []string{
+		`gfw_xdp_dropped_packets_total{interface="eth0",reason="feed"} 30`,
+		`gfw_xdp_dropped_packets_total{interface="eth0",reason="manual"} 2`,
+		`gfw_interface_receive_drops_total{interface="eth0"} 4`,
+		"gfw_geoip_prefixes 123", "gfw_geoip_update_error 1", "gfw_geoip_loaded 1",
+		`gfw_ioc_repository_entries{repository="iocs.json"} 55`,
+		`gfw_ioc_repository_up{repository="iocs.json"} 0`,
+		`gfw_suricata_et_rules{source="et-open"} 4096`,
+		"gfw_suricata_file_ioc_hashes 300",
+		`gfw_traffic_received_total{source="nflog"} 9821`,
+		`gfw_service_up{service="ids"} 1`,
+	} {
+		if !strings.Contains(b, line+"\n") {
+			t.Fatal(line, b)
+		}
+	}
+	if strings.Contains(b, "secret") {
+		t.Fatal(b)
+	}
+	stale := exposition{}
+	stale.health(m, now.Add(2*time.Minute))
+	if string(stale.render()) != "# TYPE gfw_monitor_up gauge\ngfw_monitor_up 0\n" {
+		t.Fatal(string(stale.render()))
+	}
+}

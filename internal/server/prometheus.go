@@ -1,0 +1,216 @@
+package server
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"log/slog"
+	"maps"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/rkislov/gfw/internal/agent"
+	"github.com/rkislov/gfw/internal/metrics"
+	"github.com/rkislov/gfw/internal/monitor"
+	"github.com/rkislov/gfw/internal/promexport"
+	"github.com/rkislov/gfw/internal/store"
+	"github.com/rkislov/gfw/internal/traffic"
+)
+
+// Keep slow data on the existing monitor cadence. No secrets, error text,
+// subscriber identifiers, request addresses or source URLs become labels.
+type monitorMetrics struct {
+	sampled               time.Time
+	agent                 agent.MonitorState
+	checks                []monitor.Check
+	collector             *traffic.Status
+	feed                  store.FeedStatus
+	subscribed, feedReady bool
+	feedHours             int
+	sources               []store.SourceStatus
+	update                idsUpdate
+}
+
+type exposition map[string][]string
+
+func (e exposition) set(name string, n any, labels ...string) {
+	switch v := n.(type) {
+	case bool:
+		n = 0
+		if v {
+			n = 1
+		}
+	case time.Time:
+		n = max(0, v.Unix())
+	}
+	var b strings.Builder
+	b.WriteString("gfw_" + name)
+	if len(labels) > 0 {
+		b.WriteByte('{')
+		for i := 0; i < len(labels); i += 2 {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(labels[i] + "=" + strconv.Quote(labels[i+1]))
+		}
+		b.WriteByte('}')
+	}
+	fmt.Fprintf(&b, " %v\n", n)
+	e[name] = append(e[name], b.String())
+}
+func (e exposition) render() []byte {
+	var b strings.Builder
+	for _, name := range slices.Sorted(maps.Keys(e)) {
+		kind := "gauge"
+		if strings.HasSuffix(name, "_total") {
+			kind = "counter"
+		}
+		fmt.Fprintf(&b, "# TYPE gfw_%s %s\n", name, kind)
+		for _, line := range e[name] {
+			b.WriteString(line)
+		}
+	}
+	return []byte(b.String())
+}
+func (e exposition) host(m metrics.Sample) {
+	e.set("uptime_seconds", float64(m.UptimeMS)/1000)
+	e.set("memory_bytes", m.MemoryTotal)
+	e.set("memory_available_bytes", m.MemoryAvailable)
+	e.set("cpu_ticks_total", m.CPU.Total)
+	e.set("cpu_idle_ticks_total", m.CPU.Idle)
+	for _, port := range m.Interfaces {
+		e.set("interface_receive_bytes_total", port.RX, "interface", port.Name)
+		e.set("interface_transmit_bytes_total", port.TX, "interface", port.Name)
+		e.set("interface_receive_drops_total", port.RXDrops, "interface", port.Name)
+		e.set("interface_transmit_drops_total", port.TXDrops, "interface", port.Name)
+	}
+	x := m.XDP
+	e.set("xdp_attached", x != nil && len(x.Ports) > 0)
+	if x == nil {
+		return
+	}
+	e.set("xdp_error", x.Error != "")
+	e.set("xdp_pending", x.Pending)
+	for _, p := range x.Ports {
+		e.set("xdp_program_id", p.Program, "interface", p.Name)
+		e.set("xdp_passed_packets_total", p.Passed, "interface", p.Name)
+		e.set("xdp_dropped_packets_total", p.Feed, "interface", p.Name, "reason", "feed")
+		e.set("xdp_dropped_packets_total", p.Manual, "interface", p.Name, "reason", "manual")
+	}
+}
+func (e exposition) repositories(s *monitorMetrics, now time.Time) {
+	f := s.feed
+	attempt, _ := time.Parse(time.RFC3339Nano, f.AttemptAt)
+	success, _ := time.Parse(time.RFC3339Nano, f.SuccessAt)
+	e.set("ioc_feed_configured", s.subscribed)
+	e.set("ioc_feed_readable", s.feedReady)
+	e.set("ioc_feed_last_attempt_timestamp_seconds", attempt)
+	e.set("ioc_feed_last_success_timestamp_seconds", success)
+	e.set("ioc_feed_last_attempt_failed", f.Error != "")
+	e.set("ioc_feed_interval_seconds", s.feedHours*3600)
+	fresh := !success.IsZero() && now.Sub(success) < time.Duration(max(24, 2*s.feedHours))*time.Hour
+	e.set("ioc_feed_fresh", fresh && s.feedReady)
+	for _, name := range []string{"ips.txt", "domains.txt", "iocs.json"} {
+		count := 0
+		for _, v := range f.Entries {
+			if v.Name == name {
+				count = v.Count
+			}
+		}
+		e.set("ioc_repository_entries", count, "repository", name)
+		e.set("ioc_repository_up", s.subscribed && s.feedReady && count > 0 && fresh && f.Error == "", "repository", name)
+	}
+	for _, v := range s.sources {
+		// Group and source names may contain URLs or confidential inventory.
+		key := fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join([]string{v.Group, v.Family, v.Kind, v.Name}, "\x00"))))[:16]
+		e.set("address_source_last_success_timestamp_seconds", v.Success, "source", key)
+		e.set("address_source_last_attempt_timestamp_seconds", v.Attempt, "source", key)
+		e.set("address_source_error", v.Error != "", "source", key)
+	}
+	a := s.agent
+	if a.IDSRevision > 0 && !a.Pending {
+		e.set("suricata_file_ioc_hashes", a.IOCFiles)
+		e.set("suricata_file_ioc_auto", a.AutoIOC)
+		e.set("suricata_et_auto", a.AutoET)
+		if a.ETSource == "et-open" || a.ETSource == "et-pro" {
+			e.set("suricata_et_rules", a.ETRules, "source", a.ETSource)
+		}
+		if s.update.IOC.Checked {
+			e.set("suricata_file_ioc_checked_timestamp_seconds", s.update.At)
+		}
+		if s.update.ET.Checked {
+			e.set("suricata_et_checked_timestamp_seconds", s.update.At)
+		}
+	}
+}
+func (e exposition) health(s *monitorMetrics, now time.Time) {
+	fresh := s != nil && now.Sub(s.sampled) < 90*time.Second
+	e.set("monitor_up", fresh)
+	if !fresh {
+		return
+	}
+	e.set("monitor_checked_timestamp_seconds", s.sampled)
+	for _, check := range s.checks {
+		switch check.ID {
+		case "agent", "services", "ids", "nfqueue", "et", "ioc", "feed", "eve", "queue", "collector", "conntrack", "nflog", "clickhouse", "siem", "fess", "xdp", "cert":
+			e.set("service_enabled", check.State != "off", "service", check.ID)
+			e.set("service_up", check.State == "ok", "service", check.ID)
+		}
+	}
+	if t := s.collector; t != nil {
+		e.set("traffic_received_total", t.ConntrackReceived, "source", "conntrack")
+		e.set("traffic_received_total", t.NFLOGReceived, "source", "nflog")
+		e.set("traffic_lost_total", t.Lost)
+		e.set("traffic_evicted_total", t.Evicted)
+		e.set("traffic_queue_capacity", t.Capacity)
+		e.set("traffic_queue_events", t.Queued)
+		e.set("nflog_invalid_total", t.NFLOGInvalid)
+		if t.RateLimited != nil {
+			e.set("nflog_rate_limited_total", *t.RateLimited)
+		}
+	}
+	e.repositories(s, now)
+}
+func (e exposition) geo(g geoState, running bool) {
+	e.set("geoip_prefixes", g.Prefixes)
+	e.set("geoip_loaded", g.Prefixes > 0)
+	e.set("geoip_updating", running)
+	e.set("geoip_last_check_timestamp_seconds", g.Checked)
+	e.set("geoip_updated_timestamp_seconds", g.Updated)
+	e.set("geoip_update_error", g.Error != "")
+	e.set("geoip_interval_seconds", g.Interval*3600)
+	e.set("geoip_next_check_timestamp_seconds", g.next())
+}
+
+func exporterInstalled() bool { _, err := os.Stat(promexport.Unit); return err == nil }
+func (s *Server) writePrometheus(sample metrics.Sample, readErr error) {
+	if s.AgentSocket == "" || !exporterInstalled() {
+		return
+	}
+	e := exposition{}
+	e.set("build_info", 1, "version", version)
+	e.set("agent_metrics_up", readErr == nil)
+	if readErr == nil {
+		e.host(sample)
+	}
+	e.health(s.promMonitor.Load(), time.Now())
+	if m := s.traffic; m != nil && m.geoMu.TryLock() {
+		g, running := m.geo, m.geoRunning
+		m.geoMu.Unlock()
+		e.geo(g, running)
+	}
+	// The dynamic exporter user may traverse only this dedicated runtime
+	// directory. The private VPN auth directory retains its original mode.
+	if st, err := os.Stat(promexport.Directory); err != nil {
+		return
+	} else if st.Mode().Perm() != 0751 {
+		if err := os.Chmod(promexport.Directory, 0751); err != nil {
+			return
+		}
+	}
+	if err := promexport.Write(promexport.Snapshot, e.render()); err != nil {
+		slog.Warn("write Prometheus snapshot", "error", err)
+	}
+}

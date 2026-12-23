@@ -14,6 +14,10 @@ import (
 )
 
 type MonitorState struct {
+	ETSource string `json:"et_source,omitempty"`
+	ETRules  int    `json:"et_rules,omitempty"`
+	IOCFiles int    `json:"ioc_files,omitempty"`
+
 	WANEvents   []monitor.Event `json:"wan_events,omitempty"`
 	Checks      []monitor.Check `json:"checks"`
 	Pending     bool            `json:"pending"`
@@ -92,6 +96,11 @@ func (m *Manager) monitorState() MonitorState {
 	}
 	add("services", "GoDNS / GoDHCP", active, ok, detail, m.j.ServicesRevision, m.services != nil)
 	ic := m.idsConfig()
+	if ic.ET != nil {
+		s.ETSource = ic.ET.Source
+		s.ETRules = ic.ET.Count
+	}
+	s.IOCFiles = ic.FileIOC.Count()
 	s.AutoET, s.AutoIOC, s.Hours, s.IDSRevision = ic.Enabled && ic.AutoET, ic.Enabled && ic.AutoIOC, ic.Hours, m.j.IDSRevision
 	ok = ic.Enabled && m.ids != nil && m.ids.Verify(ic) == nil
 	detail = "Пассивный IDS"
