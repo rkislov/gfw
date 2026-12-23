@@ -15,6 +15,7 @@
   <script src="/assets/queues.js" defer></script>
   <script src="/assets/address-sources.js" defer></script>
   <script src="/assets/tables.js" defer></script>
+  <script src="/assets/quarantine.js" defer></script>
   <script src="/assets/policy.js" defer></script>
   <script src="/assets/rules.js" defer></script>
   <script src="/assets/rule-tools.js" defer></script>
@@ -636,6 +637,34 @@
             </form>
             <div id="policy-diagnosis" class="mt-4 space-y-2 text-sm" role="status"></div>
           </details></section>
+        <section id="page-quarantine" class="page" hidden>
+          <form id="ban-settings" class="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+            <h2 class="font-semibold">Карантин источников WAN</h2>
+            <p class="text-sm text-slate-600">Блокирует транзит со стороны WAN. Подключения к самому шлюзу и трафик из LAN сохраняются. Для настройки сначала назначьте интерфейс зоне WAN.</p>
+            <div class="live-tools">
+              <label><input type="checkbox" name="enabled"> Включить карантин</label>
+              <label>Срок, мин <input type="number" name="minutes" min="1" max="1440" value="15" required></label>
+              <label><input type="checkbox" name="auto"> По новым событиям Suricata</label>
+              <label>Важность <select name="severity"><option value="1">Только 1</option><option value="2">1–2</option><option value="3">1–3</option></select></label>
+            </div>
+            <label class="block text-sm">Исключения IPv4 и IPv6, по одной сети на строку
+              <textarea name="exceptions" class="mt-1 block w-full rounded border p-2" rows="2" placeholder="203.0.113.8/32"></textarea>
+            </label>
+            <div class="live-tools"><button class="control" type="submit">Внести в черновик</button><span id="ban-note" role="status"></span></div>
+          </form>
+          <section class="mt-4 rounded-xl border border-slate-200 bg-white p-5">
+            <h2 class="font-semibold">Временные блокировки</h2>
+            <form class="live-tools my-3" id="ban-manual">
+              <input name="ip" aria-label="Внешний IP" placeholder="Внешний IP" maxlength="45" required>
+              <button type="submit" class="control" disabled>Заблокировать</button>
+              <button type="button" class="control" id="ban-load">Обновить</button>
+            </form>
+            <p class="text-sm text-red-700" id="ban-error" role="alert"></p>
+            <div id="ban-active" class="overflow-x-auto"></div>
+            <h2 class="font-semibold mt-5 mb-2">Последние 200 действий</h2>
+            <div id="ban-events" class="overflow-x-auto"></div>
+          </section>
+        </section>
         <section id="page-limits" class="page" hidden><details open class="mb-6 rounded-xl border border-slate-200 bg-white p-5"><summary class="cursor-pointer font-semibold">Срабатывания лимитов</summary>
 <button id="limits-refresh" type="button" class="mt-3 rounded-lg border border-slate-300 px-4 py-2 text-sm">Обновить счётчики</button>
 <p id="limits-status" role="status" class="mt-3 text-sm text-slate-500">Счётчики активной политики с момента её применения.</p>
@@ -682,9 +711,11 @@
                 <div class="live-tools" id="source-picker">
                   <select id="source-kind" aria-label="Источник списка">
                     <option value="feed">Security Feed · ips.txt</option>
+                    <option value="geoip">GeoIP · страна</option>
                     <option value="https">Список по HTTPS</option>
                     <option value="file">Файл со списком</option>
                   </select>
+                  <input id="source-country" hidden disabled maxlength="2" placeholder="Код страны, например RU" aria-label="Код страны GeoIP">
                   <input id="source-url" type="url" hidden maxlength="512" placeholder="https://example.org/networks.txt" aria-label="Прямая ссылка HTTPS">
                   <input id="source-file" type="file" hidden aria-label="Файл с адресами">
                   <button type="button" class="control" id="source-read" data-icon="inspect">Проверить список</button>

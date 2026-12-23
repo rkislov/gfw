@@ -51,6 +51,7 @@ func Handler(m *Manager) http.Handler {
 	registerConnections(mux, m)
 	registerSchedules(mux, m)
 	registerLimits(mux, m)
+	registerQuarantine(mux, m)
 	mux.HandleFunc("GET /v1/firewall/hits", m.ruleHits)
 	registerVPNDisconnect(mux, m)
 	mux.HandleFunc("GET /v1/firewall/flow", func(w http.ResponseWriter, r *http.Request) {

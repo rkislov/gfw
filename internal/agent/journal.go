@@ -103,6 +103,9 @@ func (d *diskJournal) save(j journal) error {
 	if len(raw) > journalLimit {
 		return errors.New("journal exceeds 96 MiB")
 	}
+	return d.write(raw)
+}
+func (d *diskJournal) write(raw []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(d.path), ".journal-*")
 	if err != nil {
 		return err

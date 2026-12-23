@@ -220,6 +220,8 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("GET /api/v1/policy/address-sources", s.sourceStatus)
 	api.HandleFunc("POST /api/v1/policy/diagnose", s.diagnosePolicy)
 	api.HandleFunc("GET /api/v1/policy/limits", s.policyLimits)
+	api.HandleFunc("GET /api/v1/policy/quarantine", s.quarantine)
+	api.HandleFunc("POST /api/v1/policy/quarantine", s.quarantine)
 	api.HandleFunc("GET /api/v1/policy/hits", s.policyHits)
 	api.HandleFunc("GET /api/v1/changes/state", s.changeState)
 	api.HandleFunc("GET /api/v1/firewall/flow", s.flowState)
@@ -394,7 +396,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, map[string]bool{"ok": true})
 }
 
-var version = "0.22.7-dev.43"
+var version = "0.22.7-dev.44"
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.Store.Read(r.Context())

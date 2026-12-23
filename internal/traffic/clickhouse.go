@@ -68,6 +68,9 @@ ORDER BY (at_ms,event_id)
 TTL toDateTime(intDiv(at_ms,1000)) + toIntervalDay(if(kind='rule',90,30))`
 
 func (c *ClickHouse) request(ctx context.Context, query string, data io.Reader, params url.Values) ([]byte, error) {
+	return c.requestLimited(ctx, query, data, params, 2<<20)
+}
+func (c *ClickHouse) requestLimited(ctx context.Context, query string, data io.Reader, params url.Values, limit int64) ([]byte, error) {
 	if params == nil {
 		params = url.Values{}
 	}
@@ -91,8 +94,8 @@ func (c *ClickHouse) request(ctx context.Context, query string, data io.Reader, 
 	if response.StatusCode != 200 {
 		return nil, fmt.Errorf("ClickHouse вернул HTTP %d", response.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, (2<<20)+1))
-	if err != nil || len(body) > 2<<20 {
+	body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	if err != nil || int64(len(body)) > limit {
 		return nil, errors.New("Ответ ClickHouse неполный или слишком большой")
 	}
 	return body, nil

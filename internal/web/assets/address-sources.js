@@ -2,6 +2,7 @@
 
 const addressSources = (() => {
   const form = $('address-form'), family = form.elements.family;
+  const country=$('source-country');
   const picker = $('source-kind'), url = $('source-url'), file = $('source-file');
   const review = $('source-review'), attach = $('source-attach');
   const save = form.querySelector('[type=submit]');
@@ -106,9 +107,10 @@ const addressSources = (() => {
   }
   function changeKind() {
     cancel();
+    country.hidden=country.disabled=picker.value!=='geoip';
     file.hidden = file.disabled = picker.value !== 'file';
     url.hidden = url.disabled = picker.value !== 'https';
-    $('source-hint').textContent = picker.value === 'feed' ?
+    $('source-hint').textContent = picker.value==='geoip'?'Две буквы кода страны. Сети из ClickHouse попадут в эту группу. Выберите группу в правиле как источник или назначение.':picker.value === 'feed' ?
       'Первый импорт использует загруженный список feed.kislovs.ru. По расписанию группа получает свежий ips.txt напрямую.' :
       'До 8 МиБ. Один IP или CIDR на строку. Для комментария используйте # или точку с запятой.' +
       (picker.value === 'https' ? ' Нужна прямая открытая ссылка без ключей и параметров. Адрес сохранится в настройках.' : '');
@@ -120,9 +122,10 @@ const addressSources = (() => {
     list.hidden = !sources.length;
     list.replaceChildren(...sources.map((src,i) => {
       const row = node('div','','source-row');
-      row.append(node('span',src.name),node('strong','Записей · ' + src.count.toLocaleString('ru-RU')));
+      row.append(node('span',(src.kind==='geoip'?'GeoIP · ':'')+src.name),node('strong','Записей · ' + src.count.toLocaleString('ru-RU')));
       row.append(iconButton('refresh','Обновить · ' + src.name,() => {
         picker.value = src.kind;
+        if(src.kind==='geoip')country.value=src.name;
         changeKind();
         if (src.kind === 'https') url.value = src.name;
         if (src.kind === 'file') {
@@ -147,6 +150,7 @@ const addressSources = (() => {
     const kind = picker.value;
     const params = new URLSearchParams({kind,family:family.value});
     if (kind === 'feed' && sources.some(s => s.kind === 'feed' && s.interval_minutes)) params.set('live','1');
+    if(kind==='geoip')params.set('country',country.value.trim().toUpperCase());
     let body;
     if (kind === 'file') {
       body = file.files[0];
@@ -194,12 +198,12 @@ const addressSources = (() => {
     if (i < 0) sources.push(preview);
     else sources[i] = preview;
     cancel();
-    file.value = url.value = '';
+    country.value=file.value=url.value='';
     render();
   };
   picker.onchange = changeKind;
   family.onchange = cancel;
-  url.oninput = cancel;
+  country.oninput=url.oninput=cancel;
   file.oncancel = cancel;
   file.onchange = () => { if (file.files.length) void read(); };
   $('source-read').onclick = read;
@@ -208,7 +212,7 @@ const addressSources = (() => {
     cancel();
     family.disabled = false;
     sources = [];
-    file.value = url.value = '';
+    country.value=file.value=url.value='';
   });
   function open(group) {
     groupID = group?.id;

@@ -47,11 +47,11 @@ func (g AddressGroup) validateSources() error {
 	}
 	seen := map[string]bool{}
 	for _, src := range g.Sources {
-		if (src.Kind != "feed" && src.Kind != "file" && src.Kind != "https") || len(src.Name) > 512 || strings.TrimSpace(src.Name) == "" || strings.ContainsAny(src.Name, "\r\n\x00") {
+		if (src.Kind != "feed" && src.Kind != "file" && src.Kind != "https" && !(src.Kind == "geoip" && CountryCode(src.Name))) || len(src.Name) > 512 || strings.TrimSpace(src.Name) == "" || strings.ContainsAny(src.Name, "\r\n\x00") {
 			return errors.New("недопустимое имя или тип источника адресов")
 		}
 		if n := src.IntervalMinutes; n != 0 && (src.Kind == "file" || n < 5 || n > 10080) {
-			return errors.New("автообновление доступно для Security Feed и HTTPS с интервалом от 5 до 10 080 минут")
+			return errors.New("автообновление доступно для Security Feed, GeoIP и HTTPS с интервалом от 5 до 10 080 минут")
 		}
 		key := src.Kind + ":" + src.Name
 		if seen[key] {
@@ -88,4 +88,8 @@ func cloneSources(sources []AddressSource) []AddressSource {
 		out[i].Data = slices.Clone(out[i].Data)
 	}
 	return out
+}
+
+func CountryCode(s string) bool {
+	return len(s) == 2 && s[0] >= 'A' && s[0] <= 'Z' && s[1] >= 'A' && s[1] <= 'Z'
 }

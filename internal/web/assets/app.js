@@ -109,6 +109,7 @@ function page(name) {
     drawTrafficFilters();
     void searchTraffic(1);
   }
+  if (name === 'quarantine') {quarantineView.edit();void quarantineView.load();}
   if (name === 'addresses') void addressSources.poll();
   if (name === 'states') void loadConnections();
   if (name === 'firewall') void refreshHits();
@@ -333,6 +334,7 @@ async function refresh(initial=false) {
   if (location.hash === '#portal' && currentAccount.personal) void refreshPortal();
   if (location.hash === '#ntp') void refreshClock();
   if (location.hash === '#states') void loadConnections();
+  if (location.hash === '#quarantine') {quarantineView.edit();void quarantineView.load();}
   if (location.hash === '#limits') $('limits-refresh').click();
   if (location.hash === '#users') void refreshIdentityUsers();
   if (location.hash === '#sysctl') void refreshSysctl();

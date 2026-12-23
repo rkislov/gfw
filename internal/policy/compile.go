@@ -371,6 +371,9 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 		}
 	}
 	emitSets(&b, c)
+	if c.Quarantine != nil {
+		b.WriteString("  set gfw_tmp4 { type ipv4_addr; flags timeout; size 1024; }\n  set gfw_tmp6 { type ipv6_addr; flags timeout; size 1024; }\n")
+	}
 	emitLimits(&b, c, tag, revision)
 	emitScheduleSets(&b, c, time.Now())
 	feedSets := emitFeedSets(&b, c.SecurityFeed)
@@ -382,6 +385,7 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 		fmt.Fprintf(&b, "  chain %s {\n    type filter hook %s priority 0; policy %s;\n", chain, chain, verdict)
 		systemRules(&b, chain, safety)
 		if chain == "forward" {
+			c.emitQuarantine(&b, safety)
 			emitFeedRules(&b, feedSets, revision)
 		}
 		if c.Stateful {

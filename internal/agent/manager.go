@@ -108,6 +108,11 @@ type Plan struct {
 	Warnings        []string      `json:"warnings"`
 }
 type Manager struct {
+	bans         quarantineState
+	banSync      bool
+	banCursor    int64
+	banSince     time.Time
+	banError     string
 	flow         flowBackend
 	flowRuntime  flowRuntime
 	xdp          xdpguard.Backend
@@ -165,6 +170,10 @@ func NewManager(dir string, b Backend, safety policy.Safety) (*Manager, error) {
 	}
 	j.Safety = safety
 	m := &Manager{backend: b, disk: d, j: j, safety: safety, now: time.Now, save: d.save}
+	if err := m.readBans(); err != nil {
+		d.close()
+		return nil, err
+	}
 	m.validateLAN = func() error {
 		l, err := net.InterfaceByName(safety.LANInterface)
 		if err != nil {
@@ -300,6 +309,7 @@ func (m *Manager) apply(req ApplyRequest) (Record, error) {
 	if err != nil {
 		return Record{}, err
 	}
+	m.banSync = false
 	previous, err := m.backend.Snapshot()
 	if err != nil {
 		return Record{}, err
@@ -326,7 +336,7 @@ func (m *Manager) apply(req ApplyRequest) (Record, error) {
 	// Once the durable intent exists, client cancellation cannot interrupt the
 	// transaction. Ambiguous nft timeouts always trigger compensating rollback.
 	if err = m.pauseFlow(); err == nil {
-		err = m.backend.Replace(p.Target)
+		err = m.replaceFirewall(p.Target, p.FirewallConfig)
 	}
 	if err == nil {
 		p.Observed, err = m.backend.Snapshot()
@@ -437,7 +447,7 @@ func (m *Manager) rollback(reason string) (Record, error) {
 			}
 		}
 	} else {
-		err = m.backend.Replace(p.Previous)
+		err = m.replaceFirewall(p.Previous, m.j.FirewallConfig)
 	}
 	if err == nil && p.Network == nil && p.Services == nil && p.WireGuard == nil && p.OpenVPN == nil && p.IPsec == nil && p.IDS == nil && p.XDP == nil {
 		var actual Snapshot
@@ -702,7 +712,7 @@ func (m *Manager) Recover() error {
 		if e := m.backend.Check(*m.j.Confirmed); e != nil {
 			return e
 		}
-		if e := m.backend.Replace(*m.j.Confirmed); e != nil {
+		if e := m.replaceFirewall(*m.j.Confirmed, m.j.FirewallConfig); e != nil {
 			return e
 		}
 	}
@@ -810,7 +820,7 @@ func (m *Manager) Tick() error {
 		_, err := m.rollback("confirmation timeout or recovery retry")
 		return err
 	}
-	result := errors.Join(m.maintainSchedules(), m.maintainXDP(), m.maintainFlow(), m.maintainMultiWAN())
+	result := errors.Join(m.maintainQuarantine(), m.maintainSchedules(), m.maintainXDP(), m.maintainFlow(), m.maintainMultiWAN())
 	if m.openvpn != nil {
 		result = errors.Join(result, m.openvpn.Maintain(m.openVPNActive()))
 	}

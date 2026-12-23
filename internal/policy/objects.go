@@ -320,6 +320,11 @@ func validateObjects(c Config) error {
 // Canonical supplies optional collections for old configurations without
 // enabling new stateful behavior or changing already-saved rule semantics.
 func Canonical(c Config) Config {
+	if c.Quarantine != nil {
+		q := *c.Quarantine
+		q.Exceptions = append([]string{}, q.Exceptions...)
+		c.Quarantine = &q
+	}
 	c.Flowtable = canonicalFlow(c.Flowtable)
 	c.Zones = append([]Zone{}, c.Zones...)
 	for i := range c.Zones {

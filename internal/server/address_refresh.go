@@ -42,6 +42,25 @@ func (s *Server) RunAddressSources(ctx context.Context) {
 
 func (s *Server) fetchSource(ctx context.Context, kind, name string) ([]byte, error) {
 	switch kind {
+	case "geoip":
+		m := s.traffic
+		if m == nil {
+			return nil, errors.New("нужна база GeoIP в ClickHouse")
+		}
+		m.geoMu.Lock()
+		if m.geoRunning || m.client == nil || m.geo.Prefixes == 0 {
+			m.geoMu.Unlock()
+			return nil, errors.New("дождитесь установки базы GeoIP")
+		}
+		client, snap := m.client, m.geo.GeoSnapshot
+		m.geoMu.Unlock()
+		raw, err := client.CountryNetworks(ctx, snap, name)
+		m.geoMu.Lock()
+		defer m.geoMu.Unlock()
+		if client != m.client || m.geo.Generation != snap.Generation {
+			return nil, store.ErrConflict
+		}
+		return raw, err
 	case "https":
 		return readAddressURL(ctx, name)
 	case "feed":

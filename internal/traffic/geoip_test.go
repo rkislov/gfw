@@ -97,3 +97,23 @@ func TestGeoQuerySlot(t *testing.T) {
 		}
 	}
 }
+func TestCountryNetworks(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("query")
+		if !strings.Contains(q, "gfw_geo_ranges_b WHERE generation=123 AND country='RU'") {
+			t.Error(q)
+		}
+		w.Write([]byte("192.0.2.0/24\n"))
+	}))
+	defer srv.Close()
+	c := Connect(Destination{URL: srv.URL, Database: "gfw"})
+	snap := GeoSnapshot{Slot: "b", Generation: 123, Prefixes: 1}
+	if b, e := c.CountryNetworks(t.Context(), snap, "RU"); e != nil || string(b) != "192.0.2.0/24\n" {
+		t.Fatal(e)
+	}
+	for _, code := range []string{"ru", "X'", "USA", ""} {
+		if _, e := c.CountryNetworks(t.Context(), snap, code); e == nil {
+			t.Fatal(code)
+		}
+	}
+}

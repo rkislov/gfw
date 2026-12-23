@@ -173,6 +173,17 @@ func (s *Server) addressSource(w http.ResponseWriter, r *http.Request) {
 	var err error
 	name := ""
 	switch kind {
+	case "geoip":
+		name = strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("country")))
+		if !policy.CountryCode(name) {
+			fail(w, 422, "Введите две латинские буквы кода страны")
+			return
+		}
+		raw, err = s.fetchSource(r.Context(), kind, name)
+		if err != nil {
+			fail(w, 422, err.Error())
+			return
+		}
 	case "feed":
 		name = "feed.kislovs.ru / ips.txt"
 		if r.URL.Query().Get("live") == "1" {

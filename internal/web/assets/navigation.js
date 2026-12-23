@@ -76,6 +76,7 @@ const panelNav = (() => {
     nat:['Исходящий NAT','Преобразование адресов источника и исключения.'],
     redirect:['Проброс портов','Входящие подключения к внутренним сервисам.'],
     processing:['Обработка правил',''], changes:['Изменения политики',''],
+    quarantine:['Карантин IP','Временные блокировки вручную и по событиям Suricata.'],
     diagnose:['Диагностика правил',''], limits:['Срабатывания лимитов',''],
     states:['Состояния соединений',''], logsettings:['Журналирование в ClickHouse','']
   });
@@ -140,7 +141,7 @@ const panelNav = (() => {
     ['network','Интерфейсы',{...modules.network,'Диагностика':{...modules.netdiag,...modules.capture}}],
     ['firewall','Межсетевой экран',{
       'Объекты':{objects:'Зоны сети',addresses:'Группы адресов',ports:'Группы сервисов'},
-      firewall:'Правила', NAT:{nat:'Исходящий NAT',redirect:'Проброс портов'},qos:'Управление полосой',
+      firewall:'Правила', quarantine:'Карантин IP', NAT:{nat:'Исходящий NAT',redirect:'Проброс портов'},qos:'Управление полосой',
       'Настройки':{processing:'Обработка правил',flow:'Ускорение транзита',xdp:'Фильтрация XDP'},
       'Журналы':{traffic:'Журнал трафика',changes:'Изменения политики'},
       'Диагностика':{states:'Состояния соединений',diagnose:'Проверка правил',limits:'Лимиты подключений'}
@@ -157,7 +158,7 @@ const panelNav = (() => {
     ['running','incidents','notifications'], ['health','bandwidth','analytics'], ['objects','addresses','ports'], ['redirect','nat'], ['diagnose','limits'],
     ['processing','flow','xdp','qos'], ['traffic','states','logsettings']
   ];
-  const policyPages = new Set(['firewall','objects','addresses','ports','nat','redirect','processing','changes','flow','diagnose']);
+  const policyPages = new Set(['firewall','quarantine','objects','addresses','ports','nat','redirect','processing','changes','flow','diagnose']);
   const mobile = matchMedia('(max-width: 900px)');
   const menu = $('navigation'), search = $('nav-search'), results = $('nav-results');
   let pages = new Map(), current, favorites, storageKey, index, favoriteGroup;

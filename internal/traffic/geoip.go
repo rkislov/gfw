@@ -237,3 +237,19 @@ func (c *ClickHouse) geoLoaded(ctx context.Context, s GeoSnapshot) (bool, error)
 	}
 	return strings.TrimSpace(string(b)) == want, nil
 }
+
+// CountryNetworks reads only the installed generation, not a staging import.
+func (c *ClickHouse) CountryNetworks(ctx context.Context, s GeoSnapshot, code string) ([]byte, error) {
+	if (s.Slot != "a" && s.Slot != "b") || s.Generation <= 0 || s.Prefixes <= 0 || len(code) != 2 || code[0] < 'A' || code[0] > 'Z' || code[1] < 'A' || code[1] > 'Z' {
+		return nil, badGeo
+	}
+	q := fmt.Sprintf("SELECT network FROM gfw_geo_ranges_%s WHERE generation=%d AND country='%s' ORDER BY network FORMAT TabSeparated", s.Slot, s.Generation, code)
+	raw, err := c.requestLimited(ctx, q, nil, nil, 8<<20)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 {
+		return nil, errors.New("для страны нет сетей в активной базе GeoIP")
+	}
+	return raw, nil
+}

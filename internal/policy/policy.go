@@ -39,6 +39,7 @@ type Rule struct {
 }
 
 type Config struct {
+	Quarantine     *Quarantine    `json:"quarantine,omitempty"`
 	Flowtable      *FlowConfig    `json:"flowtable,omitempty"`
 	SecurityFeed   *feed.Filter   `json:"security_feed,omitempty"`
 	Stateful       bool           `json:"stateful"`
@@ -62,6 +63,9 @@ func validCaption(value string, length int) bool {
 }
 
 func Validate(c Config) error {
+	if err := c.validateQuarantine(); err != nil {
+		return err
+	}
 	if err := c.SecurityFeed.Validate("ip"); err != nil {
 		return err
 	}
