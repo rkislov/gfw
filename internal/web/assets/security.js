@@ -47,7 +47,7 @@ const securityView=(()=>{
     $('sec-status').textContent='Получаем события…';
     const hours=Number($('sec-hours').value);
     const sources=['Suricata','DNS','NFLOG','XDP'];
-    const results=await Promise.allSettled(['/ids/alerts','/services/dns-logs','/traffic/events?kind=rule&hours='+hours,'/xdp/state'].map(path=>api(path)));
+    const results=await Promise.allSettled(['/ids/alerts','/services/dns-logs','/traffic/events?kind=rule&match=any&filter=action:eq:drop&filter=action:eq:reject&hours='+hours,'/xdp/state'].map(path=>api(path)));
     if(id!==seq||account!==currentAccount||$('app').hidden)return;
     const [ids,dns,nf,xdp]=results.map((r,i)=>{
       if(r.status==='fulfilled')return r.value||[];

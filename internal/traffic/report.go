@@ -70,7 +70,8 @@ func (c *ClickHouse) ReportGeo(ctx context.Context, args url.Values, slot string
 		filter += " AND (" + expr + ")={series:String}"
 		step := map[int]int{15: 60000, 60: 300000, 1440: 3600000, 10080: 21600000}[minutes]
 		expr = fmt.Sprintf("toString(intDiv(at_ms,%d)*%d)", step, step)
-		sorting = "toInt64(label) ASC"
+		// WITH TOTALS can evaluate ORDER BY for the empty aggregate key.
+		sorting = "toInt64OrZero(label) ASC"
 		limit = 128
 	}
 	out.Until = time.Now().UnixMilli()

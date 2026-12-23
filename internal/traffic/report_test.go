@@ -67,4 +67,22 @@ func TestReportIsolatedClickHouse(t *testing.T) {
 			t.Fatal(v)
 		}
 	}
+	// Multiple time buckets plus WITH TOTALS exercise the production trend query.
+	if err := c.execute(ctx, "INSERT INTO gfw_traffic_v1 (at_ms,event_id,kind,src,action,bytes) SELECT toUnixTimestamp64Milli(now64(3))-toInt64(number)*300000,concat('trend-',toString(number)),'rule','192.0.2.2','drop',1 FROM numbers(10)", nil); err != nil {
+		t.Fatal(err)
+	}
+	args.Set("field", "src_country")
+	args.Set("trend", "1")
+	args.Set("minutes", "60")
+	args.Set("label", "US")
+	v, err := c.Report(ctx, args)
+	if err != nil || len(v.Data) < 10 || v.Totals.Events != 11 {
+		t.Fatal(v, err)
+	}
+	for i, row := range v.Data {
+		if row.Label == "" || i > 0 && row.Label <= v.Data[i-1].Label {
+			t.Fatal("invalid bucket order", v)
+		}
+	}
+
 }
