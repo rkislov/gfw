@@ -315,6 +315,9 @@ func (l layout) capture() (image, error) {
 	if err = l.queue(im.Files, false); err != nil {
 		return image{}, err
 	}
+	if err = l.proxyFiles(im.Files, "read"); err != nil {
+		return image{}, err
+	}
 	if err = l.check(im.Files); err != nil {
 		return image{}, err
 	}
@@ -328,6 +331,9 @@ func (l layout) capture() (image, error) {
 	return im, nil
 }
 func (l layout) check(f files) error {
+	if err := l.proxyFiles(f, "check"); err != nil {
+		return err
+	}
 	for _, name := range []string{"panel/gfw.db", "panel/pki/pki.db", "panel/pki/device.key", "panel/identity/identity.db", "panel/identity/secrets/device.key", "panel/identity/secrets/identity-key", "panel/admin.token", "etc/gfw/agent.env", "etc/gfw/vpn-auth.key", "etc/gfw/tls/server.crt", "etc/gfw/tls/server.key"} {
 		if len(f[name]) == 0 {
 			return invalid
@@ -371,6 +377,13 @@ func (l layout) apply(f files, previous []byte, undo bool) error {
 		return err
 	}
 	if err := install(f, "agent", l.dirs["agent"], -1); err != nil {
+		return err
+	}
+	mode := "write"
+	if undo {
+		mode = "undo"
+	}
+	if err := l.proxyFiles(f, mode); err != nil {
 		return err
 	}
 	if err := l.queue(f, true); err != nil {

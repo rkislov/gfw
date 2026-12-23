@@ -134,7 +134,7 @@ func systemManager() (*manager, error) {
 	if err != nil || gid == 0 {
 		return nil, invalid
 	}
-	m, err := open("/var/lib/gfw-backup", layout{map[string]string{"agent": "/var/lib/gfw-agent", "etc": "/etc"}, gid, panelChild(uid, gid)})
+	m, err := open("/var/lib/gfw-backup", layout{map[string]string{"agent": "/var/lib/gfw-agent", "etc": "/etc", "nginx": "/var/lib/private/gfw-nginx", "haproxy": "/var/lib/private/gfw-haproxy"}, gid, panelChild(uid, gid)})
 	if err != nil {
 		return nil, err
 	}

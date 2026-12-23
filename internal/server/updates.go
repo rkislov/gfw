@@ -9,7 +9,7 @@ import (
 func (s *Server) updateRoutes(api *http.ServeMux) {
 	api.HandleFunc("GET /api/v1/updates/state", s.updateRequest)
 	api.HandleFunc("GET /api/v1/updates/plugins", s.updateRequest)
-	for _, name := range []string{"plugins/install", "plugins/remove", "check", "install", "confirm", "rollback"} {
+	for _, name := range []string{"plugins/install", "plugins/remove", "plugins/upgrade", "check", "install", "confirm", "rollback"} {
 		api.HandleFunc("POST /api/v1/updates/"+name, s.updateRequest)
 	}
 }

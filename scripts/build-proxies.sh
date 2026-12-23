@@ -3,9 +3,10 @@
 set -eu
 cd "$(dirname "$0")/.."
 arch=${GFW_PACKAGE_ARCH:-$(go env GOARCH)}
-version=0.22.7-dev.41
+version=${GFW_PACKAGE_VERSION:-0.22.7-dev.42}
+build=${GFW_PACKAGE_RELEASE:-1}
 case "$arch" in amd64) rpmarch=x86_64;; arm64) rpmarch=aarch64;; *) exit 2;; esac
-out="dist/v$version"
+out=${GFW_PROXY_OUT:-dist/v$version}
 mkdir -p "$out"
 tmp=$(mktemp -d /tmp/gfw-proxy.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
@@ -14,21 +15,21 @@ for engine in nginx haproxy; do
  for file in socket service postinstall preremove; do
   sed "s/@ENGINE@/$engine/g" "deploy/proxy/$file" > "$tmp/$file"
  done
- for target in ubuntu26.04 altp10 altp11; do
+ for target in ${GFW_PROXY_TARGET:-ubuntu26.04 altp10 altp11}; do
   format=rpm
-  filename=gfw-$engine-$version-1.$target.$rpmarch.rpm
+  filename=gfw-$engine-$version-$build.$target.$rpmarch.rpm
   dep='gfw >= 0.22.7~dev.40'
   if [ "$target" = ubuntu26.04 ]; then
    format=deb
    dep='gfw (>= 0.22.7~dev.40)'
-   filename=gfw-${engine}_$version-1.${target}_$arch.deb
+   filename=gfw-${engine}_$version-$build.${target}_$arch.deb
   fi
   cat > "$tmp/nfpm.yaml" <<YAML
 name: gfw-$engine
 arch: $arch
 platform: linux
 version: $version
-release: 1.$target
+release: $build.$target
 section: net
 maintainer: 'Кислов Роман Сергеевич'
 description: 'GFW $engine service controller and isolated systemd instance'

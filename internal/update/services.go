@@ -1,7 +1,6 @@
 package update
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,9 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
-	"time"
 
 	"github.com/rkislov/gfw/internal/proxy"
 )
@@ -20,7 +20,8 @@ import (
 // binaries can be installed. Declarative mirrors cannot supply these IDs.
 var exporterSHA string // digest of the package bundled with gfw-agent
 
-const proxyRelease = "0.22.7-dev.40"
+var nginxSHA, haproxySHA string
+
 const apt = "/usr/bin/apt-get"
 const systemctl = "/usr/bin/systemctl"
 
@@ -34,6 +35,8 @@ type serviceEntry struct {
 	ID           string   `json:"id"`
 	Installed    string   `json:"installed"`
 	Engine       string   `json:"engine"`
+	Upgradeable  bool     `json:"upgradeable"`
+	Conflict     string   `json:"conflict,omitempty"`
 	Dependencies []string `json:"dependencies"`
 }
 type serviceView struct {
@@ -104,9 +107,10 @@ func (m *manager) serviceInfo() (serviceView, error) {
 		return view, err
 	}
 	for _, id := range []string{"nginx", "haproxy", "prometheus"} {
-		entry := serviceEntry{ID: id, Installed: pkgs["gfw-"+id], Engine: pkgs[id], Release: proxyRelease}
+		entry := serviceEntry{ID: id, Installed: pkgs["gfw-"+id], Engine: pkgs[id], Release: m.Current.Version}
+		entry.Upgradeable, entry.Conflict = pluginUpdate(m.Current, entry.Installed)
 		if id == "prometheus" {
-			entry.Release = m.Current.Version
+
 			entry.Engine = ""
 		}
 		deps, e := pm.owned(id)
@@ -124,7 +128,7 @@ func (m *manager) serviceInfo() (serviceView, error) {
 	return view, nil
 }
 
-func (m *manager) startServiceTask(id string, remove bool, actor string) error {
+func (m *manager) startServiceTask(id string, action string, actor string) error {
 	if id != "prometheus" && !proxy.ValidEngine(id) {
 		return errors.New("неизвестный плагин службы")
 	}
@@ -132,7 +136,10 @@ func (m *manager) startServiceTask(id string, remove bool, actor string) error {
 		return errors.New("дождитесь завершения операции с пакетами")
 	}
 	label := "Установка gfw-" + id
-	if remove {
+	if action == "/plugins/upgrade" {
+		label = "Обновление gfw-" + id
+	}
+	if action == "/plugins/remove" {
 		label = "Удаление gfw-" + id
 	}
 	if e := m.transition(nil, actor, label); e != nil {
@@ -141,20 +148,17 @@ func (m *manager) startServiceTask(id string, remove bool, actor string) error {
 	m.pluginTask = serviceTask{Running: true, Message: label}
 	pm := m.packages()
 	platform := m.Current
-	g := m.gh
+
 	go func() {
 		var msg string
 		var err error
-		if remove {
+		if action == "/plugins/remove" {
 			msg, err = pm.remove(id)
 		} else {
 			var path string
-			path, err = pm.fetch(g, platform, id)
+			path, err = pm.fetch(platform, id)
 			if err == nil {
-				msg, err = pm.install(id, path)
-				if id != "prometheus" {
-					_ = os.Remove(path)
-				}
+				msg, err = pm.applyPackage(id, path, platform, action == "/plugins/upgrade")
 			}
 		}
 		if err != nil {
@@ -170,39 +174,36 @@ func (m *manager) startServiceTask(id string, remove bool, actor string) error {
 	return nil
 }
 
-func (pm packageManager) fetch(g github, p Platform, id string) (string, error) {
-	if id == "prometheus" {
-		path := "/usr/share/gfw/plugins/gfw-prometheus.rpm"
-		if pm.ubuntu {
-			path = "/usr/share/gfw/plugins/gfw-prometheus.deb"
-		}
-		c := Candidate{SHA: exporterSHA, Version: p.Version, Name: "gfw-prometheus" + strings.TrimPrefix(p.name(p.Version), "gfw")}
-		if err := verifyNamedPackage(path, c, "gfw-prometheus"); err != nil {
-			return "", err
-		}
-		return path, nil
+func pluginUpdate(p Platform, installed string) (bool, string) {
+	if installed == "" {
+		return false, ""
 	}
-	if !proxy.ValidEngine(id) {
-		return "", errors.New("неизвестная служба")
+	old, err := parsePackage("gfw "+installed+" "+p.Arch, runtime.GOARCH)
+	if err != nil || old.Target != p.Target {
+		return false, "Другая платформа или неизвестная версия"
 	}
-	p.Build = "1"
-	c := Candidate{Version: proxyRelease, Name: "gfw-" + id + strings.TrimPrefix(p.name(proxyRelease), "gfw")}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-	var err error
-	c.SHA, err = g.checksum(ctx, c.Version, c.Name)
-	if err != nil {
-		return "", err
+	a, _ := strconv.Atoi(old.Build)
+	b, _ := strconv.Atoi(p.Build)
+	if old.Version == p.Version && a == b {
+		return false, ""
 	}
-	if err = g.download(ctx, c, pm.dir); err != nil {
-		return "", err
+	if newer(p.Version, old.Version) || old.Version == p.Version && b > a {
+		return true, ""
 	}
-	path := filepath.Join(pm.dir, c.Name)
-	if err = os.Rename(partial(pm.dir, c), path); err != nil {
-		return "", err
+	return false, "Установлен более новый пакет. Понижение запрещено"
+}
+func (pm packageManager) fetch(p Platform, id string) (string, error) {
+	hash := map[string]string{"nginx": nginxSHA, "haproxy": haproxySHA, "prometheus": exporterSHA}[id]
+	if hash == "" {
+		return "", errors.New("нет встроенного пакета для этой версии GFW")
 	}
-	if err = verifyNamedPackage(path, c, "gfw-"+id); err != nil {
-		_ = os.Remove(path)
+	ext := ".rpm"
+	if pm.ubuntu {
+		ext = ".deb"
+	}
+	path := "/usr/share/gfw/plugins/gfw-" + id + ext
+	c := Candidate{SHA: hash, Version: p.Version, Name: "gfw-" + id + strings.TrimPrefix(p.name(p.Version), "gfw")}
+	if err := verifyNamedPackage(path, c, "gfw-"+id); err != nil {
 		return "", err
 	}
 	return path, nil
@@ -222,14 +223,14 @@ func newDependencies(plan, plugin string, before map[string]string) ([]string, e
 		case "Remv", "Purg":
 			return nil, errors.New("установка требует удаления системных пакетов")
 		case "Inst":
+			if len(f) >= 3 && f[1] == plugin && !found {
+				found = true
+				continue
+			}
 			if len(f) < 3 || !depName.MatchString(f[1]) || before[f[1]] != "" || strings.HasPrefix(f[2], "[") {
 				return nil, errors.New("план APT затрагивает установленные пакеты. Сначала обновите ОС отдельно")
 			}
-			if f[1] == plugin {
-				found = true
-			} else {
-				deps = append(deps, f[1])
-			}
+			deps = append(deps, f[1])
 		}
 	}
 	if !found {
@@ -241,12 +242,30 @@ func newDependencies(plan, plugin string, before map[string]string) ([]string, e
 // Block first-start of the distro's default server while installing its
 // binaries. Never mask or stop a pre-existing service.
 func (pm packageManager) install(id, path string) (string, error) {
+	return pm.applyPackage(id, path, Platform{}, false)
+}
+func (pm packageManager) applyPackage(id, path string, p Platform, upgrade bool) (string, error) {
 	plugin := "gfw-" + id
 	before, e := pm.inventory()
 	if e != nil {
 		return "", e
 	}
-	if before[plugin] != "" {
+	owned := map[string]string{}
+	if upgrade {
+		ok, reason := pluginUpdate(p, before[plugin])
+		if !ok {
+			return "", fmt.Errorf("обновление недоступно для %s. %s", plugin, reason)
+		}
+		old, err := pm.owned(id)
+		if err != nil {
+			return "", err
+		}
+		for dep, ver := range old {
+			if before[dep] == ver && ver != "" {
+				owned[dep] = ver
+			}
+		}
+	} else if before[plugin] != "" {
 		return "", errors.New("плагин уже установлен")
 	}
 	args := []string{"--no-remove"}
@@ -292,8 +311,10 @@ func (pm packageManager) install(id, path string) (string, error) {
 			return "", e
 		}
 	}
+	if p.Version != "" && after[plugin] != strings.Replace(p.Version, "-", "~", 1)+"-"+p.Build+"."+p.Target {
+		return "", errors.New("APT не установил ожидаемую версию плагина")
+	}
 	if after[plugin] != "" {
-		owned := map[string]string{}
 		for _, dep := range deps {
 			if after[dep] != "" {
 				owned[dep] = after[dep]
@@ -315,6 +336,9 @@ func (pm packageManager) install(id, path string) (string, error) {
 	}
 	if _, e = pm.run(systemctl, "is-active", "--quiet", plugin+".service"); e != nil {
 		return "", e
+	}
+	if upgrade {
+		return "Обновлён " + plugin + " · " + after[plugin], nil
 	}
 	return "Установлен " + plugin + " · " + after[plugin], nil
 }

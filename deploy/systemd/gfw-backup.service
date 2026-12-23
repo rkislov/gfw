@@ -24,7 +24,7 @@ ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictAddressFamilies=AF_UNIX
-ReadWritePaths=/var/lib/gfw /var/lib/gfw-agent /etc/gfw /etc/sysctl.d
+ReadWritePaths=/var/lib/gfw /var/lib/gfw-agent /etc/gfw /etc/sysctl.d -/var/lib/private/gfw-nginx -/var/lib/private/gfw-haproxy
 
 [Install]
 WantedBy=multi-user.target

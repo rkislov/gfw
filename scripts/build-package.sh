@@ -2,7 +2,7 @@
 set -eu
 cd "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 gfw_arch=${GFW_PACKAGE_ARCH:-$(go env GOARCH)}
-gfw_version=${GFW_PACKAGE_VERSION:-0.22.7-dev.41}
+gfw_version=${GFW_PACKAGE_VERSION:-0.22.7-dev.42}
 gfw_build=${GFW_PACKAGE_RELEASE:-1}
 case "$gfw_build" in ''|0*|*[!0-9]*) echo 'Invalid package release' >&2; exit 1;; esac
 gfw_target=${1:-altp10}
@@ -65,9 +65,17 @@ if command -v sha256sum >/dev/null; then
 else
     digest=$(shasum -a 256 "$gfw_exporter")
 fi
+GFW_PACKAGE_VERSION="$gfw_version" GFW_PACKAGE_ARCH="$gfw_arch" GFW_PROXY_TARGET="$gfw_target" GFW_PROXY_OUT="$gfw_stage" scripts/build-proxies.sh
+proxy_flags=""
+for engine in nginx haproxy; do
+    file="$gfw_stage/gfw-$engine.$gfw_format"
+    mv "$gfw_stage/gfw-$engine"*".$gfw_format" "$file"
+    if command -v sha256sum >/dev/null; then hash=$(sha256sum "$file"); else hash=$(shasum -a 256 "$file"); fi
+    proxy_flags="$proxy_flags -X github.com/rkislov/gfw/internal/update.${engine}SHA=${hash%% *}"
+done
 for gfw_command in gfwd gfw-agent; do
     CGO_ENABLED=0 GOOS=linux GOARCH="$gfw_arch" go build -trimpath \
-        -ldflags "-X github.com/rkislov/gfw/internal/server.version=$gfw_version -X github.com/rkislov/gfw/internal/update.exporterSHA=${digest%% *}" \
+        -ldflags "$proxy_flags -X github.com/rkislov/gfw/internal/server.version=$gfw_version -X github.com/rkislov/gfw/internal/update.exporterSHA=${digest%% *}" \
         -o "$gfw_stage/$gfw_command" "./cmd/$gfw_command"
 done
 # Use the release manifest even when building outside a Git checkout.

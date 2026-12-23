@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -198,5 +199,40 @@ func TestExporterPackageLifecycle(t *testing.T) {
 		if _, err := pm.remove("prometheus"); err != nil || installed {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestUpgradeKeepsPreviousDependencies(t *testing.T) {
+	p := Platform{Target: "ubuntu26.04", Arch: runtime.GOARCH, Build: "1", Version: "0.22.7-dev.42"}
+	for _, v := range []string{"0.22.7~dev.42-1.ubuntu26.04", "0.22.7~dev.43-1.ubuntu26.04", "0.22.7~dev.41-1.altp10", "broken"} {
+		if ok, _ := pluginUpdate(p, v); ok {
+			t.Fatal(v)
+		}
+	}
+	v := "0.22.7~dev.41-1.ubuntu26.04"
+	target := "0.22.7~dev.42-1.ubuntu26.04"
+	pm := packageManager{ubuntu: true, dir: t.TempDir(), run: func(cmd string, args ...string) (string, error) {
+		switch cmd {
+		case "/usr/bin/dpkg-query":
+			return "gfw " + target + " installed\ngfw-nginx " + v + " installed\nnginx 1 installed\nlib 3 installed", nil
+		case apt:
+			if args[0] == "-s" {
+				return "Inst gfw-nginx [" + v + "] (" + target + " local)", nil
+			}
+			v = target
+		case systemctl:
+		default:
+			t.Fatal(cmd)
+		}
+		return "", nil
+	}}
+	if err := atomic(pm.receipt("nginx"), []byte(`{"nginx":"1","lib":"2"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pm.applyPackage("nginx", "test.deb", p, true); err != nil {
+		t.Fatal(err)
+	}
+	if deps, e := pm.owned("nginx"); e != nil || len(deps) != 1 || deps["nginx"] != "1" {
+		t.Fatal(deps, e)
 	}
 }

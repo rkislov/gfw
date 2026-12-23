@@ -37,8 +37,8 @@ const pluginsView=(()=>{
     haproxy:'Балансировка HTTP, HTTPS и TCP.',
     prometheus:'Метрики GFW, XDP, GeoIP и IOC · 127.0.0.1:9797/metrics'
   };
-  async function changeService(entry){
-    const remove=!!entry.installed;
+  async function changeService(entry,upgrade=false){
+    const remove=!!entry.installed&&!upgrade;
     let prompt=remove?'Удалить gfw-'+entry.id+'?':'Установить gfw-'+entry.id+' через APT?';
     if(entry.id==='prometheus'){
       prompt+=remove?' Сбор метрик Prometheus прекратится.':' Метрики будут доступны на шлюзе по адресу 127.0.0.1:9797/metrics.';
@@ -48,6 +48,7 @@ const pluginsView=(()=>{
     }else{
       prompt+=' Недостающие зависимости будут установлены. Сохранённый профиль запустится снова.';
     }
+    if(upgrade)prompt='Обновить gfw-'+entry.id+' до '+entry.release+'? При перезапуске службы возможен разрыв подключений.';
     if(!confirm(prompt))return;
     const id=seq;
     clearTimeout(serviceTimer);
@@ -55,7 +56,7 @@ const pluginsView=(()=>{
     $('service-result').textContent='Запуск операции…';
     draw();
     try{
-      await api('/updates/plugins/'+(remove?'remove':'install'),{method:'POST',body:JSON.stringify({id:entry.id})});
+      await api('/updates/plugins/'+(upgrade?'upgrade':remove?'remove':'install'),{method:'POST',body:JSON.stringify({id:entry.id})});
       if(id===seq)void loadServices(id);
     }catch(e){if(id===seq){native.task.running=false;draw();$('service-result').textContent=e.message;}}
   }
@@ -102,10 +103,11 @@ const pluginsView=(()=>{
       if(entry.installed){
         const actions=node('div','','ops-tools');
         if(entry.id!=='prometheus')actions.append(btn('Настроить',()=>{location.hash=entry.id;}));
+        if(!busy&&entry.upgradeable)actions.append(btn('Обновить до '+release,()=>changeService(entry,true)));
         if(!busy)actions.append(btn('Удалить',()=>changeService(entry)));
-        installed.push([name,label(),entry.installed,description,actions]);
+        installed.push([name,label(),entry.installed,[description,entry.conflict,entry.dependencies?.length?"Зависимости GFW — "+entry.dependencies.join(", "):""].filter(Boolean).join(" "),actions]);
       }
-      available.push([name,label(),release,description,entry.installed?'Установлен':busy?'Ожидание':btn('Установить',()=>changeService(entry))]);
+      available.push([name,label(),release,description,entry.installed?(entry.conflict|| (entry.upgradeable?'Есть обновление':'Установлен')):busy?'Ожидание':btn('Установить',()=>changeService(entry))]);
     }
     policyTable('plugin-installed',headers,installed,'Выберите плагин в каталоге');
     policyTable('plugin-list',headers,available,'Нет доступных плагинов');

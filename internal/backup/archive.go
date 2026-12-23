@@ -163,9 +163,10 @@ var trees = map[string][]string{
 	"agent": {"wireguard", "openvpn", "ipsec", "services"},
 }
 var fixed = map[string][]string{
-	"panel": {"admin.token", "gfw.db", "identity/identity.db", "pki/device.key", "pki/pki.db"},
-	"agent": {"journal.json"},
-	"etc":   {"gfw/agent.env", "gfw/controller.env", "gfw/vpn-auth.key", "gfw/tls/server.crt", "gfw/tls/server.key", "sysctl.d/80-gfw-performance.conf"},
+	"plugins": {"nginx.json", "haproxy.json"},
+	"panel":   {"admin.token", "gfw.db", "identity/identity.db", "pki/device.key", "pki/pki.db"},
+	"agent":   {"journal.json"},
+	"etc":     {"gfw/agent.env", "gfw/controller.env", "gfw/vpn-auth.key", "gfw/tls/server.crt", "gfw/tls/server.key", "sysctl.d/80-gfw-performance.conf"},
 }
 
 func allowed(name string) bool {

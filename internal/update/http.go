@@ -69,8 +69,8 @@ func (m *manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var e error
 	switch r.URL.Path {
-	case "/plugins/install", "/plugins/remove":
-		if err := m.startServiceTask(in.ID, r.URL.Path == "/plugins/remove", actor); err != nil {
+	case "/plugins/install", "/plugins/remove", "/plugins/upgrade":
+		if err := m.startServiceTask(in.ID, r.URL.Path, actor); err != nil {
 			fail(409, err.Error())
 			return
 		}
