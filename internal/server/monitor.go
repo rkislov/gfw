@@ -14,6 +14,7 @@ import (
 	"github.com/rkislov/gfw/internal/agent"
 	"github.com/rkislov/gfw/internal/agentclient"
 	"github.com/rkislov/gfw/internal/monitor"
+	"github.com/rkislov/gfw/internal/netdiag"
 	"github.com/rkislov/gfw/internal/store"
 	"github.com/rkislov/gfw/internal/traffic"
 )
@@ -332,6 +333,9 @@ func (s *Server) serviceChecks(ctx context.Context, c monitor.Config, siem store
 	}
 	if m := s.traffic; m != nil {
 		m.mu.Lock()
+		snapshot.lastWrite = m.lastWrite
+		snapshot.ackFailures = m.ackFailures
+		snapshot.clickhouse = m.config.URL != ""
 		ok := m.lastError == "" && m.initialized
 		msg := "Экспорт работает"
 		if strings.HasPrefix(m.lastError, ackError) {
@@ -414,6 +418,9 @@ func (s *Server) serviceChecks(ctx context.Context, c monitor.Config, siem store
 			if cert.Kind == "acme" && latest[cert.ProfileID] != "" && latest[cert.ProfileID] != cert.ID && len(uses[cert.ID]) == 0 {
 				continue
 			}
+			if cert.RevokedAt == nil && (snapshot.nearest.IsZero() || cert.NotAfter.Before(snapshot.nearest)) {
+				snapshot.nearest = cert.NotAfter
+			}
 			if cert.RevokedAt == nil && !cert.NotAfter.After(expiry) {
 				count++
 				if len(names) < 3 {
@@ -428,6 +435,8 @@ func (s *Server) serviceChecks(ctx context.Context, c monitor.Config, siem store
 		if err != nil {
 			msg = "Не удалось проверить сроки"
 		}
+		snapshot.certsOK = err == nil
+		snapshot.expiring = count
 		add(monitor.Probe("cert", "Сертификаты", true, err == nil && count == 0, msg))
 	}
 	s.siemMu.Lock()
@@ -439,6 +448,15 @@ func (s *Server) serviceChecks(ctx context.Context, c monitor.Config, siem store
 	snapshot.checks = append([]monitor.Check(nil), checks...)
 	if exporterInstalled() && s.Store != nil {
 		snapshot.sources, _ = s.Store.SourceStatuses(ctx)
+		if s.AgentSocket != "" && !st.Pending {
+			probe, cancel := context.WithTimeout(ctx, 4*time.Second)
+			var result netdiag.Result
+			if agentclient.Call(probe, s.AgentSocket, "POST", "/v1/diagnostics/run", netdiag.Request{Tool: "vpn"}, &result) == nil {
+				snapshot.vpn = result.VPN
+				snapshot.vpnOK = true
+			}
+			cancel()
+		}
 	}
 	s.promMonitor.Store(&snapshot)
 	return checks

@@ -46,3 +46,4 @@ docs/wireguard.md
 docs/xdp.md
 docs/proxies.md
 docs/prometheus.md
+docs/gfw-grafana.json

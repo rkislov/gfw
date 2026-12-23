@@ -14,6 +14,7 @@ import (
 	"github.com/rkislov/gfw/internal/agent"
 	"github.com/rkislov/gfw/internal/metrics"
 	"github.com/rkislov/gfw/internal/monitor"
+	"github.com/rkislov/gfw/internal/netdiag"
 	"github.com/rkislov/gfw/internal/promexport"
 	"github.com/rkislov/gfw/internal/store"
 	"github.com/rkislov/gfw/internal/traffic"
@@ -22,6 +23,12 @@ import (
 // Keep slow data on the existing monitor cadence. No secrets, error text,
 // subscriber identifiers, request addresses or source URLs become labels.
 type monitorMetrics struct {
+	vpn                        []netdiag.VPN
+	vpnOK, certsOK, clickhouse bool
+	expiring                   int
+	ackFailures                uint64
+	nearest, lastWrite         time.Time
+
 	sampled               time.Time
 	agent                 agent.MonitorState
 	checks                []monitor.Check
@@ -154,7 +161,7 @@ func (e exposition) health(s *monitorMetrics, now time.Time) {
 	e.set("monitor_checked_timestamp_seconds", s.sampled)
 	for _, check := range s.checks {
 		switch check.ID {
-		case "agent", "services", "ids", "nfqueue", "et", "ioc", "feed", "eve", "queue", "collector", "conntrack", "nflog", "clickhouse", "siem", "fess", "xdp", "cert":
+		case "wireguard", "openvpn", "ipsec", "vrrp", "wan-routing", "agent", "services", "ids", "nfqueue", "et", "ioc", "feed", "eve", "queue", "collector", "conntrack", "nflog", "clickhouse", "siem", "fess", "xdp", "cert":
 			e.set("service_enabled", check.State != "off", "service", check.ID)
 			e.set("service_up", check.State == "ok", "service", check.ID)
 		}
@@ -171,6 +178,7 @@ func (e exposition) health(s *monitorMetrics, now time.Time) {
 			e.set("nflog_rate_limited_total", *t.RateLimited)
 		}
 	}
+	e.infrastructure(s)
 	e.repositories(s, now)
 }
 func (e exposition) geo(g geoState, running bool) {
@@ -212,5 +220,61 @@ func (s *Server) writePrometheus(sample metrics.Sample, readErr error) {
 	}
 	if err := promexport.Write(promexport.Snapshot, e.render()); err != nil {
 		slog.Warn("write Prometheus snapshot", "error", err)
+	}
+}
+
+func (e exposition) infrastructure(s *monitorMetrics) {
+	a := s.agent
+	if a.Master != nil {
+		e.set("ha_vip_local", *a.Master)
+	}
+	if a.EVEDrops != nil {
+		e.set("suricata_eve_dropped_total", *a.EVEDrops)
+	}
+	if a.NFQDrops != nil {
+		e.set("suricata_nfqueue_dropped_total", *a.NFQDrops)
+	}
+	for _, g := range a.WAN {
+		// A gateway can share an interface with other next hops. Do not expose its address.
+		hash := sha256.Sum256([]byte(g.Interface + "/" + g.Gateway))
+		labels := []string{"interface", g.Interface, "gateway", fmt.Sprintf("%x", hash[:6])}
+		e.set("gateway_active", g.Active, labels...)
+		e.set("gateway_up", g.State == "healthy", labels...)
+		e.set("gateway_last_check_timestamp_seconds", g.CheckedAt, labels...)
+		if g.Samples > 0 {
+			e.set("gateway_loss_percent", g.Loss, labels...)
+			e.set("gateway_latency_seconds", g.LatencyMS/1000, labels...)
+		}
+	}
+	if s.certsOK {
+		e.set("certificates_expiring", s.expiring)
+		if !s.nearest.IsZero() {
+			e.set("certificate_nearest_expiry_timestamp_seconds", s.nearest)
+		}
+	}
+	if s.clickhouse {
+		e.set("clickhouse_last_write_timestamp_seconds", s.lastWrite)
+		e.set("clickhouse_ack_failures_total", s.ackFailures)
+	}
+	e.set("vpn_metrics_up", s.vpnOK)
+	if !s.vpnOK {
+		return
+	}
+	for _, proto := range []string{"WireGuard", "OpenVPN", "IPsec"} {
+		sessions, up, total := 0, 0, 0
+		for _, v := range s.vpn {
+			if v.Protocol != proto {
+				continue
+			}
+			total++
+			sessions += v.Sessions
+			switch v.State {
+			case "ready", "up", "established":
+				up++
+			}
+		}
+		e.set("vpn_sessions", sessions, "protocol", proto)
+		e.set("vpn_tunnels", total, "protocol", proto)
+		e.set("vpn_tunnels_up", up, "protocol", proto)
 	}
 }

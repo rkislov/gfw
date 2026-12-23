@@ -9,6 +9,7 @@ import (
 	"github.com/rkislov/gfw/internal/feed"
 	"github.com/rkislov/gfw/internal/metrics"
 	"github.com/rkislov/gfw/internal/monitor"
+	"github.com/rkislov/gfw/internal/netdiag"
 	"github.com/rkislov/gfw/internal/store"
 	"github.com/rkislov/gfw/internal/traffic"
 )
@@ -51,5 +52,21 @@ func TestPrometheusGFW(t *testing.T) {
 	stale.health(m, now.Add(2*time.Minute))
 	if string(stale.render()) != "# TYPE gfw_monitor_up gauge\ngfw_monitor_up 0\n" {
 		t.Fatal(string(stale.render()))
+	}
+}
+
+func TestInfraMetrics(t *testing.T) {
+	yes := true
+	drop := uint64(7)
+	e := exposition{}
+	e.infrastructure(&monitorMetrics{agent: agent.MonitorState{Master: &yes, WAN: []agent.WANStatus{{Interface: "eth0", Gateway: "secret", State: "healthy", LatencyMS: 42, Samples: 1}}, NFQDrops: &drop}, vpnOK: true, vpn: []netdiag.VPN{{Protocol: "IPsec", State: "established", Name: "secret", Sessions: 2}}, certsOK: true, expiring: 3, clickhouse: true, ackFailures: 4})
+	b := string(e.render())
+	for _, line := range []string{"gfw_ha_vip_local 1", "gfw_certificates_expiring 3", "gfw_clickhouse_ack_failures_total 4", `gfw_vpn_sessions{protocol="IPsec"} 2`, "gfw_suricata_nfqueue_dropped_total 7", "gfw_gateway_latency_seconds{", "} 0.042"} {
+		if !strings.Contains(b, line) {
+			t.Fatal(line, b)
+		}
+	}
+	if strings.Contains(b, "secret") {
+		t.Fatal("sensitive label")
 	}
 }

@@ -81,18 +81,22 @@ vrrp_instance GFW {
 // VRRPStatus checks only the unit owned by GFW. Absence of the VIP is
 // expected on standby and must not trigger service recovery.
 func (v VRRP) VRRPStatus() (bool, string) {
+	ok, _, detail := v.VRRPState()
+	return ok, detail
+}
+func (v VRRP) VRRPState() (bool, bool, string) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	if !unitActive(ctx, v.daemon().unit()) {
-		return false, "Служба keepalived недоступна"
+		return false, false, "Служба keepalived недоступна"
 	}
 	iface, e := net.InterfaceByName(v.Interface)
 	if e != nil || iface.Flags&net.FlagUp == 0 {
-		return false, "Интерфейс недоступен"
+		return false, false, "Интерфейс недоступен"
 	}
 	addresses, e := iface.Addrs()
 	if e != nil {
-		return false, "Не удалось проверить адреса"
+		return false, false, "Не удалось проверить адреса"
 	}
 	local, active := false, false
 	for _, a := range addresses {
@@ -108,10 +112,10 @@ func (v VRRP) VRRPStatus() (bool, string) {
 		}
 	}
 	if !local {
-		return false, "Нет основного адреса VRRP"
+		return false, false, "Нет основного адреса VRRP"
 	}
 	if active {
-		return true, "Общий адрес на этом узле"
+		return true, true, "Общий адрес на этом узле"
 	}
-	return true, "Служба работает, общий адрес отсутствует на этом узле"
+	return true, false, "Служба работает, общий адрес отсутствует на этом узле"
 }

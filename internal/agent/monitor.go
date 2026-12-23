@@ -14,6 +14,10 @@ import (
 )
 
 type MonitorState struct {
+	WAN                []WANStatus `json:"wan,omitempty"`
+	Master             *bool       `json:"master,omitempty"`
+	EVEDrops, NFQDrops *uint64
+
 	ETSource string `json:"et_source,omitempty"`
 	ETRules  int    `json:"et_rules,omitempty"`
 	IOCFiles int    `json:"ioc_files,omitempty"`
@@ -68,9 +72,13 @@ func (m *Manager) monitorState() MonitorState {
 		s.Checks = append(s.Checks, c)
 	}
 	if cfg := m.j.NetworkConfirmed; cfg != nil && cfg.VRRP != nil {
-		healthy, detail := cfg.VRRP.VRRPStatus()
+		healthy, master, detail := cfg.VRRP.VRRPState()
+		if healthy {
+			s.Master = &master
+		}
 		add("vrrp", "Отказоустойчивость VRRP", true, healthy, detail, m.j.NetworkRevision, false)
 	}
+	s.WAN = slices.Clone(m.wanStatus)
 	s.WANEvents = slices.Clone(m.wanEvents)
 	if len(m.wanStatus) > 0 || m.wanError != "" {
 		add("wan-routing", "Маршрутизация Multi-WAN", true, m.wanError == "", m.wanError, m.j.NetworkRevision, false)
@@ -119,8 +127,12 @@ func (m *Manager) monitorState() MonitorState {
 	add("ids", "Suricata", ic.Enabled, ok, detail, m.j.IDSRevision, m.ids != nil && intact)
 	if ic.Enabled && m.ids != nil {
 		st := m.ids.Status()
+		dropped := uint64(st.Dropped)
+		s.EVEDrops = &dropped
 		s.Checks = append(s.Checks, monitor.Loss("eve", "События Suricata", st.Dropped))
 		if q := st.Queue; q != nil {
+			total := uint64(q.UserDropped) + uint64(q.KernelDropped)
+			s.NFQDrops = &total
 			s.Checks = append(s.Checks, monitor.Loss("nfqueue", "NFQUEUE", q.UserDropped+q.KernelDropped))
 		}
 	}
