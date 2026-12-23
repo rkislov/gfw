@@ -137,15 +137,19 @@ func writeEvents(db *sql.DB, events []Alert) error {
 		return err
 	}
 	defer tx.Rollback()
-	stmt, err := tx.PrepareContext(ctx, "INSERT INTO alerts(at,iface,src,dst,src_port,dst_port,proto,sid,severity,msg,rule_hash,action) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
+	// Keep each statement below SQLite's legacy parameter limit. The enclosing
+	// transaction still covers the full input batch and retention cleanup.
+	const insert = "INSERT INTO alerts(at,iface,src,dst,src_port,dst_port,proto,sid,severity,msg,rule_hash,action) VALUES"
+	const row = "(?,?,?,?,?,?,?,?,?,?,?,?)"
 	var last int64
-	for _, e := range events {
-		result, err := stmt.ExecContext(ctx, e.At, e.IFace, e.Src, e.Dst, e.SrcPort, e.DstPort,
-			e.Protocol, e.SID, e.Severity, e.Message, e.RuleHash, e.Action)
+	args := make([]any, 0, min(len(events), 64)*12)
+	for len(events) > 0 {
+		n := min(len(events), 64)
+		args = args[:0]
+		for _, e := range events[:n] {
+			args = append(args, e.At, e.IFace, e.Src, e.Dst, e.SrcPort, e.DstPort, e.Protocol, e.SID, e.Severity, e.Message, e.RuleHash, e.Action)
+		}
+		result, err := tx.ExecContext(ctx, insert+strings.Repeat(row+",", n-1)+row, args...)
 		if err != nil {
 			return err
 		}
@@ -153,6 +157,7 @@ func writeEvents(db *sql.DB, events []Alert) error {
 		if err != nil {
 			return err
 		}
+		events = events[n:]
 	}
 	if _, err = tx.ExecContext(ctx, "DELETE FROM alerts WHERE id<=?", last-eventLimit); err != nil {
 		return err

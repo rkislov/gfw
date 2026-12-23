@@ -112,9 +112,11 @@ func (c *ClickHouse) execute(ctx context.Context, query string, data io.Reader) 
 
 func (c *ClickHouse) Insert(ctx context.Context, batch Batch) error {
 	var body bytes.Buffer
+	// The batch remains bounded. A single initial allocation fits ordinary rows.
+	body.Grow(min(len(batch.Events), BatchSize) * 640)
 	enc := json.NewEncoder(&body)
-	for _, e := range batch.Events {
-		if err := enc.Encode(e); err != nil {
+	for i := range batch.Events {
+		if err := enc.Encode(&batch.Events[i]); err != nil {
 			return err
 		}
 	}

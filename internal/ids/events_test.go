@@ -67,3 +67,27 @@ func TestFullFileIOCSize(t *testing.T) {
 		t.Fatal("oversized indicator list accepted")
 	}
 }
+
+func TestSuricataBatchBoundaries(t *testing.T) {
+	db, e := openEvents(t.TempDir())
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer db.Close()
+	rows := make([]Alert, 131)
+	for i := range rows {
+		rows[i] = Alert{SID: int64(i + 1), Message: "test", Action: "blocked"}
+	}
+	if e = writeEvents(db, rows); e != nil {
+		t.Fatal(e)
+	}
+	out, e := readEvents(db, len(rows), 0)
+	if e != nil || len(out) != len(rows) {
+		t.Fatal(e, len(out))
+	}
+	for i, r := range out {
+		if r.SID != int64(len(rows)-i) || r.Action != "blocked" {
+			t.Fatal(i, r)
+		}
+	}
+}

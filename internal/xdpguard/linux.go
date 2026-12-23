@@ -172,7 +172,15 @@ func newTrie(values []string) (*ebpf.Map, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, value := range values {
+	// Populate only the new, unattached trie. Replaying a partial update is
+	// safe: identical keys get the same value with BPF_ANY.
+	batch := len(values) >= 64
+	keys := make([]prefixKey, 0, min(len(values), 512))
+	flags := make([]uint32, cap(keys))
+	for i := range flags {
+		flags[i] = 1
+	}
+	for i, value := range values {
 		p, err := netip.ParsePrefix(value)
 		if err != nil {
 			m.Close()
@@ -185,10 +193,25 @@ func newTrie(values []string) (*ebpf.Map, error) {
 			a := p.Addr().As4()
 			copy(k.Address[:], a[:])
 		}
-		if err = m.Put(k, uint32(1)); err != nil {
-			m.Close()
-			return nil, err
+		keys = append(keys, k)
+		if len(keys) < cap(keys) && i+1 < len(values) {
+			continue
 		}
+		if batch {
+			n, e := m.BatchUpdate(keys, flags[:len(keys)], nil)
+			if e == nil && n == len(keys) {
+				keys = keys[:0]
+				continue
+			}
+			batch = false
+		}
+		for _, key := range keys {
+			if err = m.Put(key, uint32(1)); err != nil {
+				m.Close()
+				return nil, err
+			}
+		}
+		keys = keys[:0]
 	}
 	return m, nil
 }

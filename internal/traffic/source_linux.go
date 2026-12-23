@@ -257,14 +257,19 @@ func bindLog(fd int, withConntrack bool) error {
 	}
 }
 
-func attributes(b []byte) map[uint16][]byte {
-	out := make(map[uint16][]byte)
+// Only attributes up to CTA_ZONE and NFULA_CT are consumed. Ignore unknown
+// attributes, including future extensions, without allocating per-message maps.
+type attrSet [max(nl.CTA_ZONE, 18) + 1][]byte
+
+func attributes(b []byte) (out attrSet) {
 	for len(b) >= 4 {
 		n := int(binary.NativeEndian.Uint16(b))
 		if n < 4 || n > len(b) {
 			break
 		}
-		out[binary.NativeEndian.Uint16(b[2:])&0x3fff] = b[4:n]
+		if key := binary.NativeEndian.Uint16(b[2:]) & 0x3fff; int(key) < len(out) {
+			out[key] = b[4:n:n]
+		}
 		padded := (n + 3) &^ 3
 		if padded > len(b) {
 			break
@@ -315,7 +320,7 @@ func tuple(b []byte) (src, dst string, sport, dport uint16, proto uint8) {
 	return src, dst, u16(p[2]), u16(p[3]), proto
 }
 
-func (c *Collector) fillConntrack(e *Event, a map[uint16][]byte) bool {
+func (c *Collector) fillConntrack(e *Event, a attrSet) bool {
 	e.Source, e.Destination, e.SourcePort, e.DestinationPort, e.Protocol = tuple(a[nl.CTA_TUPLE_ORIG])
 	if e.Source == "" || e.Destination == "" {
 		return false
@@ -333,9 +338,21 @@ func (c *Collector) fillConntrack(e *Event, a map[uint16][]byte) bool {
 	return true
 }
 
-func (c *Collector) parseLog(a map[uint16][]byte, at int64) (Event, bool) {
-	p := strings.Split(strings.TrimRight(string(a[10]), "\x00"), ":")
-	if len(p) != 5 || p[0] != "gfw" || p[4] == "" || len(p[4]) > 80 {
+func (c *Collector) parseLog(a attrSet, at int64) (Event, bool) {
+	if len(a[10]) > 160 {
+		return Event{}, false
+	}
+	var p [5]string
+	rest := strings.TrimRight(string(a[10]), "\x00")
+	for i := range 4 {
+		var ok bool
+		p[i], rest, ok = strings.Cut(rest, ":")
+		if !ok {
+			return Event{}, false
+		}
+	}
+	p[4] = rest
+	if strings.Contains(rest, ":") || p[0] != "gfw" || p[4] == "" || len(p[4]) > 80 {
 		return Event{}, false
 	}
 	if (p[2] != "input" && p[2] != "output" && p[2] != "forward") || (p[3] != "accept" && p[3] != "drop" && p[3] != "reject") {
@@ -349,7 +366,7 @@ func (c *Collector) parseLog(a map[uint16][]byte, at int64) (Event, bool) {
 	if stamp := a[3]; len(stamp) == 16 {
 		e.At = int64(binary.BigEndian.Uint64(stamp))*1000 + int64(binary.BigEndian.Uint64(stamp[8:]))/1000
 	}
-	if !c.fillConntrack(&e, attributes(a[18])) {
+	if len(a[18]) == 0 || !c.fillConntrack(&e, attributes(a[18])) {
 		packetTuple(&e, a[9])
 	}
 	return e, true

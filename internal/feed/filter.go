@@ -63,10 +63,7 @@ func (f *Filter) Validate(kind string) error {
 	if len(f.Exceptions) > MaxExceptions {
 		return fmt.Errorf("Security Feed: указано %d исключений, допустимо до %d", len(f.Exceptions), MaxExceptions)
 	}
-	normalize := CanonicalDomain
-	if kind == "ip" {
-		normalize = CanonicalIP
-	}
+	var buf [64]byte
 	var size, packed int
 	for _, values := range [][]string{f.Values, f.Exceptions} {
 		for _, v := range values {
@@ -83,9 +80,15 @@ func (f *Filter) Validate(kind string) error {
 				if packed > MaxPackedIPs {
 					return errors.New("Security Feed: упакованный список IP превышает 4 МиБ")
 				}
+				// Validate canonical CIDRs without allocating a new string per prefix.
+				p, err := netip.ParsePrefix(v)
+				if err != nil || p.Bits() == 0 || p.Addr().Is4In6() || p != p.Masked() || string(p.AppendTo(buf[:0])) != v {
+					return fmt.Errorf("Security Feed: некорректная запись %q", v)
+				}
+				continue
 			}
-			norm, err := normalize(v)
-			if err != nil || v != norm || kind == "ip" && strings.HasSuffix(v, "/0") {
+			norm, err := CanonicalDomain(v)
+			if err != nil || v != norm {
 				return fmt.Errorf("Security Feed: некорректная запись %q", v)
 			}
 		}

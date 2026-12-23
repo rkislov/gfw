@@ -35,11 +35,16 @@ func HashSize(algorithm string) int {
 }
 
 func ValidHash(algorithm, value string) bool {
-	if len(value) == 0 || len(value) != HashSize(algorithm) || value != strings.ToLower(value) {
+	if len(value) == 0 || len(value) != HashSize(algorithm) {
 		return false
 	}
-	_, err := hex.DecodeString(value)
-	return err == nil
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func FileDigests(r io.Reader) (map[string]string, int64, error) {
