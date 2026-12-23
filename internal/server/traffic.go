@@ -71,6 +71,7 @@ func (s *Server) trafficRoutes(api *http.ServeMux) {
 	api.HandleFunc("PUT /api/v1/traffic/config", s.trafficConfig)
 	api.HandleFunc("GET /api/v1/traffic/events", s.trafficEvents)
 	api.HandleFunc("GET /api/v1/traffic/report", s.trafficReport)
+	api.HandleFunc("GET /api/v1/traffic/vpn-volume", s.vpnVolume)
 }
 
 func (s *Server) trafficStatus(w http.ResponseWriter, r *http.Request) {
@@ -251,6 +252,16 @@ func (s *Server) trafficEvents(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		fail(w, 422, err.Error())
 		return
+	}
+	// One bounded lookup for the visible page. Never delay the log for an installation.
+	if len(events) > 0 && s.traffic.geoMu.TryLock() {
+		slot := s.traffic.geo.Slot
+		s.traffic.geoMu.Unlock()
+		if slot == "a" || slot == "b" {
+			ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+			defer cancel()
+			client.SourceCountries(ctx, events, slot)
+		}
 	}
 	respond(w, 200, events)
 }

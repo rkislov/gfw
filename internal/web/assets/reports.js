@@ -3,12 +3,88 @@
 const trafficReports=(()=>{
   let request=0,csv='';
   const form=$('report-form'),fields=form.elements,status=$('report-status'),save=$('report-export');
+  let series=0,world,volumeID=0;
+  const number=v=>BigInt(v).toLocaleString('ru');
+  const svg=(tag,attrs)=>{
+    const el=document.createElementNS('http://www.w3.org/2000/svg',tag);
+    for(const [k,v] of Object.entries(attrs))el.setAttribute(k,v);
+    return el;
+  };
+  async function trend(label){
+    const id=++series,target=$('report-trend'),query=new URLSearchParams(new FormData(form));
+    query.set('trend','1');query.set('label',label);
+    target.textContent='Строим график…';
+    try{
+      const data=await api('/traffic/report?'+query);
+      if(id!==series)return;
+      const metric=fields.sort.value,minutes=+fields.minutes.value,step=({15:1,60:5,1440:60,10080:360})[minutes];
+      const values=new Map(data.data.map(r=>[+r.label,r[metric]]));
+      const max=Math.max(1,...values.values());
+      const end=Math.floor(Date.now()/(step*60000))*step*60000;
+      const chart=node('div','','trend-bars');
+      for(let i=minutes/step;i>=0;i--){
+        const time=end-i*step*60000,v=values.get(time)||'0';
+        const bar=node('meter','');bar.min=0;bar.max=max;bar.value=Number(v);
+        bar.title=new Date(time).toLocaleString('ru')+' · '+number(v);
+        bar.setAttribute('aria-label',bar.title);chart.append(bar);
+      }
+      target.replaceChildren(node('strong',(label||'—')+' · '+(metric==='volume'?'Байты':'События')+' · шаг '+step+' мин'),chart,
+        node('small','−'+minutes+' мин · максимум '+number(Math.max(0,...values.values()))+' · справа текущий интервал'));
+    }catch(e){if(id===series)target.textContent=e.message;}
+  }
+  async function map(rows,id,metric){
+    const target=$('report-map');
+    try{
+      world??=await (await fetch('/assets/world.json')).json();
+      if(id!==request)return;
+      const chart=svg('svg',{viewBox:'0 0 360 180',role:'group','aria-label':'Страны из таблицы отчёта'});
+      const max=Math.max(1,...rows.map(r=>Number(r[metric]))),names=new Intl.DisplayNames(['ru'],{type:'region'});
+      const hint=node('p','Показаны страны из таблицы. Выберите страну для графика. Карта Natural Earth.','text-sm');
+      for(const [code,d] of Object.entries(world)){
+        const row=rows.find(r=>r.label===code);
+        const path=svg('path',{d,'fill-rule':'evenodd',stroke:'white','stroke-width':0.18,fill:row?'hsl(175 75% '+(80-55*Math.sqrt(Number(row[metric])/max))+'%)':'#dfe7ef'});
+        if(row){
+          const text=names.of(code)+' · '+number(row[metric])+(metric==='volume'?' байт':' событий');
+          const title=svg('title',{});title.textContent=text;path.append(title);
+          path.setAttribute('tabindex','0');path.setAttribute('role','button');path.setAttribute('aria-label',text);
+          path.onfocus=path.onmouseenter=()=>hint.textContent=text;
+          path.onclick=()=>{hint.textContent=text;void trend(code);};
+          path.onkeydown=e=>{if(['Enter',' '].includes(e.key)){e.preventDefault();path.onclick();}};
+        }
+        chart.append(path);
+      }
+      target.replaceChildren(chart,hint);
+    }catch{if(id===request)target.textContent='Карта недоступна. Выберите страну в таблице.';}
+  }
+  async function vpn(id){
+    const note=$('volume-note');
+    note.textContent='Загрузка…';
+    try{
+      const data=await api('/traffic/vpn-volume');
+      if(id!==volumeID)return;
+      const users=new Map();
+      for(const r of data.rows){
+        const key=r.kind+' · '+r.user;
+        const row=users.get(key)||{key,rx:0n,tx:0n};
+        row.rx+=BigInt(r.rx);row.tx+=BigInt(r.tx);users.set(key,row);
+      }
+      note.textContent=data.missing.length?'Нет данных от '+data.missing.join(', '):'';
+      const rows=[...users.values()].sort((a,b)=>Number(b.rx+b.tx-a.rx-a.tx));
+      policyTable('volume-users',['VPN · пользователь или пир','Принято, байт','Передано, байт','Объём'],rows.map(r=>{
+        const bar=node('progress','');bar.max=Number(rows[0].rx+rows[0].tx)||1;bar.value=Number(r.rx+r.tx);
+        return [r.key,number(r.rx),number(r.tx),bar];
+      }),'Счётчиков нет');
+    }catch(e){if(id===volumeID)note.textContent=e.message;}
+  }
   function reset(){
+    series++;$('report-trend').replaceChildren();$('report-map').replaceChildren();
     request++; csv=''; save.disabled=true;
     $('report-data').replaceChildren();status.textContent='';
     const blocks=fields.mode.value==='blocks';
-    form.querySelector('option[value="rule"]').disabled=!blocks;
-    if(!blocks && fields.field.value==='rule')fields.field.value='src';
+    for(const key of ['rule','in','out']){
+      fields.field.querySelector('option[value="'+key+'"]').disabled=!blocks;
+      if(!blocks&&fields.field.value===key)fields.field.value='src';
+    }
     const note=fields.field.value==='app'?' Приложения определены предположительно по порту и протоколу.':
       fields.field.value.endsWith('_country')?' «—» означает частный адрес или неизвестную страну.':'';
     $('report-context').textContent=(blocks?'Учитываются только зарегистрированные пакеты drop и reject.':'Байты в обе стороны за всё время соединений, завершённых в выбранном периоде.')+note;
@@ -32,9 +108,12 @@ const trafficReports=(()=>{
         const bar=node('progress','');
         bar.max=1;bar.value=fraction;bar.setAttribute('aria-label','Доля');
         share.append(bar,node('span',(100*fraction).toFixed(1)+' %'));
-        return [r.label||'—',bytes(r.events),bytes(r.volume),bytes(r.missing),share];
+        const link=node('button',r.label||'—','ops-action');link.type='button';link.onclick=()=>trend(r.label);
+        return [link,bytes(r.events),bytes(r.volume),bytes(r.missing),share];
       });
       policyTable('report-data',[...headers,metric==='volume'?'Доля байтов':'Доля событий'],rows,'За выбранный период событий нет.');
+      if(rows.length)void trend(data.data[0].label);
+      if(fields.field.value.endsWith('_country'))void map(data.data,id,metric);
       const quote=x=>'"'+String(x).replace(/^[\s]*[=+@-]/,"'$&").replaceAll('"','""')+'"';
       csv=[headers,...data.data.map(r=>[r.label,r.events,r.volume,r.missing])].map(row=>row.map(quote).join(';')).join('\r\n');
       save.disabled=!rows.length;
@@ -89,6 +168,7 @@ const trafficReports=(()=>{
   install.onclick=()=>void refreshGeo('POST');
   return {page(name){
     reset();sequence++;clearTimeout(timer);
-    if(name==='analytics'){void load();void refreshGeo();}
+    volumeID++;$('volume-users').replaceChildren();
+    if(name==='analytics'){void vpn(volumeID);void load();void refreshGeo();}
   }};
 })();

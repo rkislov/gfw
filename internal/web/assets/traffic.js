@@ -252,6 +252,14 @@ function filterTraffic(filters) {
   drawTrafficFilters();
   if (!$('page-traffic').hidden) void searchTraffic(1);
 }
+function trafficSourceFlag(event) {
+  const code=event.src_country;
+  if(!/^[A-Z]{2}$/.test(code||''))return '';
+  const flag=node('span',String.fromCodePoint(...[...code].map(c=>127397+c.charCodeAt(0))),'source-flag');
+  flag.title=new Intl.DisplayNames(['ru'],{type:'region'}).of(code)+' ('+code+')';
+  flag.setAttribute('role','img');flag.setAttribute('aria-label',flag.title);
+  return flag;
+}
 function trafficDetails(event) {
   const fields = $('traffic-fields');
   const endpoint = trafficEndpoint;
@@ -269,7 +277,7 @@ function trafficDetails(event) {
   ];
   for (const [label,value] of values) {
     const item = node('div');
-    item.append(node('strong',label),value || '—');
+    item.append(node('strong',label),label==='Источник'?trafficSourceFlag(event):'',value || '—');
     fields.append(item);
   }
   if (event.kind === 'rule' && event.src) {
@@ -303,6 +311,7 @@ function trafficRow(event) {
   row.insertCell().append(filter('proto',event.proto,trafficProtocols[event.proto]));
   for (const [field,port] of [['src','sport'],['dst','dport']]) {
     const cell=row.insertCell(),ip=event[field];
+    if(field==='src')cell.append(trafficSourceFlag(event));
     cell.append(filter(field,ip,ip?.includes(':') && event[port] ? '['+ip+']' : ip));
     if (event[port]) {
       const button=filter(port,event[port]);

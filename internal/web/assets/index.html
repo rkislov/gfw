@@ -1201,7 +1201,7 @@
         <option value="src">Источники</option><option value="dst">Назначения</option>
         <option value="port">Протокол и порт</option><option value="app">Приложения по портам</option>
         <option value="src_country">GeoIP источника</option><option value="dst_country">GeoIP назначения</option>
-        <option value="rule" disabled>Ревизия и правило</option>
+        <option value="in" disabled>Входной интерфейс</option><option value="out" disabled>Выходной интерфейс</option><option value="rule" disabled>Ревизия и правило</option>
       </select></label>
       <label>Сначала<select name="sort"><option value="volume">Больше байтов</option><option value="events">Больше событий</option></select></label>
       <label>Строк<select name="limit"><option>10</option><option>25</option><option>50</option></select></label>
@@ -1210,7 +1210,14 @@
     </form>
     <p class="mt-4 text-sm text-slate-600" id="report-context"></p>
     <p class="my-4 text-sm font-medium" id="report-status" role="status"></p>
+    <div id="report-map" class="mb-3"></div>
+    <div id="report-trend" class="mb-3" aria-live="polite"></div>
     <div class="overflow-x-auto" id="report-data"></div>
+  </div>
+  <div class="ops-card">
+    <h3>Трафик пользователей VPN</h3>
+    <p class="text-sm text-slate-600">Отдельный снимок на момент открытия страницы. OpenVPN учитывает текущие сеансы, WireGuard — счётчики пиров с момента запуска туннеля. Период отчёта на них не влияет.</p>
+    <p id="volume-note" role="status"></p><div id="volume-users"></div>
   </div>
 </section>
 <section id="page-traffic" class="page" hidden>

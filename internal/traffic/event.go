@@ -16,6 +16,7 @@ type Event struct {
 	Kind                 string  `json:"kind"`
 	FlowID               string  `json:"flow_id"`
 	Zone                 uint16  `json:"zone"`
+	SourceCountry        string  `json:"src_country,omitempty"`
 	Source               string  `json:"src"`
 	Destination          string  `json:"dst"`
 	SourcePort           uint16  `json:"sport"`
