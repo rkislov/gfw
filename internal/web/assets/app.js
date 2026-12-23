@@ -3,6 +3,7 @@ const $ = id => document.getElementById(id);
 let csrf = '', snapshot = null, dirty = false, editVersion = 0, firewallState = null, changeBusy = false;
 let currentAccount = null;
 const isAdmin = () => currentAccount?.role === 'admin';
+const canView=key=>isAdmin()||currentAccount?.pages?.includes(key);
 const directions = {input:'К устройству',forward:'Транзит через устройство',output:'От устройства',redirect:'Проброс порта (DNAT)'};
 let interfaceNames = [];
 function revisionLabel(version, state) {
@@ -82,13 +83,14 @@ async function api(path, options = {}) {
 }
 function page(name) {
   if (!currentAccount || $('app').hidden) return;
-  if (currentAccount && !isAdmin()) name = 'portal';
+  if (!canView(name)||!Object.hasOwn(titles,name)&&!isAdmin()) name = 'portal';
   if (!Object.hasOwn(titles, name) || name === 'portal' && !currentAccount?.personal) name = 'overview';
   if (name === 'services') name = 'dns';
   stopTrafficSearch();
   const view = panelNav.show(name);
   queueMonitor.page(name);
   trafficReports.page(name);
+  accessView.page(name);
   securityView.page(name);
   serviceMonitor.page(name);
   netDiagnostics.page(view === "netdiag" ? name : "");
@@ -310,10 +312,15 @@ async function refreshAudit() {
   }
 }
 
-async function refresh() {
+async function refresh(initial=false) {
   $('message').hidden = true;
   if (!$('page-security').hidden) return securityView.page('security');
-  if (!isAdmin()) return refreshPortal();
+  if(initial!==true){
+  if (!$('page-access').hidden) return accessView.page('access');
+  if (!$('page-journal').hidden) return accessView.page('journal');
+  if (!$('page-analytics').hidden && (snapshot||!isAdmin())) return trafficReports.page('analytics');
+  }
+  if (!isAdmin()) return !$('page-traffic').hidden?searchTraffic():refreshPortal();
   if (!$('page-updates').hidden) void updates.refresh();
   if (!$('page-backups').hidden) void backups.refresh();
   if (location.hash === '#portal' && currentAccount.personal) void refreshPortal();
@@ -382,7 +389,7 @@ async function enter() {
   $('login').hidden = true;
   $('app').hidden = false;
   page(location.hash.slice(1));
-  if (isAdmin()) await refresh();
+  if (isAdmin()) await refresh(true);
 }
 $('login-form').addEventListener('submit', async e => {
   e.preventDefault(); const button = e.submitter || e.currentTarget.querySelector('button'); button.disabled = true; $('login-error').textContent = '';

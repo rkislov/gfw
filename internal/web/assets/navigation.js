@@ -63,6 +63,8 @@ function directionIcon(kind) {
 const panelNav = (() => {
   Object.assign(titles, {
     security:['Центр безопасности','Связанные события по IP источника в пределах пяти минут.'],
+    access:['Роли и сеансы','Роли дополняют личный кабинет. Права проверяются при каждом запросе.'],
+    journal:['Журнал действий','Изменения настроек, входы, выходы и отзыв сеансов.'],
     analytics:['Аналитика трафика',''],
     routes:['Статические маршруты',''], multiwan:['Шлюзы и Multi-WAN',''], qos:['Управление полосой QoS',''],
     addresses:['Группы адресов','Адреса и сети для многократного использования в правилах.'],
@@ -116,9 +118,9 @@ const panelNav = (() => {
     ['home','Главная',{overview:'Дашборд',portal:'Личный кабинет'}],
     ['chart','Отчёты',{security:'Центр безопасности',health:'Система',bandwidth:'Трафик и XDP',analytics:'Аналитика трафика',queries:'Запросы DNS'}],
     ['system','Система',{
-      updates:'Обновления', 'Доступ':{users:'Пользователи и вход'}, 'Конфигурация':{setup:'Мастер подключения',backups:'Резервные копии',backupSchedule:'Расписание копий',backupHistory:'История изменений'},
+      updates:'Обновления', 'Доступ':{access:'Роли и сеансы',users:'Пользователи и вход'}, 'Конфигурация':{setup:'Мастер подключения',backups:'Резервные копии',backupSchedule:'Расписание копий',backupHistory:'История изменений'},
       'Маршрутизация':modules.routing, 'Настройки':{sysctl:'Производительность',logsettings:'Сбор и ClickHouse'},
-      'Доверие':{pki:'Сертификаты и ACME'}, 'Журналы':{audit:'Аудит и SIEM'},
+      'Доверие':{pki:'Сертификаты и ACME'}, 'Журналы':{journal:'Журнал действий',audit:'Аудит и SIEM'},
       'Диагностика':{running:'Состояние служб',incidents:'История событий',notifications:'Уведомления и восстановление'}
     }],
     ['network','Интерфейсы',{...modules.network,'Диагностика':{...modules.netdiag,...modules.capture}}],
@@ -167,7 +169,7 @@ const panelNav = (() => {
     for (const [key,label] of Object.entries(entries)) {
       if (typeof label === 'object') {
         fill(group(parent,key),label,[...path,key]);
-      } else if (key === 'portal' ? currentAccount.personal : isAdmin()) {
+      } else if (key === 'portal' ? currentAccount.personal : canView(key)) {
         const a = link(parent,key,label);
         pages.set(key,{a,label,path,full:[...path,label].join(' / ')});
       }

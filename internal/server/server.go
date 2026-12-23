@@ -30,9 +30,11 @@ import (
 )
 
 type session struct {
-	User    identity.User
-	CSRF    string
-	Expires time.Time
+	Ref               string
+	Started, LastSeen time.Time
+	User              identity.User
+	CSRF              string
+	Expires           time.Time
 }
 
 const sessionLifetime = 30 * 24 * time.Hour
@@ -136,6 +138,7 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("POST /api/v1/diagnostics/run", s.networkDiagnostic)
 	s.backupRoutes(api)
 	s.updateRoutes(api)
+	s.accessRoutes(api)
 	s.openVPNRoutes(api)
 	api.HandleFunc("POST /api/v1/vpn/{protocol}/disconnect", s.disconnectVPN)
 	api.HandleFunc("GET /api/v1/auth/me", s.me)
@@ -277,7 +280,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	id := randomSessionID()
-	ss := session{User: u, CSRF: random(), Expires: now.Add(sessionLifetime)}
+	ss := session{Ref: random(), Started: now, LastSeen: now, User: u, CSRF: random(), Expires: now.Add(sessionLifetime)}
 	s.mu.Lock()
 	for k, v := range s.sessions {
 		if now.After(v.Expires) {
@@ -292,6 +295,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	s.sessions[id] = ss
 	s.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{Name: "gfw_session", Value: id, Path: "/", HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode, MaxAge: int(sessionLifetime.Seconds())})
+	_ = s.Store.LogAuditActor(r.Context(), u.Name, "access.login", 0)
 	respond(w, 200, map[string]string{"user": u.Name, "role": u.Role, "csrf": ss.CSRF})
 }
 func (s *Server) authorize(next http.Handler) http.Handler {
@@ -312,6 +316,7 @@ func (s *Server) authorize(next http.Handler) http.Handler {
 			delete(s.sessions, cookie.Value)
 			ok = false
 		} else if ok {
+			ss.LastSeen = now
 			ss.Expires = now.Add(sessionLifetime)
 			s.sessions[cookie.Value] = ss
 		}
@@ -341,7 +346,7 @@ func (s *Server) authorize(next http.Handler) http.Handler {
 			u = current
 		}
 		if u.Role != "admin" && r.URL.Path != "/api/v1/auth/me" && r.URL.Path != "/api/v1/auth/logout" &&
-			r.URL.Path != "/api/v1/portal" && !strings.HasPrefix(r.URL.Path, "/api/v1/portal/") {
+			r.URL.Path != "/api/v1/portal" && !strings.HasPrefix(r.URL.Path, "/api/v1/portal/") && !s.delegated(r, u) {
 			fail(w, 403, "требуется роль администратора")
 			return
 		}
@@ -363,9 +368,10 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 			defaultPassword = admin.DefaultPassword && !admin.Disabled
 		}
 	}
-	respond(w, 200, map[string]any{"user": u.Name, "role": u.Role, "personal": u.Revision != 0, "csrf": csrf, "default_password": defaultPassword})
+	respond(w, 200, map[string]any{"user": u.Name, "role": u.Role, "personal": u.Revision != 0, "pages": s.rights(r, u), "csrf": csrf, "default_password": defaultPassword})
 }
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
+	_ = s.Store.LogAuditActor(r.Context(), requestIdentity(r).Name, "access.logout", 0)
 	if c, e := r.Cookie("gfw_session"); e == nil {
 		s.mu.Lock()
 		delete(s.sessions, c.Value)
@@ -375,7 +381,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, map[string]bool{"ok": true})
 }
 
-var version = "0.22.7-dev.30"
+var version = "0.22.7-dev.31"
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.Store.Read(r.Context())

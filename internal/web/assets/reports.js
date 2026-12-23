@@ -169,6 +169,7 @@ const trafficReports=(()=>{
   return {page(name){
     reset();sequence++;clearTimeout(timer);
     volumeID++;$('volume-users').replaceChildren();
+    $('geo-form').hidden=!canView('geoUpdate');
     if(name==='analytics'){void vpn(volumeID);void load();void refreshGeo();}
   }};
 })();

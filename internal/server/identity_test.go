@@ -43,3 +43,55 @@ func TestPersonalSessionCannotAdministerOrExportOtherProfiles(t *testing.T) {
 		t.Fatalf("disabled user's session remained valid: %d", w.Code)
 	}
 }
+
+func TestOperatorRoleAndRevoke(t *testing.T) {
+	s, h := setup(t)
+	dir := t.TempDir()
+	if err := s.EnableIdentity(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer s.CloseIdentity()
+	admin := map[string]string{"Authorization": "Bearer " + testToken}
+	if w := request(h, "PUT", "/api/v1/users", `{"name":"alice","source":"local","role":"user","password":"alice test password"}`, admin); w.Code != 200 {
+		t.Fatal(w.Body)
+	}
+	login := request(h, "POST", "/api/v1/auth/login", `{"username":"alice","password":"alice test password"}`, nil)
+	var auth map[string]string
+	if err := json.Unmarshal(login.Body.Bytes(), &auth); err != nil {
+		t.Fatal(err)
+	}
+	cookie := login.Result().Cookies()[0]
+	user := map[string]string{"Cookie": cookie.String(), "X-GFW-CSRF": auth["csrf"]}
+	roles := "/api/v1/access/roles"
+	if w := request(h, "PUT", roles, `{"name":"Отчёты","rights":["journal"],"members":["alice"]}`, admin); w.Code != 200 {
+		t.Fatal(w.Body)
+	}
+	for _, path := range []string{"/access/roles", "/access/sessions", "/users", "/traffic/events", "/config"} {
+		if w := request(h, "GET", "/api/v1"+path, "", user); w.Code != 403 {
+			t.Fatal(path, w.Code)
+		}
+	}
+	if w := request(h, "GET", "/api/v1/audit", "", user); w.Code != 200 {
+		t.Fatal(w.Body)
+	}
+	if w := request(h, "PUT", roles, `{"name":"Отчёты","rights":["journal"],"members":["admin"],"revision":1}`, admin); w.Code != 409 {
+		t.Fatal(w.Code)
+	}
+	if w := request(h, "DELETE", roles, `{"name":"Отчёты","revision":1}`, admin); w.Code != 200 {
+		t.Fatal(w.Body)
+	}
+	if w := request(h, "GET", "/api/v1/audit", "", user); w.Code != 403 {
+		t.Fatal(w.Code)
+	}
+	list := request(h, "GET", "/api/v1/access/sessions", "", admin)
+	var rows []struct{ Ref string }
+	if json.Unmarshal(list.Body.Bytes(), &rows) != nil || len(rows) != 1 || rows[0].Ref == cookie.Value || rows[0].Ref == auth["csrf"] {
+		t.Fatal("session listing")
+	}
+	if w := request(h, "POST", "/api/v1/access/sessions/revoke", `{"ref":"`+rows[0].Ref+`"}`, admin); w.Code != 200 {
+		t.Fatal(w.Body)
+	}
+	if w := request(h, "GET", "/api/v1/auth/me", "", user); w.Code != 401 {
+		t.Fatal(w.Code)
+	}
+}

@@ -47,6 +47,10 @@ func (s *Server) xdpState(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if requestIdentity(r).Role != "admin" {
+		respond(w, 200, map[string]any{"runtime": state.Runtime, "error": state.Error != ""})
+		return
+	}
 	status, err := s.Store.FeedStatus(r.Context())
 	if err != nil {
 		s.internal(w, err)

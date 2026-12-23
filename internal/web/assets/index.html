@@ -31,6 +31,7 @@
   <script src="/assets/reports.js" defer></script>
  <script src="/assets/capture.js" defer></script>
  <script src="/assets/security.js" defer></script>
+ <script src="/assets/access.js" defer></script>
  <script src="/assets/overview.js" defer></script>
  <script src="/assets/xdp.js" defer></script>
  <script src="/assets/flow.js" defer></script>
@@ -1172,6 +1173,19 @@
  <div class="ops-card"><h2>Блокировки XDP</h2><div id="sec-xdp"></div><p class="text-xs text-slate-500">Счётчики с момента запуска профиля. IP отдельных пакетов недоступны.</p></div>
 </div>
 <div class="ops-card"><h2>События</h2><div id="sec-list"></div></div>
+</section>
+<section id="page-access" class="page" hidden>
+<p id="access-error" role="alert" class="text-red-700"></p>
+<div class="ops-card"><div class="ops-tools"><h3>Роли операторов</h3><button class="control" id="role-new">Добавить роль</button></div><div id="role-list"></div></div>
+<div class="ops-card"><h3>Сеансы панели</h3><div id="session-list"></div></div>
+<dialog id="role-dialog"><form id="role-form" class="grid gap-4 p-5"><h3>Права оператора</h3><label>Название роли<input required maxlength="48" name="role"></label>
+<fieldset id="role-rights" class="grid gap-2"><legend>Доступ к разделам</legend></fieldset>
+<fieldset id="role-members" class="grid gap-2"></fieldset>
+<p id="role-error" role="alert" class="text-red-700"></p>
+<div class="ops-tools"><button class="control">Сохранить</button><button type="button" class="control" data-close>Отмена</button></div></form></dialog>
+</section>
+<section id="page-journal" class="page" hidden>
+<div class="ops-card" id="op-journal"></div>
 </section>
 <section id="page-analytics" class="page" hidden>
   <div class="mb-4 rounded-xl border border-slate-200 bg-white p-5">

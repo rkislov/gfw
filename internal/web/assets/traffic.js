@@ -81,7 +81,7 @@ for (const name of ['queue','retention']) {
 }
 
 async function refreshActivity() {
-  if (activityBusy || !$('traffic-activity').open || $('page-traffic').hidden || !isAdmin() || $('app').hidden) return;
+  if (activityBusy || !$('traffic-activity').open || $('page-traffic').hidden || !canView('traffic') || $('app').hidden) return;
   const session=trafficSession;
   activityBusy=true;
   try {
@@ -350,7 +350,7 @@ function scheduleLiveTraffic() {
 }
 async function searchTraffic(page = trafficPage, background = false) {
   stopTrafficSearch();
-  if ($('page-traffic').hidden || !isAdmin() || $('app').hidden) return;
+  if ($('page-traffic').hidden || !canView('traffic') || $('app').hidden) return;
   trafficPage = page;
   const request = trafficRequest;
   const query = new URLSearchParams(new FormData(trafficSearchForm));

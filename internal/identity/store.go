@@ -102,6 +102,9 @@ func initialize(db *sql.DB) error {
 CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY, source TEXT NOT NULL, role TEXT NOT NULL,
  disabled INTEGER NOT NULL, password BLOB, totp BLOB, pending BLOB, pending_until INTEGER NOT NULL DEFAULT 0,
  last_step INTEGER NOT NULL DEFAULT -1, grants TEXT NOT NULL, revision INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS operator_roles(name TEXT PRIMARY KEY, rights TEXT NOT NULL, revision INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS operator_members(username TEXT PRIMARY KEY, role TEXT NOT NULL);
+CREATE TRIGGER IF NOT EXISTS clear_delegation AFTER UPDATE OF role ON users WHEN NEW.role!='user' BEGIN DELETE FROM operator_members WHERE username=NEW.name; END;
 CREATE TABLE IF NOT EXISTS default_credentials(name TEXT PRIMARY KEY);
 `); err != nil {
 		return err
