@@ -125,6 +125,10 @@ func verifyFile(path string, c Candidate) error {
 
 // Inspect package metadata only after checking both the signature and the digest.
 func verifyPackage(path string, c Candidate) error {
+	return verifyNamedPackage(path, c, "gfw")
+}
+
+func verifyNamedPackage(path string, c Candidate, name string) error {
 	if err := verifyFile(path, c); err != nil {
 		return err
 	}
@@ -138,8 +142,11 @@ func verifyPackage(path string, c Candidate) error {
 	if err != nil {
 		return err
 	}
-	p, err := parsePackage(info, runtime.GOARCH)
-	if err != nil || p.name(p.Version) != c.Name || p.Version != c.Version {
+	if !strings.HasPrefix(info, name+" ") {
+		return errors.New("неверное имя пакета")
+	}
+	p, err := parsePackage("gfw"+info[len(name):], runtime.GOARCH)
+	if err != nil || name+strings.TrimPrefix(p.name(p.Version), "gfw") != c.Name || p.Version != c.Version {
 		return errors.New("метаданные пакета не совпали с выпуском")
 	}
 	return nil

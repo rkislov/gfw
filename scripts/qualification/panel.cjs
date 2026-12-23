@@ -91,7 +91,31 @@ await go('access');await click('#role-new');await fill('#role-form [name=role]',
 await p.check('#role-rights [value=analytics]');await p.check('#role-members [value=observer]');await click('#role-form button:not([type=button])');await p.waitForSelector('#role-list tbody button');await shot('access');
 await go('journal');await p.waitForSelector('#op-journal table');
 await go('readiness');await p.waitForSelector('#ready-checks table');await shot('readiness');
-await go('plugins');await click('#plugin-list tbody tr:first-child button');
+// The local panel has no privileged updater. Exercise both click paths
+// against the same contract without installing software on the test host.
+let installedProxy=false;
+await p.route('**/api/v1/updates/plugins**',async route=>{
+ const req=route.request();
+ if(req.method()==='POST'){
+  assert.deepEqual(req.postDataJSON(),{id:'nginx'});
+  assert.ok(req.url().endsWith(installedProxy?'/remove':'/install'));
+  installedProxy=!installedProxy;
+  return route.fulfill({status:202,json:{running:true}});
+ }
+ return route.fulfill({json:{task:{message:''},release:'0.22.7-dev.40',entries:[
+  {id:'nginx',engine:installedProxy?'1.28':'',installed:installedProxy?'0.22.7~dev.40':'',dependencies:['nginx']},
+  {id:'haproxy',engine:'3.2',installed:''}
+ ]}});
+});
+await go('plugins');
+await click('#service-plugins tr:first-child button:has-text("Установить")');
+await p.waitForSelector('#service-plugins button:has-text("Настроить")');
+assert.ok(installedProxy);
+await shot('service-plugins');
+await click('#service-plugins button:has-text("Удалить")');
+await p.waitForSelector('#service-plugins tr:first-child button:has-text("Установить")');
+assert.ok(!installedProxy);
+await click('#plugin-list tbody tr:first-child button');
 if(process.env.GFW_PLUGIN_MIRROR)assert.match(await p.innerText('#plugin-source'),/Подпись проверена/);
 await p.waitForSelector('#plugin-installed tbody button');
 assert.ok(await p.evaluate(()=>document.querySelector('#plugin-list td:last-child').clientWidth>=135));
@@ -171,6 +195,7 @@ await op.click('#personal-login button');await op.waitForSelector('#report-form'
 assert.equal(await op.isVisible('#geo-form'),false);
 assert.equal(await op.locator('#navigation a[data-page=plugins]').count(),0);
 assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/plugins')).status),403);
+assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/updates/plugins')).status),403);
 assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/proxies/nginx')).status),403);
 await op.close();
 assert.deepEqual(errors,[]);

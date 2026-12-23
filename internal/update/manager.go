@@ -62,12 +62,13 @@ type view struct {
 type manager struct {
 	sync.Mutex
 	view
-	dir, run string
-	gh       github
-	host     host
-	guard    io.Closer
-	now      func() time.Time
-	restart  func()
+	dir, run   string
+	gh         github
+	host       host
+	guard      io.Closer
+	pluginTask serviceTask
+	now        func() time.Time
+	restart    func()
 }
 
 func open(dir, run string, h host, g github) (*manager, error) {

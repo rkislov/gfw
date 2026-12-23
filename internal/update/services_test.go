@@ -1,0 +1,155 @@
+package update
+
+import (
+	"errors"
+	"fmt"
+	"net/http/httptest"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestNativePluginLifecycle(t *testing.T) {
+	for _, ubuntu := range []bool{false, true} {
+		for _, id := range []string{"nginx", "haproxy"} {
+			for _, prior := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/ubuntu=%t/existing=%t", id, ubuntu, prior), func(t *testing.T) {
+					plugin := "gfw-" + id
+					file := "/var/lib/gfw-update/" + plugin + ".rpm"
+					if ubuntu {
+						file = strings.TrimSuffix(file, "rpm") + "deb"
+					}
+					installed := map[string]string{"gfw": "41", "systemd": "1", "other": "1"}
+					if prior {
+						installed[id] = "2"
+					}
+					masked, checked := false, false
+					pm := packageManager{dir: t.TempDir(), ubuntu: ubuntu}
+					pm.run = func(cmd string, args ...string) (string, error) {
+						switch {
+						case cmd == "/usr/bin/dpkg-query" || cmd == "/usr/bin/rpm" && args[0] == "-qa":
+							var s string
+							for name, v := range installed {
+								s += name + " " + v + " installed\n"
+							}
+							return s, nil
+						case cmd == apt:
+							if !slices.Contains(args, "--no-remove") || args[len(args)-1] != file || ubuntu != slices.Contains(args, "--no-install-recommends") {
+								t.Fatal(args)
+							}
+							if args[0] == "-s" {
+								checked = true
+								plan := "Inst " + plugin + " (1 localhost)\n"
+								if !prior {
+									plan += "Inst " + id + " (2)\nInst libshared (1)\nInst libowned (1)\nInst libmanual (1)\nInst libupdated (1)\n"
+								}
+								return plan, nil
+							}
+							if args[0] != "-y" || !checked || masked == prior {
+								t.Fatal(args, masked)
+							}
+							installed[plugin] = "1"
+							if !prior {
+								installed[id] = "2"
+								for _, lib := range []string{"libshared", "libowned", "libmanual", "libupdated"} {
+									installed[lib] = "1"
+								}
+							}
+							return "", nil
+						case cmd == systemctl:
+							if args[0] == "is-active" {
+								return "", nil
+							}
+							if prior {
+								t.Fatalf("touched existing service: %v", args)
+							}
+							switch args[0] {
+							case "mask":
+								masked = true
+							case "unmask":
+								masked = false
+							case "disable":
+							case "show":
+								return map[string]string{"--property=LoadState": "not-found", "--property=ActiveState": "inactive", "--property=UnitFileState": "disabled"}[args[1]], nil
+							default:
+								t.Fatal(args)
+							}
+							return "", nil
+						case cmd == "/usr/bin/apt-mark":
+							return "other\n" + id + "\nlibshared\nlibowned\nlibupdated", nil
+						case cmd == "/usr/bin/dpkg" || cmd == "/usr/bin/rpm":
+							if (cmd == "/usr/bin/dpkg") != ubuntu {
+								t.Fatal(cmd)
+							}
+							if slices.Contains(args, "libshared") {
+								return "", errors.New("needed by other")
+							}
+							if args[0] == "--no-act" || args[0] == "--test" {
+								return "", nil
+							}
+							for _, name := range args[1:] {
+								delete(installed, name)
+							}
+							return "", nil
+						}
+						t.Fatal(cmd, args)
+						return "", nil
+					}
+					if _, err := pm.install(id, file); err != nil || masked {
+						t.Fatal(err)
+					}
+					if !prior {
+						installed["libupdated"] = "2"
+					}
+					if _, err := pm.remove(id); err != nil {
+						t.Fatal(err)
+					}
+					if installed[plugin] != "" || (installed[id] != "") != prior || installed["other"] == "" || installed["libowned"] != "" {
+						t.Fatal(installed)
+					}
+					if !prior && (installed["libshared"] == "" || installed["libmanual"] == "" || installed["libupdated"] != "2") {
+						t.Fatal(installed)
+					}
+					if _, err := os.Stat(pm.receipt(id)); !os.IsNotExist(err) {
+						t.Fatal(err)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestNativePluginRefuseUnexpectedPlan(t *testing.T) {
+	for _, bad := range []string{"Remv openssh-server", "Purg gfw", "Inst gfw [1] (2)", "Inst -other (1)", "Inst systemd (1)"} {
+		if _, e := newDependencies("Inst gfw-nginx (1)\n"+bad, "gfw-nginx", map[string]string{"systemd": "1"}); e == nil {
+			t.Fatal(bad)
+		}
+	}
+}
+
+func TestNativePluginOnlyFixedIDsAndIdleUpdater(t *testing.T) {
+	for _, tc := range []struct {
+		body             string
+		pending, running bool
+		want             int
+	}{
+		{`{"id":"other"}`, false, false, 409},
+		{`{"id":"nginx","url":"https://example.com/"}`, false, false, 400},
+		{`{"id":"nginx"}`, true, false, 409},
+		{`{"id":"haproxy"}`, false, true, 409},
+	} {
+		m := &manager{}
+		if tc.pending {
+			m.Pending = &transaction{}
+		}
+		m.pluginTask.Running = tc.running
+		r := httptest.NewRequest("POST", "/plugins/install", strings.NewReader(tc.body))
+		r.Header.Set("X-GFW-Actor", "admin")
+		w := httptest.NewRecorder()
+		m.ServeHTTP(w, r)
+		if w.Code != tc.want {
+			t.Fatal(w.Code)
+		}
+	}
+}

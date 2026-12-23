@@ -133,7 +133,11 @@ const proxyView=(()=>{
     }catch(e){
       if(seq!==id)return;
       message(e.message,true);
-      if(!state)$('proxy-status').textContent='Нет связи с пакетом gfw-'+engine;
+      if(!state){
+        $('proxy-status').textContent='Нет связи с пакетом gfw-'+engine;
+        const link=node('a','Перейти к установке плагинов','ops-action');
+        link.href='#plugins';$('proxy-controls').replaceChildren(link);
+      }
     }finally{
       if(seq===id){busy=false;if(state)draw();}
     }

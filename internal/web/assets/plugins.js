@@ -30,11 +30,59 @@ const pluginsView=(()=>{
       if(seq===id)void page('plugins');
     }catch(e){if(id===seq)$('plugin-error').textContent=e.message;}
   }
+  let serviceTimer;
+  const services={nginx:'Nginx',haproxy:'HAProxy'};
+  async function changeService(entry,release){
+    const remove=!!entry.installed;
+    const prompt=remove?
+      'Остановить и удалить gfw-'+entry.id+'? Активные подключения этого плагина прервутся. Профиль и TLS останутся на диске.'+
+      (entry.dependencies?.length?' Из установленных GFW зависимостей будут удалены только ненужные ('+entry.dependencies.join(', ')+').':' Ранее установленные пакеты ОС останутся.') :
+      'Установить gfw-'+entry.id+' '+release+' и недостающие зависимости через APT?'+
+      (entry.engine?' Уже установленный '+services[entry.id]+' сохранится.':'')+
+      ' Если на диске остался подтверждённый профиль, он снова запустится.';
+    if(!confirm(prompt))return;
+    const id=++seq;
+    clearTimeout(serviceTimer);
+    $('service-plugins').replaceChildren();
+    $('service-result').textContent='Запуск операции…';
+    try{
+      await api('/updates/plugins/'+(remove?'remove':'install'),{method:'POST',body:JSON.stringify({id:entry.id})});
+      if(id===seq)void loadServices(id);
+    }catch(e){if(id===seq)$('service-result').textContent=e.message;}
+  }
+  async function loadServices(id){
+    clearTimeout(serviceTimer);
+    const result=$('service-result');
+    try{
+      const data=await api('/updates/plugins');
+      if(id!==seq)return;
+      result.classList.toggle('text-red-700',data.task.failed);
+      result.textContent=data.pending?'Дождитесь завершения обновления GFW.':data.task.message;
+      if(data.task.running||data.pending){
+        $('service-plugins').replaceChildren();
+        serviceTimer=setTimeout(()=>{if(id===seq)void loadServices(id);},2000);
+        return;
+      }
+      policyTable('service-plugins',['Плагин','Пакет GFW','Пакет ОС','Действия'],data.entries.map(entry=>{
+        const actions=node('div','','ops-tools');
+        if(entry.installed)actions.append(btn('Настроить',()=>{location.hash=entry.id;}));
+        actions.append(btn(entry.installed?'Удалить':'Установить',()=>changeService(entry,data.release)));
+        return [services[entry.id],entry.installed||'Доступен '+data.release,entry.engine||'Будет установлен',actions];
+      }),'Нет доступных системных плагинов');
+    }catch(e){
+      if(id!==seq)return;
+      result.textContent=e.message;
+      $('service-plugins').replaceChildren();
+    }
+  }
+  $('service-refresh').onclick=()=>loadServices(seq);
   const headers=['Название','Тип','Версия','Назначение','Действия'];
   const row=(m,buttons)=>[m.name,m.kind==='report'?'Отчёт':'Фильтр',String(m.version),m.description,buttons];
   async function page(key,force=false){
     const id=++seq;
+    clearTimeout(serviceTimer);
     if(key!=='plugins')return;
+    void loadServices(id);
     $('plugin-error').textContent='';$('plugin-source').textContent='Загрузка…';
     $('plugin-list').replaceChildren();$('plugin-installed').replaceChildren();
     try{

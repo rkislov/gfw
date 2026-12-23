@@ -1225,8 +1225,11 @@
  </dialog>
 </section>
 <section class="page" hidden id="page-plugins">
- <div class="ops-card"><h2>Пакеты служб</h2><p>Устанавливаются пакетным менеджером ОС. Настройки и состояние доступны в разделе «Службы».</p>
- <div class="ops-tools"><a href="#nginx" class="ops-action">Nginx · обратный прокси</a><a href="#haproxy" class="ops-action">HAProxy · балансировка</a></div></div>
+ <div class="ops-card">
+  <div class="ops-tools"><h2>Системные плагины</h2><button class="control" id="service-refresh">Обновить состояние</button></div>
+  <p>Пакеты GFW загружаются из подписанного выпуска на GitHub. Зависимости устанавливает APT из репозиториев этой системы.</p>
+  <p id="service-result" role="status"></p><div id="service-plugins"></div>
+ </div>
  <details class="ops-card"><summary>Зеркало и автообновление каталога</summary>
  <form id="mirror-form" class="grid gap-3">
  <label>Источник<select class="control" name="mode"><option value="system">Из настроек службы</option><option value="builtin">Встроенный каталог</option><option value="official">GFW · rkislov.github.io</option><option value="custom">Своё зеркало HTTPS</option></select></label>

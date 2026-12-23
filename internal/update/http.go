@@ -39,6 +39,15 @@ func (m *manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer m.Unlock()
+	if r.Method == "GET" && r.URL.Path == "/plugins" {
+		info, err := m.serviceInfo()
+		if err != nil {
+			fail(503, err.Error())
+			return
+		}
+		_ = json.NewEncoder(w).Encode(info)
+		return
+	}
 	if r.Method == "GET" && r.URL.Path == "/state" {
 		_ = json.NewEncoder(w).Encode(m.view)
 		return
@@ -54,8 +63,20 @@ func (m *manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(400, "Проверьте параметры")
 		return
 	}
+	if m.pluginTask.Running {
+		fail(409, "Выполняется операция с плагином")
+		return
+	}
 	var e error
 	switch r.URL.Path {
+	case "/plugins/install", "/plugins/remove":
+		if err := m.startServiceTask(in.ID, r.URL.Path == "/plugins/remove", actor); err != nil {
+			fail(409, err.Error())
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(m.pluginTask)
+		return
 	case "/check":
 		ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 		defer cancel()

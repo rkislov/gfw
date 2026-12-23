@@ -3,7 +3,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 arch=${GFW_PACKAGE_ARCH:-$(go env GOARCH)}
-version=0.22.7-dev.40
+version=0.22.7-dev.41
 case "$arch" in amd64) rpmarch=x86_64;; arm64) rpmarch=aarch64;; *) exit 2;; esac
 out="dist/v$version"
 mkdir -p "$out"
