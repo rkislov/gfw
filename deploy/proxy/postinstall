@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+if [ -d /run/systemd/system ]; then
+ systemctl daemon-reload
+ systemctl enable gfw-@ENGINE@.socket gfw-@ENGINE@.service
+ systemctl start gfw-@ENGINE@.socket
+ systemctl restart gfw-@ENGINE@.service
+fi

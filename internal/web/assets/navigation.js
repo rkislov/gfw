@@ -66,6 +66,8 @@ const panelNav = (() => {
     access:['Роли и сеансы','Роли дополняют личный кабинет. Права проверяются при каждом запросе.'],
     journal:['Журнал действий','Изменения настроек, входы, выходы и отзыв сеансов.'],
     readiness:['Готовность системы','Целостность хранилищ, свободное место и зависимости шлюза.'],
+    nginx:['Nginx','Публикация сайтов по HTTP и HTTPS. Правила межсетевого экрана задаются отдельно.'],
+    haproxy:['HAProxy','Балансировка HTTP, HTTPS и TCP с проверкой доступности серверов.'],
     plugins:['Плагины','Установленные расширения и каталог.'],
     analytics:['Аналитика трафика',''],
     routes:['Статические маршруты',''], multiwan:['Шлюзы и Multi-WAN',''], qos:['Управление полосой QoS',''],
@@ -90,7 +92,7 @@ const panelNav = (() => {
     ids:{ids:'Настройки IDS / IPS',idset:'Подписки ET',idspolicy:'Правила и IOC',alerts:'События',ioc:'Проверка файла',idslog:'Журнал Suricata'},
     capture:{capture:'Новый захват',captures:'Сеансы и файлы PCAP'}
   };
-  const views = {backupSchedule:'backups',backupHistory:'backups',qos:'network',redirect:'nat',health:'overview',bandwidth:'overview',running:'monitor',notifications:'monitor',incidents:'monitor'};
+  const views = {nginx:'proxy',haproxy:'proxy',backupSchedule:'backups',backupHistory:'backups',qos:'network',redirect:'nat',health:'overview',bandwidth:'overview',running:'monitor',notifications:'monitor',incidents:'monitor'};
   for (const [key,label] of Object.entries({health:'Загрузка системы',bandwidth:'Трафик и XDP',running:'Состояние служб',incidents:'История событий',notifications:'Уведомления и восстановление'})) titles[key]=[label,''];
   for (const [module,items] of Object.entries(modules)) {
     for (const [key,label] of Object.entries(items)) {
@@ -146,7 +148,7 @@ const panelNav = (() => {
     ['vpn','VPN',{IPsec:modules.ipsec,OpenVPN:modules.openvpn,WireGuard:modules.wireguard}],
     ['services','Службы',{
       'DHCP · GoDHCP':modules.dhcp,...modules.netservices, 'DNS · GoDNS':{dns:modules.dns.dns,zones:modules.dns.zones},
-      'Suricata · IDS / IPS':modules.ids, feed:'Security Feed',fess:'Reverse proxy и WAF'
+      'Suricata · IDS / IPS':modules.ids, feed:'Security Feed',fess:'Reverse proxy и WAF', nginx:'Nginx', haproxy:'HAProxy'
     }]
   ];
   const related = [

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rkislov/gfw/internal/monitor"
@@ -14,7 +15,13 @@ import (
 
 const officialMirror = "https://rkislov.github.io/gfw/plugins/v1/index.json"
 
+type mirrorResult struct {
+	expires time.Time
+	failed  bool
+}
+
 type mirrorState struct {
+	last atomic.Pointer[mirrorResult]
 	sync.Mutex
 	source    plugins.Source
 	path, key string
@@ -69,6 +76,7 @@ func (s *Server) setMirror(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.source, m.path, m.key, m.checked, m.catalog, m.problem = c, path, key, time.Now(), cat, ""
+	m.publishResult()
 	respond(w, 200, map[string]bool{"ok": true})
 }
 
@@ -90,6 +98,7 @@ func (s *Server) refreshMirror(ctx context.Context, force bool) error {
 	if !force && time.Since(m.checked) < time.Duration(c.Minutes)*time.Minute {
 		return nil
 	}
+	defer m.publishResult()
 	cat, e := fetchCatalog(ctx, c, path, key)
 	m.checked = time.Now()
 	if e != nil {
@@ -117,21 +126,23 @@ func (s *Server) RunMirrors(ctx context.Context) {
 	}
 }
 
+// Keep the last complete check visible while a refresh holds the catalog lock.
+func (m *mirrorState) publishResult() {
+	m.last.Store(&mirrorResult{expires: m.catalog.Expires, failed: m.problem != ""})
+}
+
 func (m *mirrorState) health(now time.Time) monitor.Check {
 	const id = "plugin-mirror"
 	const title = "Каталог плагинов"
-	if !m.TryLock() {
-		return monitor.Check{ID: id, Name: title, State: "unknown", Detail: "Проверка каталога"}
-	}
-	defer m.Unlock()
-	if m.checked.IsZero() {
+	result := m.last.Load()
+	if result == nil {
 		return monitor.Check{ID: id, Name: title, State: "unknown", Detail: "Ожидается первая проверка"}
 	}
-	if m.problem != "" {
+	if result.failed {
 		return monitor.Probe(id, title, true, false, "Не удалось проверить обновление. Проверьте подключение и ключ зеркала")
 	}
-	if m.catalog.Expires.IsZero() {
+	if result.expires.IsZero() {
 		return monitor.Probe(id, title, false, true, "")
 	}
-	return monitor.Probe(id, title, true, m.catalog.Expires.After(now.Add(7*24*time.Hour)), "Подпись действует до "+m.catalog.Expires.UTC().Format("2006-01-02 15:04 UTC"))
+	return monitor.Probe(id, title, true, result.expires.After(now.Add(7*24*time.Hour)), "Подпись действует до "+result.expires.UTC().Format("2006-01-02 15:04 UTC"))
 }

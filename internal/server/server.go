@@ -130,6 +130,7 @@ func (s *Server) Handler() http.Handler {
 	s.identityRoutes(api)
 	s.sysctlRoutes(api)
 	s.pkiRoutes(api)
+	s.proxyRoutes(api)
 	s.feedRoutes(api)
 	s.idsRoutes(api)
 	s.fessRoutes(api)
@@ -391,7 +392,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, map[string]bool{"ok": true})
 }
 
-var version = "0.22.7-dev.39"
+var version = "0.22.7-dev.40"
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.Store.Read(r.Context())

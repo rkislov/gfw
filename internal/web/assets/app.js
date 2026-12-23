@@ -91,6 +91,7 @@ function page(name) {
   queueMonitor.page(name);
   trafficReports.page(name);
   pluginsView.page(name);
+  proxyView.page(name);
   readinessView.page(name);
   accessView.page(name);
   securityView.page(name);
@@ -318,6 +319,7 @@ async function refreshAudit() {
 async function refresh(initial=false) {
   $('message').hidden = true;
   if(initial!==true){
+    if (!$('page-proxy').hidden) return proxyView.reload();
     if (!$('page-plugins').hidden) return pluginsView.page('plugins');
     if (!$('page-security').hidden) return securityView.page('security');
     if (!$('page-access').hidden) return accessView.page('access');

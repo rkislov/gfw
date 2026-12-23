@@ -134,8 +134,28 @@ assert.equal(await p.inputValue('#pki-acme-form [name=directory_url]'),'https://
 await go('vrrp');
 await p.waitForSelector('#advanced-vrrp');
 await shot('ha');
+await p.route('**/api/v1/proxies/*',r=>r.fulfill({json:{revision:'test',running:true,deadline:0,message:'Настройки подтверждены',config:{enabled:true,
+  pools:[{name:'shop',algorithm:'roundrobin'}],
+  servers:[{name:'web1',address:'10.0.0.2',port:8080,weight:1,backup:false,pool:'shop'}],
+  frontends:[{name:'public',address:'192.0.2.1',port:80,mode:'http',host:'store.example.org',pool:'shop'}],routes:[]}}}));
+for(const engine of ['nginx','haproxy']){
+ await go(engine);
+ await p.waitForSelector('#proxy-editor:not([hidden])');
+ await click('#proxy-tabs button:nth-child(2)');
+ await click('#proxy-add');
+ await fill('#proxy-fields [name=name]','web2');
+ await fill('#proxy-fields [name=address]','10.0.0.3');
+ await click('#proxy-form [type=submit]');
+ await p.waitForSelector('#proxy-table tbody tr:nth-child(2)');
+ await shot(engine);
+ await click('#proxy-tabs button:nth-child(3)');
+ await click('#proxy-add');
+ await p.selectOption('#proxy-fields [name=mode]','https');
+ assert(await p.isVisible('#proxy-fields [name=certificate]'));
+ await click('#proxy-cancel');
+}
 await p.setViewportSize({width:390,height:844});
-for (const key of ['vrrp','setup','pki','security','access','journal','readiness','plugins','traffic','qos','analytics','diagnose','ports','nat','peers','zones','pools']){
+for (const key of ['nginx','haproxy','vrrp','setup','pki','security','access','journal','readiness','plugins','traffic','qos','analytics','diagnose','ports','nat','peers','zones','pools']){
  await go(key);
  await p.waitForTimeout(140);
  const width=await p.evaluate(()=>document.documentElement.scrollWidth);console.log(key,width);
@@ -151,6 +171,7 @@ await op.click('#personal-login button');await op.waitForSelector('#report-form'
 assert.equal(await op.isVisible('#geo-form'),false);
 assert.equal(await op.locator('#navigation a[data-page=plugins]').count(),0);
 assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/plugins')).status),403);
+assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/proxies/nginx')).status),403);
 await op.close();
 assert.deepEqual(errors,[]);
 console.log('PASS lists, NAT, diagnostics, reports, CSV, queue UI, security, flags, roles, readiness, plugins');

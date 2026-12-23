@@ -34,6 +34,7 @@
  <script src="/assets/access.js" defer></script>
  <script src="/assets/readiness.js" defer></script>
  <script src="/assets/plugins.js" defer></script>
+ <script src="/assets/proxies.js" defer></script>
  <script src="/assets/overview.js" defer></script>
  <script src="/assets/xdp.js" defer></script>
  <script src="/assets/flow.js" defer></script>
@@ -1204,7 +1205,28 @@
 <div class="ops-card"><div class="ops-tools"><h3>Проверка конфигурации</h3><button class="control" id="ready-export" disabled>Скачать отчёт</button></div><p role="status" id="ready-state"></p><div id="ready-checks"></div></div>
 <div class="ops-card" id="ready-steps"><h3>Восстановление после сбоя</h3><ol class="list-decimal pl-5 space-y-2"><li>В разделе <a class="text-link" href="#backups">Резервные копии</a> скачайте текущую копию на другой носитель. Проверьте нужный архив кнопкой «Проверить».</li><li>Сверьте LAN, параметры агента и доступ к консоли. Выберите «Восстановить» и задайте время для проверки доступа.</li><li>Войдите с учётной записью из копии. Проверьте SSH и панель с WAN и LAN. Подтвердите результат до истечения таймера или дождитесь автоматического отката.</li></ol></div>
 </section>
+<section class="page" hidden id="page-proxy">
+ <div class="ops-card">
+  <div class="ops-tools"><h3 id="proxy-status"></h3><div id="proxy-controls" class="ops-tools"></div></div>
+  <p id="proxy-message" role="status" class="mt-3 text-sm text-slate-600"></p>
+ </div>
+ <div id="proxy-editor" class="ops-card" hidden>
+  <div id="proxy-tabs" class="ops-tools"></div>
+  <div class="ops-tools mt-4"><h3 id="proxy-section"></h3><button type="button" class="control primary" id="proxy-add">+ Добавить</button></div>
+  <p class="mt-2 text-sm text-slate-600" id="proxy-hint"></p><div id="proxy-table"></div>
+ </div>
+ <dialog id="proxy-modal" class="rounded-xl p-6 w-full max-w-xl">
+  <form id="proxy-form" class="grid gap-4">
+   <h2 class="text-lg font-semibold" id="proxy-title"></h2>
+   <div id="proxy-fields" class="grid gap-3"></div>
+   <p role="alert" id="proxy-warning" class="text-red-700"></p>
+   <div class="ops-tools"><button class="control primary" type="submit">Внести в черновик</button><button type="button" class="control" id="proxy-cancel">Отмена</button></div>
+  </form>
+ </dialog>
+</section>
 <section class="page" hidden id="page-plugins">
+ <div class="ops-card"><h2>Пакеты служб</h2><p>Устанавливаются пакетным менеджером ОС. Настройки и состояние доступны в разделе «Службы».</p>
+ <div class="ops-tools"><a href="#nginx" class="ops-action">Nginx · обратный прокси</a><a href="#haproxy" class="ops-action">HAProxy · балансировка</a></div></div>
  <details class="ops-card"><summary>Зеркало и автообновление каталога</summary>
  <form id="mirror-form" class="grid gap-3">
  <label>Источник<select class="control" name="mode"><option value="system">Из настроек службы</option><option value="builtin">Встроенный каталог</option><option value="official">GFW · rkislov.github.io</option><option value="custom">Своё зеркало HTTPS</option></select></label>

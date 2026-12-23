@@ -110,6 +110,12 @@ func TestMirrorExpiryAndLastGood(t *testing.T) {
 	}
 	check()
 	m := &s.mirror
+	m.Lock()
+	duringRefresh := m.health(now)
+	m.Unlock()
+	if duringRefresh.State != "ok" {
+		t.Fatal("lost health during refresh")
+	}
 	if m.health(now).State != "ok" || m.health(now.Add(2*24*time.Hour)).State != "error" {
 		t.Fatal("expiry warning")
 	}

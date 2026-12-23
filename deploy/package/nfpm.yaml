@@ -61,7 +61,7 @@ contents:
     dst: /usr/share/gfw/gfw-routing.conf
   - src: ./README.md
     dst: /usr/share/doc/gfw/README.md
-  - src: ./docs/
+  - src: __GFW_BIN_DIR__/docs/
     dst: /usr/share/doc/gfw/
     type: tree
   - src: ./LICENSE

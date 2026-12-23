@@ -2,7 +2,7 @@
 set -eu
 cd "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 gfw_arch=${GFW_PACKAGE_ARCH:-$(go env GOARCH)}
-gfw_version=${GFW_PACKAGE_VERSION:-0.22.7-dev.39}
+gfw_version=${GFW_PACKAGE_VERSION:-0.22.7-dev.40}
 gfw_build=${GFW_PACKAGE_RELEASE:-1}
 case "$gfw_build" in ''|0*|*[!0-9]*) echo 'Invalid package release' >&2; exit 1;; esac
 gfw_target=${1:-altp10}
@@ -59,6 +59,11 @@ for gfw_command in gfwd gfw-agent; do
         -ldflags "-X github.com/rkislov/gfw/internal/server.version=$gfw_version" \
         -o "$gfw_stage/$gfw_command" "./cmd/$gfw_command"
 done
+# Use the release manifest even when building outside a Git checkout.
+while IFS= read -r doc; do
+    mkdir -p "$gfw_stage/$(dirname "$doc")"
+    cp "$doc" "$gfw_stage/$doc"
+done < deploy/package/docs.list
 mkdir "$gfw_stage/go-licenses"
 gfw_go_root=$(go env GOROOT)
 cp "$gfw_go_root/LICENSE" "$gfw_go_root/PATENTS" "$gfw_stage/go-licenses/"
