@@ -24,6 +24,9 @@ type Report struct {
 // Only use fixed SQL expressions. Count a connection once when it closes,
 // not on each conntrack update. NFLOG has per-packet bytes, not flow bytes.
 func (c *ClickHouse) Report(ctx context.Context, args url.Values) (Report, error) {
+	return c.ReportGeo(ctx, args, "")
+}
+func (c *ClickHouse) ReportGeo(ctx context.Context, args url.Values, slot string) (Report, error) {
 	var out Report
 	field := args.Get("field")
 	expr := map[string]string{
@@ -37,7 +40,11 @@ func (c *ClickHouse) Report(ctx context.Context, args url.Values) (Report, error
 		if field == "dst_country" {
 			col = "dst"
 		}
-		expr = fmt.Sprintf(`multiIf(isIPv4String(%[1]s),dictGetOrDefault('gfw_geoip','country',tuple(toUInt32(toIPv4OrDefault(%[1]s))),'—'),isIPv6String(%[1]s),dictGetOrDefault('gfw_geoip','country',tuple(IPv6StringToNum(%[1]s)),'—'),'—')`, col)
+		dictionary := "gfw_geoip"
+		if slot == "a" || slot == "b" {
+			dictionary += "_" + slot
+		}
+		expr = fmt.Sprintf(`multiIf(isIPv4String(%[1]s),dictGetOrDefault('%[2]s','country',tuple(toUInt32(toIPv4OrDefault(%[1]s))),'—'),isIPv6String(%[1]s),dictGetOrDefault('%[2]s','country',tuple(IPv6StringToNum(%[1]s)),'—'),'—')`, col, dictionary)
 	}
 	minutes, err := strconv.Atoi(args.Get("minutes"))
 	limit, e := strconv.Atoi(args.Get("limit"))
@@ -59,7 +66,7 @@ func (c *ClickHouse) Report(ctx context.Context, args url.Values) (Report, error
 	b, err := c.request(ctx, sql, nil, url.Values{"max_execution_time": {"7"}, "max_threads": {"2"}, "max_memory_usage": {"268435456"}})
 	if err != nil {
 		if geo {
-			return out, fmt.Errorf("GeoIP недоступен. Проверьте словарь gfw_geoip в ClickHouse. %w", err)
+			return out, fmt.Errorf("GeoIP недоступен. Проверьте установку базы стран и права ClickHouse. %w", err)
 		}
 		return out, err
 	}

@@ -1157,6 +1157,25 @@
   </div>
 </section>
 <section id="page-analytics" class="page" hidden>
+  <div class="mb-4 rounded-xl border border-slate-200 bg-white p-5">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <h2 class="font-semibold">База стран GeoIP</h2>
+        <p id="geo-state" class="mt-1 text-sm text-slate-600" role="status">Проверка…</p>
+      </div>
+      <form id="geo-form" class="flex flex-wrap items-end gap-2">
+        <label>Автопроверка<select name="interval_hours" disabled>
+          <option value="0">Выключена</option><option value="24">Каждый день</option>
+          <option value="72">Раз в 3 дня</option><option value="168">Раз в неделю</option>
+        </select></label>
+        <button id="geo-save" class="control" disabled>Сохранить</button>
+        <button id="geo-install" class="rounded-lg bg-teal-700 px-4 py-2 text-sm text-white" type="button" disabled>Установить базу</button>
+      </form>
+    </div>
+    <p id="geo-error" class="text-sm text-red-700" role="alert"></p>
+    <p id="geo-dates" class="mt-2 text-xs text-slate-600"></p>
+    <p class="mt-2 text-xs text-slate-600"><a href="https://db-ip.com/" target="_blank" rel="noopener noreferrer" class="text-teal-700">IP Geolocation by DB-IP</a> · Country Lite · <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a> · Новая база выходит раз в месяц. Сопоставление адресов выполняется в ClickHouse.</p>
+  </div>
   <div class="rounded-xl border border-slate-200 bg-white p-5">
     <form id="report-form" class="flex flex-wrap items-end gap-3">
       <label>Данные<select name="mode"><option value="flows">Завершённые соединения</option><option value="blocks">Блокировки NFLOG</option></select></label>

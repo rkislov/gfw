@@ -10,7 +10,7 @@ const trafficReports=(()=>{
     form.querySelector('option[value="rule"]').disabled=!blocks;
     if(!blocks && fields.field.value==='rule')fields.field.value='src';
     const note=fields.field.value==='app'?' Приложения определены предположительно по порту и протоколу.':
-      fields.field.value.endsWith('_country')?' Нужен локальный словарь gfw_geoip.':'';
+      fields.field.value.endsWith('_country')?' «—» означает частный адрес или неизвестную страну.':'';
     $('report-context').textContent=(blocks?'Учитываются только зарегистрированные пакеты drop и reject.':'Байты в обе стороны за всё время соединений, завершённых в выбранном периоде.')+note;
   }
   async function load(){
@@ -49,5 +49,46 @@ const trafficReports=(()=>{
   };
   form.onchange=reset;
   form.onsubmit=e=>{e.preventDefault();void load();};
-  return {page(name){reset();if(name==='analytics')void load();}};
+  const geo=$('geo-form'),interval=geo.elements.interval_hours,install=$('geo-install'),apply=$('geo-save');
+  let timer,sequence=0,previous=0;
+  function busy(value){
+    install.disabled=interval.disabled=value;
+    apply.disabled=value||+interval.value===previous;
+  }
+  interval.onchange=()=>{apply.disabled=+interval.value===previous;};
+  async function refreshGeo(method='GET'){
+    const id=++sequence;
+    clearTimeout(timer);
+    busy(true);
+    $('geo-error').textContent='';
+    try{
+      const payload=method==='PUT'?{interval_hours:+interval.value}:{};
+      const {state:g,running,ready,next}=await api('/traffic/geoip',{method,body:method==='GET'?undefined:JSON.stringify(payload)});
+      if(id!==sequence)return;
+      previous=g.interval_hours;
+      interval.value=String(previous);
+      const current=g.slot?g.edition+' · '+g.prefixes.toLocaleString('ru')+' префиксов':'База DB-IP не установлена';
+      $('geo-state').textContent=!ready?'Для установки подключите ClickHouse':running?'Обновление… · '+current:current;
+      const date=t=>t&&!t.startsWith('0001')?new Date(t).toLocaleString('ru'):'';
+      $('geo-dates').textContent=[['Установлена',g.updated],['Проверена',g.checked],['Следующая проверка',next]]
+        .filter(([,t])=>date(t)).map(([label,t])=>label+' '+date(t)).join('  ·  ');
+      $('geo-error').textContent=g.error+(g.error&&g.slot?' Сохранена предыдущая версия.':'');
+      install.textContent=g.slot?'Обновить сейчас':'Установить базу';
+      busy(running||!ready);
+      if(running)timer=setTimeout(()=>void refreshGeo(),2500);
+      else if(!ready)timer=setTimeout(()=>void refreshGeo(),15000);
+      else if(g.slot&&!g.error&&fields.field.value.endsWith('_country')&&$('report-data').childElementCount===0)void load();
+    }catch(error){
+      if(id!==sequence)return;
+      $('geo-error').textContent=error.message;
+      busy(false);
+      if(method==='GET')timer=setTimeout(()=>void refreshGeo(),10000);
+    }
+  }
+  geo.onsubmit=e=>{e.preventDefault();void refreshGeo('PUT');};
+  install.onclick=()=>void refreshGeo('POST');
+  return {page(name){
+    reset();sequence++;clearTimeout(timer);
+    if(name==='analytics'){void load();void refreshGeo();}
+  }};
 })();

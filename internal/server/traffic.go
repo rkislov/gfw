@@ -18,6 +18,10 @@ import (
 const ackError = "ClickHouse принял события. Агент не подтвердил удаление партии из очереди."
 
 type trafficManager struct {
+	geoMu      sync.Mutex // Serializes GeoIP activation and destination changes. Acquire before mu.
+	geo        geoState
+	geoRunning bool
+	geoStart   chan struct{}
 	// Serialize destination changes with ACKs. Never hold mu over disk or
 	// agent I/O: both the dashboard and the service monitor read it.
 	ackMu       sync.Mutex
@@ -37,7 +41,7 @@ func (s *Server) EnableTraffic(dir string) error {
 	if err != nil {
 		return err
 	}
-	m := &trafficManager{vault: vault}
+	m := &trafficManager{vault: vault, geoStart: make(chan struct{}, 1)}
 	if err = vault.Get("clickhouse", &m.config); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
@@ -46,6 +50,10 @@ func (s *Server) EnableTraffic(dir string) error {
 	}
 	if m.config.URL != "" {
 		m.client = traffic.Connect(m.config)
+		m.geo, err = m.readGeo(m.config)
+		if err != nil {
+			m.geo = geoState{Error: "Ошибка чтения настроек GeoIP. Проверьте резервную копию."}
+		}
 	}
 	s.traffic = m
 	return nil
@@ -53,6 +61,9 @@ func (s *Server) EnableTraffic(dir string) error {
 
 func (s *Server) trafficRoutes(api *http.ServeMux) {
 	api.HandleFunc("GET /api/v1/traffic/status", s.trafficStatus)
+	for _, method := range []string{"GET", "PUT", "POST"} {
+		api.HandleFunc(method+" /api/v1/traffic/geoip", s.geoIP)
+	}
 	api.HandleFunc("GET /api/v1/traffic/storage", s.trafficStorage)
 	api.HandleFunc("GET /api/v1/traffic/activity", s.trafficActivity)
 	api.HandleFunc("PUT /api/v1/traffic/retention", s.trafficRetention)
@@ -106,6 +117,12 @@ func (s *Server) trafficConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	m.ackMu.Lock()
 	defer m.ackMu.Unlock()
+	m.geoMu.Lock()
+	defer m.geoMu.Unlock()
+	if m.geoRunning {
+		fail(w, 409, "Дождитесь обновления GeoIP")
+		return
+	}
 	m.mu.Lock()
 	if conf.URL == "" {
 		conf = traffic.Destination{}
@@ -114,11 +131,18 @@ func (s *Server) trafficConfig(w http.ResponseWriter, r *http.Request) {
 		conf.Password = m.config.Password
 	}
 	m.mu.Unlock()
+	geo, err := m.readGeo(conf)
+	if err != nil {
+		s.internal(w, err)
+		return
+	}
 	if err := m.vault.Put("clickhouse", conf); err != nil {
 		s.internal(w, err)
 		return
 	}
+	m.geo = geo
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.pendingID = ""
 	m.ackFailures = 0
 	m.config = conf
@@ -129,7 +153,6 @@ func (s *Server) trafficConfig(w http.ResponseWriter, r *http.Request) {
 	if conf.URL != "" {
 		m.client = traffic.Connect(conf)
 	}
-	m.mu.Unlock()
 	respond(w, 200, map[string]bool{"ok": true})
 }
 
@@ -368,7 +391,17 @@ func (s *Server) trafficReport(w http.ResponseWriter, r *http.Request) {
 	if c == nil {
 		return
 	}
-	v, err := c.Report(r.Context(), r.URL.Query())
+	s.traffic.geoMu.Lock()
+	slot := s.traffic.geo.Slot
+	s.traffic.mu.Lock()
+	same := s.traffic.client == c
+	s.traffic.mu.Unlock()
+	s.traffic.geoMu.Unlock()
+	if !same {
+		fail(w, 409, "Подключение ClickHouse изменилось")
+		return
+	}
+	v, err := c.ReportGeo(r.Context(), r.URL.Query(), slot)
 	if err != nil {
 		fail(w, 422, err.Error())
 		return
