@@ -17,6 +17,14 @@ var trafficFields = map[string][]string{
 	"sport": {"sport"}, "dport": {"dport"},
 	"proto": {"proto"}, "rule": {"rule"}, "action": {"action"}, "kind": {"kind"},
 	"direction": {"direction"}, "flow_id": {"flow_id"}, "device": {"device"},
+	"nat": {"nat"},
+}
+
+// Conntrack's reply tuple runs in reverse. Both sides can change in one flow.
+var natConditions = map[string]string{
+	"nat":  "nat = 1",
+	"snat": "nat = 1 AND reply_dst != '' AND (src != reply_dst OR sport != reply_dport)",
+	"dnat": "nat = 1 AND reply_src != '' AND (dst != reply_src OR dport != reply_sport)",
 }
 
 func searchCondition(field, op, value, key string, params url.Values) (string, error) {
@@ -33,6 +41,12 @@ func searchCondition(field, op, value, key string, params url.Values) (string, e
 	var parts []string
 	param := "{" + key + ":String}"
 	switch {
+	case field == "nat":
+		condition, ok := natConditions[strings.ToLower(value)]
+		if !ok || substring {
+			return "", errors.New("Выберите NAT, SNAT или DNAT и условие равенства или неравенства")
+		}
+		parts = []string{condition}
 	case substring:
 		for _, column := range columns {
 			parts = append(parts, "positionCaseInsensitiveUTF8(toString("+column+"),"+param+") > 0")
@@ -49,7 +63,8 @@ func searchCondition(field, op, value, key string, params url.Values) (string, e
 		}
 		value = prefix.Masked().String()
 		for _, column := range columns {
-			parts = append(parts, "isIPAddressInRange("+column+","+param+")")
+			// NFLOG can omit the reply tuple. Empty strings are invalid IPs.
+			parts = append(parts, "ifNull(isIPAddressInRange(nullIf("+column+",''),"+param+"),0)")
 		}
 	case field == "port" || field == "sport" || field == "dport":
 		port, err := strconv.ParseUint(value, 10, 16)
@@ -69,7 +84,9 @@ func searchCondition(field, op, value, key string, params url.Values) (string, e
 	default:
 		parts = []string{columns[0] + "=" + param}
 	}
-	params.Set("param_"+key, value)
+	if field != "nat" {
+		params.Set("param_"+key, value)
+	}
 	clause := "(" + strings.Join(parts, " OR ") + ")"
 	if negative {
 		clause = "NOT " + clause
@@ -86,7 +103,7 @@ func searchFilters(input, params url.Values) ([]string, error) {
 		return nil, errors.New("Неизвестный способ объединения условий")
 	}
 	// Preserve links from the rule editor and existing API clients.
-	for _, field := range []string{"kind", "ip", "port", "proto", "action", "flow_id", "device"} {
+	for _, field := range []string{"kind", "ip", "port", "proto", "action", "flow_id", "device", "nat"} {
 		if value := input.Get(field); value != "" {
 			if field == "kind" && value != "flow" && value != "rule" {
 				return nil, errors.New("Неизвестный вид события")
@@ -134,7 +151,9 @@ func searchFilters(input, params url.Values) ([]string, error) {
 	if q := strings.TrimSpace(input.Get("q")); q != "" {
 		var quick []string
 		field, op := "ip", "has"
-		if _, err := netip.ParsePrefix(q); err == nil {
+		if _, ok := natConditions[strings.ToLower(q)]; ok {
+			field, op = "nat", "eq"
+		} else if _, err := netip.ParsePrefix(q); err == nil {
 			op = "eq"
 		} else if ip, err := netip.ParseAddr(q); err == nil && ip.Zone() == "" {
 			op = "eq"

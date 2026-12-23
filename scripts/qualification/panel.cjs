@@ -176,6 +176,41 @@ await shot('plugins');
 await click('#plugin-installed tbody button');await p.waitForSelector('#traffic-rows .source-flag');
 assert.match(await p.getAttribute('#traffic-rows .source-flag','title'),/DE/);
 assert.match(await p.innerText('#traffic-chips'),/22/);await shot('flags');
+await p.uncheck('#traffic-live');
+const flow={at_ms:Date.now(),kind:'update',proto:6,nat:true,src:'10.50.0.2',sport:50314,dst:'192.0.2.10',dport:443,
+ reply_src:'192.0.2.10',reply_sport:443,reply_dst:'10.50.0.2',reply_dport:50314};
+const natRows=[
+ {...flow,flow_id:'a104f9b110d58900',reply_dst:'198.51.100.4'},
+ {...flow,flow_id:'b124c68432871412',kind:'new',reply_src:'10.2.0.11',reply_sport:8443},
+ {...flow,flow_id:'c43023e12a66587c',kind:'destroy',reply_dport:56000,reply_src:'10.2.0.11'},
+ {...flow,flow_id:'ddefa78658cc83cb',reply_src:'',reply_dst:''},
+];
+const natRoute=r=>{
+ const params=new URL(r.request().url()).searchParams;
+ return r.fulfill({json:params.has('filter')?[natRows[1]]:natRows});
+};
+await p.route('**/api/v1/traffic/events?*',natRoute);
+await click('#traffic-clear');
+await fill('#traffic-search [name=q]','NAT');
+await p.waitForResponse(r=>r.url().includes('/traffic/events?') && new URL(r.url()).searchParams.get('q')==='NAT');
+await p.waitForSelector('#traffic-rows .traffic-nat');
+const rows=p.locator('#traffic-rows tr');
+assert.match(await rows.nth(0).innerText(),/SNAT 10.50.0.2:50314 → 198.51.100.4:50314/);
+assert.match(await rows.nth(1).innerText(),/DNAT 192.0.2.10:443 → 10.2.0.11:8443/);
+assert.equal(await rows.nth(2).locator('.traffic-nat').count(),2);
+assert.equal(await rows.nth(3).locator('.traffic-nat').innerText(),'NAT');
+await shot('traffic-nat');
+await rows.nth(2).locator('.icon-btn').click();
+assert.match(await p.innerText('#traffic-fields'),/10.50.0.2:56000 → 10.2.0.11:443/);
+await click('#traffic-detail [data-close]');
+const filtered=p.waitForRequest(r=>new URL(r.url()).searchParams.get('filter')==='nat:eq:dnat');
+await rows.nth(1).locator('.dnat').click();
+await filtered;
+await p.waitForFunction(()=>document.querySelectorAll('#traffic-rows tr').length===1);
+assert.match(await p.innerText('#traffic-chips'),/DNAT/);
+await p.unroute('**/api/v1/traffic/events?*',natRoute);
+await click('#traffic-clear');
+await p.check('#traffic-live');
 const agentQueue={capacity:2000000,queued:500000,disk_mib:2048,disk_used_bytes:342224896,disk_allocated_bytes:342224896,write_rate:125000,ack_rate:0,fill_seconds:12,fill_limit:'events',conntrack:true,nflog:true,evicted:0,lost:0};
 await p.route('**/api/v1/traffic/status',r=>r.fulfill({json:{agent:agentQueue}}));
 let savedQueue;

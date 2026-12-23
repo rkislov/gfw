@@ -25,3 +25,33 @@ func TestSearchFilters(t *testing.T) {
 		}
 	}
 }
+
+func TestNATFilters(t *testing.T) {
+	// Missing NFLOG addresses must neither break the search nor exclude
+	// unrelated events from a negated IP filter.
+	ip, err := searchCondition("ip", "ne", "10.2.0.4", "ip", url.Values{})
+	if err != nil || !strings.HasPrefix(ip, "NOT ") || strings.Count(ip, "ifNull(isIPAddressInRange(nullIf(") != 4 {
+		t.Fatalf("unexpected address filter %q, %v", ip, err)
+	}
+	for _, test := range []struct {
+		input url.Values
+		want  string
+	}{
+		{url.Values{"q": {"NaT"}}, "nat = 1"},
+		{url.Values{"q": {"SNAT"}}, "src != reply_dst OR sport != reply_dport"},
+		{url.Values{"nat": {"dnat"}}, "dst != reply_src OR dport != reply_sport"},
+		{url.Values{"filter": {"nat:ne:nat"}}, "NOT (nat = 1)"},
+		{url.Values{"filter": {"nat:eq:snat", "nat:eq:dnat"}}, ") AND (nat = 1"},
+	} {
+		params := url.Values{}
+		where, err := searchFilters(test.input, params)
+		if err != nil || len(where) != 1 || !strings.Contains(where[0], test.want) || len(params) != 0 {
+			t.Errorf("%v returned %v, %v, %v", test.input, where, params, err)
+		}
+	}
+	for _, raw := range []string{"nat:eq:other", "nat:has:nat", "nat:lacks:snat", "nat:eq:nat OR 1"} {
+		if _, err := searchFilters(url.Values{"filter": {raw}}, url.Values{}); err == nil {
+			t.Errorf("accepted %q", raw)
+		}
+	}
+}

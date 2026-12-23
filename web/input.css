@@ -315,6 +315,8 @@ body:has(dialog[open]) { overflow: hidden; }
 #traffic-rows td:nth-child(7) button { display: block; max-width: 195px; overflow: hidden; text-overflow: ellipsis; }
 #traffic-rows .icon-btn { width: 26px; height: 26px; }
 #traffic-rows .text-link { color: #36506b; }
+#traffic-rows .traffic-nat { display: inline-block; font-size: 11px; font-weight: 600; line-height: 18px; border-radius: 4px; padding: 0 5px; background: #d9f5ef; color: #00655d; }
+#traffic-rows .traffic-nat.dnat { background: #e4edff; color: #294f98; }
 #traffic-rows td:nth-child(7) .text-link { color: #00756c; }
 #traffic-fields { padding: 12px 20px; }
 #traffic-fields div { padding: 8px; border-bottom: 1px solid var(--line); display: grid; grid-template-columns: minmax(100px,30%) 1fr; gap: 8px; overflow-wrap: anywhere; }
