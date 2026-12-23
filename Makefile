@@ -19,6 +19,7 @@ check:
 	node --check internal/web/assets/updates.js
 	node --check internal/web/assets/overview.js
 	node --check internal/web/assets/network.js
+	node --check internal/web/assets/queues.js
 	node --check internal/web/assets/advanced.js
 	node --check internal/web/assets/setup.js
 	node --check internal/web/assets/multiwan.js

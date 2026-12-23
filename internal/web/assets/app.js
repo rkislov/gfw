@@ -70,6 +70,7 @@ async function api(path, options = {}) {
       updates.reset();
       netDiagnostics.reset();
       stopTrafficSearch();
+  queueMonitor.page(name);
       resetSIEM();
       if (typeof resetOverview === 'function') resetOverview();
     }

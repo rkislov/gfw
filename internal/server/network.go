@@ -153,3 +153,17 @@ func (s *Server) networkNTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	respond(w, 200, v)
 }
+
+func (s *Server) networkQueues(w http.ResponseWriter, r *http.Request) {
+	var report netconfig.QueueReport
+	if s.AgentSocket == "" {
+		fail(w, 503, "Для статистики очередей подключите Linux-агент.")
+		return
+	}
+	if err := agentclient.Call(r.Context(), s.AgentSocket, "GET", "/v1/network/queues", nil, &report); err != nil {
+		s.agentError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	respond(w, 200, report)
+}

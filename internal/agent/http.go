@@ -1,11 +1,13 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/rkislov/gfw/internal/ids"
 	"github.com/rkislov/gfw/internal/ipsec"
@@ -499,6 +501,29 @@ func Handler(m *Manager) http.Handler {
 		}
 		v, err := m.Rollback(r.PathValue("id"))
 		call(w, v, err)
+	})
+	mux.HandleFunc("GET /v1/network/queues", func(w http.ResponseWriter, r *http.Request) {
+		if m == nil {
+			jsonResponse(w, 503, map[string]string{"error": "Агент отключён"})
+			return
+		}
+		s := m.NetworkState()
+		if s.Pending != nil {
+			jsonResponse(w, 409, map[string]string{"error": "Дождитесь подтверждения изменений"})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+		defer cancel()
+		rows, err := netconfig.QueueStats(ctx, s.Confirmed.QoS)
+		if err != nil {
+			jsonResponse(w, 503, map[string]string{"error": "Счётчики HTB недоступны. Проверьте применение QoS и версию tc."})
+			return
+		}
+		if after := m.NetworkState(); after.Pending != nil || after.ConfirmedRevision != s.ConfirmedRevision {
+			jsonResponse(w, 409, map[string]string{"error": "Конфигурация сети изменилась"})
+			return
+		}
+		jsonResponse(w, 200, netconfig.QueueReport{Revision: s.ConfirmedRevision, Sampled: time.Now().UnixMilli(), Queues: rows})
 	})
 	mux.HandleFunc("GET /v1/network/ntp", func(w http.ResponseWriter, r *http.Request) {
 		if m == nil {

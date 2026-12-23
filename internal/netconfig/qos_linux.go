@@ -168,10 +168,17 @@ func appendFlower(args []string, cl QoSClass) []string {
 	return args
 }
 func (l Linux) configureQoS(q QoSInterface) error {
+	// An internal HTB node cannot receive unmatched traffic. Give it a
+	// dedicated leaf and let that leaf borrow idle bandwidth.
+	remaining := q.Rate
+	for _, c := range q.Classes {
+		remaining -= c.MinRate
+	}
 	commands := [][]string{
-		{"qdisc", "replace", "dev", q.Name, "root", "handle", "1:", "htb", "default", "1", "r2q", "10"},
+		{"qdisc", "replace", "dev", q.Name, "root", "handle", "1:", "htb", "default", "2", "r2q", "10"},
 		{"class", "replace", "dev", q.Name, "parent", "1:", "classid", "1:1", "htb", "rate", qosRate(q.Rate), "ceil", qosRate(q.Rate)},
-		{"qdisc", "replace", "dev", q.Name, "parent", "1:1", "handle", "2:", "fq_codel"},
+		{"class", "replace", "dev", q.Name, "parent", "1:1", "classid", "1:2", "htb", "rate", qosRate(max(remaining, 8)), "ceil", qosRate(q.Rate), "prio", "7"},
+		{"qdisc", "replace", "dev", q.Name, "parent", "1:2", "handle", "2:", "fq_codel"},
 	}
 	classes := append([]QoSClass{}, q.Classes...)
 	sort.Slice(classes, func(i, j int) bool {
@@ -244,6 +251,18 @@ func (l Linux) applyQoS(target, previous *QoSConfig) error {
 	for _, name := range names {
 		q, exists := next[name]
 		if exists {
+			// Replacing an HTB root in place can leave filters for deleted classes.
+			if oldHasQoS(old, name) {
+				root, err := l.qosRoot(name)
+				if err != nil {
+					return err
+				}
+				if root.Kind == "htb" && root.Handle == "1:" {
+					if _, err = l.tc("qdisc", "del", "dev", name, "root"); err != nil {
+						return err
+					}
+				}
+			}
 			if err := l.configureQoS(q); err != nil {
 				return err
 			}
@@ -276,4 +295,47 @@ func (l Linux) verifyQoS(c Config) error {
 		}
 	}
 	return nil
+}
+
+// Read only classes belonging to the confirmed configuration.
+func QueueStats(ctx context.Context, cfg *QoSConfig) ([]QueueSample, error) {
+	samples := []QueueSample{}
+	if cfg == nil {
+		return samples, nil
+	}
+	host := Linux{ctx: ctx}
+	for _, q := range cfg.Interfaces {
+		raw, err := host.tc("-s", "-j", "class", "show", "dev", q.Name)
+		if err != nil {
+			return nil, err
+		}
+		var entries []struct {
+			Handle string                                           `json:"handle"`
+			Class  string                                           `json:"class"`
+			Stats  *struct{ Bytes, Packets, Drops, Backlog uint64 } `json:"stats"`
+		}
+		if err = json.Unmarshal(raw, &entries); err != nil {
+			return nil, err
+		}
+		names := map[string]string{"1:1": "Весь канал", "1:2": "Остальной трафик"}
+		limits := map[string]uint64{"1:1": q.Rate, "1:2": q.Rate}
+		for _, c := range q.Classes {
+			key := qosClassName(q.Name, c.ID)
+			names[key] = c.Name
+			limits[key] = c.MaxRate
+		}
+		for _, e := range entries {
+			name, ok := names[e.Handle]
+			if !ok || e.Class != "htb" || e.Stats == nil {
+				continue
+			}
+			v := e.Stats
+			samples = append(samples, QueueSample{q.Name, e.Handle, name, limits[e.Handle], v.Bytes, v.Packets, v.Drops, v.Backlog})
+			delete(names, e.Handle)
+		}
+		if len(names) != 0 {
+			return nil, fmt.Errorf("неполная статистика HTB на %s", q.Name)
+		}
+	}
+	return samples, nil
 }
