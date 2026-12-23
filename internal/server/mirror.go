@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rkislov/gfw/internal/monitor"
 	"github.com/rkislov/gfw/internal/plugins"
 )
 
@@ -114,4 +115,23 @@ func (s *Server) RunMirrors(ctx context.Context) {
 		case <-timer.C:
 		}
 	}
+}
+
+func (m *mirrorState) health(now time.Time) monitor.Check {
+	const id = "plugin-mirror"
+	const title = "Каталог плагинов"
+	if !m.TryLock() {
+		return monitor.Check{ID: id, Name: title, State: "unknown", Detail: "Проверка каталога"}
+	}
+	defer m.Unlock()
+	if m.checked.IsZero() {
+		return monitor.Check{ID: id, Name: title, State: "unknown", Detail: "Ожидается первая проверка"}
+	}
+	if m.problem != "" {
+		return monitor.Probe(id, title, true, false, "Не удалось проверить обновление. Проверьте подключение и ключ зеркала")
+	}
+	if m.catalog.Expires.IsZero() {
+		return monitor.Probe(id, title, false, true, "")
+	}
+	return monitor.Probe(id, title, true, m.catalog.Expires.After(now.Add(7*24*time.Hour)), "Подпись действует до "+m.catalog.Expires.UTC().Format("2006-01-02 15:04 UTC"))
 }

@@ -60,3 +60,9 @@ GFW_QUALIFICATION_LAB=1 python3 scripts/qualification/upgrade-auth.py /packages/
 Для проверки интерфейса нужны Node.js, playwright-core и установленный Chromium. После `make build` запустите `CHROME_BIN=/путь/к/chromium node scripts/qualification/panel.cjs`. Скрипт запускает отдельный gfwd с временной базой на свободном локальном порту 19837 (переопределяется через GFW_TEST_PORT). Он проверяет анализ правил через Go API, массовые изменения в черновике, таблицы, график и CSV. Ответы статистики очередей и аналитики в браузере имитируются.
 
 В отдельной одноразовой Linux-ВМ с NET_ADMIN, iproute2, veth, sch_htb, sch_fq_codel и cls_flower запустите `GFW_ISOLATED_QOS_TEST=1 go test -count=1 -run TestLiveQueueLifecycle -v ./internal/netconfig`. В другом изолированном окружении с пустым локальным ClickHouse 25.8 на порту 8123 проверьте `GFW_ISOLATED_REPORT_TEST=1 go test -count=1 -run TestReport -v ./internal/traffic`. Этот тест создаёт таблицы и словарь в базе default. Не запускайте его с рабочей БД.
+
+## Резервный шлюз и зеркало плагинов
+
+Запустите `GFW_VRRP_IMAGE=<образ> scripts/qualification/vrrp.sh` из корня проекта. Образу Linux нужны keepalived, iproute2 и sh. Тест создаёт изолированную сеть Docker 172.30.239.0/24 и два контейнера с NET_ADMIN. Он проверяет владение общим IPv4 до остановки основного узла, после неё и после возврата узла. Проверка не охватывает перенос открытых соединений или загрузку системы. Для проверки границ экспорта и импорта политики запустите `go test ./internal/server -run TestHA`.
+
+Для проверки продления каталога выполните `scripts/qualification/mirror.sh`. Нужны Go и OpenSSL 3, путь к OpenSSL можно указать через OPENSSL. Тест создаёт временный ключ, проверяет продление, повторный запуск и отказ при повреждении файла. Последняя ошибка проверки подписи ожидаема.

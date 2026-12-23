@@ -11,6 +11,7 @@ import (
 	"github.com/rkislov/gfw/internal/backup"
 	"github.com/rkislov/gfw/internal/monitor"
 	"github.com/rkislov/gfw/internal/netconfig"
+	"github.com/rkislov/gfw/internal/plugins"
 	"github.com/rkislov/gfw/internal/policy"
 	"golang.org/x/sys/unix"
 )
@@ -73,6 +74,8 @@ func (s *Server) readiness(w http.ResponseWriter, r *http.Request) {
 	add("policy", "Правила и ссылки на объекты", err == nil && policy.Validate(snap.Config) == nil)
 	network, err := s.Store.ReadNetwork(ctx)
 	add("network", "Сеть и зависимости интерфейсов", err == nil && netconfig.Validate(network.Config) == nil)
+	installed, err := s.Store.Installed(ctx)
+	add("plugins", "Установленные плагины и зависимости", err == nil && plugins.CheckDependencies(installed) == nil)
 	checks = append(checks, s.archiveCheck(ctx))
 	var checked time.Time
 	if s.monitor != nil {

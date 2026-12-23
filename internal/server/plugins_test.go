@@ -1,8 +1,14 @@
 package server
 
 import (
+	"crypto/ed25519"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"github.com/rkislov/gfw/internal/plugins"
+	"os"
 	"testing"
+	"time"
 )
 
 func TestPluginLifecycle(t *testing.T) {
@@ -75,5 +81,49 @@ func TestMirrorSelection(t *testing.T) {
 	}
 	if json.Unmarshal(w.Body.Bytes(), &data) != nil || data.Source.Mode != "builtin" || data.Source.Minutes != 30 {
 		t.Fatal(w.Body)
+	}
+}
+
+func TestMirrorExpiryAndLastGood(t *testing.T) {
+	pub, key, _ := ed25519.GenerateKey(nil)
+	cfg, _ := plugins.Load(t.Context(), "", "")
+	now := time.Now()
+	cfg.Expires = now.Add(8 * 24 * time.Hour)
+	signed, e := plugins.Sign(cfg, key)
+	if e != nil {
+		t.Fatal(e)
+	}
+	dir := t.TempDir()
+	pin, _ := x509.MarshalPKIXPublicKey(pub)
+	source, file := dir+"/index.json", dir+"/trust.pub"
+	if os.WriteFile(source, signed, 0600) != nil || os.WriteFile(file, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pin}), 0600) != nil {
+		t.Fatal("write")
+	}
+	t.Setenv("GFW_PLUGIN_MIRROR", source)
+	t.Setenv("GFW_PLUGIN_PUBLIC_KEY", file)
+	s, _ := setup(t)
+	check := func() {
+		t.Helper()
+		if e := s.refreshMirror(t.Context(), false); e != nil {
+			t.Fatal(e)
+		}
+	}
+	check()
+	m := &s.mirror
+	if m.health(now).State != "ok" || m.health(now.Add(2*24*time.Hour)).State != "error" {
+		t.Fatal("expiry warning")
+	}
+	if err := os.WriteFile(source, []byte("broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m.checked = now.Add(-3 * time.Hour)
+	check()
+	if m.problem == "" || len(m.catalog.Plugins) == 0 || m.health(now).State != "error" {
+		t.Fatal("lost cached catalog")
+	}
+	m.catalog.Expires = now.Add(-time.Hour)
+	check()
+	if len(m.catalog.Plugins) > 0 {
+		t.Fatal("expired catalog")
 	}
 }

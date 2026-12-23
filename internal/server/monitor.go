@@ -288,6 +288,7 @@ func (s *Server) serviceChecks(ctx context.Context, c monitor.Config, siem store
 	if s.dataDir != "" {
 		add(spaceCheck(s.dataDir))
 	}
+	add(s.mirror.health(time.Now()))
 	var st agent.MonitorState
 	if s.AgentSocket != "" {
 		probe, cancel := context.WithTimeout(ctx, 8*time.Second)

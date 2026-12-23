@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"github.com/rkislov/gfw/internal/plugins"
 	"net/http"
 )
@@ -68,6 +69,10 @@ func (s *Server) plugins(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.Store.SetPlugin(ctx, requestIdentity(r).Name, in.ID, in.Previous, selected); err != nil {
+		if errors.Is(err, plugins.ErrDependency) {
+			fail(w, 409, err.Error())
+			return
+		}
 		fail(w, 409, "Не удалось изменить плагин. Проверьте версию и обновите список")
 		return
 	}

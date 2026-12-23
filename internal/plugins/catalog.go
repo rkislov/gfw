@@ -244,6 +244,8 @@ func loadSource(ctx context.Context, source string, key ed25519.PublicKey) (Cata
 	return Verify(raw, key, time.Now())
 }
 
+var ErrDependency = errors.New("проверьте зависимости")
+
 // Dependencies are checked against the complete proposed installation, including upgrades.
 func CheckDependencies(list []Manifest) error {
 	byID := map[string]Manifest{}
@@ -254,7 +256,7 @@ func CheckDependencies(list []Manifest) error {
 	var visit func(string) error
 	visit = func(id string) error {
 		if state[id] == 1 {
-			return errors.New("циклическая зависимость плагинов")
+			return fmt.Errorf("Цикл в списке плагинов, %w", ErrDependency)
 		}
 		if state[id] == 2 {
 			return nil
@@ -262,7 +264,7 @@ func CheckDependencies(list []Manifest) error {
 		state[id] = 1
 		for dep, v := range byID[id].Requires {
 			if byID[dep].Version < v {
-				return fmt.Errorf("%s требует %s версии %d или выше", id, dep, v)
+				return fmt.Errorf("%s требует %s версии %d или выше, %w", id, dep, v, ErrDependency)
 			}
 			if err := visit(dep); err != nil {
 				return err

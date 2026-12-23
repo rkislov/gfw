@@ -7,6 +7,7 @@ import (
 	"encoding/pem"
 	"flag"
 	"github.com/rkislov/gfw/internal/plugins"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -17,8 +18,9 @@ func main() {
 	keyFile := flag.String("key", "", "Ed25519 PKCS8 PEM signing key")
 	out := flag.String("out", "dist/mirror", "public directory")
 	days := flag.Int("days", 30, "validity in days (1–90)")
+	renew := flag.Int("renew-before", 0, "extend a valid signed index when fewer than N days remain, without changing plugins")
 	flag.Parse()
-	if flag.NArg() == 0 || *days < 1 || *days > 90 {
+	if (*renew == 0) == (flag.NArg() == 0) || *renew < 0 || *renew >= *days || *days < 1 || *days > 90 {
 		log.Fatal("gfw-mirror -key KEY.pem [-out DIR] PLUGIN.json ...")
 	}
 	raw, err := os.ReadFile(*keyFile)
@@ -35,6 +37,26 @@ func main() {
 		log.Fatal("expected Ed25519 PKCS8")
 	}
 	c := plugins.Catalog{Expires: time.Now().UTC().AddDate(0, 0, *days)}
+	if *renew > 0 {
+		file, err := os.Open(filepath.Join(*out, "index.json"))
+		if err != nil {
+			log.Fatal(err)
+		}
+		old, err := io.ReadAll(io.LimitReader(file, plugins.Limit+1))
+		file.Close()
+		if err != nil {
+			log.Fatal(err)
+		}
+		verified, err := plugins.Verify(old, key.Public().(ed25519.PublicKey), time.Now())
+		if err != nil {
+			log.Fatal(err)
+		}
+		if time.Until(verified.Expires) > time.Duration(*renew)*24*time.Hour {
+			log.Print("catalog still current")
+			return
+		}
+		c.Plugins = verified.Plugins
+	}
 	for _, name := range flag.Args() {
 		raw, err := os.ReadFile(name)
 		if err != nil {

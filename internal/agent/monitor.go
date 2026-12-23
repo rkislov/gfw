@@ -63,6 +63,10 @@ func (m *Manager) monitorState() MonitorState {
 		c.Restart = active && restart
 		s.Checks = append(s.Checks, c)
 	}
+	if cfg := m.j.NetworkConfirmed; cfg != nil && cfg.VRRP != nil {
+		healthy, detail := cfg.VRRP.VRRPStatus()
+		add("vrrp", "Отказоустойчивость VRRP", true, healthy, detail, m.j.NetworkRevision, false)
+	}
 	s.WANEvents = slices.Clone(m.wanEvents)
 	if len(m.wanStatus) > 0 || m.wanError != "" {
 		add("wan-routing", "Маршрутизация Multi-WAN", true, m.wanError == "", m.wanError, m.j.NetworkRevision, false)

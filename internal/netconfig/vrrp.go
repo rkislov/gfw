@@ -1,11 +1,14 @@
 package netconfig
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
+	"time"
 )
 
 // VRRP binds a floating address to a pair of existing, distinct on-link hosts.
@@ -73,4 +76,42 @@ vrrp_instance GFW {
 }
 `, v.ID, v.Interface, v.ID, v.Priority, local, v.Peer, v.VIP, v.Interface, v.Interface)
 	return daemon{"vrrp", "keepalived", body, []string{"-n", "-P", "-l", "-f", runDir + "/vrrp.conf", "-p", runDir + "/ha.pid", "-r", runDir + "/ha-child.pid"}}
+}
+
+// VRRPStatus checks only the unit owned by GFW. Absence of the VIP is
+// expected on standby and must not trigger service recovery.
+func (v VRRP) VRRPStatus() (bool, string) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if !unitActive(ctx, v.daemon().unit()) {
+		return false, "Служба keepalived недоступна"
+	}
+	iface, e := net.InterfaceByName(v.Interface)
+	if e != nil || iface.Flags&net.FlagUp == 0 {
+		return false, "Интерфейс недоступен"
+	}
+	addresses, e := iface.Addrs()
+	if e != nil {
+		return false, "Не удалось проверить адреса"
+	}
+	local, active := false, false
+	for _, a := range addresses {
+		p, e := netip.ParsePrefix(a.String())
+		if e != nil {
+			continue
+		}
+		if p.String() == v.Local {
+			local = true
+		}
+		if p.Addr().String() == v.VIP {
+			active = true
+		}
+	}
+	if !local {
+		return false, "Нет основного адреса VRRP"
+	}
+	if active {
+		return true, "Общий адрес на этом узле"
+	}
+	return true, "Служба работает, общий адрес отсутствует на этом узле"
 }

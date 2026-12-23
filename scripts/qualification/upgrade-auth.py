@@ -141,11 +141,17 @@ def main():
 
     install(args.new)
     with controller(DATA, args.to_version) as headers:
+        # Compare before successful logins append their own audit events.
+        assert api("/audit", headers=headers) == audit
         login("admin", ADMIN_PASSWORD, "admin", False)
         login("alice", USER_PASSWORD, "user", False)
         login("admin", "admin")
         assert api("/config", headers=headers) == policy
-        assert api("/audit", headers=headers) == audit
+        if args.to_version == "0.22.7-dev.39":
+            events = api("/audit", headers=headers)
+            assert events[2:] == audit
+            assert [(e["actor"], e["action"]) for e in events[:2]] == [
+                ("alice", "access.login"), ("admin", "access.login")]
         traffic_cfg = api("/traffic/status", headers=headers)["config"]
         assert traffic_cfg == {key: value for key, value in traffic.items() if key != "password"}
         if args.to_version in ("0.22.5", "0.22.6"):
