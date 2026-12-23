@@ -186,12 +186,14 @@ $('policy-diagnose').addEventListener('submit', async event => {
   packet.destination_port = Number(packet.destination_port);
   const result = await api('/policy/diagnose', {method:'POST',body:JSON.stringify({config:snapshot.config,packet})});
   const actions = {accept:'Разрешено',drop:'Заблокировано',reject:'Отклонено',unknown:'Нужны дополнительные данные'};
-  output.append(node('p',actions[result.action]+' — '+result.reason,'font-medium'));
-  for (const step of result.steps) output.append(node('p',step,'text-slate-600'));
-  output.append(node('p','Правила, полностью перекрытые одним более ранним правилом','font-medium'));
-  const name = id => snapshot.config.rules.find(rule=>rule.id===id)?.name || id;
-  for (const item of result.shadows) output.append(node('p','«'+name(item.rule_id)+'» перекрыто правилом «'+name(item.by)+'».'));
-  if (!result.shadows.length) output.append(node('p','Доказанных полных перекрытий не найдено.','text-slate-600'));
+  const stages=node('ol','','flex flex-wrap items-center gap-2');
+  const steps=[...result.steps];
+  steps.splice(result.filter_step,0,result.reason);
+  const notes=result.notes || [];
+  stages.append(node('li',packet.source+' → '+packet.destination+' · '+packet.protocol.toUpperCase()));
+  for (const step of steps) stages.append(node('li','→ '+step,'rounded border p-2'));
+  output.append(node('strong',actions[result.action]),stages);
+  for (const note of notes) output.append(node('p',note,'text-slate-600'));
  } catch(error) { output.append(node('p',error.message,'text-red-700')); }
  finally { button.disabled=false; }
 });
@@ -291,5 +293,24 @@ $('limits-refresh').addEventListener('click',async event=>{
   }
   if(!result.counters.length)$('limits-counters').append(node('p','В активной политике лимиты не настроены.'));
  }catch(error){if(generation===limitsGeneration)$('limits-status').textContent=error.message;}
+ finally{button.disabled=false;}
+});
+
+$('review-policy').addEventListener('click',async event=>{
+ if (!snapshot) return;
+ const button=event.currentTarget,info=$('review-info');
+ const config=structuredClone(snapshot.config);
+ button.disabled=true;
+ $('review-table').replaceChildren();
+ info.textContent='Сравнение правил…';
+ try{
+  const result=await api('/policy/diagnose',{method:'POST',body:JSON.stringify({config,review:true})});
+  const kinds={duplicate:'Дубликат',shadow:'Недостижимо',overlap:'Частичное пересечение',address:'Группа адресов без ссылок',service:'Группа сервисов без ссылок'};
+  const names=new Map(config.rules.map((r,i)=>[r.id,'№ '+(i+1)+' · '+r.name+' · '+({accept:'разрешить',drop:'блокировать',reject:'отклонить'})[r.action]]));
+  const groups=new Map([...config.address_groups,...config.service_groups].map(g=>[g.id,g.name]));
+  const rows=result.findings.map(f=>[kinds[f.kind],f.earlier?names.get(f.id):groups.get(f.id),names.get(f.earlier)||'—']);
+  info.textContent=(result.limited?'Достигнут лимит сравнения. Показана часть результатов. ':'')+'Найдено '+rows.length+'. Сравниваются включённые правила. Разные списки и пересечения расписаний требуют ручной проверки.';
+  policyTable('review-table',['Результат','Правило или объект','Более раннее правило'],rows,'В проверенной части совпадений нет.');
+ }catch(error){info.textContent=error.message;}
  finally{button.disabled=false;}
 });

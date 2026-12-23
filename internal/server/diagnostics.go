@@ -8,10 +8,20 @@ import (
 func (s *Server) diagnosePolicy(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Config policy.Config `json:"config"`
+		Review bool          `json:"review"`
 		Packet policy.Probe  `json:"packet"`
 	}
 	if err := decode(w, r, &in); err != nil {
 		fail(w, 400, "некорректный запрос диагностики")
+		return
+	}
+	if in.Review {
+		c := policy.Canonical(in.Config)
+		if err := policy.Validate(c); err != nil {
+			fail(w, 422, err.Error())
+			return
+		}
+		respond(w, 200, policy.Analyze(c))
 		return
 	}
 	state, err := s.agentState(r)
@@ -28,9 +38,9 @@ func (s *Server) diagnosePolicy(w http.ResponseWriter, r *http.Request) {
 		fail(w, 422, err.Error())
 		return
 	}
-	result.Steps = append(result.Steps, "Проверен текущий черновик для нового соединения. Входной адрес назначения указан до DNAT; выходной интерфейс выбран после маршрутизации. XDP, IPS и ответный трафик проверяются отдельно на узле.")
+	result.Notes = append(result.Notes, "Проверен текущий черновик для нового соединения. Входной адрес назначения указан до DNAT; выходной интерфейс выбран после маршрутизации. XDP, IPS и ответный трафик проверяются отдельно на узле.")
 	if safety == nil {
-		result.Steps = append(result.Steps, "Linux-агент отключён: параметры защиты LAN неизвестны.")
+		result.Notes = append(result.Notes, "Linux-агент отключён: параметры защиты LAN неизвестны.")
 	}
 	respond(w, 200, result)
 }

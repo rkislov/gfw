@@ -19,11 +19,13 @@ type Probe struct {
 }
 
 type Diagnosis struct {
-	Action  string   `json:"action"`
-	Reason  string   `json:"reason"`
-	RuleID  string   `json:"rule_id,omitempty"`
-	Steps   []string `json:"steps"`
-	Shadows []Shadow `json:"shadows"`
+	Notes      []string `json:"notes,omitempty"`
+	FilterStep int      `json:"filter_step"`
+	Action     string   `json:"action"`
+	Reason     string   `json:"reason"`
+	RuleID     string   `json:"rule_id,omitempty"`
+	Steps      []string `json:"steps"`
+	Shadows    []Shadow `json:"shadows"`
 }
 type Shadow struct {
 	RuleID string `json:"rule_id"`
@@ -116,13 +118,39 @@ func Diagnose(c Config, safety *Safety, p Probe) (Diagnosis, error) {
 	if p.Direction != "output" && !interfaceName.MatchString(p.Incoming) || p.Direction != "input" && !interfaceName.MatchString(p.Outgoing) {
 		return result, fmt.Errorf("укажите интерфейсы для выбранного направления")
 	}
-	result.Shadows = shadowedRules(c)
-	finish := func(action, reason, id string) (Diagnosis, error) {
-		result.Action, result.Reason, result.RuleID = action, reason, id
-		return result, nil
+	for _, f := range Analyze(c).Findings {
+		if f.Kind == "duplicate" || f.Kind == "shadow" {
+			result.Shadows = append(result.Shadows, Shadow{f.ID, f.Earlier})
+		}
 	}
 	var translated *NAT
-	if source.Is4() && p.Direction != "output" {
+	finish := func(action, reason, id string) (Diagnosis, error) {
+		result.Action, result.Reason, result.RuleID = action, reason, id
+		result.FilterStep = len(result.Steps)
+		if action == "accept" && p.Direction == "forward" && source.Is4() {
+			if translated != nil && translated.Hairpin && zoneContains(c, translated.DestinationZone, p.Incoming) && zoneContains(c, translated.DestinationZone, p.Outgoing) {
+				result.Steps = append(result.Steps, "Hairpin NAT · подмена источника адресом "+p.Outgoing)
+			} else {
+				for _, n := range c.NAT {
+					if !n.Enabled || n.Type == "dnat" || !zoneContains(c, n.SourceZone, p.Incoming) || !zoneContains(c, n.DestinationZone, p.Outgoing) || !inPrefix(n.Source, source) || !inPrefix(n.Destination, destination) || n.Protocol != "any" && n.Protocol != p.Protocol || n.DestinationPort != 0 && n.DestinationPort != p.DestinationPort {
+						continue
+					}
+					effect := "адрес интерфейса " + p.Outgoing
+					if n.Type == "snat" {
+						effect = n.TranslatedAddress
+					}
+					if n.Type == "no_snat" {
+						effect = "без изменения источника"
+					}
+					result.Steps = append(result.Steps, "NAT «"+n.Name+"» · "+effect)
+					break
+				}
+			}
+		}
+		return result, nil
+	}
+	protected := safety != nil && p.Incoming == safety.LANInterface && p.Protocol == "tcp" && p.DestinationPort == safety.ManagementPort
+	if source.Is4() && p.Direction != "output" && !protected {
 		for _, n := range c.NAT {
 			if !n.Enabled || n.Type != "dnat" || !inPrefix(n.Source, source) || !inPrefix(n.Destination, destination) ||
 				(n.Protocol != "any" && n.Protocol != p.Protocol) || (n.DestinationPort != 0 && n.DestinationPort != p.DestinationPort) {
@@ -189,58 +217,4 @@ func Diagnose(c Config, safety *Safety, p Probe) (Diagnosis, error) {
 		return finish("accept", "Политика по умолчанию для трафика от устройства", "@default")
 	}
 	return finish("drop", "Подходящих разрешений нет, применяется блокировка по умолчанию", "@default")
-}
-
-// Only report complete coverage that can be proven by one preceding rule.
-func shadowedRules(c Config) []Shadow {
-	result := []Shadow{}
-	for i, r := range c.Rules {
-		if !r.Enabled {
-			continue
-		}
-		for _, a := range c.Rules[:i] {
-			if !a.Enabled || a.Schedule != nil || a.Chain != r.Chain {
-				continue
-			}
-			af, _ := groupFamily(c, a)
-			rf, _ := groupFamily(c, r)
-			if af != "any" && af != rf {
-				continue
-			}
-			if a.SourceZone != "" && a.SourceZone != r.SourceZone || a.DestinationZone != "" && a.DestinationZone != r.DestinationZone {
-				continue
-			}
-			if a.SourceGroup != "" && a.SourceGroup != r.SourceGroup || a.DestinationGroup != "" && a.DestinationGroup != r.DestinationGroup {
-				continue
-			}
-			if !prefixCovers(a.Source, r.Source) || !prefixCovers(a.Destination, r.Destination) {
-				continue
-			}
-			if a.Service != "" {
-				if a.Service != r.Service {
-					continue
-				}
-			} else if r.Service != "" {
-				if a.Protocol != "any" || a.DestinationPort != 0 {
-					continue
-				}
-			} else if a.Protocol != "any" && a.Protocol != r.Protocol || a.DestinationPort != 0 && a.DestinationPort != r.DestinationPort {
-				continue
-			}
-			result = append(result, Shadow{r.ID, a.ID})
-			break
-		}
-	}
-	return result
-}
-func prefixCovers(outer, inner string) bool {
-	if outer == "" {
-		return true
-	}
-	if inner == "" {
-		return false
-	}
-	a, _ := netip.ParsePrefix(outer)
-	b, _ := netip.ParsePrefix(inner)
-	return a.Addr().BitLen() == b.Addr().BitLen() && a.Bits() <= b.Bits() && a.Contains(b.Addr())
 }

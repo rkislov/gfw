@@ -44,3 +44,39 @@ func TestDiagnosisDNATBeforeUserRules(t *testing.T) {
 		t.Fatalf("%+v %v", result, err)
 	}
 }
+
+func TestReviewAndSourceNAT(t *testing.T) {
+	c := Default()
+	c.Zones[0].Interfaces = []string{"lan0"}
+	c.Zones[1].Interfaces = []string{"wan0"}
+	c.ServiceGroups = []ServiceGroup{{ID: "unused", Name: "Web", Protocol: "tcp", Ports: []string{"80"}}}
+	a := Rule{ID: "first", Name: "first", Enabled: true, Chain: "forward", Family: "ipv4", Protocol: "tcp", Source: "192.168.0.0/24", Action: "accept"}
+	b, d, e := a, a, a
+	b.ID = "duplicate"
+	d.ID = "deny"
+	d.Action = "drop"
+	d.Source = "192.168.0.0/25"
+	e.ID = "wide"
+	e.Source = ""
+	e.DestinationPort = 443
+	c.Rules = []Rule{a, b, d, e}
+	c.NAT = []NAT{{ID: "change", Name: "change", Type: "snat", SourceZone: "lan", DestinationZone: "wan", Protocol: "any", Enabled: true, TranslatedAddress: "203.0.113.1"}}
+	result := Analyze(c)
+	if len(result.Findings) != 4 {
+		t.Fatal(result)
+	}
+	for i, k := range []string{"service", "duplicate", "shadow", "overlap"} {
+		if result.Findings[i].Kind != k {
+			t.Fatal(result)
+		}
+	}
+	p := Probe{"forward", "192.168.0.1", "198.51.100.10", "tcp", 12345, 443, "lan0", "wan0"}
+	got, err := Diagnose(c, nil, p)
+	if err != nil || len(got.Steps) != 1 || got.Steps[0] != "NAT «change» · 203.0.113.1" {
+		t.Fatal(got, err)
+	}
+	c.Rules[0].Action = "drop"
+	if got, err = Diagnose(c, nil, p); err != nil || len(got.Steps) != 0 {
+		t.Fatal(got, err)
+	}
+}
