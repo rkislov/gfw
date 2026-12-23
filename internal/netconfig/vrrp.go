@@ -14,7 +14,7 @@ type VRRP struct {
 	Local     string `json:"local"`
 	Peer      string `json:"peer"`
 	VIP       string `json:"vip"`
-	ID        int    `json:"id"`
+	ID        int    `json:"vrid"`
 	Priority  int    `json:"priority"`
 }
 

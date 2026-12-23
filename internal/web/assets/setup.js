@@ -34,13 +34,17 @@ function setupPickSubnet() {
   if (first === gateway) first++;
   if (last === gateway) last--;
   if (hosts > 200n) { first = value.network + 100n; last = value.network + 200n; }
+  if (gateway>=first && gateway<=last) {
+    if(gateway-first>last-gateway)last=gateway-1n;
+    else first=gateway+1n;
+  }
   $('setup-pool-start').value = value.ip(first);
   $('setup-pool-end').value = value.ip(last);
 }
 async function refreshSetup() {
   if (!isAdmin() || $('app').hidden) return;
   $('setup-status').textContent = 'Считываем интерфейсы и защиту доступа…';
-  setupLoaded=false;
+  setupLoaded=false;wizardStep(1);
   try {
     const [interfaces, network] = await Promise.all([api('/interfaces'), api('/network/state')]);
     setupInterfaces = interfaces || []; setupLan = network.lan_interface || '';
@@ -185,4 +189,37 @@ function updateSetupProgress() {
     'Осталось проверить, применить и подтвердить ' + steps.join(', ') + '.' :
     'Правила, NAT, DNS и DHCP подтверждены. Настройка завершена.';
   panel.querySelector('div').hidden = !steps.length;
+}
+
+// Moving between steps only updates the preview. The existing final action owns saving.
+function wizardStep(step){
+  for(const [index,b] of document.querySelectorAll('.wizard-track button').entries()){
+    const current=index+1===step;
+    $('wizard-'+(index+1)).hidden=!current;
+    if(current)b.setAttribute('aria-current','step');else b.removeAttribute('aria-current');
+  }
+  if(step!==3)return;
+  const u=setupUplink(),summary=$('wizard-summary');
+  summary.replaceChildren();
+  for(const [key,val] of [
+    ['Внешний канал',(u.interface||'Не выбран')+' · '+$('setup-method').selectedOptions[0].textContent],
+    ['Защищённый LAN',setupLan+' · '+($('setup-lan-address').value||'Нет адреса')],
+    ['Диапазон DHCP',$('setup-pool-start').value+' — '+$('setup-pool-end').value],
+    ['DNS',$('setup-enable-dns').checked?'Через шлюз':$('setup-upstreams').value.trim().split(/\s+/).join(', ')],
+    ['Правила и NAT','LAN → '+(u.mode==='pppoe'?'gfwppp0':u.interface||'WAN')]]){
+    summary.append(node('dt',key),node('dd',val));
+  }
+}
+for(const [i,b] of document.querySelectorAll('.wizard-track button').entries()){
+  b.onclick=()=>wizardStep(i+1);
+  const panel=$('wizard-'+(i+1)),controls=node('div','','ops-tools wizard-controls');
+  if(i){
+    const prev=node('button','Назад','control');
+    prev.type='button';prev.onclick=()=>wizardStep(i);controls.append(prev);
+  }
+  if(i<2){
+    const next=node('button',i===0?'К настройкам LAN →':'Проверить настройки →','control primary');
+    next.type='button';next.onclick=()=>wizardStep(i+2);controls.append(next);
+  }else controls.append($('setup-prepare'));
+  panel.append(controls);
 }

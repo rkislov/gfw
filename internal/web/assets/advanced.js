@@ -6,7 +6,7 @@ const advancedTables = {
   vrrp:{
     title:'Пара VRRP',single:true,
     hint:'Укажите основной IPv4 с маской. На втором узле поменяйте адреса местами, задайте тот же VRID и меньший приоритет. Разрешите VRRP (112) между узлами в обоих направлениях. Нужен keepalived.',
-    fields:[['interface','Интерфейс','link'],['local','Адрес узла','text','10.2.0.2/24'],['peer','Сосед','text','10.2.0.3'],['vip','Общий IPv4','text','10.2.0.254'],['id','VRID','metric'],['priority','Приоритет','metric']]
+    fields:[['interface','Интерфейс','link'],['local','Адрес узла','text','10.2.0.2/24'],['peer','Сосед','text','10.2.0.3'],['vip','Общий IPv4','text','10.2.0.254'],['vrid','VRID','metric'],['priority','Приоритет','metric']]
   },
   uplink: {
     title:'Подключение WAN', single:true,
@@ -71,7 +71,7 @@ function mountAdvanced(key,spec) {
     input.name=name;
     input.required=name!=='allow';
     if(placeholder) input.placeholder=placeholder;
-    if(type==='metric') Object.assign(input,{type:'number',min:1,max:key==='vrrp'?(name==='id'?255:254):65535,defaultValue:name==='id'?'51':'100'});
+    if(type==='metric') Object.assign(input,{type:'number',min:1,max:key==='vrrp'?(name==='vrid'?255:254):65535,defaultValue:name==='vrid'?'51':'100'});
     if(type==='protocol') input.append(new Option('DHCP','dhcp'),new Option('PPPoE','pppoe'));
     if(type==='toggle') input.append(new Option('Выключено','off'),new Option('Включено','on'));
     label.append(input); form.append(label);
@@ -117,7 +117,7 @@ function mountAdvanced(key,spec) {
     const cfg=networkSnapshot.config;
     const row=Object.fromEntries([...new FormData(form)].map(([k,v])=>[k,v.trim()]));
     if(key==='cards') for(const k of ['gro','gso','tso'])row[k]=row[k]==='on';
-    if(key==='vrrp'){row.id=Number(row.id);row.priority=Number(row.priority);}
+    if(key==='vrrp'){row.vrid=Number(row.vrid);row.priority=Number(row.priority);}
     if(key==='uplink') row.metric=Number(row.metric);
     const rows=advancedRows(cfg,key).slice(), index=Number(form.dataset.index);
     if (index<0) rows.push(row); else rows[index]=row;

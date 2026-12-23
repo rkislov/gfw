@@ -109,3 +109,15 @@ function policyTable(target,headers,rows,empty,batch=null){
   draw();
   if(focused&&!compact){search.focus({preventScroll:true});search.setSelectionRange(pos,pos);}
 }
+
+const compactButton=$('compact-mode');
+function setCompactRows(enabled){
+  $('app').classList.toggle('compact-rows',enabled);
+  compactButton.setAttribute('aria-pressed',String(enabled));
+}
+try{setCompactRows(localStorage.getItem('gfw.compact')==='1');}catch{}
+compactButton.onclick=()=>{
+  const enabled=!$('app').classList.contains('compact-rows');
+  setCompactRows(enabled);
+  try{localStorage.setItem('gfw.compact',enabled?'1':'0');}catch{}
+};

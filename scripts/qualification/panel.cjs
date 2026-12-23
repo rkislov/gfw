@@ -117,8 +117,25 @@ await click('[aria-label="Добавить · Класс QoS"]');for (const [k,v
 await click('#qos-class-form button');await p.waitForSelector('#qos-class-list button');await click('#qos-class-list button');await fill('#qos-class-form [name=max_rate_mbit]','6');await click('#qos-class-form button');
 assert.equal(await p.evaluate(()=>networkSnapshot.config.qos.interfaces[0].classes[0].max_rate_bps),6000000);
 await shot('qos');
+await click('#compact-mode');
+assert.equal(await p.getAttribute('#compact-mode','aria-pressed'),'true');
+await go('setup');
+await p.waitForFunction(()=>!document.querySelector('#setup-status').innerText.includes('Считываем'));
+await click('#wizard-1 .wizard-controls button');
+await click('#wizard-2 .wizard-controls .primary');
+await p.waitForSelector('#wizard-summary dd');
+assert.equal(await p.locator('#wizard-summary dd').count(),5);
+await shot('wizard');
+await go('pki');
+await p.selectOption('#acme-provider',{label:'Другой сервер'});
+assert.equal(await p.isEditable('#pki-acme-form [name=directory_url]'),true);
+await p.selectOption('#acme-provider',{label:'Let’s Encrypt · рабочий'});
+assert.equal(await p.inputValue('#pki-acme-form [name=directory_url]'),'https://acme-v02.api.letsencrypt.org/directory');
+await go('vrrp');
+await p.waitForSelector('#advanced-vrrp');
+await shot('ha');
 await p.setViewportSize({width:390,height:844});
-for (const key of ['security','access','journal','readiness','plugins','traffic','qos','analytics','diagnose','ports','nat','peers','zones','pools']){
+for (const key of ['vrrp','setup','pki','security','access','journal','readiness','plugins','traffic','qos','analytics','diagnose','ports','nat','peers','zones','pools']){
  await go(key);
  await p.waitForTimeout(140);
  const width=await p.evaluate(()=>document.documentElement.scrollWidth);console.log(key,width);
