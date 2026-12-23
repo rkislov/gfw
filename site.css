@@ -86,3 +86,4 @@ footer span{margin-right:auto}
 .mirror pre{white-space:pre-wrap;background:var(--dark);color:var(--lime);padding:16px;border-radius:8px;font-size:14px}
 @media(max-width:780px){.mirror-grid{grid-template-columns:1fr}nav{flex-wrap:wrap}}
 @media(max-width:410px){nav{display:grid;grid-template-columns:1fr 1fr}}
+.packages h4{margin:18px 0 7px;font-size:16px;color:var(--muted)}
