@@ -19,8 +19,43 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// Skip empty fields only in the on-disk JSON. The explicit conversion from
+// Event checks field names, types and order at compile time. Old agents can
+// read these records on rollback, and ClickHouse still receives every column.
+type spoolEvent struct {
+	EventID              string  `json:"event_id,omitempty"`
+	Device               string  `json:"device,omitempty"`
+	Boot                 string  `json:"boot,omitempty"`
+	Namespace            string  `json:"namespace,omitempty"`
+	At                   int64   `json:"at_ms,omitempty"`
+	Kind                 string  `json:"kind,omitempty"`
+	FlowID               string  `json:"flow_id,omitempty"`
+	Zone                 uint16  `json:"zone,omitempty"`
+	SourceCountry        string  `json:"src_country,omitempty"`
+	Source               string  `json:"src,omitempty"`
+	Destination          string  `json:"dst,omitempty"`
+	SourcePort           uint16  `json:"sport,omitempty"`
+	DestinationPort      uint16  `json:"dport,omitempty"`
+	ReplySource          string  `json:"reply_src,omitempty"`
+	ReplyDestination     string  `json:"reply_dst,omitempty"`
+	ReplySourcePort      uint16  `json:"reply_sport,omitempty"`
+	ReplyDestinationPort uint16  `json:"reply_dport,omitempty"`
+	Protocol             uint8   `json:"proto,omitempty"`
+	NAT                  bool    `json:"nat,omitempty"`
+	Bytes                *uint64 `json:"bytes,omitempty"`
+	Packets              *uint64 `json:"packets,omitempty"`
+	ReplyBytes           *uint64 `json:"reply_bytes,omitempty"`
+	ReplyPackets         *uint64 `json:"reply_packets,omitempty"`
+	Rule                 string  `json:"rule,omitempty"`
+	Revision             int64   `json:"revision,omitempty"`
+	Action               string  `json:"action,omitempty"`
+	Direction            string  `json:"direction,omitempty"`
+	In                   uint32  `json:"in_ifindex,omitempty"`
+	Out                  uint32  `json:"out_ifindex,omitempty"`
+}
+
 const spoolSchema = `PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=2500;
-	PRAGMA journal_size_limit=8388608; PRAGMA wal_autocheckpoint=256;
+	PRAGMA journal_size_limit=25165824; PRAGMA wal_autocheckpoint=4096;
 	CREATE TABLE IF NOT EXISTS spool(seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, body BLOB NOT NULL);
 	CREATE TABLE IF NOT EXISTS writer_checkpoint(id INTEGER PRIMARY KEY CHECK(id=1), last_event TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS totals(id INTEGER PRIMARY KEY CHECK(id=1), evicted INTEGER NOT NULL);
@@ -31,7 +66,7 @@ const (
 	// Reserve pointers only. Event payloads live until the writer consumes them.
 	burstCapacity = 1 << 17
 	normalBatch   = 512
-	burstBatch    = 2048
+	burstBatch    = 4096
 	// RunTraffic polls an idle spool every two seconds.
 	exportGrace = 5 * time.Second
 )
@@ -119,7 +154,7 @@ func openSpool(path string) (*sql.DB, *sql.DB, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	u := url.URL{Scheme: "file", Path: filename, RawQuery: "_pragma=busy_timeout(2500)&_pragma=synchronous(FULL)&_pragma=wal_autocheckpoint(256)&_pragma=journal_size_limit(8388608)"}
+	u := url.URL{Scheme: "file", Path: filename, RawQuery: "_pragma=busy_timeout(2500)&_pragma=synchronous(FULL)&_pragma=cache_size(-8192)&_pragma=wal_autocheckpoint(4096)&_pragma=journal_size_limit(25165824)"}
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		return nil, nil, err
@@ -364,7 +399,7 @@ func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, 
 		n := min(len(batch), rows)
 		args = args[:0]
 		for _, e := range batch[:n] {
-			body, err := json.Marshal(e)
+			body, err := json.Marshal(spoolEvent(e))
 			if err != nil {
 				return err
 			}

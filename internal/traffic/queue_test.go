@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -111,5 +112,21 @@ func TestQueueForecast(t *testing.T) {
 	r.report(start.Add(60*time.Second), &s)
 	if s.WriteRate != 0 || s.AckRate != 0 {
 		t.Fatal(s)
+	}
+}
+
+func TestSparseSpoolRoundTrip(t *testing.T) {
+	c, _ := testSpool(t)
+	zero, packets := uint64(0), uint64(123)
+	events := []Event{
+		{At: 1, Kind: "rule", Action: "drop", EventID: "1", Source: "192.0.2.1", Destination: "198.51.100.1", Protocol: 6, SourcePort: 1025, DestinationPort: 443, Bytes: &zero, Packets: &packets, Rule: "example", Direction: "input", In: 3},
+		{At: 2, Kind: "destroy", EventID: "2", NAT: true, ReplySource: "192.0.2.10", ReplyDestination: "198.51.100.2", ReplySourcePort: 80, ReplyDestinationPort: 442, ReplyBytes: &zero, ReplyPackets: &packets, Zone: 3, Out: 2},
+	}
+	if err := c.appendBatch(t.Context(), events, true); err != nil {
+		t.Fatal(err)
+	}
+	b, err := c.Peek(t.Context())
+	if err != nil || !reflect.DeepEqual(b.Events, events) {
+		t.Fatal(b, err)
 	}
 }
