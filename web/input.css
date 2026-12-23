@@ -500,3 +500,25 @@ body:has(dialog[open]) { overflow: hidden; }
 #app .schedule-days label input { position:absolute; width:1px; height:1px; opacity:0; }
 .schedule-days input:checked + span { background:#dcf6ef; border-color:#81cdc3; color:#005c55; font-weight:600; }
 .schedule-days input:focus-visible + span { outline:2px solid var(--accent); }
+
+/* Common controls for local tables. The traffic journal uses server paging. */
+.list-tools, .list-pages { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+.list-tools { margin:10px 0 12px; }
+.list-tools input[type=search] { width:min(240px,100%); font-size:13px; }
+.list-pages { margin-left:auto; }
+.list-pages select { font-size:13px; width:auto; }
+.list-range { font-size:12px; font-variant-numeric:tabular-nums; color:var(--muted); }
+.list-tools + table tr > :first-child:has(input[type=checkbox]) { min-width:36px; width:36px; }
+#app :is(#report-data,#queue-table,#review-table) .grid-table :is(td,th):last-child {width:auto;position:static;box-shadow:none;}
+#app :is(#report-data,#queue-table) .grid-table td {font-variant-numeric:tabular-nums;white-space:nowrap}
+#report-form label {min-width:120px;flex:auto}
+#report-form select {margin-top:5px}
+#report-data progress {width:105px;height:9px;accent-color:var(--accent)}
+#review-table, #queue-table {margin-top:12px}
+#policy-diagnosis ol {margin:12px 0}
+#policy-diagnosis li {border-radius:5px; background:#edf9f7; border:1px solid #cae5e3; color:#075e57; padding:8px 12px;}
+@media (max-width:680px) {
+  .list-pages {margin-left:0;}
+  .list-tools input[type=search] {width:100%;}
+  #report-form label {flex:1 1 190px}
+}

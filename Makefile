@@ -13,34 +13,7 @@ test:
 
 check:
 	go vet ./...
-	node --check internal/web/assets/app.js
-	node --check internal/web/assets/monitor.js
-	node --check internal/web/assets/backups.js
-	node --check internal/web/assets/updates.js
-	node --check internal/web/assets/overview.js
-	node --check internal/web/assets/network.js
-	node --check internal/web/assets/queues.js
-	node --check internal/web/assets/advanced.js
-	node --check internal/web/assets/setup.js
-	node --check internal/web/assets/multiwan.js
-	node --check internal/web/assets/netdiag.js
-	node --check internal/web/assets/policy.js
-	node --check internal/web/assets/services.js
-	node --check internal/web/assets/pki.js
-	node --check internal/web/assets/wireguard.js
-	node --check internal/web/assets/openvpn.js
-	node --check internal/web/assets/openvpn-runtime.js
-	node --check internal/web/assets/ipsec.js
-	node --check internal/web/assets/feed.js
-	node --check internal/web/assets/ids.js
-	node --check internal/web/assets/traffic.js
-	node --check internal/web/assets/reports.js
-	node --check internal/web/assets/capture.js
-	node --check internal/web/assets/xdp.js
-	node --check internal/web/assets/flow.js
-	node --check internal/web/assets/fess.js
-	node --check internal/web/assets/identity.js
-	node --check internal/web/assets/sysctl.js
+	@for script in internal/web/assets/*.js; do node --check "$$script" || exit 1; done
 
 test-ids-linux:
 	./scripts/test-ids-alt-p10.sh

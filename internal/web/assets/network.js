@@ -38,10 +38,7 @@ function networkRender() {
   const mw=networkSnapshot.config.multi_wan||{enabled:false,mode:'failover',interval_seconds:10,timeout_millis:1500,failure_count:3,recovery_count:2,wans:[]};
   $('multiwan-enabled').checked=!!mw.enabled;$('multiwan-mode').value=mw.mode||'failover';$('multiwan-interval').value=mw.interval_seconds||10;$('multiwan-timeout').value=mw.timeout_millis||1500;$('multiwan-failures').value=mw.failure_count||3;$('multiwan-recoveries').value=mw.recovery_count||2;
   renderWANConfig(mw);
-  const qos=networkSnapshot.config.qos||{interfaces:[]};$('qos-interface-list').replaceChildren();$('qos-class-list').replaceChildren();
-  const select=$('qos-class-form').elements.interface;select.replaceChildren(...qos.interfaces.map(q=>{const o=document.createElement('option');o.value=q.name;o.textContent=q.name;return o;}));
-  for(const q of qos.interfaces){const row=node('div','','flex flex-wrap items-center justify-between gap-3 py-3 text-sm');row.append(node('span',`${q.name} · ${(q.rate_bps/1e6).toFixed(2)} Мбит/с · классов ${q.classes.length}`));const del=node('button','Удалить интерфейс QoS','text-xs text-slate-500');del.addEventListener('click',()=>{networkSnapshot.config.qos.interfaces=networkSnapshot.config.qos.interfaces.filter(x=>x.name!==q.name);networkMarkDirty();networkRender();});row.append(del);$('qos-interface-list').append(row);for(const cl of q.classes){const item=node('div','','flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 py-2 text-xs');item.append(node('span',`${q.name} · ${cl.name} · ${cl.source||'любой источник'} → ${cl.destination||'любое назначение'} · ${cl.protocol.toUpperCase()}${cl.destination_port?':'+cl.destination_port:''} · гарантия ${(cl.min_rate_bps/1e6).toFixed(2)} / максимум ${(cl.max_rate_bps/1e6).toFixed(2)} Мбит/с · приоритет ${cl.priority}`));const remove=node('button','Удалить класс','text-teal-800');remove.addEventListener('click',()=>{const iface=networkSnapshot.config.qos.interfaces.find(x=>x.name===q.name);iface.classes=iface.classes.filter(x=>x.id!==cl.id);networkMarkDirty();networkRender();});const edit=node('button','Изменить','text-teal-800');edit.onclick=()=>editQueue(q,cl);item.append(edit,remove);$('qos-class-list').append(item);}}
-  if(!qos.interfaces.length)$('qos-interface-list').append(node('p','Интерфейсы QoS не настроены.','py-3 text-sm text-slate-500'));
+  renderQueues(networkSnapshot.config.qos?.interfaces||[]);
   const config = networkSnapshot.config;
   renderAdvanced(config);
   const links = config.interfaces.map(link => {
@@ -78,7 +75,7 @@ function networkRender() {
   policyTable('network-routes',['Сеть назначения','Шлюз','Интерфейс','Метрика','Действия'],routes,'Статические маршруты не добавлены.');
 }
 function ensureQoS(){if(!networkSnapshot.config.qos)networkSnapshot.config.qos={interfaces:[]};return networkSnapshot.config.qos;}
-$('qos-interface-form').addEventListener('submit',e=>{e.preventDefault();if(!networkSnapshot)return;const f=new FormData(e.target),name=f.get('name').trim(),rate=Math.round(Number(f.get('rate_mbit'))*1e6),qos=ensureQoS();let q=qos.interfaces.find(x=>x.name===name);if(q)q.rate_bps=rate;else qos.interfaces.push({name,rate_bps:rate,classes:[]});networkMarkDirty();networkRender();finishEditor(e.target);e.target.reset();});
+
 
 $('network-link-form').addEventListener('submit',e=>{
   e.preventDefault();if(!networkSnapshot)return;

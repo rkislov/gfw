@@ -54,3 +54,9 @@ GFW_QUALIFICATION_LAB=1 python3 scripts/qualification/upgrade-auth.py /packages/
 ## Проверка Multi-WAN
 
 Запустите `GFW_LAB_ARCH=amd64 scripts/qualification/multiwan.sh` на машине с Go и Docker. Тест использует контейнер Ubuntu 26.04 без внешней сети, две пары veth и отдельные сетевые пространства имён провайдеров. Он проверяет выбор шлюза для LAN, исходные адреса WAN, взвешенную ECMP, потерю и возврат основного канала, таймер отката, IPv6 и сохранение сторонних правил. Для проверки таймера подменяется время менеджера. Статические интерфейсы создаёт сам тест, операции маршрутизации выполняются в ядре Linux. Проверку сохранения через etcnet и Netplan проводите отдельно на профильных ВМ.
+
+## Таблицы, диагностика, QoS и аналитика
+
+Для проверки интерфейса нужны Node.js, playwright-core и установленный Chromium. После `make build` запустите `CHROME_BIN=/путь/к/chromium node scripts/qualification/panel.cjs`. Скрипт запускает отдельный gfwd с временной базой на свободном локальном порту 19837 (переопределяется через GFW_TEST_PORT). Он проверяет анализ правил через Go API, массовые изменения в черновике, таблицы, график и CSV. Ответы статистики очередей и аналитики в браузере имитируются.
+
+В отдельной одноразовой Linux-ВМ с NET_ADMIN, iproute2, veth, sch_htb, sch_fq_codel и cls_flower запустите `GFW_ISOLATED_QOS_TEST=1 go test -count=1 -run TestLiveQueueLifecycle -v ./internal/netconfig`. В другом изолированном окружении с пустым локальным ClickHouse 25.8 на порту 8123 проверьте `GFW_ISOLATED_REPORT_TEST=1 go test -count=1 -run TestReport -v ./internal/traffic`. Этот тест создаёт таблицы и словарь в базе default. Не запускайте его с рабочей БД.

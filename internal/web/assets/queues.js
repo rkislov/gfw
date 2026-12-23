@@ -3,25 +3,26 @@
 function editQueue(q,cl) {
   const form=$('qos-class-form');
   form.reset();
-  for(const [name,value] of Object.entries({...cl,interface:q.name,min_rate_mbit:cl.min_rate_bps/1e6,max_rate_mbit:cl.max_rate_bps/1e6})) {
+  for(const [name,value] of Object.entries({...cl,destination_port:cl.destination_port||'',interface:q.name,min_rate_mbit:cl.min_rate_bps/1e6,max_rate_mbit:cl.max_rate_bps/1e6})) {
     if(form.elements.namedItem(name)) form.elements.namedItem(name).value=value;
   }
   form.dataset.classId=cl.id;
   form.dataset.device=q.name;
-  form.querySelector('button').textContent='Изменить класс';
+  form.elements.interface.disabled=true;
+  showEditor(form.id);
   form.elements.namedItem('name').focus();
 }
 
 $('qos-class-form').addEventListener('reset',e=>{
   delete e.target.dataset.classId;
   delete e.target.dataset.device;
-  e.target.querySelector('button').textContent='Добавить класс QoS';
+  e.target.elements.interface.disabled=false;
 });
 $('qos-class-form').addEventListener('submit',e=>{
   e.preventDefault();
   if(!networkSnapshot)return;
   const form=e.target,f=new FormData(form),id=form.dataset.classId;
-  const iface=networkSnapshot.config.qos?.interfaces.find(x=>x.name===f.get('interface'));
+  const iface=networkSnapshot.config.qos?.interfaces.find(x=>x.name===form.elements.interface.value);
   if(!iface) return message('Сначала добавьте интерфейс QoS.');
   const index=iface.classes.findIndex(c=>c.id===id);
   if(id && (index<0 || iface.name!==form.dataset.device)) return message('Для изменения выберите исходный интерфейс и класс.');
@@ -33,7 +34,7 @@ $('qos-class-form').addEventListener('submit',e=>{
   if(cl.min_rate_bps>cl.max_rate_bps || cl.max_rate_bps>iface.rate_bps || reserved+cl.min_rate_bps>iface.rate_bps)
     return message('Проверьте минимум, максимум и сумму гарантий. Свободно '+((iface.rate_bps-reserved)/1e6).toLocaleString('ru')+' Мбит/с.');
   if(id)iface.classes[index]=cl;else iface.classes.push(cl);
-  form.reset();networkMarkDirty();networkRender();
+  finishEditor(form);form.reset();networkMarkDirty();networkRender();
 });
 
 const queueMonitor=(()=>{
@@ -84,3 +85,53 @@ const queueMonitor=(()=>{
     if(name==='qos')void poll(epoch);
   }};
 })();
+
+function renderQueues(interfaces){
+  const select=$('qos-class-form').elements.interface;
+  select.replaceChildren(...interfaces.map(q=>new Option(q.name,q.name)));
+  const channels=[],classes=[];
+  const dirty=()=>{networkMarkDirty();networkRender();};
+  const mbits=n=>(n/1e6).toLocaleString('ru',{maximumFractionDigits:6});
+  for(const q of interfaces){
+    const edit=()=>{
+      const f=$('qos-interface-form');
+      f.elements.namedItem('name').value=q.name;
+      f.elements.namedItem('name').readOnly=true;
+      f.elements.rate_mbit.value=q.rate_bps/1e6;
+      showEditor(f.id);
+    };
+    const remove=()=>{
+      const qos=networkSnapshot.config.qos;
+      qos.interfaces=qos.interfaces.filter(i=>i.name!==q.name);
+      dirty();
+    };
+    const reserved=q.classes.reduce((sum,c)=>sum+c.min_rate_bps,0);
+    channels.push([q.name,mbits(q.rate_bps),mbits(reserved),mbits(q.rate_bps-reserved),q.classes.length,
+      editActions(q.name+' вместе с классами ('+q.classes.length+')',edit,remove)]);
+    for(const c of q.classes){
+      const service=c.protocol==='any'?'Любой':c.protocol.toUpperCase()+(c.destination_port?' / '+c.destination_port:'');
+      classes.push([q.name,c.name,c.source||'Любой',c.destination||'Любое',service,c.priority,
+        mbits(c.min_rate_bps)+' / '+mbits(c.max_rate_bps),editActions(c.name,()=>editQueue(q,c),()=>{
+          q.classes=q.classes.filter(other=>other.id!==c.id);
+          dirty();
+        })]);
+    }
+  }
+  policyTable('qos-interface-list',['Выход','Канал, Мбит/с','Зарезервировано','Свободно','Классы','Действия'],channels,'Добавьте канал для управления скоростью.');
+  policyTable('qos-class-list',['Выход','Класс','Источник','Назначение','Протокол','Приоритет','Мин. / макс., Мбит/с','Действия'],classes,'Отдельные классы не настроены.');
+}
+
+$('qos-interface-form').addEventListener('submit',e=>{
+  e.preventDefault();
+  if(!networkSnapshot)return;
+  const form=e.target,name=form.elements.namedItem('name').value.trim(),rate=Math.round(Number(form.elements.rate_mbit.value)*1e6);
+  if(!name)return message('Укажите интерфейс.');
+  const q=networkSnapshot.config.qos?.interfaces.find(x=>x.name===name);
+  if(q){
+    if(!form.elements.namedItem('name').readOnly)return message('Канал уже существует. Выберите его в таблице для изменения.');
+    if(q.classes.some(c=>c.max_rate_bps>rate)||q.classes.reduce((total,c)=>total+c.min_rate_bps,0)>rate)
+      return message('Значение ниже максимума класса или суммы гарантий.');
+    q.rate_bps=rate;
+  } else ensureQoS().interfaces.push({name,rate_bps:rate,classes:[]});
+  networkMarkDirty();networkRender();finishEditor(form);
+});

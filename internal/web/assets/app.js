@@ -70,8 +70,9 @@ async function api(path, options = {}) {
       updates.reset();
       netDiagnostics.reset();
       stopTrafficSearch();
-  queueMonitor.page(name);
-  trafficReports.page(name);
+      queueMonitor.page('');
+      trafficReports.page('');
+      tableViews.clear();
       resetSIEM();
       if (typeof resetOverview === 'function') resetOverview();
     }
@@ -86,6 +87,8 @@ function page(name) {
   if (name === 'services') name = 'dns';
   stopTrafficSearch();
   const view = panelNav.show(name);
+  queueMonitor.page(name);
+  trafficReports.page(name);
   serviceMonitor.page(name);
   netDiagnostics.page(view === "netdiag" ? name : "");
   if (view === "updates") void updates.refresh(); else updates.leave();
@@ -386,7 +389,7 @@ $('login-form').addEventListener('submit', async e => {
   finally { button.disabled = false; }
 });
 $('refresh').addEventListener('click', async e => { e.currentTarget.disabled = true; try { if (!$('page-netdiag').hidden) await netDiagnostics.refresh(); else await refresh(); } catch (err) { message(err.message); } finally { $('refresh').disabled = false; } });
-$('logout').addEventListener('click', async () => { try { await api('/auth/logout', { method: 'POST', body: '{}' }); csrf = ''; currentAccount = null; netDiagnostics.reset(); backups.reset(); updates.reset(); resetSIEM(); if (typeof resetOverview === 'function') resetOverview(); $('message').hidden = true; resetPortal(); if (typeof resetFlow === 'function') resetFlow(); if (typeof resetXDP === 'function') resetXDP(); if (typeof resetCapture === 'function') resetCapture(); if (typeof resetTraffic === 'function') resetTraffic(); if(typeof resetLimits==='function')resetLimits(); if (typeof resetFeed === 'function') resetFeed(); if (typeof resetIDS === 'function') resetIDS(); if (typeof resetFESS === 'function') resetFESS(); snapshot = null; dirty = false; resetHits(); if (typeof resetNetwork === 'function') resetNetwork(); if (typeof resetServices === 'function') resetServices(); if (typeof resetPKI === 'function') resetPKI(); if (typeof resetWireGuard === 'function') resetWireGuard(); if (typeof resetOpenVPN === 'function') resetOpenVPN(); $('dirty').textContent = 'Нет несохранённых изменений'; $('login').hidden = false; $('app').hidden = true; } catch (err) { message(err.message); } });
+$('logout').addEventListener('click', async () => { try { await api('/auth/logout', { method: 'POST', body: '{}' }); csrf = ''; currentAccount = null; tableViews.clear(); queueMonitor.page(''); trafficReports.page(''); netDiagnostics.reset(); backups.reset(); updates.reset(); resetSIEM(); if (typeof resetOverview === 'function') resetOverview(); $('message').hidden = true; resetPortal(); if (typeof resetFlow === 'function') resetFlow(); if (typeof resetXDP === 'function') resetXDP(); if (typeof resetCapture === 'function') resetCapture(); if (typeof resetTraffic === 'function') resetTraffic(); if(typeof resetLimits==='function')resetLimits(); if (typeof resetFeed === 'function') resetFeed(); if (typeof resetIDS === 'function') resetIDS(); if (typeof resetFESS === 'function') resetFESS(); snapshot = null; dirty = false; resetHits(); if (typeof resetNetwork === 'function') resetNetwork(); if (typeof resetServices === 'function') resetServices(); if (typeof resetPKI === 'function') resetPKI(); if (typeof resetWireGuard === 'function') resetWireGuard(); if (typeof resetOpenVPN === 'function') resetOpenVPN(); $('dirty').textContent = 'Нет несохранённых изменений'; $('login').hidden = false; $('app').hidden = true; } catch (err) { message(err.message); } });
 $('rule-form').addEventListener('submit', e => {
   e.preventDefault(); const f = new FormData(e.target);
   const rule = Object.fromEntries(f); rule.id = rule.id || crypto.randomUUID(); rule.source = rule.source || ''; rule.destination = rule.destination || ''; rule.protocol = rule.service ? 'any' : (rule.protocol || 'any'); rule.destination_port = rule.service ? 0 : Number(rule.destination_port || 0);

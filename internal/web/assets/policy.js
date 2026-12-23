@@ -7,24 +7,6 @@ function splitValues(s){return String(s||'').split(/[\s,]+/).filter(Boolean);}
 function updateSelect(el,values,empty){const selected=el.value;el.replaceChildren();const option=node('option',empty);option.value='';el.append(option);for(const x of values){const o=node('option',x.name);o.value=x.id;el.append(o);}el.value=values.some(x=>x.id===selected)?selected:'';}
 function policyUses(id){const c=policyConfig(),names=[];for(const r of c.rules){if([r.source_zone,r.destination_zone,r.source_group,r.destination_group,r.service].includes(id))names.push(r.name);}for(const n of c.nat){if([n.source_zone,n.destination_zone].includes(id))names.push('NAT: '+n.name);}return names;}
 function editForm(id,object){const f=$(id);for(const[k,v]of Object.entries(object)){const input=f.elements[k];if(!input)continue;if(input.type==='checkbox')input.checked=v;else input.value=Array.isArray(v)?v.join(', '):v;}f.elements.name.focus();}
-function policyTable(target,headers,rows,empty) {
-  const table = node('table','','grid-table');
-  const head = table.createTHead().insertRow();
-  for (const header of headers) head.append(node('th',header));
-  const body = table.createTBody();
-  for (const cells of rows) {
-    const row = body.insertRow();
-    for (const value of cells) row.insertCell().append(value);
-  }
-  if (!rows.length) {
-    const cell = body.insertRow().insertCell();
-    cell.colSpan = headers.length;
-    cell.className = 'empty';
-    cell.textContent = empty;
-  }
-  $(target).replaceChildren(table);
-}
-
 function openObject(kind,object) {
   const form = $(kind+'-form');
   form.reset();
@@ -69,7 +51,7 @@ function policyRows(target,items,describe,form,collection) {
     }));
     return [name,describe(o),actions];
   });
-  policyTable(target,['Название','Состав','Управление'],rows,'Объекты пока не добавлены.');
+  policyTable(target,['Название','Состав','Управление'],rows,'Объекты пока не добавлены.',collection==='zones'?null:{collection,items});
 }
 function renderPolicyObjects(){
  const c=policyConfig();if(!c)return;
@@ -166,7 +148,7 @@ function renderNAT() {
     return [n.enabled?'Включено':'Выключено',name,zones,
       n.source||'Любой',n.destination||'Любой',service,translated,actions];
   });
-  policyTable('nat-list',['Статус','Название','Зоны','Источник','Назначение','Протокол / порт','Преобразование','Управление'],rows,'Нет правил NAT этого типа.');
+  policyTable('nat-list',['Статус','Название','Зоны','Источник','Назначение','Протокол / порт','Преобразование','Управление'],rows,'Нет правил NAT этого типа.',{collection:'nat',items:entries});
 }
 function syncNATForm(){const f=$('nat-form'),dnat=f.elements.type.value==='dnat',snat=f.elements.type.value==='snat';for(const k of ['translated_port','allow_forward','hairpin']){f.elements[k].disabled=!dnat;f.elements[k].closest("label").hidden=!dnat;}f.elements.translated_address.disabled=!dnat&&!snat;f.elements.translated_address.closest('label').hidden=!dnat&&!snat;if(dnat&&f.elements.protocol.value==='any')f.elements.protocol.value='tcp';}
 $('nat-form').elements.type.addEventListener('change',syncNATForm);

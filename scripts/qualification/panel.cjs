@@ -1,0 +1,111 @@
+'use strict';
+// Starts a fresh local controller without a Linux agent or an external database.
+// Only queue samples and report rows use fixtures. Policy validation uses Go.
+const {chromium}=require('playwright-core');
+const assert=require('node:assert/strict');
+const {spawn}=require('node:child_process');
+const fs=require('node:fs');
+const path=require('node:path');
+const os=require('node:os');
+const {once}=require('node:events');
+const {setTimeout:pause}=require('node:timers/promises');
+
+async function run(){
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'gfw-ui-'));
+ const port=Number(process.env.GFW_TEST_PORT||19837);
+ assert(Number.isInteger(port)&&port>1024&&port<65536);
+ const address='127.0.0.1:'+port;
+ const controller=spawn(process.env.GFW_TEST_BIN||'bin/gfwd',['-listen',address,'-data-dir',dir],{stdio:['ignore','ignore','inherit']});
+ let browser;
+ try {
+ await once(controller,'spawn');
+ for(let i=0;i<80;i++){
+  assert.equal(controller.exitCode,null);
+  try{const res=await fetch('http://'+address+'/');await res.text();if(res.ok)break;}catch{}
+  await pause(100);
+ }
+ assert.equal(controller.exitCode,null);
+ browser=await chromium.launch({executablePath:process.env.CHROME_BIN,headless:true});
+const p=await browser.newPage({viewport:{width:1540,height:1000}});
+p.setDefaultTimeout(8000);
+const errors=[];
+p.on('pageerror',err=>{errors.push(err.message);console.log(err.message)});
+p.on('dialog',d=>d.accept());
+const click=s=>p.click(s),fill=(s,v)=>p.fill(s,v);
+await p.goto('http://'+address+'/#firewall');
+await fill('#personal-login [name=username]','admin');
+await fill('#personal-login [name=password]','admin');
+await click('#personal-login button');
+await p.waitForFunction(()=>snapshot!==null);
+if(await p.isVisible("#dismiss-default-password"))await click("#dismiss-default-password");
+const go=async key=>{
+ await p.evaluate(key=>location.hash=key,key);
+ await p.waitForFunction(k=>document.querySelector('#page-title').textContent===titles[k][0],key);
+};
+const shot=async n=>{
+ if(process.env.GFW_TEST_SHOTS)await p.screenshot({path:path.join(process.env.GFW_TEST_SHOTS,n+'.png')});
+};
+await p.evaluate(()=>{
+ const c=snapshot.config;
+ const base={chain:'forward',enabled:true,id:'web',name:'Сайт компании',family:'ipv4',protocol:'tcp',destination_port:443,source:'',destination:'',action:'accept'};
+ c.rules=[base,{...base,id:'copy',name:'Копия HTTPS'}];
+ c.service_groups=Array.from({length:34},(_,i)=>({id:'s'+i,name:'Сервис '+(i+1),protocol:'tcp',ports:[String(i+3000)]}));
+ renderRules();
+});
+await go('ports');
+assert.equal(await p.locator('#service-list tbody tr').count(),25);
+await click('#service-list .list-pages button:last-child');
+assert.equal(await p.locator('#service-list tbody tr').count(),9);
+await click('#service-list thead input');
+await fill('#service-list [type=search]','Сервис 32');
+assert.equal(await p.locator('#service-list tbody tr').count(),1);
+assert.equal(await p.locator('#service-list tbody input:checked').count(),0);
+await click('#service-list thead input');
+await click('#service-list .danger');
+assert.equal(await p.evaluate(()=>snapshot.config.service_groups.length),33);
+await go('diagnose');
+await click('#review-policy');
+await p.waitForSelector('#review-table table');
+await fill('#review-table [type=search]','Дубликат');
+assert.match(await p.innerText('#review-table tbody'),/Дубликат/);
+for (const [k,v] of Object.entries({source:'192.0.2.1',destination:'198.51.100.1',incoming:'lan0',outgoing:'wan0'}))await fill('#policy-diagnose [name='+k+']',v);
+await click('#policy-diagnose button');
+await p.waitForSelector('#policy-diagnosis li');
+assert.match(await p.innerText('#policy-diagnosis'),/Разрешено/);await shot('diagnose');
+await p.evaluate(()=>{
+ const c=snapshot.config;
+ c.nat=Array.from({length:3},(_,i)=>({id:'n'+i,enabled:true,name:'Интернет '+i,type:'masquerade',protocol:'any',source_zone:'lan',destination_zone:'wan'}));
+ renderRules();
+});
+await go('nat');await click('#nat-list thead input');await click('#nat-list .list-tools button:nth-of-type(2)');
+assert.ok(await p.evaluate(()=>snapshot.config.nat.every(x=>!x.enabled)));
+await p.route('**/api/v1/traffic/report?*',r=>r.fulfill({json:{data:[{label:'HTTPS',events:'8',volume:'32000',missing:'0'},{label:'DNS',events:'3',volume:'1200',missing:'0'}],totals:{events:'11',volume:'33200',missing:'0'}}}));
+await go('analytics');await p.selectOption('#report-form [name=field]','app');await click('#report-form button');await p.waitForSelector('#report-data table');await shot('analytics');
+const dl=p.waitForEvent('download');await click('#report-export');assert.match((await dl).suggestedFilename(),/flows-app/);
+let n=0;
+await p.route('**/api/v1/network/queues',r=>r.fulfill({json:{revision:1,sampled_ms:++n*3000,queues:[{interface:'eth0',name:'Весь канал',handle:'1:1',limit_bps:10000000,bytes:String(n*1000000),packets:'1724',backlog:0,drops:'0'}]}}));
+await go('qos');await p.waitForSelector('#queue-table table');await click('#queue-refresh');await p.waitForFunction(()=>document.querySelector('#queue-table').innerText.includes('2.667'));
+await click('[aria-label="Добавить · Канал QoS"]');await fill('#qos-interface-form [name=name]','eth0');await fill('#qos-interface-form [name=rate_mbit]','10');await click('#qos-interface-form button');
+await click('[aria-label="Добавить · Класс QoS"]');for (const [k,v] of Object.entries({name:'Видео',min_rate_mbit:'1',max_rate_mbit:'4'}))await fill('#qos-class-form [name='+k+']',v);
+await click('#qos-class-form button');await p.waitForSelector('#qos-class-list button');await click('#qos-class-list button');await fill('#qos-class-form [name=max_rate_mbit]','6');await click('#qos-class-form button');
+assert.equal(await p.evaluate(()=>networkSnapshot.config.qos.interfaces[0].classes[0].max_rate_bps),6000000);
+await shot('qos');
+await p.setViewportSize({width:390,height:844});
+for (const key of ['qos','analytics','diagnose','ports','nat','peers','zones','pools']){
+ await go(key);
+ const width=await p.evaluate(()=>document.documentElement.scrollWidth);console.log(key,width);
+ assert.equal(width,390,key);
+}
+assert.deepEqual(errors,[]);
+console.log('PASS lists, NAT, diagnostics, reports, CSV, queue UI');
+ }finally{
+  await browser?.close();
+  if(controller.exitCode===null && controller.pid){
+   const closed=once(controller,'close');
+   controller.kill();
+   await closed;
+  }
+  fs.rmSync(dir,{recursive:true,force:true});
+ }
+}
+run().catch(error=>{console.error(error);process.exitCode=1;});

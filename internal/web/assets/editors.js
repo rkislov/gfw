@@ -51,6 +51,10 @@ function registerEditor(id, target, title, reset, standalone = false) {
     if (reset) reset();
   };
   add.onclick = () => {
+    if (id === 'qos-class-form' && !networkSnapshot?.config.qos?.interfaces.length) {
+      message('Сначала добавьте канал QoS.');
+      return;
+    }
     if (id === 'wg-peer-form' && !wgSnapshot?.config.tunnels.length) {
       message('Сначала добавьте туннель WireGuard.');
       return;
@@ -105,3 +109,8 @@ registerEditor('wg-peer-form','wg-peers','Пир WireGuard',() => { $('wg-psk-la
 registerEditor('ovpn-runtime-form','ovpn-runtime-instances','Экземпляр OpenVPN',ovpnRuntimeReset,true);
 registerEditor('ovpn-form','ovpn-profiles','Профиль OpenVPN',() => { $('ovpn-preview').hidden = true; },true);
 registerEditor('ipsec-form','ipsec-tunnels','Туннель IPsec',ipsecMode);
+
+registerEditor('qos-interface-form','qos-interface-list','Канал QoS',()=>{
+  $('qos-interface-form').elements.namedItem('name').readOnly=false;
+});
+registerEditor('qos-class-form','qos-class-list','Класс QoS');
