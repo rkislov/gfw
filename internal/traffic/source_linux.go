@@ -355,7 +355,13 @@ func (c *Collector) parseLog(a attrSet, at int64) (Event, bool) {
 	if strings.Contains(rest, ":") || p[0] != "gfw" || p[4] == "" || len(p[4]) > 80 {
 		return Event{}, false
 	}
-	if (p[2] != "input" && p[2] != "output" && p[2] != "forward") || (p[3] != "accept" && p[3] != "drop" && p[3] != "reject") {
+	if p[2] == "nat" {
+		id, found := strings.CutPrefix(p[4], "@nat-")
+		if !found || len(id) > 64 || !exportRuleID.MatchString(id) ||
+			(p[3] != "snat" && p[3] != "dnat" && p[3] != "masquerade") {
+			return Event{}, false
+		}
+	} else if (p[2] != "input" && p[2] != "output" && p[2] != "forward") || (p[3] != "accept" && p[3] != "drop" && p[3] != "reject") {
 		return Event{}, false
 	}
 	rev, err := strconv.ParseInt(p[1], 10, 64)
@@ -368,6 +374,13 @@ func (c *Collector) parseLog(a attrSet, at int64) (Event, bool) {
 	}
 	if len(a[18]) == 0 || !c.fillConntrack(&e, attributes(a[18])) {
 		packetTuple(&e, a[9])
+	}
+	if e.Direction == "nat" {
+		// NFLOG precedes the translation. A reply tuple here can still be
+		// the original one, or represent only the first leg of hairpin NAT.
+		e.NAT = false
+		e.ReplySource, e.ReplyDestination = "", ""
+		e.ReplySourcePort, e.ReplyDestinationPort = 0, 0
 	}
 	return e, true
 }

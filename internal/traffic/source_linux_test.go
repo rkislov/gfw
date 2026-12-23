@@ -50,3 +50,19 @@ func TestAttributeBounds(t *testing.T) {
 		t.Fatal("extra field accepted")
 	}
 }
+
+func TestNATPrefixes(t *testing.T) {
+	var c Collector
+	for _, action := range []string{"snat", "dnat", "masquerade"} {
+		a := attrSet{10: []byte("gfw:12:nat:" + action + ":@nat-one\x00"), 9: []byte{0x45, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 192, 0, 2, 1, 192, 0, 2, 2, 0, 80, 0, 53}}
+		e, ok := c.parseLog(a, 11)
+		if !ok || e.Kind != "rule" || e.Direction != "nat" || e.Action != action || e.Rule != "@nat-one" || e.Revision != 12 || e.NAT || e.DestinationPort != 53 || e.Source != "192.0.2.1" {
+			t.Fatal(e)
+		}
+	}
+	for _, part := range []string{"forward:snat:@nat-web", "nat:accept:@nat-web", "nat:snat:other", "nat:dnat:@nat-", "nat:dnat:@nat-bad name", "nat:no_snat:@nat-vpn"} {
+		if _, ok := c.parseLog(attrSet{10: []byte("gfw:12:" + part)}, 11); ok {
+			t.Fatal(part)
+		}
+	}
+}

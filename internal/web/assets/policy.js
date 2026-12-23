@@ -133,6 +133,9 @@ function renderNAT() {
       action('edit','Изменить',edit),
       action('up','Выше',() => move(-1),i===0),
       action('down','Ниже',() => move(1),i===entries.length-1),
+      ...(n.type !== 'no_snat' && canView('traffic') ? [
+        action('log','Срабатывания NAT',() => { location.hash='traffic'; filterTraffic({direction:'nat',rule:'@nat-'+n.id}); })
+      ] : []),
       action('delete','Удалить',() => {
         if (!confirm('Удалить «'+n.name+'» из черновика?')) return;
         c.nat.splice(c.nat.indexOf(n),1);

@@ -184,6 +184,10 @@ const natRows=[
  {...flow,flow_id:'b124c68432871412',kind:'new',reply_src:'10.2.0.11',reply_sport:8443},
  {...flow,flow_id:'c43023e12a66587c',kind:'destroy',reply_dport:56000,reply_src:'10.2.0.11'},
  {...flow,flow_id:'ddefa78658cc83cb',reply_src:'',reply_dst:''},
+ {...flow,kind:'rule',direction:'nat',action:'masquerade',rule:'@nat-wan',rule_name:'Выход в интернет',reply_dst:'198.51.100.4',reply_dport:61230},
+ {...flow,kind:'rule',direction:'nat',action:'dnat',rule:'@nat-web',rule_name:'Публикация HTTPS',reply_src:'10.2.0.11',reply_sport:8443},
+ {...flow,kind:'rule',direction:'nat',action:'snat',rule:'@nat-office',rule_name:'Офис',reply_dst:'198.51.100.10'},
+ {...flow,kind:'rule',direction:'nat',action:'dnat',rule:'@nat-web',rule_name:'Публикация HTTPS',nat:false,reply_src:'',reply_dst:''},
 ];
 const natRoute=r=>{
  const params=new URL(r.request().url()).searchParams;
@@ -199,7 +203,15 @@ assert.match(await rows.nth(0).innerText(),/SNAT 10.50.0.2:50314 → 198.51.100.
 assert.match(await rows.nth(1).innerText(),/DNAT 192.0.2.10:443 → 10.2.0.11:8443/);
 assert.equal(await rows.nth(2).locator('.traffic-nat').count(),2);
 assert.equal(await rows.nth(3).locator('.traffic-nat').innerText(),'NAT');
+assert.match(await rows.nth(4).innerText(),/Masquerade.*198.51.100.4:61230.*Выход в интернет/s);
+assert.match(await rows.nth(5).innerText(),/DNAT.*10.2.0.11:8443.*Публикация HTTPS/s);
+assert.match(await rows.nth(6).innerText(),/SNAT.*198.51.100.10.*Офис/s);
+assert.match(await rows.nth(7).innerText(),/Нет результата/);
 await shot('traffic-nat');
+await rows.nth(4).locator('.icon-btn').click();
+assert.match(await p.innerText('#traffic-fields'),/198.51.100.4:61230 → 192.0.2.10:443/);
+assert.match(await p.innerText('#traffic-fields'),/Выход в интернет/);
+await click('#traffic-detail [data-close]');
 await rows.nth(2).locator('.icon-btn').click();
 assert.match(await p.innerText('#traffic-fields'),/10.50.0.2:56000 → 10.2.0.11:443/);
 await click('#traffic-detail [data-close]');
@@ -208,6 +220,17 @@ await rows.nth(1).locator('.dnat').click();
 await filtered;
 await p.waitForFunction(()=>document.querySelectorAll('#traffic-rows tr').length===1);
 assert.match(await p.innerText('#traffic-chips'),/DNAT/);
+const named=p.waitForRequest(r=>new URL(r.url()).searchParams.getAll('q_rule').includes('@nat-n1'));
+await fill('#traffic-search [name=q]','Интернет 1');
+await named;
+await go('nat');
+const onlyNAT=p.waitForRequest(r=>{
+ const query=new URL(r.url()).searchParams;
+ return query.get('rule')==='@nat-n1' && query.getAll('filter').includes('direction:eq:nat');
+});
+await click('#nat-list [title="Срабатывания NAT · Интернет 1"]');
+await onlyNAT;
+assert.match(await p.innerText('#traffic-chips'),/Срабатывания NAT/);
 await p.unroute('**/api/v1/traffic/events?*',natRoute);
 await click('#traffic-clear');
 await p.check('#traffic-live');

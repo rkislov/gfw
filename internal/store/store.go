@@ -59,6 +59,9 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return fail(err)
 	}
+	if _, err = db.Exec(natNamesSchema); err != nil {
+		return fail(err)
+	}
 	if err = s.initNetwork(); err != nil {
 		return fail(err)
 	}

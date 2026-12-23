@@ -4,6 +4,7 @@ const trafficConfigForm = $('traffic-config');
 const trafficSearchForm = $('traffic-search');
 const trafficKinds = {new: 'Открытие', update: 'Обновление', destroy: 'Закрытие', rule: 'Срабатывание правила', snapshot: 'Активное соединение'};
 const trafficActions = {accept: 'Разрешено', drop: 'Отброшено', reject: 'Отклонено'};
+const natActions = {snat:'SNAT',dnat:'DNAT',masquerade:'Masquerade'};
 const trafficProtocols = {1: 'ICMP', 6: 'TCP', 17: 'UDP', 50: 'ESP', 58: 'ICMPv6', 132: 'SCTP'};
 const trafficSystemRules = {'@default': 'Блокировка по умолчанию', '@invalid': 'Некорректное состояние'};
 let trafficConfigLoaded = false, trafficSession = 0, trafficRequest = 0, trafficPage = 1, trafficHasNext = false;
@@ -191,9 +192,9 @@ const trafficFields = {
   nat:'NAT',kind:'Событие',flow_id:'ID соединения',device:'Устройство'
 };
 const trafficChoices = {
-  kind:{flow:'Все соединения',...trafficKinds},action:trafficActions,proto:trafficProtocols,
-  nat:{nat:'Любой NAT',snat:'SNAT · источник',dnat:'DNAT · назначение'},
-  direction:{input:'Входящий',output:'Исходящий',forward:'Транзит'}
+  kind:{flow:'Все соединения',...trafficKinds},action:{...trafficActions,...natActions},proto:trafficProtocols,
+  nat:{nat:'Любой NAT',snat:'SNAT · источник',dnat:'DNAT · назначение',masquerade:'Masquerade'},
+  direction:{input:'Входящий',output:'Исходящий',forward:'Транзит',nat:'Срабатывания NAT'}
 };
 const trafficOperators = {eq:'равно',ne:'не равно',has:'содержит',lacks:'не содержит'};
 const trafficFilters = [];
@@ -201,7 +202,7 @@ let trafficDebounce, trafficController, trafficLiveTimer;
 function trafficRules() {
   const rules = new Map(Object.entries(trafficSystemRules));
   for (const r of snapshot?.config.rules || []) rules.set(r.id,r.name);
-  for (const r of snapshot?.config.nat || []) if (r.type === 'dnat') rules.set('@nat-' + r.id,r.name);
+  for (const r of snapshot?.config.nat || []) if (r.type !== 'no_snat') rules.set('@nat-' + r.id,r.name);
   return rules;
 }
 function fillTrafficChoices() {
@@ -296,18 +297,26 @@ function trafficNAT(event) {
   }
   return changes;
 }
+function trafficNATName(event) {
+  if (!event.rule?.startsWith('@nat-')) return '';
+  if (event.rule_name) return event.rule_name;
+  if (!dirty && snapshot?.revision === event.revision) {
+    return snapshot.config.nat?.find(r => '@nat-' + r.id === event.rule)?.name;
+  }
+}
 function trafficDetails(event) {
   const fields = $('traffic-fields');
   const endpoint = trafficEndpoint;
   const types = Object.values(trafficNAT(event)).map(change => change.type.toUpperCase());
-  const nat = event.nat ? types.join(' + ') || 'Есть, тип неизвестен' :
+  const translation = event.direction === 'nat';
+  const nat = translation ? (event.nat ? natActions[event.action] : 'Результат не зафиксирован') : event.nat ? types.join(' + ') || 'Есть, тип неизвестен' :
     event.kind === 'rule' ? 'На этом этапе не зафиксирован' : 'Нет';
   const reply = event.reply_src && event.reply_dst;
   fields.replaceChildren();
   const values = [
     ['Время',new Date(event.at_ms).toLocaleString('ru-RU')],['Устройство',event.device],
-    ['Событие',trafficKinds[event.kind] || event.kind],['Решение',trafficActions[event.action] || event.action],
-    ['Направление',directionIcon(event.direction)],['Протокол',trafficProtocols[event.proto] || event.proto],
+    ['Событие',trafficKinds[event.kind] || event.kind],['Действие',trafficChoices.action[event.action] || event.action],
+    ['Направление',directionIcon(translation ? 'redirect' : event.direction)],['Протокол',trafficProtocols[event.proto] || event.proto],
     ['Источник',endpoint(event.src,event.sport)],['Назначение',endpoint(event.dst,event.dport)],
     ['NAT',nat],
     ...(event.nat && reply ? [['После NAT',endpoint(event.reply_dst,event.reply_dport)+' → '+endpoint(event.reply_src,event.reply_sport)]] : []),
@@ -315,6 +324,7 @@ function trafficDetails(event) {
     ['Вход / выход (индексы)',(event.in_ifindex || '—') + ' / ' + (event.out_ifindex || '—')],
     ['Пакеты / байты',(event.packets ?? '—') + ' / ' + (event.bytes ?? '—')],
     ['Ответ, пакеты / байты',(event.reply_packets ?? '—') + ' / ' + (event.reply_bytes ?? '—')],
+    ...(event.rule?.startsWith('@nat-') ? [['Правило NAT',trafficNATName(event)]] : []),
     ['ID правила',event.rule],['Ревизия',event.revision],['ID соединения',event.flow_id],['ID события',event.event_id]
   ];
   for (const [label,value] of values) {
@@ -327,9 +337,11 @@ function trafficDetails(event) {
   }
   if (event.kind === 'rule' && event.src) {
     const related = node('button','Соединения по адресу и порту','control');
+    if (translation && event.flow_id) related.textContent = 'Показать это соединение';
     related.onclick = () => {
       $('traffic-detail').close();
-      filterTraffic({kind:'flow',ip:event.src,port:event.dport,proto:event.proto,device:event.device});
+      if (translation && event.flow_id) filterTraffic({flow_id:event.flow_id});
+      else filterTraffic({kind:'flow',ip:event.src,port:event.dport,proto:event.proto,device:event.device});
     };
     fields.append(related);
   }
@@ -347,7 +359,13 @@ function trafficRow(event) {
   };
   row.append(node('td',new Date(event.at_ms).toLocaleString('ru-RU')));
   const kind = node('span',trafficActions[event.action] || trafficKinds[event.kind] || event.kind,'verdict');
-  if (Object.hasOwn(trafficActions,event.action)) {
+  const translation = event.direction === 'nat' && Object.hasOwn(natActions,event.action);
+  if (translation) {
+    const button = filter('action',event.action,natActions[event.action]);
+    button.classList.add('traffic-nat',event.action);
+    kind.replaceChildren(button);
+    if (!event.nat) kind.append(node('small','Нет результата'));
+  } else if (Object.hasOwn(trafficActions,event.action)) {
     kind.classList.add(event.action);
     kind.prepend(uiIcon(event.action));
   }
@@ -372,7 +390,7 @@ function trafficRow(event) {
   }
   for (const [field,port] of [['src','sport'],['dst','dport']]) {
     const cell = row.insertCell(), change = changes[field];
-    if (change) cell.append(badge(change.type),' ');
+    if (change && !translation) cell.append(badge(change.type),' ');
     if (field === 'src') cell.append(trafficSourceFlag(event));
     appendEndpoint(cell,event[field],event[port],field,port);
     if (change) {
@@ -386,7 +404,7 @@ function trafficRow(event) {
     const limit = /^lim-([ncs])-(.+)$/.exec(event.rule);
     const id = limit ? limit[2] : event.rule;
     const name = current && snapshot.config.rules.find(r => r.id === id)?.name;
-    const nat = current && snapshot.config.nat?.find(r => '@nat-' + r.id === id)?.name;
+    const nat = trafficNATName(event);
     const label = limit ? 'Лимит ' + ({n:'новых соединений',c:'состояний',s:'TCP SYN'}[limit[1]]) + ' · ' + (name || id) :
       name || nat || trafficSystemRules[id] || (id.startsWith('@feed-') ? 'Security Feed' : id);
     rule.append(filter('rule',event.rule,label));

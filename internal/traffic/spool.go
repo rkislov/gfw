@@ -46,6 +46,7 @@ type spoolEvent struct {
 	Packets              *uint64 `json:"packets,omitempty"`
 	ReplyBytes           *uint64 `json:"reply_bytes,omitempty"`
 	ReplyPackets         *uint64 `json:"reply_packets,omitempty"`
+	RuleName             string  `json:"rule_name,omitempty"`
 	Rule                 string  `json:"rule,omitempty"`
 	Revision             int64   `json:"revision,omitempty"`
 	Action               string  `json:"action,omitempty"`
@@ -287,32 +288,40 @@ func (c *Collector) write(ctx context.Context) {
 	defer c.writer.Done()
 	t := time.NewTicker(250 * time.Millisecond)
 	defer t.Stop()
+	var journal natJournal
 	batch := make([]Event, 0, burstBatch)
 	for {
 		closed := false
 		select {
 		case e, open := <-c.queue:
 			if open {
+				if journal.current.observe(e) {
+					continue
+				}
 				batch = append(batch, *e)
 				if len(batch) < normalBatch || (len(batch) < burstBatch && len(c.queue) > 0) {
 					continue
 				}
 			} else {
 				closed = true
+				batch = journal.flush(batch, true)
 			}
 		case <-t.C:
+			batch = journal.flush(batch, false)
 		}
-		if len(batch) > 0 {
-			if err := c.persist(ctx, batch); err != nil {
+		for rest := batch; len(rest) > 0; {
+			n := min(len(rest), burstBatch)
+			if err := c.persist(ctx, rest[:n]); err != nil {
 				// Only Close cancels this context, after producers and the queue stop.
 				c.writerErr = err
 				c.lost.Add(uint64(c.buffered.Swap(0)))
 				return
 			}
-			c.buffered.Add(-int64(len(batch)))
-			clear(batch)
-			batch = batch[:0]
+			c.buffered.Add(-int64(n))
+			rest = rest[n:]
 		}
+		clear(batch)
+		batch = batch[:0]
 		if closed {
 			return
 		}
@@ -501,7 +510,7 @@ func (c *Collector) Status(ctx context.Context) (Status, error) {
 	s := Status{
 		Run: c.run, ConntrackReceived: ct, NFLOGReceived: nf,
 		Buffered: buffered, BufferPeak: peak, BufferOverflow: overflow,
-		BufferLimit: cap(c.queue) + burstBatch, WriteRetries: c.retries.Load(),
+		BufferLimit: cap(c.queue) + burstBatch + 2*natWindowLimit, WriteRetries: c.retries.Load(),
 		NFLOGInvalid: c.nflogInvalid.Load(), Conntrack: c.conntrack.Load(), NFLOG: c.nflog.Load(),
 		NFLOGConntrack: c.nflogConntrack.Load(), Lost: c.lost.Load(), IncompleteSnapshots: c.incompleteSnapshots.Load(),
 		Error: message, Accounting: strings.TrimSpace(string(acct)) == "1",

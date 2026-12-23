@@ -22,9 +22,10 @@ var trafficFields = map[string][]string{
 
 // Conntrack's reply tuple runs in reverse. Both sides can change in one flow.
 var natConditions = map[string]string{
-	"nat":  "nat = 1",
-	"snat": "nat = 1 AND reply_dst != '' AND (src != reply_dst OR sport != reply_dport)",
-	"dnat": "nat = 1 AND reply_src != '' AND (dst != reply_src OR dport != reply_sport)",
+	"nat":        "nat = 1 OR direction = 'nat'",
+	"masquerade": "direction = 'nat' AND action = 'masquerade'",
+	"snat":       "nat = 1 AND reply_dst != '' AND (src != reply_dst OR sport != reply_dport) OR (direction = 'nat' AND action IN ('snat','masquerade'))",
+	"dnat":       "nat = 1 AND reply_src != '' AND (dst != reply_src OR dport != reply_sport) OR (direction = 'nat' AND action = 'dnat')",
 }
 
 func searchCondition(field, op, value, key string, params url.Values) (string, error) {
@@ -44,7 +45,7 @@ func searchCondition(field, op, value, key string, params url.Values) (string, e
 	case field == "nat":
 		condition, ok := natConditions[strings.ToLower(value)]
 		if !ok || substring {
-			return "", errors.New("Выберите NAT, SNAT или DNAT и условие равенства или неравенства")
+			return "", errors.New("Выберите NAT, SNAT, DNAT или Masquerade и условие равенства или неравенства")
 		}
 		parts = []string{condition}
 	case substring:

@@ -263,6 +263,11 @@ func (s *Server) trafficEvents(w http.ResponseWriter, r *http.Request) {
 			client.SourceCountries(ctx, events, slot)
 		}
 	}
+	if s.Store != nil {
+		if err := s.Store.NATNames(r.Context(), events); err != nil {
+			slog.Warn("NAT names unavailable", "error", err)
+		}
+	}
 	respond(w, 200, events)
 }
 

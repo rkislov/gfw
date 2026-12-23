@@ -296,7 +296,15 @@ func natForwards(b *strings.Builder, c Config, tag string, revision *int64) {
 		}
 	}
 }
-func emitNAT(b *strings.Builder, c Config, s *Safety) {
+func emitNAT(b *strings.Builder, c Config, s *Safety, revision *int64) {
+	// Keep the log in the matching rule, immediately before the terminal
+	// translation. Exemptions return without performing NAT.
+	logMatch := func(parts []string, action, id string) []string {
+		if revision == nil || action == "no_snat" {
+			return parts
+		}
+		return append(parts, logRule("", *revision, "nat", action, "@nat-"+id))
+	}
 	enabled := false
 	for _, n := range c.NAT {
 		enabled = enabled || n.Enabled
@@ -313,13 +321,13 @@ func emitNAT(b *strings.Builder, c Config, s *Safety) {
 			continue
 		}
 		p := natMatch(n, true, false)
-		p = append(p, "counter dnat ip to "+n.TranslatedAddress+":"+strconv.Itoa(n.TranslatedPort), "comment "+strconv.Quote("gfw:nat:"+n.ID))
+		p = append(logMatch(p, "dnat", n.ID), "counter dnat ip to "+n.TranslatedAddress+":"+strconv.Itoa(n.TranslatedPort), "comment "+strconv.Quote("gfw:nat:"+n.ID))
 		fmt.Fprintf(b, "    %s\n", strings.Join(p, " "))
 		if n.Hairpin {
 			hair := n
 			hair.SourceZone = n.DestinationZone
 			p = natMatch(hair, true, false)
-			p = append(p, "counter dnat ip to "+n.TranslatedAddress+":"+strconv.Itoa(n.TranslatedPort), "comment "+strconv.Quote("gfw:hairpin-dnat:"+n.ID))
+			p = append(logMatch(p, "dnat", n.ID), "counter dnat ip to "+n.TranslatedAddress+":"+strconv.Itoa(n.TranslatedPort), "comment "+strconv.Quote("gfw:hairpin-dnat:"+n.ID))
 			fmt.Fprintf(b, "    %s\n", strings.Join(p, " "))
 		}
 	}
@@ -328,7 +336,7 @@ func emitNAT(b *strings.Builder, c Config, s *Safety) {
 	for _, n := range c.NAT {
 		if n.Enabled && n.Type == "dnat" && n.Hairpin {
 			p := translatedMatch(n, n.DestinationZone)
-			p = append(p, "counter masquerade comment "+strconv.Quote("gfw:hairpin-snat:"+n.ID))
+			p = append(logMatch(p, "masquerade", n.ID), "counter masquerade comment "+strconv.Quote("gfw:hairpin-snat:"+n.ID))
 			fmt.Fprintf(b, "    %s\n", strings.Join(p, " "))
 		}
 	}
@@ -344,7 +352,7 @@ func emitNAT(b *strings.Builder, c Config, s *Safety) {
 		if n.Type == "no_snat" {
 			action = "return"
 		}
-		p = append(p, "counter "+action, "comment "+strconv.Quote("gfw:nat:"+n.ID))
+		p = append(logMatch(p, n.Type, n.ID), "counter "+action, "comment "+strconv.Quote("gfw:nat:"+n.ID))
 		fmt.Fprintf(b, "    %s\n", strings.Join(p, " "))
 	}
 	b.WriteString("  }\n")
@@ -436,7 +444,7 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 		}
 		b.WriteString("  }\n")
 	}
-	emitNAT(&b, c, safety)
+	emitNAT(&b, c, safety, revision)
 	b.WriteString("}\n")
 	return b.String(), nil
 }

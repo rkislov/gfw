@@ -37,10 +37,11 @@ func TestNATFilters(t *testing.T) {
 		input url.Values
 		want  string
 	}{
+		{url.Values{"q": {"Masquerade"}}, "direction = 'nat' AND action = 'masquerade'"},
 		{url.Values{"q": {"NaT"}}, "nat = 1"},
 		{url.Values{"q": {"SNAT"}}, "src != reply_dst OR sport != reply_dport"},
 		{url.Values{"nat": {"dnat"}}, "dst != reply_src OR dport != reply_sport"},
-		{url.Values{"filter": {"nat:ne:nat"}}, "NOT (nat = 1)"},
+		{url.Values{"filter": {"nat:ne:nat"}}, "NOT (nat = 1 OR direction = 'nat')"},
 		{url.Values{"filter": {"nat:eq:snat", "nat:eq:dnat"}}, ") AND (nat = 1"},
 	} {
 		params := url.Values{}

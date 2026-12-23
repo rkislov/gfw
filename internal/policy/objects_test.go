@@ -92,3 +92,33 @@ func TestLegacyConfigDoesNotEnableNewStatefulBehavior(t *testing.T) {
 		t.Fatal(text, err)
 	}
 }
+
+func TestNATLogsOnlyAtTranslation(t *testing.T) {
+	c := advanced()
+	c.NAT = []NAT{
+		{ID: "web", Name: "Public web", Type: "dnat", Enabled: true, SourceZone: "wan", DestinationZone: "lan", Protocol: "tcp", Destination: "198.51.100.1/32", DestinationPort: 8088, TranslatedAddress: "192.0.2.10", TranslatedPort: 80, AllowForward: true, Hairpin: true},
+		{ID: "vpn", Name: "Route VPN", Type: "no_snat", Enabled: true, SourceZone: "lan", DestinationZone: "wan", Protocol: "any"},
+		{ID: "office", Name: "Office", Type: "snat", Enabled: true, SourceZone: "lan", DestinationZone: "wan", Protocol: "any", TranslatedAddress: "198.51.100.5"},
+		{ID: "online", Name: "WAN", Type: "masquerade", Enabled: true, SourceZone: "lan", DestinationZone: "wan", Protocol: "any"},
+		{ID: "off", Name: "Disabled", Type: "masquerade", SourceZone: "lan", DestinationZone: "wan", Protocol: "any"},
+	}
+	safety := Safety{LANInterface: "lan0", ManagementPort: 8443}
+	text, err := CompileLogged(c, safety, 17)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for label, count := range map[string]int{"dnat:@nat-web": 2, "masquerade:@nat-web": 1, "snat:@nat-office": 1, "masquerade:@nat-online": 1} {
+		action, _, _ := strings.Cut(label, ":")
+		want := "log prefix \"gfw:17:nat:" + label + "\" group 43014 snaplen 128 counter " + action
+		if strings.Count(text, want) != count {
+			t.Fatalf("want %d of %q in %s", count, want, text)
+		}
+	}
+	if strings.Count(text, "gfw:17:nat:") != 5 || !strings.Contains(text, "gfw:17:forward:accept:@nat-web") || strings.Index(text, "gfw:nat-anti-lockout") > strings.Index(text, "gfw:17:nat:dnat") || !strings.Contains(text, `counter return comment "gfw:nat:vpn"`) {
+		t.Fatal(text)
+	}
+	plain, err := CompileManaged(c, safety)
+	if err != nil || strings.Contains(plain, "log prefix") {
+		t.Fatal(plain, err)
+	}
+}

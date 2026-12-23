@@ -31,6 +31,7 @@ type Event struct {
 	Packets              *uint64 `json:"packets"`
 	ReplyBytes           *uint64 `json:"reply_bytes"`
 	ReplyPackets         *uint64 `json:"reply_packets"`
+	RuleName             string  `json:"rule_name,omitempty"`
 	Rule                 string  `json:"rule"`
 	Revision             int64   `json:"revision"`
 	Action               string  `json:"action"`
