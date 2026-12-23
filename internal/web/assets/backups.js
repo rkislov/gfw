@@ -30,7 +30,7 @@ const backups = (() => {
         row.insertCell().append(rev);
       } else row.insertCell().textContent='—';
       const tools=node('div','','flex gap-2');
-      tools.append(button('Скачать',()=>download(e)),button('Восстановить',()=>edit('restore',e)),button('Удалить',()=>edit('delete',e)));
+      tools.append(button('Скачать',()=>download(e)),button('Проверить',()=>edit('verify',e)),button('Восстановить',()=>edit('restore',e)),button('Удалить',()=>edit('delete',e)));
       row.insertCell().append(tools);
     }
     if (!list.length) {
@@ -128,9 +128,10 @@ const backups = (() => {
     for (const [field,visible] of Object.entries({password:mode!=='delete',repeat:mode==='create',seconds:mode==='restore',archive:mode==='import'})) {
       f[field].disabled=!visible;f[field].required=visible;f[field].parentElement.hidden=!visible;
     }
-    const label={create:'Создать копию',import:'Проверить и импортировать',restore:'Восстановить',delete:'Удалить копию'}[mode];
+    const label={verify:'Проверить копию',create:'Создать копию',import:'Проверить и импортировать',restore:'Восстановить',delete:'Удалить копию'}[mode];
     $('backup-title').textContent=label;$('backup-submit').textContent=label;
     $('backup-explain').textContent={
+      verify:'Проверим подпись, расшифровку и совместимость копии '+(e?name(e):'')+'. Системные службы продолжат работу.',
       create:'Введите новый пароль для шифрования. Сбросить его после создания архива нельзя.',
       import:'Проверим подпись, пароль и совместимость. Импорт добавляет копию в список. Для применения отдельно нажмите «Восстановить».',
       delete:'Удалить копию '+(e?name(e):'')+' с этого шлюза?',
@@ -164,7 +165,7 @@ const backups = (() => {
       }else data=await post(mode,{id,password,seconds:Number(f.seconds.value)});
       dialog.close();offset=0;draw(data);
       if(mode==='restore')void reconnect();
-      else notice({create:'Копия создана',delete:'Копия удалена',import:'Копия проверена и добавлена в список'}[mode]);
+      else notice({verify:'Подпись, расшифровка и совместимость проверены. Конфигурация сохранена без изменений.',create:'Копия создана',delete:'Копия удалена',import:'Копия проверена и добавлена в список'}[mode]);
     } catch(e){$('backup-error').textContent=e.message;}
     finally {busy=false;$('backup-submit').disabled=false;}
   };

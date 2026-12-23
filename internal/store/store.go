@@ -184,3 +184,8 @@ func (s *Store) LogAuditOnce(ctx context.Context, actor, action string, revision
 	_, err := s.db.ExecContext(ctx, "INSERT INTO audit(at,actor,action,revision) SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM audit WHERE actor=? AND action=?)", time.Now().UTC().Format(time.RFC3339Nano), actor, action, revision, actor, action)
 	return err
 }
+
+func (s *Store) QuickCheck(ctx context.Context) bool {
+	var result string
+	return s.db.QueryRowContext(ctx, "PRAGMA quick_check(1)").Scan(&result) == nil && result == "ok"
+}

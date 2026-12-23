@@ -345,3 +345,8 @@ func (s *Store) unseal(name string, secret []byte) ([]byte, error) {
 	}
 	return s.aead.Open(nil, secret[:size], secret[size:], []byte(name))
 }
+
+func (s *Store) QuickCheck(ctx context.Context) bool {
+	var result string
+	return s.db.QueryRowContext(ctx, "PRAGMA quick_check(1)").Scan(&result) == nil && result == "ok"
+}

@@ -40,6 +40,7 @@ type session struct {
 const sessionLifetime = 30 * 24 * time.Hour
 
 type Server struct {
+	dataDir               string
 	backups               *http.Client
 	updates               *http.Client
 	monitor               *monitor.Monitor
@@ -139,6 +140,7 @@ func (s *Server) Handler() http.Handler {
 	s.backupRoutes(api)
 	s.updateRoutes(api)
 	s.accessRoutes(api)
+	api.HandleFunc("GET /api/v1/readiness", s.readiness)
 	s.openVPNRoutes(api)
 	api.HandleFunc("POST /api/v1/vpn/{protocol}/disconnect", s.disconnectVPN)
 	api.HandleFunc("GET /api/v1/auth/me", s.me)
@@ -381,7 +383,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, map[string]bool{"ok": true})
 }
 
-var version = "0.22.7-dev.31"
+var version = "0.22.7-dev.32"
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.Store.Read(r.Context())

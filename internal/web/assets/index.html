@@ -32,6 +32,7 @@
  <script src="/assets/capture.js" defer></script>
  <script src="/assets/security.js" defer></script>
  <script src="/assets/access.js" defer></script>
+ <script src="/assets/readiness.js" defer></script>
  <script src="/assets/overview.js" defer></script>
  <script src="/assets/xdp.js" defer></script>
  <script src="/assets/flow.js" defer></script>
@@ -1186,6 +1187,10 @@
 </section>
 <section id="page-journal" class="page" hidden>
 <div class="ops-card" id="op-journal"></div>
+</section>
+<section id="page-readiness" class="page" hidden>
+<div class="ops-card"><div class="ops-tools"><h3>Проверка конфигурации</h3><button class="control" id="ready-export" disabled>Скачать отчёт</button></div><p role="status" id="ready-state"></p><div id="ready-checks"></div></div>
+<div class="ops-card" id="ready-steps"><h3>Восстановление после сбоя</h3><ol class="list-decimal pl-5 space-y-2"><li>В разделе <a class="text-link" href="#backups">Резервные копии</a> скачайте текущую копию на другой носитель. Проверьте нужный архив кнопкой «Проверить».</li><li>Сверьте LAN, параметры агента и доступ к консоли. Выберите «Восстановить» и задайте время для проверки доступа.</li><li>Войдите с учётной записью из копии. Проверьте SSH и панель с WAN и LAN. Подтвердите результат до истечения таймера или дождитесь автоматического отката.</li></ol></div>
 </section>
 <section id="page-analytics" class="page" hidden>
   <div class="mb-4 rounded-xl border border-slate-200 bg-white p-5">

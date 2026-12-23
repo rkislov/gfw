@@ -90,6 +90,7 @@ function page(name) {
   const view = panelNav.show(name);
   queueMonitor.page(name);
   trafficReports.page(name);
+  readinessView.page(name);
   accessView.page(name);
   securityView.page(name);
   serviceMonitor.page(name);
@@ -314,11 +315,12 @@ async function refreshAudit() {
 
 async function refresh(initial=false) {
   $('message').hidden = true;
-  if (!$('page-security').hidden) return securityView.page('security');
   if(initial!==true){
-  if (!$('page-access').hidden) return accessView.page('access');
-  if (!$('page-journal').hidden) return accessView.page('journal');
-  if (!$('page-analytics').hidden && (snapshot||!isAdmin())) return trafficReports.page('analytics');
+    if (!$('page-security').hidden) return securityView.page('security');
+    if (!$('page-access').hidden) return accessView.page('access');
+    if (!$('page-readiness').hidden) return readinessView.page('readiness');
+    if (!$('page-journal').hidden) return accessView.page('journal');
+    if (!$('page-analytics').hidden) return trafficReports.page('analytics');
   }
   if (!isAdmin()) return !$('page-traffic').hidden?searchTraffic():refreshPortal();
   if (!$('page-updates').hidden) void updates.refresh();

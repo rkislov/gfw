@@ -306,15 +306,8 @@ func (m *manager) restore(source, actor, password string, seconds int) (func(), 
 	if seconds < 60 || seconds > 900 {
 		return nil, errors.New("срок подтверждения от 60 до 900 секунд")
 	}
-	raw, err := m.load(source)
+	target, err := m.verified(source, password)
 	if err != nil {
-		return nil, err
-	}
-	target, err := unseal(raw, password, nil, m.trust...)
-	if err != nil {
-		return nil, err
-	}
-	if err = m.layout.check(target); err != nil {
 		return nil, err
 	}
 	p := Pending{ID: id(), Source: source, Phase: "stopping", Deadline: m.now().Add(10 * time.Second)}
@@ -449,4 +442,19 @@ func (m *manager) rollback(actor string) error {
 		return e
 	}
 	return m.finish("Выполнен откат", actor)
+}
+
+func (m *manager) verified(source, password string) (files, error) {
+	raw, err := m.load(source)
+	if err != nil {
+		return nil, err
+	}
+	target, err := unseal(raw, password, nil, m.trust...)
+	if err != nil {
+		return nil, err
+	}
+	if err = m.layout.check(target); err != nil {
+		return nil, err
+	}
+	return target, nil
 }

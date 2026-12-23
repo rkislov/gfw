@@ -111,6 +111,12 @@ func TestRestoreConfirmExpiryAndCrash(t *testing.T) {
 	must(t, e)
 	must(t, m.create("manual", "admin", k))
 	entry := m.Entries[0]
+	if _, e := m.verified(entry.ID, password); e != nil || m.Pending != nil {
+		t.Fatal("read-only verification", e)
+	}
+	if _, e := m.verified(entry.ID, password+"wrong"); e == nil {
+		t.Fatal("wrong password accepted")
+	}
 	token := filepath.Join(m.layout.dirs["panel"], "admin.token")
 	verify := func(s string) {
 		t.Helper()

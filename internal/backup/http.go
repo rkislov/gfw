@@ -100,6 +100,8 @@ func (m *manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case "delete":
 		err = m.remove(in.ID, actor)
+	case "verify":
+		_, err = m.verified(in.ID, in.Password)
 	case "restore":
 		after, err = m.restore(in.ID, actor, in.Password, in.Seconds)
 	case "confirm":

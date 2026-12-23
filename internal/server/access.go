@@ -12,6 +12,7 @@ import (
 // Match exact API operations. Delegation never implies access to configuration,
 // session administration, credentials or other users' personal profiles.
 var operatorRights = map[string][]string{
+	"readiness": {"GET /readiness"},
 	"security":  {"GET /ids/alerts", "GET /services/dns-logs", "GET /traffic/events", "GET /xdp/state"},
 	"traffic":   {"GET /traffic/events", "GET /traffic/activity"},
 	"analytics": {"GET /traffic/report", "GET /traffic/geoip", "GET /traffic/vpn-volume"},

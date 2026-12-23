@@ -3,7 +3,7 @@
 const accessView=(()=>{
   let users=[],roles=[],seq=0,revision=0;
   const dialog=$('role-dialog'),form=$('role-form');
-  const rights={security:'Центр безопасности и исходные журналы',traffic:'Журнал трафика',analytics:'Аналитика и счётчики VPN',geoUpdate:'Установка и обновление GeoIP',journal:'Журнал действий'};
+  const rights={readiness:'Готовность системы',security:'Центр безопасности и исходные журналы',traffic:'Журнал трафика',analytics:'Аналитика и счётчики VPN',geoUpdate:'Установка и обновление GeoIP',journal:'Журнал действий'};
   const btn=(text,fn)=>{
     const b=node('button',text,'ops-action');b.type='button';b.onclick=fn;return b;
   };

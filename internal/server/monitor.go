@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,7 @@ func (s *Server) EnableMonitor(dir string) error {
 	m, err := monitor.Open(dir)
 	if err == nil {
 		s.monitor = m
+		s.dataDir = filepath.Dir(dir)
 	}
 	return err
 }
@@ -283,6 +285,9 @@ func (m *fessManager) restoreMonitor(rev int64, manual bool) bool {
 func (s *Server) serviceChecks(ctx context.Context, c monitor.Config, siem store.SIEM) []monitor.Check {
 	var checks []monitor.Check
 	add := func(v ...monitor.Check) { checks = append(checks, v...) }
+	if s.dataDir != "" {
+		add(spaceCheck(s.dataDir))
+	}
 	var st agent.MonitorState
 	if s.AgentSocket != "" {
 		probe, cancel := context.WithTimeout(ctx, 8*time.Second)

@@ -23,7 +23,7 @@ func controlClient(socket string) *http.Client {
 }
 func (s *Server) backupRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/backups/state", s.backupRequest)
-	for _, name := range []string{"create", "import", "schedule", "download", "delete", "restore", "confirm", "rollback"} {
+	for _, name := range []string{"create", "import", "schedule", "download", "delete", "verify", "restore", "confirm", "rollback"} {
 		mux.HandleFunc("POST /api/v1/backups/"+name, s.backupRequest)
 	}
 }
@@ -48,7 +48,7 @@ func (s *Server) backupRequest(w http.ResponseWriter, r *http.Request) {
 		fail(w, 413, "Слишком большой архив или запрос")
 		return
 	}
-	if action == "import" || action == "download" || action == "create" || action == "restore" {
+	if action == "import" || action == "download" || action == "create" || action == "verify" || action == "restore" {
 		control := http.NewResponseController(w)
 		_ = control.SetReadDeadline(time.Now().Add(100 * time.Second))
 		_ = control.SetWriteDeadline(time.Now().Add(130 * time.Second))

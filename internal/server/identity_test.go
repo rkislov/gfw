@@ -95,3 +95,18 @@ func TestOperatorRoleAndRevoke(t *testing.T) {
 		t.Fatal(w.Code)
 	}
 }
+
+func TestReadiness(t *testing.T) {
+	s, h := setup(t)
+	s.dataDir = t.TempDir()
+	w := request(h, "GET", "/api/v1/readiness", "", map[string]string{"Authorization": "Bearer " + testToken})
+	var v struct{ Checks []struct{ ID, State string } }
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &v) != nil || len(v.Checks) < 6 {
+		t.Fatal(w.Code, w.Body)
+	}
+	for _, c := range v.Checks {
+		if c.ID == "db" && c.State != "ok" || c.ID == "archives" && c.State != "error" {
+			t.Fatal(c)
+		}
+	}
+}
