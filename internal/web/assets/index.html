@@ -1196,6 +1196,14 @@
 <div class="ops-card" id="ready-steps"><h3>Восстановление после сбоя</h3><ol class="list-decimal pl-5 space-y-2"><li>В разделе <a class="text-link" href="#backups">Резервные копии</a> скачайте текущую копию на другой носитель. Проверьте нужный архив кнопкой «Проверить».</li><li>Сверьте LAN, параметры агента и доступ к консоли. Выберите «Восстановить» и задайте время для проверки доступа.</li><li>Войдите с учётной записью из копии. Проверьте SSH и панель с WAN и LAN. Подтвердите результат до истечения таймера или дождитесь автоматического отката.</li></ol></div>
 </section>
 <section class="page" hidden id="page-plugins">
+ <details class="ops-card"><summary>Зеркало и автообновление каталога</summary>
+ <form id="mirror-form" class="grid gap-3">
+ <label>Источник<select class="control" name="mode"><option value="system">Из настроек службы</option><option value="builtin">Встроенный каталог</option><option value="official">GFW · rkislov.github.io</option><option value="custom">Своё зеркало HTTPS</option></select></label>
+ <div id="mirror-custom" hidden><label>Адрес каталога<input class="control" name="url" placeholder="https://mirror.example.org/v1/index.json"></label>
+ <label>Доверенный открытый ключ Ed25519<textarea class="control" name="key" rows="3" placeholder="-----BEGIN PUBLIC KEY-----"></textarea></label></div>
+ <label>Проверять каждые, мин<input class="control" name="minutes" type="number" min="5" max="10080" required></label>
+ <p>Плагины обновляются только после подтверждения. При ошибке используется последний проверенный каталог до истечения подписи.</p>
+ <div><button class="control">Проверить и сохранить</button> <span id="mirror-result" role="status"></span></div></form></details>
  <div class="ops-card"><h2>Установленные плагины</h2><div id="plugin-installed"></div></div>
  <div class="ops-card"><div class="ops-tools"><h2>Каталог</h2><button class="control" id="plugin-refresh">Обновить каталог</button></div><p id="plugin-source" role="status"></p><p id="plugin-error" class="text-red-700" role="alert"></p><div id="plugin-list"></div></div>
 </section>

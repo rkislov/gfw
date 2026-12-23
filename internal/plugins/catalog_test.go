@@ -53,3 +53,19 @@ func TestSignedMirror(t *testing.T) {
 		t.Fatal("unrecognized capability")
 	}
 }
+
+func TestDependencies(t *testing.T) {
+	a := Manifest{ID: "first", Version: 1, Requires: map[string]int{"second": 2}}
+	b := Manifest{ID: "second", Version: 1}
+	if CheckDependencies([]Manifest{a, b}) == nil {
+		t.Fatal("old dependency")
+	}
+	b.Version = 2
+	if CheckDependencies([]Manifest{a, b}) != nil {
+		t.Fatal("valid dependency")
+	}
+	b.Requires = map[string]int{"first": 1}
+	if CheckDependencies([]Manifest{a, b}) == nil {
+		t.Fatal("cycle")
+	}
+}

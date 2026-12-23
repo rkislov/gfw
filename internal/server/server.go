@@ -40,6 +40,7 @@ type session struct {
 const sessionLifetime = 30 * 24 * time.Hour
 
 type Server struct {
+	mirror                mirrorState
 	dataDir               string
 	backups               *http.Client
 	updates               *http.Client
@@ -143,6 +144,8 @@ func (s *Server) Handler() http.Handler {
 	for _, method := range []string{"GET", "PUT", "DELETE"} {
 		api.HandleFunc(method+" /api/v1/plugins", s.plugins)
 	}
+	api.HandleFunc("PUT /api/v1/plugins/source", s.setMirror)
+	api.HandleFunc("POST /api/v1/plugins/refresh", s.plugins)
 	api.HandleFunc("GET /api/v1/readiness", s.readiness)
 	s.openVPNRoutes(api)
 	api.HandleFunc("POST /api/v1/vpn/{protocol}/disconnect", s.disconnectVPN)
@@ -386,7 +389,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, map[string]bool{"ok": true})
 }
 
-var version = "0.22.7-dev.33"
+var version = "0.22.7-dev.34"
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.Store.Read(r.Context())

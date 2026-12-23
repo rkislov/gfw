@@ -2,6 +2,17 @@
 
 const pluginsView=(()=>{
   let seq=0;
+  const form=$('mirror-form'),fields=form.elements;
+  fields.mode.onchange=()=>{$('mirror-custom').hidden=fields.mode.value!=='custom';};
+  form.onsubmit=async e=>{
+    e.preventDefault();
+    $('mirror-result').textContent='Проверка…';
+    try{
+      const data=Object.fromEntries(new FormData(form));data.minutes=Number(data.minutes);
+      await api('/plugins/source',{method:'PUT',body:JSON.stringify(data)});
+      $('mirror-result').textContent='Сохранено';if(location.hash==='#plugins')void page('plugins');
+    }catch(err){$('mirror-result').textContent=err.message;}
+  };
   const btn=(title,run)=>{
     const b=node('button',title,'ops-action');b.type='button';b.onclick=run;return b;
   };
@@ -21,16 +32,19 @@ const pluginsView=(()=>{
   }
   const headers=['Название','Тип','Версия','Назначение','Действия'];
   const row=(m,buttons)=>[m.name,m.kind==='report'?'Отчёт':'Фильтр',String(m.version),m.description,buttons];
-  async function page(key){
+  async function page(key,force=false){
     const id=++seq;
     if(key!=='plugins')return;
     $('plugin-error').textContent='';$('plugin-source').textContent='Загрузка…';
     $('plugin-list').replaceChildren();$('plugin-installed').replaceChildren();
     try{
-      const data=await api('/plugins');
+      const data=await api(force?'/plugins/refresh':'/plugins',force?{method:'POST',body:'{}'}:{});
       if(id!==seq)return;
       $('plugin-source').textContent=!data.external?'Встроенный каталог':data.error?'Зеркало недоступно':'Подпись проверена · действует до '+new Date(data.expires).toLocaleString('ru');
-      $('plugin-error').textContent=data.error;
+      $('plugin-error').textContent=data.error+(data.error&&data.available.length?' · Последний проверенный каталог до '+new Date(data.expires).toLocaleString('ru'):'');
+      for(const [k,v] of Object.entries(data.source))fields.namedItem(k).value=v;
+      fields.mode.onchange();
+      if(data.external)$('plugin-source').textContent+=' · Проверка '+new Date(data.checked).toLocaleString('ru');
       policyTable('plugin-installed',headers,data.installed.map(m=>{
         const actions=node('div','','ops-tools');
         actions.append(btn('Открыть',()=>open(m)),btn('Удалить',()=>change('DELETE',m,m)));
@@ -38,10 +52,12 @@ const pluginsView=(()=>{
       }),'Выберите плагин в каталоге');
       policyTable('plugin-list',headers,data.available.map(m=>{
         const prev=data.installed.find(p=>p.id===m.id);
-        return row(m,prev&&prev.version>=m.version?'Установлен':btn(prev?'Обновить':'Установить',()=>change('PUT',m,prev)));
+        const missing=Object.entries(m.requires||{}).filter(([dep,min])=>!data.installed.some(p=>p.id===dep&&p.version>=min));
+        if(prev&&prev.version>=m.version)return row(m,prev.version===m.version&&prev.digest!==m.digest?'Содержимое версии отличается':'Установлена v'+prev.version);
+        return row(m,missing.length?'Требуется '+missing.map(([dep,min])=>dep+' ≥ '+min).join(', '):btn(prev?'Обновить с v'+prev.version:'Установить',()=>change('PUT',m,prev)));
       }),'Нет доступных плагинов');
     }catch(e){if(id===seq)$('plugin-error').textContent=e.message;}
   }
-  $('plugin-refresh').onclick=()=>page('plugins');
+  $('plugin-refresh').onclick=()=>page('plugins',true);
   return {page};
 })();

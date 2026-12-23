@@ -3,7 +3,6 @@ package server
 import (
 	"github.com/rkislov/gfw/internal/plugins"
 	"net/http"
-	"os"
 )
 
 type pluginRow struct {
@@ -21,19 +20,24 @@ func pluginRows(ms []plugins.Manifest) []pluginRow {
 func (s *Server) plugins(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	w.Header().Set("Cache-Control", "no-store")
-	source, key := os.Getenv("GFW_PLUGIN_MIRROR"), os.Getenv("GFW_PLUGIN_PUBLIC_KEY")
-	if r.Method == "GET" {
+	m := &s.mirror
+	m.Lock()
+	defer m.Unlock()
+	if r.Method != "DELETE" {
+		if err := s.refreshMirror(ctx, r.Method == "POST"); err != nil {
+			s.internal(w, err)
+			return
+		}
+	}
+	if r.Method == "GET" || r.Method == "POST" {
 		installed, err := s.Store.Installed(ctx)
 		if err != nil {
 			s.internal(w, err)
 			return
 		}
-		catalog, err := plugins.Load(ctx, source, key)
-		message := ""
-		if err != nil {
-			message = err.Error()
-		}
-		respond(w, 200, map[string]any{"installed": pluginRows(installed), "available": pluginRows(catalog.Plugins), "external": source != "" || key != "", "expires": catalog.Expires, "error": message})
+		catalog, message := m.catalog, m.problem
+		external := m.source.Mode == "custom" || m.source.Mode == "official" || m.source.Mode == "system" && (m.path != "" || m.key != "")
+		respond(w, 200, map[string]any{"installed": pluginRows(installed), "available": pluginRows(catalog.Plugins), "external": external, "source": m.source, "checked": m.checked, "expires": catalog.Expires, "error": message})
 		return
 	}
 	var in struct {
@@ -47,9 +51,9 @@ func (s *Server) plugins(w http.ResponseWriter, r *http.Request) {
 	}
 	var selected *plugins.Manifest
 	if r.Method == "PUT" {
-		cat, err := plugins.Load(ctx, source, key)
-		if err != nil {
-			fail(w, 503, err.Error())
+		cat := m.catalog
+		if m.problem != "" && len(cat.Plugins) == 0 {
+			fail(w, 503, m.problem)
 			return
 		}
 		for _, m := range cat.Plugins {

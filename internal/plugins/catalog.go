@@ -27,7 +27,11 @@ import (
 //go:embed examples/*.json
 var bundled embed.FS
 
+//go:embed official.pub
+var OfficialKey string
+
 type Manifest struct {
+	Requires    map[string]int    `json:"requires,omitempty"`
 	ID          string            `json:"id"`
 	API         int               `json:"api"`
 	Version     int               `json:"version"`
@@ -57,6 +61,14 @@ func (m Manifest) Digest() string {
 func (m Manifest) Validate() error {
 	if !idPattern.MatchString(m.ID) || m.Version < 1 || m.Version > 2147483647 || m.API != 1 || strings.TrimSpace(m.Name) == "" || len(m.Name) > 140 || len(m.Description) > 640 || len(m.Options) == 0 {
 		return invalid
+	}
+	if len(m.Requires) > 32 {
+		return invalid
+	}
+	for id, v := range m.Requires {
+		if !idPattern.MatchString(id) || id == m.ID || v < 1 || v > 2147483647 {
+			return invalid
+		}
 	}
 	switch m.Kind {
 	case "traffic":
@@ -175,15 +187,26 @@ func Load(ctx context.Context, source, pub string) (Catalog, error) {
 	if err != nil {
 		return c, errors.New("нет открытого ключа зеркала")
 	}
-	block, _ := pem.Decode(b)
-	if block == nil {
-		return c, invalid
+	key, err := PublicKey(b)
+	if err != nil {
+		return c, err
+	}
+	return loadSource(ctx, source, key)
+}
+func PublicKey(b []byte) (ed25519.PublicKey, error) {
+	block, rest := pem.Decode(b)
+	if block == nil || block.Type != "PUBLIC KEY" || len(bytes.TrimSpace(rest)) != 0 {
+		return nil, invalid
 	}
 	pk, err := x509.ParsePKIXPublicKey(block.Bytes)
 	key, ok := pk.(ed25519.PublicKey)
 	if err != nil || !ok {
-		return c, invalid
+		return nil, invalid
 	}
+	return key, nil
+}
+func loadSource(ctx context.Context, source string, key ed25519.PublicKey) (Catalog, error) {
+	var c Catalog
 	u, err := url.Parse(source)
 	if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return c, invalid
@@ -219,4 +242,46 @@ func Load(ctx context.Context, source, pub string) (Catalog, error) {
 		return c, invalid
 	}
 	return Verify(raw, key, time.Now())
+}
+
+// Dependencies are checked against the complete proposed installation, including upgrades.
+func CheckDependencies(list []Manifest) error {
+	byID := map[string]Manifest{}
+	for _, m := range list {
+		byID[m.ID] = m
+	}
+	state := map[string]int{}
+	var visit func(string) error
+	visit = func(id string) error {
+		if state[id] == 1 {
+			return errors.New("циклическая зависимость плагинов")
+		}
+		if state[id] == 2 {
+			return nil
+		}
+		state[id] = 1
+		for dep, v := range byID[id].Requires {
+			if byID[dep].Version < v {
+				return fmt.Errorf("%s требует %s версии %d или выше", id, dep, v)
+			}
+			if err := visit(dep); err != nil {
+				return err
+			}
+		}
+		state[id] = 2
+		return nil
+	}
+	for id := range byID {
+		if err := visit(id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type Source struct {
+	Mode    string `json:"mode"`
+	URL     string `json:"url"`
+	Key     string `json:"key"`
+	Minutes int    `json:"minutes"`
 }

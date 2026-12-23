@@ -14,12 +14,17 @@ func TestPluginLifecycle(t *testing.T) {
 	list := func() struct {
 		Available, Installed []pluginRow
 		Error                string
-	} { w := request(h, "GET", route, "", admin); var data struct {
-		Available, Installed []pluginRow
-		Error                string
-	}; if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &data) != nil {
-		t.Fatal(w.Code, w.Body)
-	}; return data }
+	} {
+		w := request(h, "GET", route, "", admin)
+		var data struct {
+			Available, Installed []pluginRow
+			Error                string
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &data) != nil {
+			t.Fatal(w.Code, w.Body)
+		}
+		return data
+	}
 	data := list()
 	if len(data.Available) < 2 {
 		t.Fatal(data)
@@ -42,5 +47,33 @@ func TestPluginLifecycle(t *testing.T) {
 	}
 	if len(list().Installed) != 0 {
 		t.Fatal("not removed")
+	}
+}
+
+func TestMirrorSelection(t *testing.T) {
+	_, h := setup(t)
+	admin := map[string]string{"Authorization": "Bearer " + testToken}
+	const route = "/api/v1/plugins/source"
+	for _, tc := range []struct {
+		body   string
+		status int
+	}{
+		{`{"mode":"builtin","minutes":30}`, 200},
+		{`{"mode":"custom","minutes":20,"url":"file:///tmp/other"}`, 422},
+		{`{"mode":"official","minutes":0}`, 422},
+	} {
+		if w := request(h, "PUT", route, tc.body, admin); w.Code != tc.status {
+			t.Fatal(w.Code, w.Body)
+		}
+	}
+	w := request(h, "POST", "/api/v1/plugins/refresh", "{}", admin)
+	var data struct {
+		Source struct {
+			Mode    string
+			Minutes int
+		}
+	}
+	if json.Unmarshal(w.Body.Bytes(), &data) != nil || data.Source.Mode != "builtin" || data.Source.Minutes != 30 {
+		t.Fatal(w.Body)
 	}
 }
