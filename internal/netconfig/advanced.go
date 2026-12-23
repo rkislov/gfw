@@ -13,6 +13,7 @@ import (
 // These settings travel with the network revision. PPP credentials stay in
 // pppd's root-owned secrets files and are never included in the HTTP model.
 type Advanced struct {
+	VRRP   *VRRP           `json:"vrrp,omitempty"`
 	Uplink *Uplink         `json:"uplink,omitempty"`
 	Relay  *Relay          `json:"relay,omitempty"`
 	NTP    *Clock          `json:"ntp,omitempty"`
@@ -66,7 +67,7 @@ func (c Config) DHCP(name string) bool {
 	return c.Uplink != nil && c.Uplink.Mode == "dhcp" && c.Uplink.Interface == name
 }
 func (c Config) Extended() bool {
-	if c.Uplink != nil || c.Relay != nil || c.NTP != nil || len(c.RA)+len(c.ARP)+len(c.Cards) > 0 {
+	if c.VRRP != nil || c.Uplink != nil || c.Relay != nil || c.NTP != nil || len(c.RA)+len(c.ARP)+len(c.Cards) > 0 {
 		return true
 	}
 	for _, l := range c.Interfaces {
@@ -77,6 +78,10 @@ func (c Config) Extended() bool {
 	return false
 }
 func (a Advanced) clone() Advanced {
+	if a.VRRP != nil {
+		v := *a.VRRP
+		a.VRRP = &v
+	}
 	if a.Uplink != nil {
 		v := *a.Uplink
 		a.Uplink = &v
@@ -122,6 +127,19 @@ func (c Config) validateAdvanced(members map[string]string) error {
 	links := c.Map()
 	valid := func(name string) bool {
 		return Name.MatchString(name) && name != "lo" && name != "default" && name != "all" && members[name] == ""
+	}
+	if v := c.VRRP; v != nil {
+		if err := v.validate(); err != nil {
+			return err
+		}
+		if !valid(v.Interface) {
+			return errors.New("недопустимый интерфейс VRRP")
+		}
+		if _, ok := links[v.Interface]; ok {
+			if err := v.checkLinks(links); err != nil {
+				return err
+			}
+		}
 	}
 	for _, l := range c.Interfaces {
 		seen := map[string]bool{}

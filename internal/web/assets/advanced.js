@@ -3,6 +3,11 @@
 // Each editor changes only the local network draft. The common network toolbar
 // owns validation, revision checks, confirmation and rollback.
 const advancedTables = {
+  vrrp:{
+    title:'Пара VRRP',single:true,
+    hint:'Укажите основной IPv4 с маской. На втором узле поменяйте адреса местами, задайте тот же VRID и меньший приоритет. Разрешите VRRP (112) между узлами в обоих направлениях. Нужен keepalived.',
+    fields:[['interface','Интерфейс','link'],['local','Адрес узла','text','10.2.0.2/24'],['peer','Сосед','text','10.2.0.3'],['vip','Общий IPv4','text','10.2.0.254'],['id','VRID','metric'],['priority','Приоритет','metric']]
+  },
   uplink: {
     title:'Подключение WAN', single:true,
     hint:'Выберите управляемый Ethernet или VLAN без статического IP. Для статического WAN используйте «Назначения и адреса» и «Шлюзы». PPPoE создаёт gfwppp0 и использует системный пароль pppd.',
@@ -66,7 +71,7 @@ function mountAdvanced(key,spec) {
     input.name=name;
     input.required=name!=='allow';
     if(placeholder) input.placeholder=placeholder;
-    if(type==='metric') Object.assign(input,{type:'number',min:1,max:65535,defaultValue:'100'});
+    if(type==='metric') Object.assign(input,{type:'number',min:1,max:key==='vrrp'?(name==='id'?255:254):65535,defaultValue:name==='id'?'51':'100'});
     if(type==='protocol') input.append(new Option('DHCP','dhcp'),new Option('PPPoE','pppoe'));
     if(type==='toggle') input.append(new Option('Выключено','off'),new Option('Включено','on'));
     label.append(input); form.append(label);
@@ -112,6 +117,7 @@ function mountAdvanced(key,spec) {
     const cfg=networkSnapshot.config;
     const row=Object.fromEntries([...new FormData(form)].map(([k,v])=>[k,v.trim()]));
     if(key==='cards') for(const k of ['gro','gso','tso'])row[k]=row[k]==='on';
+    if(key==='vrrp'){row.id=Number(row.id);row.priority=Number(row.priority);}
     if(key==='uplink') row.metric=Number(row.metric);
     const rows=advancedRows(cfg,key).slice(), index=Number(form.dataset.index);
     if (index<0) rows.push(row); else rows[index]=row;
@@ -121,3 +127,24 @@ function mountAdvanced(key,spec) {
 }
 for(const [key,spec] of Object.entries(advancedTables)) mountAdvanced(key,spec);
 function renderAdvanced(config) {renderNTP(config);for(const spec of Object.values(advancedTables)) spec.render(config);}
+
+async function showVirtualIP(pair){
+  const el=$('ha-status');
+  if(!pair){el.textContent='Подтверждённой пары нет';return;}
+  try{
+    const link=(await api('/interfaces')).find(l=>l.name===pair.interface);
+    const active=link?.addresses.some(a=>a.split('/')[0]===pair.vip);
+    el.textContent=pair.vip+' · '+(!link?.up?'Интерфейс недоступен':active?'Адрес на этом узле':'На этом узле адрес отсутствует');
+  }catch(e){el.textContent=e.message;}
+}
+$('ha-import').onclick=async()=>{
+  const result=$('ha-result');
+  try{
+    if(!snapshot||dirty||savingPolicy||firewallState?.pending)throw new Error('Сначала завершите изменения правил.');
+    const data=await api('/ha/preview',{method:'POST',body:'{}'});
+    if(!snapshot||snapshot.revision!==data.local||dirty||savingPolicy||firewallState?.pending)throw new Error('Обновите политику и повторите.');
+    if(!confirm('Сосед, ревизия №'+data.peer+'. Заменить в черновике правила транзита ('+data.count+'), NAT ('+data.config.nat.length+') и действие транзита ('+data.config.default_forward+')?'))return;
+    snapshot.config=data.config;markDirty();renderRules();
+    result.textContent='Проверьте правила, затем сохраните и примените черновик.';location.hash='firewall';
+  }catch(e){result.textContent=e.message;}
+};

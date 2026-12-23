@@ -197,6 +197,16 @@ func (b ExtendedBackend) Prepare(c, old Config) (Snapshot, Plan, error) {
 		}
 		p.Actions = append(p.Actions, fmt.Sprintf("WAN %s · %s · метрика %d", u.Interface, u.Mode, u.Metric))
 	}
+	if v := c.VRRP; v != nil {
+		links := map[string]Link{}
+		for k, r := range live {
+			links[k] = r.Link
+		}
+		if err := v.checkLinks(links); err != nil {
+			return s, p, err
+		}
+		p.Warnings = append(p.Warnings, "VRRP требует IP-протокол 112 в обоих направлениях между узлами. Убедитесь, что адрес активен только на одном узле.")
+	}
 	for _, d := range b.jobs(c.Advanced) {
 		if e = d.preflight(ctx); e != nil {
 			return s, p, e
@@ -270,6 +280,11 @@ func (b ExtendedBackend) Prepare(c, old Config) (Snapshot, Plan, error) {
 	return s, p, nil
 }
 func (a Advanced) checkLinks(links map[string]Link) error {
+	if a.VRRP != nil {
+		if err := a.VRRP.checkLinks(links); err != nil {
+			return err
+		}
+	}
 	if u := a.Uplink; u != nil {
 		delete(links, u.Interface)
 		if u.Mode == "pppoe" {

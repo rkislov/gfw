@@ -28,6 +28,9 @@ func (d daemon) unit() string {
 }
 func (a Advanced) daemons(netplan bool) []daemon {
 	var jobs []daemon
+	if a.VRRP != nil {
+		jobs = append(jobs, a.VRRP.daemon())
+	}
 	if u := a.Uplink; u != nil {
 		metric := strconv.Itoa(u.Metric)
 		switch u.Mode {
@@ -101,6 +104,7 @@ func (d daemon) preflight(ctx context.Context) error {
 		"ntp":   {"chronyd", "chrony", "ntpd", "ntp", "systemd-timesyncd", "ntpsec"},
 		"relay": {"dhcrelay", "isc-dhcp-relay", "isc-dhcp-server"},
 		"ra":    {"radvd"},
+		"vrrp":  {"keepalived"},
 		"dhcp":  {"dhcpcd"},
 	}
 	for _, n := range conflicts[d.id] {
@@ -142,6 +146,11 @@ func (d daemon) start(ctx context.Context) error {
 		}
 		if e = replaceFile(runDir+"/"+d.id+".conf", &File{Body: d.config, Mode: 0600}); e != nil {
 			return e
+		}
+	}
+	if d.id == "vrrp" {
+		if _, e = tool(ctx, "keepalived", "-t", "-f", runDir+"/vrrp.conf"); e != nil {
+			return fmt.Errorf("проверка keepalived: %w", e)
 		}
 	}
 	args := []string{"--quiet", "--collect", "--unit=" + d.unit(), "--property=Type=exec", "--property=Restart=on-failure", "--property=RestartSec=5s", "--property=TimeoutStopSec=5s", program}

@@ -116,11 +116,11 @@ func Validate(c Config) error {
 		if r.Family != "any" && r.Family != "ipv4" && r.Family != "ipv6" {
 			return fail("неизвестное семейство")
 		}
-		if r.Protocol != "any" && r.Protocol != "tcp" && r.Protocol != "udp" && r.Protocol != "icmp" && r.Protocol != "icmpv6" {
+		if r.Protocol != "any" && r.Protocol != "tcp" && r.Protocol != "udp" && r.Protocol != "icmp" && r.Protocol != "icmpv6" && r.Protocol != "vrrp" {
 			return fail("неизвестный протокол")
 		}
-		if (r.Protocol == "icmp" && r.Family != "ipv4") || (r.Protocol == "icmpv6" && r.Family != "ipv6") {
-			return fail("ICMP требует соответствующее семейство IP")
+		if ((r.Protocol == "icmp" || r.Protocol == "vrrp") && r.Family != "ipv4") || (r.Protocol == "icmpv6" && r.Family != "ipv6") {
+			return fail("Проверьте семейство IP для ICMP или VRRP")
 		}
 		if r.Action != "accept" && r.Action != "drop" && r.Action != "reject" {
 			return fail("неизвестное действие")

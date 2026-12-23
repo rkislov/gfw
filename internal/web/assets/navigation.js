@@ -79,7 +79,7 @@ const panelNav = (() => {
   });
   const modules = {
     netdiag:{ping:'Ping',traceroute:'Traceroute',dnslookup:'DNS Lookup',neighbors:'ARP / NDP',liveroutes:'Таблица маршрутов',vpncheck:'Диагностика VPN'},
-    network:{assignments:'Назначения и адреса',uplink:'Подключение WAN',vip:'Виртуальные IP',arp:'Статический ARP',cards:'Сетевые карты',network:'Обзор интерфейсов'},
+    network:{assignments:'Назначения и адреса',uplink:'Подключение WAN',vip:'Виртуальные IP',vrrp:'Отказоустойчивость HA',arp:'Статический ARP',cards:'Сетевые карты',network:'Обзор интерфейсов'},
     netservices:{relay:'DHCP Relay',ntp:'Служба времени NTP',ra:'IPv6 RA'},
     routing:{multiwan:'Шлюзы',wanGroups:'Группы шлюзов',wanRules:'Правила маршрутизации',routes:'Статические маршруты'},
     dns:{dns:'Настройки DNS',zones:'Локальные зоны',queries:'Запросы DNS'},

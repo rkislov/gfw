@@ -168,6 +168,7 @@ func (l Linux) live() (map[string]RuntimeLink, []RuntimeRoute, error) {
 	var addresses []struct {
 		Name string `json:"ifname"`
 		Addr []struct {
+			Label     string `json:"label"`
 			Local     string `json:"local"`
 			Prefix    int    `json:"prefixlen"`
 			Scope     string `json:"scope"`
@@ -183,6 +184,10 @@ func (l Linux) live() (map[string]RuntimeLink, []RuntimeRoute, error) {
 	for _, a := range addresses {
 		r := out[a.Name]
 		for _, ip := range a.Addr {
+			// keepalived owns this labelled /32, never persist it in the static profile.
+			if ip.Label == a.Name+":gfwha" && ip.Prefix == 32 {
+				continue
+			}
 			if ip.Scope == "global" {
 				r.Link.Addresses = append(r.Link.Addresses, fmt.Sprintf("%s/%d", ip.Local, ip.Prefix))
 				r.Dynamic = r.Dynamic || ip.Dynamic || ip.Temporary

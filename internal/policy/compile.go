@@ -170,6 +170,9 @@ func ruleLines(c Config, r Rule, tag string, revision *int64) []string {
 		}
 		if proto != "any" {
 			v := proto
+			if v == "vrrp" {
+				v = "112"
+			}
 			if v == "icmpv6" {
 				v = "ipv6-icmp"
 			}

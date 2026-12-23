@@ -115,6 +115,7 @@ function page(name) {
   if (name === 'logsettings') void refreshTraffic();
   if (view === 'nat' && snapshot) renderNAT();
   if (name === 'fess' && typeof refreshFESS === 'function') void refreshFESS();
+  if (name === 'vrrp') void networkPoll();
   if (name === 'ntp') void refreshClock();
   if (name === 'setup' && typeof refreshSetup === 'function') void refreshSetup();
   if (view === 'ids' && typeof refreshIDS === 'function') void refreshIDS();

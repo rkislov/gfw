@@ -18,6 +18,7 @@ async function networkPoll() {
   if (!isAdmin() || $('app').hidden) return;
   try {
     networkState = await api('/network/state'); const s = networkState;
+    if(location.hash==='#vrrp')void showVirtualIP(s.confirmed?.vrrp);
     $('network-state').textContent = s.enabled ? `${s.backend === "netplan" ? "Netplan" : "etcnet"} · ${revisionLabel(networkSnapshot?.revision,s)}` : 'Сетевое применение на агенте отключено. Доступны инвентаризация и черновик.';
     $('network-lan').textContent = s.enabled ? `Защищённый LAN: ${s.lan_interface}. Его нельзя удалить, выключить или включить в другой мост. ${s.backend === "netplan" ? "LAN и его зависимости ведёт исходный профиль Ubuntu." : "Существующий IP LAN должен сохраниться."}` : '';
     $('network-pending').hidden = !s.pending;
