@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>GFW — межсетевой экран для Linux</title>
-<meta name="description" content="GFW 0.22.7-dev.24 для ALT Linux и Ubuntu. Группы правил nftables, массовое назначение расписаний и статистика срабатываний. Пакеты, проверка подписи и документация.">
+<meta name="description" content="GFW 0.22.7-dev.28.1 для ALT Linux и Ubuntu. Анализ правил, очереди QoS и отчёты по странам с автоматическим обновлением GeoIP. Пакеты, проверка подписи и документация.">
 <meta name="theme-color" content="#071827">
 <link rel="icon" href="img/mark.svg" type="image/svg+xml">
 <link rel="stylesheet" href="site.css?v=22">
-<script defer src="site.js?v=24"></script>
+<script defer src="site.js?v=281"></script>
 </head>
 <body>
 <div class="top">
@@ -18,7 +18,7 @@
 </header>
 <main class="wrap intro">
 <div class="copy">
-<a class="label" href="https://github.com/rkislov/gfw/releases/tag/v0.22.7-dev.24"><i></i> 0.22.7-dev.24 <span>Предварительный выпуск ↗</span></a>
+<a class="label" href="https://github.com/rkislov/gfw/releases/tag/v0.22.7-dev.28.1"><i></i> 0.22.7-dev.28.1 <span>Предварительный выпуск ↗</span></a>
 <h1>Межсетевой экран<br>для <em>Linux</em></h1>
 <p>Настраивайте правила nftables, подключайте VPN и следите за трафиком в одной веб-панели. Если после изменения правил пропадёт доступ, агент вернёт подтверждённую конфигурацию.</p>
 <div class="actions"><a class="button" href="#download">Скачать GFW <span aria-hidden="true">↓</span></a><a class="secondary" href="#panel">Посмотреть интерфейс <span aria-hidden="true">→</span></a></div>
@@ -61,45 +61,46 @@
 <p class="over">Панель администратора</p>
 <h2>Как устроен GFW</h2>
 <div class="tabs" role="group" aria-label="Выберите экран">
-<button aria-pressed="true" data-page="firewall">Правила</button><button aria-pressed="false" data-page="schedule">Расписания</button><button aria-pressed="false" data-page="ntp">NTP</button><button aria-pressed="false" data-page="multiwan">Multi-WAN</button><button aria-pressed="false" data-page="diagnostics">Диагностика</button><button aria-pressed="false" data-page="dashboard-xdp">Дашборд</button><button aria-pressed="false" data-page="updates">Обновления</button><button aria-pressed="false" data-page="backups">Резервные копии</button><button aria-pressed="false" data-page="monitor">Мониторинг</button><button aria-pressed="false" data-page="et">Suricata</button><button aria-pressed="false" data-page="traffic">Журнал трафика</button></div>
-<p id="info" aria-live="polite">Нажмите метку группы, чтобы отобрать правила. В столбце «Пакеты / байты» виден объём трафика с момента загрузки таблицы nftables.</p>
-<figure><a id="zoom" href="img/firewall.png" target="_blank" rel="noopener"><img src="img/firewall.png" id="screen" alt="Группы правил, разделители и счётчики пакетов в GFW"></a>
-<figcaption>Демонстрационные данные <a id="full" href="img/firewall.png" target="_blank" rel="noopener">Открыть целиком ↗</a></figcaption></figure>
+<button aria-pressed="true" data-page="geoip">GeoIP</button><button aria-pressed="false" data-page="diagnose">Анализ правил</button><button aria-pressed="false" data-page="qos">QoS</button><button aria-pressed="false" data-page="firewall">Правила</button><button aria-pressed="false" data-page="schedule">Расписания</button><button aria-pressed="false" data-page="ntp">NTP</button><button aria-pressed="false" data-page="multiwan">Multi-WAN</button><button aria-pressed="false" data-page="diagnostics">Диагностика</button><button aria-pressed="false" data-page="dashboard-xdp">Дашборд</button><button aria-pressed="false" data-page="updates">Обновления</button><button aria-pressed="false" data-page="backups">Резервные копии</button><button aria-pressed="false" data-page="monitor">Мониторинг</button><button aria-pressed="false" data-page="et">Suricata</button><button aria-pressed="false" data-page="traffic">Журнал трафика</button></div>
+<p id="info" aria-live="polite">Сравните страны назначения по числу соединений и объёму трафика. Над отчётом видны версия базы, число префиксов и время следующей проверки.</p>
+<figure><a id="zoom" href="img/geoip.png" target="_blank" rel="noopener"><img src="img/geoip.png" id="screen" alt="Отчёт по странам назначения и расписание обновления базы GeoIP"></a>
+<figcaption>Демонстрационные данные <a id="full" href="img/geoip.png" target="_blank" rel="noopener">Открыть целиком ↗</a></figcaption></figure>
 </section>
 <section class="downloads" id="download"><div class="wrap">
-<p class="over">Сборка 1 · Предварительная версия</p><h2>Скачать GFW <span style="white-space:nowrap">0.22.7-dev.24</span></h2>
-<p><strong>В dev.24</strong> правила можно объединять в группы, разделять заголовками и перетаскивать по несколько строк. Выберите нужные правила, чтобы назначить им общее расписание.</p>
-<p>Фильтр «Без срабатываний» показывает правила с нулевым счётчиком после последней загрузки таблицы. Если вы обновились с предыдущей версии и счётчики недоступны, проверьте черновик, повторно примените действующую политику и подтвердите доступ. <a class="verify" href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.24/docs/firewall-management.md">Руководство по правилам ↗</a></p>
+<p class="over">Сборка 1 · Предварительная версия</p><h2>Скачать GFW <span style="white-space:nowrap">0.22.7-dev.28.1</span></h2>
+<p><strong>В dev.28.1</strong> базу стран можно установить и обновлять из панели. Откройте «Отчёты → Аналитика трафика» и выберите автопроверку раз в сутки, три дня или неделю. При ошибке загрузки останется предыдущая база.</p>
+<p>Для первой установки подготовьте таблицы, словари и права по <a class="verify" href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.28.1/docs/traffic.md">инструкции для ClickHouse ↗</a>. Источник данных — <a class="verify" href="https://db-ip.com/db/download/ip-to-country-lite">DB-IP Country Lite</a>. Адреса из журнала обрабатываются локально.</p>
+<p>С выпуска dev.24 также появились <a class="verify" href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.28.1/docs/firewall-management.md">анализ правил</a>, <a class="verify" href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.28.1/docs/network-management.md">графики очередей QoS</a>, поиск и массовые операции в таблицах NAT и объектов.</p>
 <p><strong>Перед обновлением сохраните резервную копию.</strong> Начиная с dev.20 откройте «Система → Обновления» и выберите предварительный канал. После установки проверьте SSH и вход в панель, затем подтвердите доступ до истечения таймера отката.</p>
-<p>При переходе с dev.22 или более ранней версии учитывайте, что <a class="verify" href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.24/docs/network-advanced.md">расширенные настройки сети и NTP</a> меняют формат журнала агента. Для ручного возврата понадобится копия до перехода.</p>
-<p><strong>С dev.19 и более ранних версий переходите вручную.</strong> Сохраните конфигурацию, выберите пакет для своего шлюза и <a class="verify" href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.24/docs/updates.md">проверьте подпись и контрольную сумму ↗</a>.</p>
+<p>При переходе с dev.22 или более ранней версии учитывайте, что <a class="verify" href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.28.1/docs/network-advanced.md">расширенные настройки сети и NTP</a> меняют формат журнала агента. Для ручного возврата понадобится копия до перехода.</p>
+<p><strong>С dev.19 и более ранних версий переходите вручную.</strong> Сохраните конфигурацию, выберите пакет для своего шлюза и <a class="verify" href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.28.1/docs/updates.md">проверьте подпись и контрольную сумму ↗</a>.</p>
 <div class="packages">
 <article><h3>ALT Linux p10</h3>
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.24/gfw-0.22.7-dev.24-1.altp10.x86_64.rpm">x86-64 <span>RPM · 39 МиБ ↓</span></a>
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.24/gfw-0.22.7-dev.24-1.altp10.aarch64.rpm">ARM64 <span>RPM · 36 МиБ ↓</span></a>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.28.1/gfw-0.22.7-dev.28.1-1.altp10.x86_64.rpm">x86-64 <span>RPM · 39 МиБ ↓</span></a>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.28.1/gfw-0.22.7-dev.28.1-1.altp10.aarch64.rpm">ARM64 <span>RPM · 36 МиБ ↓</span></a>
 </article>
 <article><h3>ALT Linux p11</h3>
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.24/gfw-0.22.7-dev.24-1.altp11.x86_64.rpm">x86-64 <span>RPM · 39 МиБ ↓</span></a>
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.24/gfw-0.22.7-dev.24-1.altp11.aarch64.rpm">ARM64 <span>RPM · 36 МиБ ↓</span></a>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.28.1/gfw-0.22.7-dev.28.1-1.altp11.x86_64.rpm">x86-64 <span>RPM · 39 МиБ ↓</span></a>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.28.1/gfw-0.22.7-dev.28.1-1.altp11.aarch64.rpm">ARM64 <span>RPM · 36 МиБ ↓</span></a>
 </article>
 <article><h3>Ubuntu 26.04 LTS</h3>
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.24/gfw_0.22.7-dev.24-1.ubuntu26.04_amd64.deb">x86-64 <span>DEB · 38 МиБ ↓</span></a>
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.24/gfw_0.22.7-dev.24-1.ubuntu26.04_arm64.deb">ARM64 <span>DEB · 36 МиБ ↓</span></a>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.28.1/gfw_0.22.7-dev.28.1-1.ubuntu26.04_amd64.deb">x86-64 <span>DEB · 38 МиБ ↓</span></a>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.28.1/gfw_0.22.7-dev.28.1-1.ubuntu26.04_arm64.deb">ARM64 <span>DEB · 36 МиБ ↓</span></a>
 </article>
 </div>
 <div class="links">
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.24/SHA256SUMS">SHA256SUMS ↓</a>
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.24/SHA256SUMS.sig">SHA256SUMS.sig ↓</a>
-<a href="https://raw.githubusercontent.com/rkislov/gfw/v0.22.7-dev.24/internal/update/release.pub">Открытый ключ Ed25519 ↗</a>
-<a href="https://github.com/rkislov/gfw/releases/tag/v0.22.7-dev.24">Что изменилось ↗</a>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.28.1/SHA256SUMS">SHA256SUMS ↓</a>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.28.1/SHA256SUMS.sig">SHA256SUMS.sig ↓</a>
+<a href="https://raw.githubusercontent.com/rkislov/gfw/v0.22.7-dev.28.1/internal/update/release.pub">Открытый ключ Ed25519 ↗</a>
+<a href="https://github.com/rkislov/gfw/releases/tag/v0.22.7-dev.28.1">Что изменилось ↗</a>
 <a href="https://github.com/rkislov/gfw/releases/latest">Стабильная версия ↗</a>
 </div>
 </div></section>
 <section class="wrap docs" id="guide"><p class="over">Документация</p><h2>С чего начать</h2>
 <div class="guides">
-<a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.24/docs/single-package.md"><b>Установка и обновление ↗</b>Выбор пакета, резервная копия и запуск служб.</a>
-<a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.24/docs/administrator.md"><b>Администратору ↗</b>Сети, политики, резервные копии и мониторинг.</a>
-<a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.24/docs/user.md"><b>Пользователю ↗</b>Личный кабинет, второй фактор и профили VPN.</a></div>
+<a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.28.1/docs/single-package.md"><b>Установка и обновление ↗</b>Выбор пакета, резервная копия и запуск служб.</a>
+<a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.28.1/docs/administrator.md"><b>Администратору ↗</b>Сети, политики, резервные копии и мониторинг.</a>
+<a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.28.1/docs/user.md"><b>Пользователю ↗</b>Личный кабинет, второй фактор и профили VPN.</a></div>
 </section>
 <footer><div class="wrap"><span>GFW · Кислов Роман Сергеевич</span><a href="https://github.com/rkislov/gfw/blob/main/LICENSE">Apache 2.0</a><a href="https://github.com/rkislov/gfw/issues">Сообщить о проблеме ↗</a></div></footer>
 </body></html>
