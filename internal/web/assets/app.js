@@ -83,13 +83,14 @@ async function api(path, options = {}) {
 }
 function page(name) {
   if (!currentAccount || $('app').hidden) return;
-  if (!canView(name)||!Object.hasOwn(titles,name)&&!isAdmin()) name = 'portal';
+  if (!isAdmin() && (!canView(name) || !Object.hasOwn(titles,name))) name = 'portal';
   if (!Object.hasOwn(titles, name) || name === 'portal' && !currentAccount?.personal) name = 'overview';
   if (name === 'services') name = 'dns';
   stopTrafficSearch();
   const view = panelNav.show(name);
   queueMonitor.page(name);
   trafficReports.page(name);
+  pluginsView.page(name);
   readinessView.page(name);
   accessView.page(name);
   securityView.page(name);
@@ -316,6 +317,7 @@ async function refreshAudit() {
 async function refresh(initial=false) {
   $('message').hidden = true;
   if(initial!==true){
+    if (!$('page-plugins').hidden) return pluginsView.page('plugins');
     if (!$('page-security').hidden) return securityView.page('security');
     if (!$('page-access').hidden) return accessView.page('access');
     if (!$('page-readiness').hidden) return readinessView.page('readiness');

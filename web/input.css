@@ -541,3 +541,36 @@ body:has(dialog[open]) { overflow: hidden; }
 .trend-bars meter::-webkit-meter-bar { background:transparent; border:none; border-radius:0; }
 .trend-bars meter::-webkit-meter-optimum-value { background:#0f8279; }
 .source-flag { font: 16px "Apple Color Emoji","Noto Color Emoji","Segoe UI Emoji",sans-serif; margin-inline-end:5px; user-select:none; vertical-align:middle; }
+#context-help { margin: 0 0 12px; color:#38506a; font-size:14px; }
+#context-help summary { color:#006e66; cursor:pointer; font-weight:550; }
+#context-help p { max-width:90ch; margin-top:6px; line-height:1.55; }
+.ops-card h3, #role-form h3 { font-weight:650; font-size:16px; }
+.ops-card :is(h3,p) { margin-bottom:8px; }
+.ops-card .ops-tools h3 { margin:0 auto 0 0; }
+#app #role-form { display:grid; align-items:start; grid-template-columns:1fr; }
+#role-members { max-height:12rem; overflow-y:auto; }
+#app #role-dialog { max-width:min(94vw,560px); }
+#app :is(.ops-card,dialog) :is(input,textarea,select):not([type=checkbox],[type=radio]) { max-width:100%; min-width:0; }
+#app .ops-card .grid-table td { vertical-align:middle; }
+#app :is(button,a,summary):focus-visible { outline:2px solid #08786d; outline-offset:2px; }
+@media(max-width:680px){
+ #app .ops-card { padding:12px; margin-bottom:12px; overflow-wrap:anywhere; }
+ #app .ops-card :is(.list-tools,.list-pages,.ops-tools){ flex-wrap:wrap; gap:8px; }
+ #app .ops-card :is(button,select), #app dialog button { min-height:38px; }
+ #app .ops-card .grid-table { min-width:580px; }
+ #app #report-form { display:grid; grid-template-columns: minmax(0,1fr); align-items:stretch; }
+ #app #report-form select { width:100%; }
+ #app dialog { max-width:96vw; max-height:94dvh; }
+ #app dialog > form { padding:12px; }
+ #app #page-title { overflow-wrap:anywhere; }
+}
+#app :is(.ops-card,#report-data) .grid-table tbody tr>td:last-child:not(.empty),
+#app :is(.ops-card,#report-data) .grid-table th:last-child { position:static; width:auto; background:inherit; box-shadow:none; }
+#app :is(.ops-card,#report-data) .grid-table th:last-child { background:#eaf0f6; }
+#app .ops-card .ops-action { white-space:nowrap; }
+#app #ready-checks td:first-child { width:36%; }
+#app #ready-checks td:nth-child(2) { width:18%; }
+#app :is(#role-list,#session-list,#plugin-list,#plugin-installed) .grid-table td:last-child:not(.empty) { min-width:155px; white-space:nowrap; }
+#app .ops-card .grid-table td .ops-tools { flex-wrap:nowrap; }
+#app #report-data { overflow-x:auto; }
+#app #op-journal { overflow-x:auto; }

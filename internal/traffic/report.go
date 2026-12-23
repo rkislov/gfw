@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"strconv"
+	"time"
 )
 
 type ReportRow struct {
@@ -17,6 +18,7 @@ type ReportRow struct {
 }
 
 type Report struct {
+	Until  int64       `json:"until_ms,omitempty"`
 	Data   []ReportRow `json:"data"`
 	Totals ReportRow   `json:"totals"`
 }
@@ -71,8 +73,10 @@ func (c *ClickHouse) ReportGeo(ctx context.Context, args url.Values, slot string
 		sorting = "toInt64(label) ASC"
 		limit = 128
 	}
+	out.Until = time.Now().UnixMilli()
+	params.Set("param_until", strconv.FormatInt(out.Until, 10))
 	sql := fmt.Sprintf(`SELECT %s AS label,toString(count()) AS events,toString(sum(%s)) AS volume,toString(countIf(%s)) AS missing
- FROM %s FINAL WHERE at_ms >= toUnixTimestamp64Milli(now64(3))-%d AND at_ms <= toUnixTimestamp64Milli(now64(3)) AND %s
+ FROM %s FINAL WHERE at_ms >= {until:Int64}-%d AND at_ms <= {until:Int64} AND %s
  GROUP BY label WITH TOTALS ORDER BY %s LIMIT %d FORMAT JSON`, expr, volume, missing, table, minutes*60000, filter, sorting, limit)
 	b, err := c.request(ctx, sql, nil, params)
 	if err != nil {

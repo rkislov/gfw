@@ -20,7 +20,7 @@ const trafficReports=(()=>{
       const metric=fields.sort.value,minutes=+fields.minutes.value,step=({15:1,60:5,1440:60,10080:360})[minutes];
       const values=new Map(data.data.map(r=>[+r.label,r[metric]]));
       const max=Math.max(1,...values.values());
-      const end=Math.floor(Date.now()/(step*60000))*step*60000;
+      const end=Math.floor((data.until_ms||Date.now())/(step*60000))*step*60000;
       const chart=node('div','','trend-bars');
       for(let i=minutes/step;i>=0;i--){
         const time=end-i*step*60000,v=values.get(time)||'0';

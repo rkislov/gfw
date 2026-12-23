@@ -1,0 +1,9 @@
+{
+  "id": "countries",
+  "api": 1,
+  "version": 1,
+  "name": "География блокировок",
+  "description": "Карта стран источника за последние сутки. Требуется GeoIP.",
+  "kind": "report",
+  "options": {"mode":"blocks","minutes":"1440","field":"src_country","sort":"events","limit":"50"}
+}

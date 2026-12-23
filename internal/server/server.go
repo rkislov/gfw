@@ -140,6 +140,9 @@ func (s *Server) Handler() http.Handler {
 	s.backupRoutes(api)
 	s.updateRoutes(api)
 	s.accessRoutes(api)
+	for _, method := range []string{"GET", "PUT", "DELETE"} {
+		api.HandleFunc(method+" /api/v1/plugins", s.plugins)
+	}
 	api.HandleFunc("GET /api/v1/readiness", s.readiness)
 	s.openVPNRoutes(api)
 	api.HandleFunc("POST /api/v1/vpn/{protocol}/disconnect", s.disconnectVPN)
@@ -383,7 +386,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, map[string]bool{"ok": true})
 }
 
-var version = "0.22.7-dev.32"
+var version = "0.22.7-dev.33"
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.Store.Read(r.Context())

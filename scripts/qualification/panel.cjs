@@ -1,6 +1,6 @@
 'use strict';
 // Starts a fresh local controller without a Linux agent or an external database.
-// Only queue samples and report rows use fixtures. Policy validation uses Go.
+// Queue samples, traffic, IDS alerts and report rows use fixtures. Policy validation uses Go.
 const {chromium}=require('playwright-core');
 const assert=require('node:assert/strict');
 const {spawn}=require('node:child_process');
@@ -82,6 +82,33 @@ assert.ok(await p.evaluate(()=>snapshot.config.nat.every(x=>!x.enabled)));
 await p.route('**/api/v1/traffic/report?*',r=>r.fulfill({json:{data:[{label:'HTTPS',events:'8',volume:'32000',missing:'0'},{label:'DNS',events:'3',volume:'1200',missing:'0'}],totals:{events:'11',volume:'33200',missing:'0'}}}));
 await go('analytics');await p.selectOption('#report-form [name=field]','app');await click('#report-form button');await p.waitForSelector('#report-data table');await shot('analytics');
 const dl=p.waitForEvent('download');await click('#report-export');assert.match((await dl).suggestedFilename(),/flows-app/);
+await p.route('**/api/v1/traffic/events?*',r=>r.fulfill({json:[{at_ms:Date.now(),kind:'rule',src:'192.0.2.2',src_country:'DE',action:'drop',proto:6,dport:22,dst:'10.0.0.1',direction:'input'}]}));
+await p.route('**/api/v1/ids/alerts',r=>r.fulfill({json:[{at:new Date().toISOString(),src:'192.0.2.2',sid:3980001,message:'Sample'}]}));
+await go('security');await p.waitForSelector('#sec-list tbody button');
+await p.check('#sec-linked');await p.waitForFunction(()=>document.querySelectorAll('#sec-list tbody tr').length===2);await shot('security');
+await p.evaluate(()=>api('/users',{method:'PUT',body:JSON.stringify({name:'observer',source:'local',role:'user',password:'isolated test observer'})}));
+await go('access');await click('#role-new');await fill('#role-form [name=role]','Reports');
+await p.check('#role-rights [value=analytics]');await p.check('#role-members [value=observer]');await click('#role-form button:not([type=button])');await p.waitForSelector('#role-list tbody button');await shot('access');
+await go('journal');await p.waitForSelector('#op-journal table');
+await go('readiness');await p.waitForSelector('#ready-checks table');await shot('readiness');
+await go('plugins');await click('#plugin-list tbody tr:first-child button');
+if(process.env.GFW_PLUGIN_MIRROR)assert.match(await p.innerText('#plugin-source'),/Подпись проверена/);
+await p.waitForSelector('#plugin-installed tbody button');
+assert.ok(await p.evaluate(()=>document.querySelector('#plugin-list td:last-child').clientWidth>=135));
+await shot('plugins');
+await click('#plugin-installed tbody button');await p.waitForSelector('#traffic-rows .source-flag');
+assert.match(await p.getAttribute('#traffic-rows .source-flag','title'),/DE/);
+assert.match(await p.innerText('#traffic-chips'),/22/);await shot('flags');
+await go('plugins');await click('#plugin-list tbody tr:nth-child(2) button');
+await p.waitForSelector('#plugin-installed tbody tr:nth-child(2) button');
+await p.route('**/api/v1/traffic/report?*',r=>{
+ const q=new URL(r.request().url()).searchParams;
+ const label=q.has('trend')?String(Math.floor(Date.now()/3600000)*3600000):'DE';
+ return r.fulfill({json:{data:[{label,events:'11',volume:'33200',missing:'0'}],totals:{events:'11',volume:'33200',missing:'0'}}});
+});
+await click('#plugin-installed tbody tr:nth-child(2) button');
+await p.waitForSelector('#report-map path[role=button]');await p.focus('#report-map path[role=button]');await p.keyboard.press('Enter');
+await p.waitForSelector('#report-trend meter');await shot('countries');
 let n=0;
 await p.route('**/api/v1/network/queues',r=>r.fulfill({json:{revision:1,sampled_ms:++n*3000,queues:[{interface:'eth0',name:'Весь канал',handle:'1:1',limit_bps:10000000,bytes:String(n*1000000),packets:'1724',backlog:0,drops:'0'}]}}));
 await go('qos');await p.waitForSelector('#queue-table table');await click('#queue-refresh');await p.waitForFunction(()=>document.querySelector('#queue-table').innerText.includes('2.667'));
@@ -91,13 +118,25 @@ await click('#qos-class-form button');await p.waitForSelector('#qos-class-list b
 assert.equal(await p.evaluate(()=>networkSnapshot.config.qos.interfaces[0].classes[0].max_rate_bps),6000000);
 await shot('qos');
 await p.setViewportSize({width:390,height:844});
-for (const key of ['qos','analytics','diagnose','ports','nat','peers','zones','pools']){
+for (const key of ['security','access','journal','readiness','plugins','traffic','qos','analytics','diagnose','ports','nat','peers','zones','pools']){
  await go(key);
+ await p.waitForTimeout(140);
  const width=await p.evaluate(()=>document.documentElement.scrollWidth);console.log(key,width);
  assert.equal(width,390,key);
 }
+const op=await browser.newPage();
+op.setDefaultTimeout(7500);
+op.on('pageerror',err=>errors.push(err.message));
+await op.goto('http://'+address+'/#analytics');
+await op.fill('#personal-login [name=username]','observer');
+await op.fill('#personal-login [name=password]','isolated test observer');
+await op.click('#personal-login button');await op.waitForSelector('#report-form');
+assert.equal(await op.isVisible('#geo-form'),false);
+assert.equal(await op.locator('#navigation a[data-page=plugins]').count(),0);
+assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/plugins')).status),403);
+await op.close();
 assert.deepEqual(errors,[]);
-console.log('PASS lists, NAT, diagnostics, reports, CSV, queue UI');
+console.log('PASS lists, NAT, diagnostics, reports, CSV, queue UI, security, flags, roles, readiness, plugins');
  }finally{
   await browser?.close();
   if(controller.exitCode===null && controller.pid){

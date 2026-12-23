@@ -1,0 +1,9 @@
+{
+  "id": "blocked-ssh",
+  "api": 1,
+  "version": 1,
+  "name": "Блокировки SSH",
+  "description": "Показать отброшенные пакеты TCP на порт 22 в журнале трафика.",
+  "kind": "traffic",
+  "options": {"kind":"rule","proto":"6","dport":"22","action":"drop"}
+}

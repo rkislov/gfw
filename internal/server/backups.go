@@ -107,7 +107,7 @@ func configModule(r *http.Request) string {
 		if r.URL.Path == "/api/v1/access/roles" {
 			return "users"
 		}
-	case "config", "changes", "network", "pki", "services", "wireguard", "openvpn", "ipsec", "ids", "xdp", "feed", "fess", "sysctl", "users", "monitor", "siem", "traffic", "portal":
+	case "plugins", "config", "changes", "network", "pki", "services", "wireguard", "openvpn", "ipsec", "ids", "xdp", "feed", "fess", "sysctl", "users", "monitor", "siem", "traffic", "portal":
 		return module
 	}
 	return ""

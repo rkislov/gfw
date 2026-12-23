@@ -14,7 +14,7 @@ const accessView=(()=>{
   }
   function edit(r={name:'',members:[],rights:[],revision:0}){
     revision=r.revision;
-    form.elements.role.value=r.name;form.elements.role.readOnly=!!revision;
+    form.elements.namedItem('role').value=r.name;form.elements.namedItem('role').readOnly=!!revision;
     $('role-error').textContent='';
     $('role-rights').replaceChildren(node('legend','Доступ к разделам'),...Object.entries(rights).map(([k,v])=>choice('rights',k,v,r.rights)));
     const candidates=users.filter(u=>u.role==='user'&&!roles.some(x=>x.name!==r.name&&x.members.includes(u.name)));
@@ -64,5 +64,5 @@ const accessView=(()=>{
       ]),'Нет сеансов');
     }catch(e){if(id===seq)$('access-error').textContent=e.message;}
   }
-  return {page,rights};
+  return {page};
 })();
