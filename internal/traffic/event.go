@@ -45,6 +45,13 @@ type Batch struct {
 }
 
 type Status struct {
+	DiskMiB             int     `json:"disk_mib"`
+	DiskUsedBytes       int64   `json:"disk_used_bytes"`
+	DiskAllocatedBytes  int64   `json:"disk_allocated_bytes"`
+	WriteRate           float64 `json:"write_rate"`
+	AckRate             float64 `json:"ack_rate"`
+	FillSeconds         *int64  `json:"fill_seconds,omitempty"`
+	FillLimit           string  `json:"fill_limit,omitempty"`
 	BufferPeak          uint64  `json:"buffer_peak"`
 	BufferOverflow      uint64  `json:"buffer_overflow"`
 	BufferLimit         int     `json:"buffer_limit"`

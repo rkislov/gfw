@@ -20,39 +20,12 @@ import (
 )
 
 const spoolSchema = `PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=2500;
-	PRAGMA max_page_count=65536; PRAGMA wal_autocheckpoint=256;
+	PRAGMA journal_size_limit=8388608; PRAGMA wal_autocheckpoint=256;
 	CREATE TABLE IF NOT EXISTS spool(seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, body BLOB NOT NULL);
 	CREATE TABLE IF NOT EXISTS writer_checkpoint(id INTEGER PRIMARY KEY CHECK(id=1), last_event TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS totals(id INTEGER PRIMARY KEY CHECK(id=1), evicted INTEGER NOT NULL);
 	INSERT OR IGNORE INTO totals VALUES(1,0);
- CREATE TABLE IF NOT EXISTS queue_config(id INTEGER PRIMARY KEY CHECK(id=1), capacity INTEGER NOT NULL CHECK(capacity BETWEEN 10000 AND 200000));
- INSERT OR IGNORE INTO queue_config VALUES(1,50000);`
-
-type QueueConfig struct {
-	Limit int `json:"limit"`
-}
-
-var ErrQueueLimit = errors.New("Укажите от 10 000 до 200 000 событий. Лимит должен вмещать текущую очередь")
-
-func (c *Collector) SetQueueLimit(ctx context.Context, limit int) error {
-	if limit < 10000 || limit > 200000 {
-		return ErrQueueLimit
-	}
-	// The check and the update must be atomic with respect to the spool writer.
-	result, err := c.db.ExecContext(ctx, "UPDATE queue_config SET capacity=? WHERE id=1 AND (SELECT count(*) FROM spool)<=?", limit, limit)
-	if err != nil {
-		return err
-	}
-	n, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n != 1 {
-		return ErrQueueLimit
-	}
-	c.notifySpace()
-	return nil
-}
+` + queueSchema
 
 const (
 	// Reserve pointers only. Event payloads live until the writer consumes them.
@@ -66,6 +39,7 @@ const (
 var errAwaitExport = errors.New("waiting for traffic ACK")
 
 type Collector struct {
+	rates                            queueRates
 	db, reader                       *sql.DB
 	cancelWriter                     context.CancelFunc
 	spaceChanged, draining           chan struct{}
@@ -145,13 +119,16 @@ func openSpool(path string) (*sql.DB, *sql.DB, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	u := url.URL{Scheme: "file", Path: filename, RawQuery: "_pragma=busy_timeout(2500)&_pragma=synchronous(FULL)&_pragma=wal_autocheckpoint(256)&_pragma=max_page_count(65536)"}
+	u := url.URL{Scheme: "file", Path: filename, RawQuery: "_pragma=busy_timeout(2500)&_pragma=synchronous(FULL)&_pragma=wal_autocheckpoint(256)&_pragma=journal_size_limit(8388608)"}
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		return nil, nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err = db.Exec(spoolSchema); err != nil {
+	if _, err = db.Exec(spoolSchema); err == nil {
+		err = migrateQueue(db)
+	}
+	if err != nil {
 		db.Close()
 		return nil, nil, err
 	}
@@ -176,6 +153,7 @@ func (c *Collector) startWriter() {
 	c.cancelWriter = cancel
 	c.spaceChanged = make(chan struct{}, 1)
 	c.draining = make(chan struct{})
+	c.rates.started = time.Now()
 	c.writer.Add(1)
 	go c.write(ctx)
 }
@@ -310,6 +288,38 @@ func (c *Collector) appendBatch(ctx context.Context, batch []Event, protect bool
 	if len(batch) == 0 {
 		return nil
 	}
+	// SQLite can reuse pages released by a FIFO trim in the same transaction.
+	// Roll back an oversized attempt before retrying with a larger trim.
+	trim := 0
+	for {
+		err := c.tryAppend(ctx, batch, protect, trim)
+		if !errors.Is(err, errDiskLimit) {
+			return err
+		}
+		if protect {
+			return errAwaitExport
+		}
+		if trim >= 10000000 {
+			return err
+		}
+		// One batch normally frees enough pages. Allow for a partially
+		// filled first page before doubling for larger incoming records.
+		switch trim {
+		case 0:
+			trim = len(batch)
+		case len(batch):
+			trim += 16
+		default:
+			trim *= 2
+		}
+	}
+}
+
+var errDiskLimit = errors.New("traffic queue disk limit exceeded")
+
+func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, trim int) error {
+	written := len(batch)
+	var payloadBytes int64
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -328,16 +338,21 @@ func (c *Collector) appendBatch(ctx context.Context, batch []Event, protect bool
 	}
 	// FIFO ACKs and retention only remove a prefix. Check the sequence
 	// span using indexed endpoints, after the checkpoint took the write lock.
-	if protect {
-		var full bool
-		err := tx.QueryRowContext(ctx, `SELECT COALESCE(
-			(SELECT max(seq) FROM spool) - (SELECT min(seq) FROM spool) + 1, 0
-		) + ? > (SELECT capacity FROM queue_config WHERE id=1)`, len(batch)).Scan(&full)
+	var depth, capacity int
+	if err := tx.QueryRowContext(ctx, "SELECT "+queueSize+",capacity FROM queue_config WHERE id=1").Scan(&depth, &capacity); err != nil {
+		return err
+	}
+	if protect && depth+written > capacity {
+		return errAwaitExport
+	}
+	var evicted int64
+	if trim > 0 {
+		res, err := tx.ExecContext(ctx, "DELETE FROM spool WHERE seq < (SELECT min(seq) FROM spool)+?", trim)
 		if err != nil {
 			return err
 		}
-		if full {
-			return errAwaitExport
+		if evicted, err = res.RowsAffected(); err != nil {
+			return err
 		}
 	}
 	// Keep each statement below the legacy SQLite host-parameter limit.
@@ -353,6 +368,7 @@ func (c *Collector) appendBatch(ctx context.Context, batch []Event, protect bool
 			if err != nil {
 				return err
 			}
+			payloadBytes += int64(len(body))
 			args = append(args, e.At, body)
 		}
 		query := "INSERT INTO spool(at,body) VALUES(?,?)" + strings.Repeat(",(?,?)", n-1)
@@ -374,12 +390,23 @@ func (c *Collector) appendBatch(ctx context.Context, batch []Event, protect bool
 	if err != nil {
 		return err
 	}
+	n += evicted
 	if n > 0 {
 		if _, err = tx.ExecContext(ctx, "UPDATE totals SET evicted=evicted+? WHERE id=1", n); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	var over bool
+	if err := tx.QueryRowContext(ctx, "SELECT page_count*page_size > limit_mib*1048576 FROM pragma_page_count,pragma_page_size,queue_disk WHERE id=1").Scan(&over); err != nil {
+		return err
+	}
+	if over {
+		return errDiskLimit
+	}
+	if err = tx.Commit(); err == nil {
+		c.rates.add(time.Now(), int64(written), 0, payloadBytes)
+	}
+	return err
 }
 
 func (c *Collector) Peek(ctx context.Context) (Batch, error) {
@@ -410,6 +437,7 @@ func (c *Collector) Ack(ctx context.Context, seq int64) error {
 	}
 	n, err := result.RowsAffected()
 	if n > 0 {
+		c.rates.add(time.Now(), 0, n, 0)
 		c.notifySpace()
 	}
 	return err
@@ -443,6 +471,12 @@ func (c *Collector) Status(ctx context.Context) (Status, error) {
 		NFLOGConntrack: c.nflogConntrack.Load(), Lost: c.lost.Load(), IncompleteSnapshots: c.incompleteSnapshots.Load(),
 		Error: message, Accounting: strings.TrimSpace(string(acct)) == "1",
 	}
-	err := c.reader.QueryRowContext(ctx, "SELECT (SELECT COUNT(*) FROM spool),COALESCE((SELECT at FROM spool ORDER BY seq LIMIT 1),0),evicted,(SELECT capacity FROM queue_config WHERE id=1) FROM totals WHERE id=1").Scan(&s.Queued, &s.Oldest, &s.Evicted, &s.Capacity)
+	err := c.reader.QueryRowContext(ctx, "SELECT "+queueSize+`,
+ COALESCE((SELECT at FROM spool ORDER BY seq LIMIT 1),0),evicted,capacity,limit_mib,
+ (page_count-freelist_count)*page_size,page_count*page_size
+ FROM totals,queue_config,queue_disk,pragma_page_count,pragma_freelist_count,pragma_page_size`).Scan(&s.Queued, &s.Oldest, &s.Evicted, &s.Capacity, &s.DiskMiB, &s.DiskUsedBytes, &s.DiskAllocatedBytes)
+	if err == nil {
+		c.rates.report(time.Now(), &s)
+	}
 	return s, err
 }

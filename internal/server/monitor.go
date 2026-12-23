@@ -320,10 +320,16 @@ func (s *Server) serviceChecks(ctx context.Context, c monitor.Config, siem store
 			add(monitor.Probe("collector", "Коллектор трафика", true, false, "Не удалось получить состояние"))
 		} else {
 			snapshot.collector = &t
+			queueOK := t.Capacity > 0 && t.Queued*100 < t.Capacity*c.QueuePercent
+			detail := fmt.Sprintf("%d из %d · порог %d%%", t.Queued, t.Capacity, c.QueuePercent)
+			if t.DiskMiB > 0 {
+				queueOK = queueOK && t.DiskUsedBytes*100 < (int64(t.DiskMiB)<<20)*int64(c.QueuePercent)
+				detail += fmt.Sprintf(" · диск %.1f из %d МиБ · ClickHouse %.1f соб./с", float64(t.DiskUsedBytes)/1048576, t.DiskMiB, t.AckRate)
+			}
 			add(monitor.Probe("collector", "Коллектор трафика", true, t.Error == "", "Сбор событий"),
 				monitor.Probe("conntrack", "Conntrack", true, t.Conntrack, "Журнал соединений"),
 				monitor.Probe("nflog", "NFLOG", true, t.NFLOG, "Журнал правил"),
-				monitor.Probe("queue", "Очередь трафика", true, t.Capacity > 0 && t.Queued*100 < t.Capacity*c.QueuePercent, fmt.Sprintf("%d из %d · порог %d%%", t.Queued, t.Capacity, c.QueuePercent)),
+				monitor.Probe("queue", "Очередь записи в ClickHouse", true, queueOK, detail),
 				monitor.Loss("evicted", "Вытеснение из очереди", t.Evicted), monitor.Loss("lost", "Потери коллектора", t.Lost),
 				monitor.Loss("invalid", "Ошибки NFLOG", t.NFLOGInvalid), monitor.Loss("incomplete", "Неполные снимки conntrack", t.IncompleteSnapshots))
 			if t.RateLimited != nil {

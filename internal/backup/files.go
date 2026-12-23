@@ -2,18 +2,20 @@ package backup
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
-	_ "modernc.org/sqlite"
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
+
+	"github.com/rkislov/gfw/internal/traffic"
+	_ "modernc.org/sqlite"
 )
 
 // A checkpoint records the saved drafts and the independently confirmed agent state.
@@ -272,29 +274,22 @@ func (l layout) queue(f files, restore bool) error {
 		return err
 	}
 	defer db.Close()
+	var cfg traffic.QueueConfig
 	if !restore {
-		var limit int
-		if err = db.QueryRow("SELECT capacity FROM queue_config WHERE id=1").Scan(&limit); err != nil {
+		if err = db.QueryRow("SELECT capacity,limit_mib FROM queue_config,queue_disk").Scan(&cfg.Limit, &cfg.DiskMiB); err != nil {
 			return err
 		}
-		f["queue-limit"] = []byte(strconv.Itoa(limit))
-		return nil
-	}
-	if f["queue-limit"] == nil {
-		return nil
-	}
-	limit, err := strconv.Atoi(string(f["queue-limit"]))
-	if err != nil || limit < 10000 || limit > 200000 {
-		return invalid
-	}
-	res, err := db.Exec("UPDATE queue_config SET capacity=? WHERE id=1 AND (SELECT count(*) FROM spool)<=?", limit, limit)
-	if err != nil {
+		f["queue-limit"], err = json.Marshal(cfg)
 		return err
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
-		return errors.New("очередь трафика больше сохранённого лимита")
+	data := f["queue-limit"]
+	if data == nil {
+		return nil
 	}
-	return nil
+	if json.Unmarshal(data, &cfg) != nil && json.Unmarshal(data, &cfg.Limit) != nil {
+		return invalid
+	}
+	return traffic.StoreQueueConfig(context.Background(), db, cfg)
 }
 func (l layout) capture() (image, error) {
 	im := image{Files: files{}, Revisions: revisions{}}

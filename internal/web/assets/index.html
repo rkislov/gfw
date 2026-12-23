@@ -1212,7 +1212,10 @@
     </div>
     <div class="delivery-grid">
       <div><small>Доставка</small><strong id="delivery-state">—</strong><small id="delivery-write"></small></div>
-      <div><small>Очередь агента</small><strong id="delivery-size">—</strong><progress id="delivery-load" aria-label="Заполнение очереди"></progress></div>
+      <div><small>Очередь записи в ClickHouse</small><strong id="delivery-size">—</strong><progress id="delivery-load" aria-label="Заполнение очереди"></progress></div>
+      <div><small>Диск очереди</small><strong id="queue-disk">—</strong><progress id="queue-disk-load" aria-label="Заполнение диска очереди"></progress><small id="queue-allocated"></small></div>
+      <div><small>Запись в очередь · за 30 с</small><strong id="queue-rate">—</strong><small id="queue-ack"></small></div>
+      <div><small>До заполнения очереди</small><strong id="queue-eta">—</strong><small id="queue-factor"></small></div>
       <div><small>Диск ClickHouse · default</small><strong id="delivery-space">—</strong><small id="delivery-volume"></small></div>
     </div>
     <p id="delivery-warning" role="alert" class="text-sm text-red-700"></p>
@@ -1221,10 +1224,11 @@
     <details class="mt-4 border-t border-slate-200 pt-4">
       <summary>Очередь и хранение</summary>
       <form class="delivery-form" id="queue-form">
-        <label>Лимит очереди, событий<input name="limit" type="number" min="10000" max="200000" required></label>
-        <button class="control" disabled>Сохранить лимит</button>
+        <label>Лимит очереди, событий<input name="limit" type="number" min="10000" max="10000000" required></label>
+        <label>Диск очереди, МиБ<input name="disk_mib" type="number" min="64" max="32768" required></label>
+        <button class="control" disabled>Сохранить лимиты</button>
       </form>
-      <p class="text-xs text-slate-500">От 10 000 до 200 000. При переполнении агент вытесняет самые старые события. Счётчик вытеснений хранится между перезапусками.</p>
+      <p class="text-xs text-slate-500">От 10 000 до 10 000 000 событий и от 64 до 32 768 МиБ. Действует первый достигнутый лимит. При длительном переполнении вытесняются старейшие события. База повторно использует свободные страницы. Для временного журнала SQLite нужно дополнительное место.</p>
       <p id="queue-note" role="status"></p>
       <form class="delivery-form" id="retention-form">
         <label>Соединения, дней<input name="flow_days" type="number" min="1" max="365" required></label>

@@ -19,7 +19,7 @@ func registerTraffic(mux *http.ServeMux, m *Manager) {
 			jsonResponse(w, 400, map[string]string{"error": "Некорректный лимит очереди"})
 			return
 		}
-		if err := m.traffic.SetQueueLimit(r.Context(), in.Limit); err != nil {
+		if err := m.traffic.SetQueueConfig(r.Context(), in); err != nil {
 			if err == traffic.ErrQueueLimit {
 				jsonResponse(w, 422, map[string]string{"error": err.Error()})
 				return

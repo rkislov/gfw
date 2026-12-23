@@ -176,6 +176,27 @@ await shot('plugins');
 await click('#plugin-installed tbody button');await p.waitForSelector('#traffic-rows .source-flag');
 assert.match(await p.getAttribute('#traffic-rows .source-flag','title'),/DE/);
 assert.match(await p.innerText('#traffic-chips'),/22/);await shot('flags');
+const agentQueue={capacity:2000000,queued:500000,disk_mib:2048,disk_used_bytes:342224896,disk_allocated_bytes:342224896,write_rate:125000,ack_rate:0,fill_seconds:12,fill_limit:'events',conntrack:true,nflog:true,evicted:0,lost:0};
+await p.route('**/api/v1/traffic/status',r=>r.fulfill({json:{agent:agentQueue}}));
+let savedQueue;
+await p.route('**/api/v1/traffic/queue',r=>{
+ savedQueue=r.request().postDataJSON();
+ Object.assign(agentQueue,{capacity:savedQueue.limit,disk_mib:savedQueue.disk_mib,fill_seconds:null,ack_rate:125000});
+ return r.fulfill({json:{ok:true}});
+});
+await go('logsettings');await click('#traffic-refresh');
+await p.getByText('≈ 12 с',{exact:true}).waitFor();
+await click('#page-logsettings details:has(#queue-form) summary');
+assert.equal(await p.inputValue('#queue-form [name=limit]'),'2000000');
+assert.equal(await p.inputValue('#queue-form [name=disk_mib]'),'2048');
+await shot('traffic-queue');
+await p.fill('#queue-form [name=limit]','10000000');
+await p.fill('#queue-form [name=disk_mib]','8192');
+await click('#queue-form button');
+await p.getByText('Очередь не растёт',{exact:true}).waitFor();
+assert.deepEqual(savedQueue,{limit:10000000,disk_mib:8192});
+await p.unroute('**/api/v1/traffic/status');
+await p.unroute('**/api/v1/traffic/queue');
 await go('plugins');await click('#plugin-list tbody tr:nth-child(2) button');
 await p.waitForSelector('#plugin-installed tbody tr:nth-child(2) button');
 await p.route('**/api/v1/traffic/report?*',r=>{

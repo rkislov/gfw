@@ -173,6 +173,14 @@ func (e exposition) health(s *monitorMetrics, now time.Time) {
 		e.set("traffic_evicted_total", t.Evicted)
 		e.set("traffic_queue_capacity", t.Capacity)
 		e.set("traffic_queue_events", t.Queued)
+		e.set("traffic_queue_disk_limit_bytes", int64(t.DiskMiB)<<20)
+		e.set("traffic_queue_disk_used_bytes", t.DiskUsedBytes)
+		e.set("traffic_queue_disk_allocated_bytes", t.DiskAllocatedBytes)
+		e.set("traffic_queue_write_events_per_second", t.WriteRate)
+		e.set("traffic_queue_ack_events_per_second", t.AckRate)
+		if t.FillSeconds != nil {
+			e.set("traffic_queue_fill_seconds", *t.FillSeconds)
+		}
 		e.set("nflog_invalid_total", t.NFLOGInvalid)
 		if t.RateLimited != nil {
 			e.set("nflog_rate_limited_total", *t.RateLimited)

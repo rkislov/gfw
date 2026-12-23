@@ -231,7 +231,7 @@ func (s *Server) trafficQueue(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "Укажите лимит очереди")
 		return
 	}
-	if err := s.Store.LogAuditActor(r.Context(), requestIdentity(r).Name, fmt.Sprintf("traffic.queue.request:%d", in.Limit), 0); err != nil {
+	if err := s.Store.LogAuditActor(r.Context(), requestIdentity(r).Name, fmt.Sprintf("traffic.queue.request:%d:disk_mib=%d", in.Limit, in.DiskMiB), 0); err != nil {
 		s.internal(w, err)
 		return
 	}

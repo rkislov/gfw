@@ -18,12 +18,21 @@ function trafficWarning(state) {
   const alerts=[];
   if (state.error || state.agent_error) alerts.push('Ошибка доставки событий');
   if (a.capacity && a.queued >= a.capacity*.8) alerts.push('Заполнено '+Math.floor(100*a.queued/a.capacity)+'% очереди');
+  if (a.disk_mib && a.disk_used_bytes >= a.disk_mib*2**20*.8) alerts.push('Диск очереди заполнен на '+Math.floor(100*a.disk_used_bytes/(a.disk_mib*2**20))+'%');
   if (previousTraffic && !state.agent_error) {
     if (a.evicted>previousTraffic.evicted) alerts.push('Вытеснено с прошлой проверки '+trafficNumber(a.evicted-previousTraffic.evicted));
     if (a.lost>previousTraffic.lost) alerts.push('Потери коллектора с прошлой проверки '+trafficNumber(a.lost-previousTraffic.lost));
   }
   if (!state.agent_error) previousTraffic=a;
   return alerts.join(' · ');
+}
+
+function queueDuration(seconds) {
+  if (seconds === 0) return 'Лимит достигнут';
+  if (seconds < 60) return '≈ '+seconds+' с';
+  if (seconds < 3600) return '≈ '+Math.floor(seconds/60)+' мин '+seconds%60+' с';
+  if (seconds < 86400) return '≈ '+Math.floor(seconds/3600)+' ч '+Math.floor(seconds%3600/60)+' мин';
+  return '≈ '+trafficNumber(Math.floor(seconds/86400))+' дн. '+Math.floor(seconds%86400/3600)+' ч';
 }
 
 async function renderDelivery(state,session,seq) {
@@ -35,11 +44,25 @@ async function renderDelivery(state,session,seq) {
   $('delivery-size').textContent=capacity ? trafficNumber(a.queued)+' / '+trafficNumber(capacity) : 'Нет данных';
   $('delivery-load').max=capacity || 1;
   $('delivery-load').value=capacity ? a.queued : 0;
+  const metrics=capacity && a.disk_mib;
+  const mib=bytes=>trafficNumber(Math.ceil(bytes/2**20*10)/10);
+  const rate=n=>trafficNumber(Math.round(n*100)/100)+' соб./с';
+  $('queue-disk').textContent=metrics ? mib(a.disk_used_bytes)+' / '+trafficNumber(a.disk_mib)+' МиБ' : 'Нет данных';
+  $('queue-disk-load').max=metrics ? a.disk_mib*2**20 : 1;
+  $('queue-disk-load').value=metrics ? a.disk_used_bytes : 0;
+  $('queue-allocated').textContent=metrics ? 'Файл базы · '+mib(a.disk_allocated_bytes)+' МиБ' : '';
+  $('queue-rate').textContent=metrics ? rate(a.write_rate) : 'Нет данных';
+  $('queue-ack').textContent=metrics ? 'Подтверждено ClickHouse · '+rate(a.ack_rate) : '';
+  $('queue-eta').textContent=!metrics ? 'Нет данных' : a.fill_seconds==null ? 'Очередь не растёт' : queueDuration(a.fill_seconds);
+  $('queue-factor').textContent=!metrics ? '' : a.fill_seconds==null ? 'По текущей скорости' : a.fill_limit==='disk' ? 'По объёму на диске' : 'По числу событий';
   const warning=trafficWarning(state);
   $('delivery-warning').textContent=warning;
   const queue=$('queue-form'),retention=$('retention-form');
-  if (!queue.dataset.editing && capacity) queue.elements.limit.value=capacity;
-  if (!queue.dataset.busy) queue.querySelector('button').disabled=!capacity;
+  if (!queue.dataset.editing && metrics) {
+    queue.elements.limit.value=capacity;
+    queue.elements.disk_mib.value=a.disk_mib;
+  }
+  if (!queue.dataset.busy) queue.querySelector('button').disabled=!metrics;
   let storage;
   if (connected) {
     try { storage=await api('/traffic/storage'); } catch { /* Optional metadata access. */ }
@@ -430,7 +453,8 @@ function resetTraffic() {
     $(id).querySelector('button').disabled=true;
   }
   $('traffic-activity').open=false;
-  for (const id of ['delivery-warning','delivery-state','delivery-space','delivery-size','delivery-volume','delivery-write','queue-note','retention-note','activity-src','activity-proto','activity-note']) $(id).replaceChildren();
+  for (const id of ['delivery-warning','delivery-state','delivery-space','delivery-size','delivery-volume','delivery-write','queue-disk','queue-allocated','queue-rate','queue-ack','queue-factor','queue-eta','queue-note','retention-note','activity-src','activity-proto','activity-note']) $(id).replaceChildren();
+  $('queue-disk-load').value=$('delivery-load').value=0;
   trafficConfigLoaded = false;
   trafficConfigForm.reset();
   trafficSearchForm.reset();

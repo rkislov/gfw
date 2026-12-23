@@ -367,6 +367,9 @@ body:has(dialog[open]) { overflow: hidden; }
 
 /* Delivery health and traffic activity */
 .delivery-grid,.activity-grid { display:grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,255px),1fr)); gap:14px; margin:16px 0; }
+@media (min-width: 1200px) {
+  .delivery-grid { grid-template-columns: repeat(3,minmax(0,1fr)); }
+}
 .delivery-grid>div { display:grid; gap:5px; align-content:start; padding:14px; background:#f5f8fb; border:1px solid var(--line); border-radius:6px; }
 .delivery-grid small,.activity-grid h3 { color:#536a85; font-size:13px; }
 .delivery-grid strong { font-size:16px; font-variant-numeric:tabular-nums; }

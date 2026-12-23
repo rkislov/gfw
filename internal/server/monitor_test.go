@@ -99,7 +99,7 @@ func TestMonitorAgentRecoveryAndTraffic(t *testing.T) {
 	s.sampleMonitor(t.Context())
 	s.sampleMonitor(t.Context())
 	v := s.monitor.View()
-	if starts.Load() != 1 || len(v.Events) != 4 || v.Events[0].Kind != "recovered" || v.Events[1].Kind != "restart" || v.Events[2].Name != "Очередь трафика" || v.Queued != 0 {
+	if starts.Load() != 1 || len(v.Events) != 4 || v.Events[0].Kind != "recovered" || v.Events[1].Kind != "restart" || v.Events[2].Name != "Очередь записи в ClickHouse" || v.Queued != 0 {
 		t.Fatalf("unexpected result %+v", v.Events)
 	}
 }
