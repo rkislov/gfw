@@ -326,7 +326,8 @@ func compile(c Config) (*snapshot, error) {
 		s.blocked[canonical(d)] = struct{}{}
 	}
 	for _, d := range c.FeedExceptions {
-		if !validName(d) {
+		base := strings.TrimPrefix(d, "*.")
+		if !validName(base) || strings.Contains(base, "*") || canonical(base) == "." {
 			return nil, fmt.Errorf("invalid feed exception %q", d)
 		}
 		s.feedExcept[canonical(d)] = struct{}{}
@@ -389,6 +390,11 @@ func (s *snapshot) isBlocked(name string) bool {
 		}
 		if _, ok := s.feedBlocked[n]; ok {
 			feedMatch = true
+		}
+		if n != name && len(s.feedExcept) > 0 {
+			if _, ok := s.feedExcept["*."+n]; ok {
+				feedExcept = true
+			}
 		}
 		if _, ok := s.feedExcept[n]; ok {
 			feedExcept = true

@@ -629,3 +629,12 @@ body:has(dialog[open]) { overflow: hidden; }
 #app #ban-settings [name=minutes] { width:82px; }
 #app #ban-manual input { flex:0 1 345px; min-width:0; }
 #app #ban-settings .live-tools label:has(input[type=checkbox]) { cursor:pointer; }
+
+.dns-feed-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr)); gap:8px 24px; }
+.dns-feed-grid label { display:flex; align-items:center; gap:9px; font-size:14px; font-weight:500; }
+.dns-feed-grid textarea { width:100%; margin-top:7px; font-family:ui-monospace,monospace; }
+#dns-feed-warning:not(:empty) { margin:10px 0; color:#92400e; font-size:13px; }
+.dns-metrics { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,152px),1fr)); gap:12px; border-top:1px solid var(--line); padding-top:14px; }
+.dns-metrics dt { font-size:12px; color:var(--muted); }
+.dns-metrics dd { margin-top:4px; font-variant-numeric:tabular-nums; font-weight:600; }
+#dns-filter-status[data-on=true] { color:#00766e; }

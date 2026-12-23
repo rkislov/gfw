@@ -101,6 +101,8 @@ function page(name) {
   if (view === "backups") void backups.refresh();
   for (const el of document.querySelectorAll('.page')) el.hidden = el.id !== 'page-' + view;
   if (name === 'wgdevice') wgDeviceInit();
+  if (name === 'dns' || name === 'dnsblocks') { dnsBlocks.options(name === 'dns'); void refreshFeed(); }
+  if (name === 'dnsblocks') { void dnsBlocks.refresh(); }
   if (name === 'queries' || name === 'leases') $('services-observe').click();
   if (name === 'ovpnlog') void loadOpenVPNLog();
   if (name === 'traffic') {
@@ -344,7 +346,8 @@ async function refresh(initial=false) {
   if (location.hash === '#logsettings') void refreshTraffic();
   if (location.hash === '#traffic' && !trafficSearchForm.elements.q.value) void searchTraffic();
   if (!$('page-ids').hidden && typeof refreshIDS === 'function') void refreshIDS();
-  if (location.hash === '#feed' && typeof refreshFeed === 'function') void refreshFeed();
+  if (['#feed','#dns','#dnsblocks'].includes(location.hash)) void refreshFeed();
+  if (location.hash === '#dnsblocks') void dnsBlocks.refresh();
   if (typeof refreshIPsec === 'function') void refreshIPsec();
   const account = currentAccount;
   const [status, links, audit, config] = await Promise.all([api('/status'), api('/interfaces').catch(e => { message(e.message); return null; }), api('/audit'), dirty ? Promise.resolve(snapshot) : api('/config')]);

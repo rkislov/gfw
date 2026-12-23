@@ -7,8 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	validation "github.com/rkislov/gfw/internal/engines/gdns/dnssec"
 	"github.com/miekg/dns"
+	validation "github.com/rkislov/gfw/internal/engines/gdns/dnssec"
 	"golang.org/x/sync/singleflight"
 	"net"
 	"net/netip"
@@ -24,6 +24,7 @@ type runtimeState struct {
 	flights singleflight.Group
 }
 type QueryLog struct {
+	Target   string  `json:"target,omitempty"`
 	ID       uint64  `json:"id"`
 	Time     string  `json:"time"`
 	Client   string  `json:"client"`
@@ -37,6 +38,7 @@ type Observer interface {
 }
 type observerSlot struct{ value Observer }
 type Engine struct {
+	blocks       blockJournal
 	updateMu     sync.Mutex
 	manager      atomic.Pointer[validation.Manager]
 	trustEpoch   atomic.Uint64
@@ -190,19 +192,23 @@ func (e *Engine) Answer(ctx context.Context, q *dns.Msg, ip netip.Addr) *dns.Msg
 func (e *Engine) AnswerAs(ctx context.Context, q *dns.Msg, ip netip.Addr, transport string) *dns.Msg {
 	start := time.Now()
 	e.Queries.Add(1)
-	r, result := e.Resolve(ctx, q, ip.Unmap())
+	var target string
+	r, result := e.resolve(ctx, q, ip.Unmap(), &target)
 	end := time.Now()
 	duration := end.Sub(start)
 	if observer := e.observer.Load(); observer != nil && observer.value != nil {
 		observer.value.ObserveDNS(transport, result, duration)
 	}
 	if len(q.Question) > 0 && e.state.Load().snap.config.QueryLog {
-		e.appendLog(logEntry{at: end.UnixNano(), client: ip, name: q.Question[0].Name, qtype: q.Question[0].Qtype, result: result, duration: float64(duration.Microseconds()) / 1000})
+		e.appendLog(logEntry{target: target, at: end.UnixNano(), client: ip, name: q.Question[0].Name, qtype: q.Question[0].Qtype, result: result, duration: float64(duration.Microseconds()) / 1000})
 	}
 	return r
 }
 
 func (e *Engine) Resolve(ctx context.Context, q *dns.Msg, ip netip.Addr) (response *dns.Msg, result string) {
+	return e.resolve(ctx, q, ip, nil)
+}
+func (e *Engine) resolve(ctx context.Context, q *dns.Msg, ip netip.Addr, target *string) (response *dns.Msg, result string) {
 	epoch := e.trustEpoch.Load()
 	defer func() {
 		if epoch != e.trustEpoch.Load() || e.trustBlocked.Load() {
@@ -419,6 +425,9 @@ func (e *Engine) Resolve(ctx context.Context, q *dns.Msg, ip netip.Addr) (respon
 
 	for _, rr := range answer.Answer {
 		if c, ok := rr.(*dns.CNAME); ok && s.isBlocked(canonical(c.Target)) {
+			if target != nil {
+				*target = canonical(c.Target)
+			}
 			e.Blocked.Add(1)
 			return newReply(q, dns.RcodeNameError), "BLOCKED"
 		}

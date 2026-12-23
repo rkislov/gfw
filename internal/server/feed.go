@@ -37,13 +37,15 @@ type feedRun struct {
 	revision int64
 }
 type feedManager struct {
-	active   *feedRun
-	et       *etManager
-	mu       sync.Mutex
-	refresh  sync.Mutex
-	settings feedSettings
-	vault    *vpncred.Vault
-	client   feedSource
+	dnsError  string
+	dnsSynced string
+	active    *feedRun
+	et        *etManager
+	mu        sync.Mutex
+	refresh   sync.Mutex
+	settings  feedSettings
+	vault     *vpncred.Vault
+	client    feedSource
 }
 
 const feedSettingsFile = "subscription"
@@ -101,12 +103,13 @@ func (s *Server) feedStatus(w http.ResponseWriter, r *http.Request) {
 	staleAfter := max(24, settings.Hours*2)
 	respond(w, 200, struct {
 		store.FeedStatus
+		DNSIssue string `json:"dns_error,omitempty"`
 		Origin   string `json:"origin"`
 		HasKey   bool   `json:"has_key"`
 		Revision int64  `json:"revision"`
 		Hours    int    `json:"interval_hours"`
 		Stale    bool   `json:"stale"`
-	}{status, feed.Origin, settings.Key != "", settings.Revision, settings.Hours,
+	}{status, s.feed.dnsIssue(), feed.Origin, settings.Key != "", settings.Revision, settings.Hours,
 		!success.IsZero() && time.Since(success) > time.Duration(staleAfter)*time.Hour})
 }
 
@@ -213,6 +216,11 @@ func (s *Server) refreshFeed(ctx context.Context, actor string, acceptShrink boo
 	ctx, cancel := context.WithTimeout(ctx, feedBudget)
 	defer cancel()
 	entries, err := m.client.Download(ctx, settings.Key)
+	defer func() {
+		if result == nil {
+			s.syncDNSFeed(ctx)
+		}
+	}()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -324,8 +332,13 @@ func (s *Server) RunFeed(ctx context.Context) {
 				last, _ := time.Parse(time.RFC3339Nano, status.AttemptAt)
 				if time.Since(last) >= delay {
 					_ = s.refreshFeed(ctx, "system", false)
+				} else {
+					s.syncDNSFeed(ctx)
 				}
 			}
+		}
+		if settings.Key == "" || settings.Hours == 0 {
+			s.syncDNSFeed(ctx)
 		}
 		timer.Reset(time.Minute + time.Duration(rand.IntN(15))*time.Second)
 	}

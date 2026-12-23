@@ -85,7 +85,7 @@ const panelNav = (() => {
     network:{assignments:'Назначения и адреса',uplink:'Подключение WAN',vip:'Виртуальные IP',vrrp:'Отказоустойчивость HA',arp:'Статический ARP',cards:'Сетевые карты',network:'Обзор интерфейсов'},
     netservices:{relay:'DHCP Relay',ntp:'Служба времени NTP',ra:'IPv6 RA'},
     routing:{multiwan:'Шлюзы',wanGroups:'Группы шлюзов',wanRules:'Правила маршрутизации',routes:'Статические маршруты'},
-    dns:{dns:'Настройки DNS',zones:'Локальные зоны',queries:'Запросы DNS'},
+    dns:{dns:'Настройки DNS',dnsblocks:'Блокировки DNS',zones:'Локальные зоны',queries:'Запросы DNS'},
     dhcp:{dhcp:'Настройки DHCP',pools:'Пулы и резервации',leases:'Аренды DHCP'},
     wireguard:{wireguard:'Туннели WireGuard',peers:'Пиры и трафик',wgdevice:'Подключить устройство'},
     openvpn:{openvpn:'Экземпляры OpenVPN',profiles:'Профили клиентов',sessions:'Сеансы OpenVPN',ovpnlog:'Журнал OpenVPN'},
@@ -152,7 +152,7 @@ const panelNav = (() => {
     }],
     ['vpn','VPN',{IPsec:modules.ipsec,OpenVPN:modules.openvpn,WireGuard:modules.wireguard}],
     ['services','Службы',{
-      'DHCP · GoDHCP':modules.dhcp,...modules.netservices, 'DNS · GoDNS':{dns:modules.dns.dns,zones:modules.dns.zones},
+      'DHCP · GoDHCP':modules.dhcp,...modules.netservices, 'DNS · GoDNS':{dns:modules.dns.dns,dnsblocks:modules.dns.dnsblocks,zones:modules.dns.zones},
       'Suricata · IDS / IPS':modules.ids, feed:'Security Feed',fess:'Reverse proxy и WAF', nginx:'Nginx', haproxy:'HAProxy'
     }]
   ];

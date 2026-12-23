@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	dnsengine "github.com/rkislov/gfw/internal/engines/gdns/core"
 	"github.com/rkislov/gfw/internal/feed"
 	"github.com/rkislov/gfw/internal/netconfig"
 	"github.com/rkislov/gfw/internal/services"
@@ -227,4 +228,46 @@ func (m *Manager) restartConfirmedServices() error {
 		return err
 	}
 	return m.services.Verify(*m.j.ServicesConfirmed)
+}
+
+type DNSFeedUpdate struct {
+	Revision int64  `json:"revision"`
+	Previous string `json:"previous"`
+	SHA256   string `json:"sha256"`
+	Domains  string `json:"domains"`
+}
+
+func (m *Manager) UpdateDNSFeed(in DNSFeedUpdate) (*feed.FilterSummary, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, ok := m.services.(interface {
+		UpdateDNSFeed(services.Config, func() error) error
+	})
+	next := m.servicesConfig()
+	old := next.DNS.SecurityFeed
+	if !ok || m.stopping || m.j.Pending != nil || in.Revision != m.j.ServicesRevision ||
+		!next.DNS.Enabled || !next.DNS.FeedAuto || old == nil || old.SHA256 != in.Previous {
+		return nil, fmt.Errorf("%w: конфигурация DNS изменилась или ожидает подтверждения", ErrConflict)
+	}
+	f, err := feed.NewFilter("domain", in.SHA256, []byte(in.Domains), old.Exceptions)
+	if err != nil {
+		return nil, err
+	}
+	next.DNS.SecurityFeed = f
+	j := m.j
+	j.ServicesConfirmed = &next
+	if err := b.UpdateDNSFeed(next, func() error { return m.save(j) }); err != nil {
+		return nil, err
+	}
+	m.j = j
+	return f.Summary(), nil
+}
+
+func (m *Manager) ServiceDNSBlocks() dnsengine.BlockReport {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if b, ok := m.services.(interface{ DNSBlocks() dnsengine.BlockReport }); ok {
+		return b.DNSBlocks()
+	}
+	return dnsengine.BlockReport{}
 }

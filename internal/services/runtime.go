@@ -14,6 +14,7 @@ import (
 	dhcpstorage "github.com/rkislov/gfw/internal/engines/gdhcp/storage"
 	dnsengine "github.com/rkislov/gfw/internal/engines/gdns/core"
 	dnstransport "github.com/rkislov/gfw/internal/engines/gdns/transport"
+	"github.com/rkislov/gfw/internal/feed"
 	"io"
 	"log/slog"
 	"net"
@@ -33,9 +34,12 @@ type Backend interface {
 	Status() Status
 }
 type Status struct {
-	DNSRunning  bool   `json:"dns_running"`
-	DHCPRunning int    `json:"dhcp_running"`
-	Error       string `json:"error,omitempty"`
+	DNSFilter   *feed.FilterSummary `json:"dns_filter,omitempty"`
+	Queries     uint64              `json:"queries"`
+	Blocked     uint64              `json:"blocked"`
+	DNSRunning  bool                `json:"dns_running"`
+	DHCPRunning int                 `json:"dhcp_running"`
+	Error       string              `json:"error,omitempty"`
 }
 type Lease struct {
 	Pool      string    `json:"pool"`
@@ -254,6 +258,11 @@ func (r *Runtime) Status() Status {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s := Status{DNSRunning: r.engine != nil, DHCPRunning: len(r.stores)}
+	if r.engine != nil {
+		s.DNSFilter = r.config.DNS.SecurityFeed.Summary()
+		s.Queries = r.engine.Queries.Load()
+		s.Blocked = r.engine.Blocked.Load()
+	}
 	if r.failure != nil {
 		s.Error = r.failure.Error()
 	}
@@ -293,4 +302,31 @@ func Equal(a, b Config) bool {
 	x, _ := json.Marshal(a)
 	y, _ := json.Marshal(b)
 	return string(x) == string(y)
+}
+
+// UpdateDNSFeed never touches the listeners, leases or other settings.
+func (r *Runtime) UpdateDNSFeed(c Config, persist func() error) error {
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	current := r.config
+	current.DNS.SecurityFeed = c.DNS.SecurityFeed
+	if !r.active || r.engine == nil || r.failure != nil || !reflect.DeepEqual(current, c) {
+		return errors.New("DNS не запущен или конфигурация изменилась")
+	}
+	if err := r.engine.Update(DNSConfig(c.DNS), func(dnsengine.Config) error { return persist() }); err != nil {
+		return err
+	}
+	r.config = c
+	return nil
+}
+
+func (r *Runtime) DNSBlocks() dnsengine.BlockReport {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.engine == nil {
+		return dnsengine.BlockReport{}
+	}
+	return r.engine.Blocks()
 }

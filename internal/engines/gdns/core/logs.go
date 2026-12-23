@@ -22,6 +22,7 @@ type LogPage struct {
 // Strings needed by the API are formatted only for the requested page, outside
 // the journal lock. DNS workers retain numeric timestamps, IPs and RR types.
 type logEntry struct {
+	target   string
 	id       uint64
 	at       int64
 	client   netip.Addr
@@ -34,7 +35,7 @@ type logEntry struct {
 func renderLogs(entries []logEntry) []QueryLog {
 	out := make([]QueryLog, len(entries))
 	for i, q := range entries {
-		out[i] = QueryLog{ID: q.id, Time: time.Unix(0, q.at).UTC().Format(time.RFC3339), Client: q.client.String(), Name: q.name, Type: dns.TypeToString[q.qtype], Result: q.result, Duration: q.duration}
+		out[i] = QueryLog{Target: q.target, ID: q.id, Time: time.Unix(0, q.at).UTC().Format(time.RFC3339), Client: q.client.String(), Name: q.name, Type: dns.TypeToString[q.qtype], Result: q.result, Duration: q.duration}
 	}
 	return out
 }
@@ -77,6 +78,9 @@ func (e *Engine) appendLog(q logEntry) {
 	e.logMu.RLock()
 	defer e.logMu.RUnlock()
 	q.id = e.logSequence.Add(1)
+	if q.result == "BLOCKED" {
+		e.blocks.add(q)
+	}
 	slot := &e.logs[(q.id-1)%uint64(e.logLimit)]
 	slot.mu.Lock()
 	// A descheduled writer can resume after its slot has already wrapped.
@@ -138,4 +142,36 @@ func (e *Engine) QueryLogs(page, size int, anchor uint64) LogPage {
 	capacity := e.logLimit
 	e.logMu.Unlock()
 	return LogPage{Items: renderLogs(entries), Page: page, PageSize: size, Total: total, Pages: pages, Anchor: anchor, Capacity: capacity}
+}
+
+// Keep blocks independently of the much busier query log.
+type blockJournal struct {
+	mu          sync.Mutex
+	entries     [250]logEntry
+	next, count int
+}
+
+func (j *blockJournal) add(q logEntry) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.entries[j.next] = q
+	j.next = (j.next + 1) % len(j.entries)
+	j.count = min(j.count+1, len(j.entries))
+}
+
+type BlockReport struct {
+	Queries uint64     `json:"queries"`
+	Blocked uint64     `json:"blocked"`
+	Items   []QueryLog `json:"items"`
+}
+
+func (e *Engine) Blocks() BlockReport {
+	j := &e.blocks
+	j.mu.Lock()
+	entries := make([]logEntry, j.count)
+	for i := range entries {
+		entries[i] = j.entries[(j.next+len(j.entries)-1-i)%len(j.entries)]
+	}
+	j.mu.Unlock()
+	return BlockReport{Queries: e.Queries.Load(), Blocked: e.Blocked.Load(), Items: renderLogs(entries)}
 }

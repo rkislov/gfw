@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/rkislov/gfw/internal/feed"
 	"github.com/rkislov/gfw/internal/services"
 )
 
@@ -66,4 +67,40 @@ func (s *Store) SaveServices(ctx context.Context, revision int64, c services.Con
 		return ServicesSnapshot{}, err
 	}
 	return ServicesSnapshot{revision + 1, c, now}, nil
+}
+
+// SyncDNSFeed updates the fallback snapshot, never the administrator's settings
+// or revision. Compare the full body to avoid replacing a concurrent edit.
+func (s *Store) SyncDNSFeed(ctx context.Context, hash string, raw []byte) error {
+	var body string
+	var revision int64
+	if err := s.db.QueryRowContext(ctx, "SELECT revision,body FROM services_config WHERE id=1").Scan(&revision, &body); err != nil {
+		return err
+	}
+	var c services.Config
+	if err := json.Unmarshal([]byte(body), &c); err != nil {
+		return err
+	}
+	old := c.DNS.SecurityFeed
+	if !c.DNS.FeedAuto || old == nil || old.SHA256 == hash {
+		return nil
+	}
+	f, err := feed.NewFilter("domain", hash, raw, old.Exceptions)
+	if err != nil {
+		return err
+	}
+	c.DNS.SecurityFeed = f
+	next, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx, "UPDATE services_config SET body=? WHERE id=1 AND revision=? AND body=?", string(next), revision, body)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n != 1 {
+		return ErrConflict
+	}
+	return err
 }

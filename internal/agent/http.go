@@ -421,7 +421,7 @@ func Handler(m *Manager) http.Handler {
 			return
 		}
 		var c services.Config
-		if jsonRequest(w, r, &c) != nil {
+		if jsonRequestLimit(w, r, &c, services.ServiceRequestLimit) != nil {
 			jsonResponse(w, 400, map[string]string{"error": "invalid service JSON"})
 			return
 		}
@@ -433,11 +433,29 @@ func Handler(m *Manager) http.Handler {
 			return
 		}
 		var in ServicesRequest
-		if jsonRequest(w, r, &in) != nil {
+		if jsonRequestLimit(w, r, &in, services.ServiceRequestLimit) != nil {
 			jsonResponse(w, 400, map[string]string{"error": "invalid service request"})
 			return
 		}
 		v, e := m.ServicesApply(in)
+		call(w, v, e)
+	})
+	mux.HandleFunc("GET /v1/services/dns-blocks", func(w http.ResponseWriter, r *http.Request) {
+		if !enabled(w) {
+			return
+		}
+		call(w, m.ServiceDNSBlocks(), nil)
+	})
+	mux.HandleFunc("POST /v1/services/dns-feed", func(w http.ResponseWriter, r *http.Request) {
+		if !enabled(w) {
+			return
+		}
+		var in DNSFeedUpdate
+		if jsonRequestLimit(w, r, &in, services.ServiceRequestLimit) != nil {
+			jsonResponse(w, 400, map[string]string{"error": "invalid DNS feed request"})
+			return
+		}
+		v, e := m.UpdateDNSFeed(in)
 		call(w, v, e)
 	})
 	mux.HandleFunc("GET /v1/services/leases", func(w http.ResponseWriter, r *http.Request) {

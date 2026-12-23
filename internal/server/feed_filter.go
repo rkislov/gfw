@@ -28,6 +28,7 @@ func (s *Server) stageFeedFilter(w http.ResponseWriter, r *http.Request) {
 		Revision   int64    `json:"revision"`
 		SHA256     string   `json:"sha256"`
 		Exceptions []string `json:"exceptions"`
+		Auto       *bool    `json:"auto"`
 		Disable    bool     `json:"disable"`
 	}
 	if decode(w, r, &in) != nil || in.Revision < 1 ||
@@ -88,16 +89,26 @@ func (s *Server) stageFeedFilter(w http.ResponseWriter, r *http.Request) {
 			fail(w, 409, store.ErrConflict.Error())
 			return
 		}
-		draft.Config.DNS.SecurityFeed = f
+		d := &draft.Config.DNS
+		if f == nil {
+			if d.SecurityFeed != nil {
+				d.FeedExceptions = d.SecurityFeed.Exceptions
+			}
+			d.FeedAuto = false
+		} else {
+			d.FeedExceptions = nil
+			if in.Auto != nil {
+				d.FeedAuto = *in.Auto
+			}
+		}
+		d.SecurityFeed = f
 		if e = services.Validate(draft.Config); e != nil {
 			fail(w, 422, e.Error())
 			return
 		}
-		if !fitsFeedDraft(draft.Config) {
-			fail(w, 422, "Черновик DNS со списком превышает размер запроса агента")
-			return
-		}
-		result, err = s.Store.SaveServices(ctx, in.Revision, draft.Config)
+		var saved store.ServicesSnapshot
+		saved, err = s.Store.SaveServices(ctx, in.Revision, draft.Config)
+		result = serviceView(saved)
 	}
 	if errors.Is(err, store.ErrConflict) {
 		fail(w, 409, err.Error())

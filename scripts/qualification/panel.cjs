@@ -231,8 +231,24 @@ for(const engine of ['nginx','haproxy']){
  assert(await p.isVisible('#proxy-fields [name=certificate]'));
  await click('#proxy-cancel');
 }
+// A blocked CNAME points at the offending target. Both tabs edit one draft.
+await p.route('**/api/v1/services/dns-blocks',r=>r.fulfill({json:{queries:25,blocked:1,items:[
+ {name:'web.example.',target:'cdn.blocked.example.',type:'AAAA',client:'192.0.2.2',time:new Date().toISOString()}
+]}}));
+await go('dnsblocks');
+await p.waitForSelector('#dns-block-table .ops-action');
+assert(!await p.isVisible('#dns-exceptions'));
+await click('#dns-block-table .ops-action');
+assert.equal(await p.inputValue('#dns-exceptions'),'cdn.blocked.example');
+await fill('#dns-exceptions','cdn.blocked.example\n*.safe.example');
+await go('dns');
+assert.equal(await p.inputValue('#dns-exceptions'),'cdn.blocked.example\n*.safe.example');
+await click('#services-save');
+await p.waitForFunction(()=>servicesSnapshot?.dns_feed?.exceptions?.includes('*.safe.example'));
+await go('feed');
+assert.equal(await p.inputValue('#feed-dns-exceptions'),'*.safe.example\ncdn.blocked.example');
 await p.setViewportSize({width:390,height:844});
-for (const key of ['firewall','quarantine','nginx','haproxy','vrrp','setup','pki','security','access','journal','readiness','plugins','traffic','qos','analytics','diagnose','ports','nat','peers','zones','pools']){
+for (const key of ['firewall','quarantine','nginx','haproxy','vrrp','setup','pki','security','access','journal','readiness','plugins','traffic','qos','analytics','diagnose','ports','nat','peers','zones','pools','dns','dnsblocks']){
  await go(key);
  await p.waitForTimeout(140);
  const width=await p.evaluate(()=>document.documentElement.scrollWidth);console.log(key,width);
@@ -249,6 +265,7 @@ assert.equal(await op.isVisible('#geo-form'),false);
 assert.equal(await op.locator('#navigation a[data-page=plugins]').count(),0);
 assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/policy/quarantine')).status),403);
 assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/plugins')).status),403);
+assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/services/dns-blocks')).status),403);
 assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/updates/plugins')).status),403);
 assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/proxies/nginx')).status),403);
 await op.close();

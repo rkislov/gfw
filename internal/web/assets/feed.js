@@ -26,6 +26,7 @@ function renderFeed(data, syncSettings = false) {
     data.error && attempt ? 'Последняя попытка · ' + attempt : ''
   ].filter(Boolean).join(' · ');
   $('feed-error').textContent = data.error || '';
+  $('feed-dns-issue').textContent = data.dns_error || '';
   $('feed-files').replaceChildren();
   for (const entry of data.entries) {
     const item = node('li', '', 'py-3');
@@ -56,7 +57,7 @@ async function refreshFeed() {
     const result = await api('/feed');
     if (generation === feedGeneration) renderFeed(result, true);
   } catch (error) {
-    if (generation === feedGeneration) $('feed-error').textContent = error.message;
+    if (generation === feedGeneration) { $('feed-error').textContent = error.message; dnsBlocks.render(); }
   }
 }
 
@@ -66,6 +67,7 @@ function resetFeed() {
   feedState = null;
   $('feed-settings').reset();
   $('feed-files').replaceChildren();
+  $('feed-dns-issue').textContent = '';
   $('feed-key-status').textContent = 'Загрузка…';
   $('feed-status').textContent = '';
   $('feed-error').textContent = '';
@@ -91,7 +93,7 @@ async function runFeedAction(action, waiting) {
       const latest = await api('/feed');
       if (generation === feedGeneration) renderFeed(latest);
     } catch { /* Keep the original error visible. */ }
-    if (generation === feedGeneration) $('feed-error').textContent = error.message;
+    if (generation === feedGeneration) { $('feed-error').textContent = error.message; dnsBlocks.render(); }
   } finally {
     if (generation === feedGeneration) {
       feedBusy = false;
@@ -131,7 +133,7 @@ const feedConsumers = {
 
 function feedDraft(kind) {
   if (kind === 'firewall') return {revision: snapshot?.revision, filter: snapshot?.config.security_feed, dirty};
-  return {revision: servicesSnapshot?.revision, filter: servicesSnapshot?.config.dns.security_feed, dirty: servicesDirty};
+  return {revision: servicesSnapshot?.revision, filter: servicesSnapshot?.dns_feed?.enabled ? {...servicesSnapshot.dns_feed,count:servicesSnapshot.domain_count} : null, dirty: servicesDirty};
 }
 
 function feedFilterLabel(filter) {
@@ -148,14 +150,20 @@ function renderFeedConsumers() {
     const latest = feedState?.entries.find(e => e.name === consumer.file);
     const input = $('feed-' + kind + '-exceptions');
     if (input.dataset.revision !== String(revision)) {
-      input.value = (filter?.exceptions || []).join('\n');
+      input.value = (filter?.exceptions || (kind==='dns' && servicesSnapshot?.dns_feed?.exceptions) || []).join('\n');
+      if (kind==='dns') $('feed-dns-auto').checked = !!servicesSnapshot?.dns_feed?.auto;
       input.dataset.revision = String(revision);
     }
-    const draftLabel = revision ? feedFilterLabel(filter) : 'загрузка';
+    const synced = kind === 'dns' && servicesSnapshot?.dns_feed?.auto && current?.confirmed_revision === revision;
+    const draftLabel = revision ? feedFilterLabel(synced ? current.security_feed : filter) : 'загрузка';
     const editLabel = edited ? ' · Сначала сохраните изменения' : '';
     const label = edited ? 'В редакторе · ' : revision && current?.confirmed_revision === revision ? 'Подтверждено · ' : 'В настройках · ';
     $('feed-' + kind + '-draft').textContent = label + draftLabel + editLabel;
-    $(kind + '-feed-draft').textContent = label + draftLabel;
+    if (kind === 'firewall') $('firewall-feed-draft').textContent = label + draftLabel;
+    else {
+      input.disabled = $('feed-dns-auto').disabled = !!edited || feedBusy || !revision;
+      dnsBlocks.render();
+    }
     $('feed-' + kind + '-confirmed').textContent = current?.enabled ?
       'Подтверждённый снимок · ' + feedFilterLabel(current.security_feed) : 'Состояние агента недоступно';
     const disabled = feedBusy || !revision || edited;
@@ -172,6 +180,7 @@ async function stageFeedConsumer(kind, disable = false) {
   const body = {revision: draft.revision, disable};
   if (!disable) {
     body.sha256 = latest.sha256;
+    if (kind === 'dns') body.auto = $('feed-dns-auto').checked;
     body.exceptions = $('feed-' + kind + '-exceptions').value.split(/[\s,]+/).filter(Boolean);
   }
   if (feedBusy) return;

@@ -19,7 +19,7 @@ func (s *Server) servicesConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("ETag", strconv.Quote(strconv.FormatInt(snap.Revision, 10)))
-	respond(w, 200, snap)
+	respond(w, 200, serviceView(snap))
 }
 func (s *Server) saveServices(w http.ResponseWriter, r *http.Request) {
 	s.changeMu.Lock()
@@ -39,8 +39,8 @@ func (s *Server) saveServices(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "неверная ревизия сервисов")
 		return
 	}
-	var c services.Config
-	if decode(w, r, &c) != nil {
+	var input serviceInput
+	if decode(w, r, &input) != nil {
 		fail(w, 400, "неверный JSON сервисов")
 		return
 	}
@@ -53,9 +53,9 @@ func (s *Server) saveServices(w http.ResponseWriter, r *http.Request) {
 		fail(w, 412, store.ErrConflict.Error())
 		return
 	}
-	c.DNS.SecurityFeed = draft.Config.DNS.SecurityFeed
-	if c.DNS.SecurityFeed != nil && !fitsFeedDraft(c) {
-		fail(w, 422, "Черновик DNS со списком превышает размер запроса агента")
+	c := input.Config
+	if err = s.selectDomains(r.Context(), &c.DNS, draft.Config.DNS, input.Selection); err != nil {
+		fail(w, 422, err.Error())
 		return
 	}
 	if err = services.Validate(c); err != nil {
@@ -72,7 +72,7 @@ func (s *Server) saveServices(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("ETag", strconv.Quote(strconv.FormatInt(snap.Revision, 10)))
-	respond(w, 200, snap)
+	respond(w, 200, serviceView(snap))
 }
 func (s *Server) servicesState(w http.ResponseWriter, r *http.Request) {
 	v := agent.ServicesState{Confirmed: services.Default(), History: []agent.Record{}}
@@ -85,9 +85,19 @@ func (s *Server) servicesState(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, v)
 }
 func (s *Server) servicesPlan(w http.ResponseWriter, r *http.Request) {
-	var c services.Config
-	if decode(w, r, &c) != nil {
+	var input serviceInput
+	if decode(w, r, &input) != nil {
 		fail(w, 400, "неверный JSON сервисов")
+		return
+	}
+	draft, err := s.Store.ReadServices(r.Context())
+	if err != nil {
+		s.internal(w, err)
+		return
+	}
+	c := input.Config
+	if err = s.selectDomains(r.Context(), &c.DNS, draft.Config.DNS, input.Selection); err != nil {
+		fail(w, 422, err.Error())
 		return
 	}
 	if err := services.Validate(c); err != nil {

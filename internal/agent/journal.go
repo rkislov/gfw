@@ -96,7 +96,16 @@ func (d *diskJournal) save(j journal) error {
 			(j.Pending.FirewallConfig != nil && j.Pending.FirewallConfig.SecurityFeed != nil && j.Pending.FirewallConfig.SecurityFeed.UsesPackedIPs())) {
 		j.Version = max(j.Version, 15)
 	}
-	raw, err := json.MarshalIndent(j, "", "  ")
+	// Do not multiply indentation overhead for hundreds of thousands of
+	// domain names in confirmed, previous and proposed service snapshots.
+	var raw []byte
+	var err error
+	if (j.ServicesConfirmed != nil && j.ServicesConfirmed.DNS.SecurityFeed != nil) ||
+		(j.Pending != nil && j.Pending.Services != nil && j.Pending.Services.Target.DNS.SecurityFeed != nil) {
+		raw, err = json.Marshal(j)
+	} else {
+		raw, err = json.MarshalIndent(j, "", "  ")
+	}
 	if err != nil {
 		return err
 	}

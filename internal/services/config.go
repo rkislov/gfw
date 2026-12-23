@@ -18,7 +18,14 @@ type Config struct {
 	DNS  DNS  `json:"dns"`
 	DHCP DHCP `json:"dhcp"`
 }
+
+// ServiceRequestLimit includes the JSON expansion of a 12 MiB domain list.
+const ServiceRequestLimit = 22 << 20
+
 type DNS struct {
+	FeedAuto bool `json:"feed_auto,omitempty"`
+	// Keep exceptions while the subscription is disabled. Active filters own their exceptions.
+	FeedExceptions []string     `json:"feed_exceptions,omitempty"`
 	SecurityFeed   *feed.Filter `json:"security_feed,omitempty"`
 	Enabled        bool         `json:"enabled"`
 	Interface      string       `json:"interface"`
@@ -134,6 +141,17 @@ func usable(n netip.Prefix, a netip.Addr) bool {
 	return a.Is4() && n.Contains(a) && a != n.Addr() && n.Contains(a.Next())
 }
 func Validate(c Config) error {
+	if c.DNS.SecurityFeed == nil && c.DNS.FeedAuto {
+		return errors.New("DNS: для автообновления нужен снимок Security Feed")
+	}
+	if len(c.DNS.FeedExceptions) > 0 {
+		if c.DNS.SecurityFeed != nil {
+			return errors.New("DNS: дублирующий список исключений")
+		}
+		if _, err := feed.NormalizeExceptions("domain", c.DNS.FeedExceptions); err != nil {
+			return err
+		}
+	}
 	if err := c.DNS.SecurityFeed.Validate("domain"); err != nil {
 		return err
 	}
@@ -264,6 +282,9 @@ func Preview(c Config) Plan {
 	}
 	if f := c.DNS.SecurityFeed; f != nil {
 		actions = append(actions, fmt.Sprintf("Security Feed DNS: %d доменов, %d исключений; SHA-256 %s", len(f.Values), len(f.Exceptions), f.SHA256))
+		if c.DNS.FeedAuto {
+			actions = append(actions, "DNS автоматически применяет новые снимки domains.txt")
+		}
 	}
 	if c.DHCP.Enabled {
 		for _, p := range c.DHCP.Pools {

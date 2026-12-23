@@ -18,7 +18,8 @@ type Filter struct {
 	Exceptions []string `json:"exceptions,omitempty"`
 }
 
-const MaxFilterBytes = 1 << 20 // domain lists and legacy JSON
+const MaxFilterBytes = 1 << 20 // threshold for packing IP lists
+const MaxDomainFile = 12 << 20
 const MaxIPFile = 12 << 20
 const MaxPackedIPs = 4 << 20
 const MaxExceptions = 256
@@ -52,6 +53,18 @@ func CanonicalDomain(value string) (string, error) {
 	return value, nil
 }
 
+func canonicalException(value string) (string, error) {
+	base, wildcard := strings.CutPrefix(value, "*.")
+	name, err := CanonicalDomain(base)
+	if _, ipErr := netip.ParseAddr(name); err != nil || ipErr == nil || strings.Contains(base, "*") {
+		return "", ErrInvalidData
+	}
+	if wildcard {
+		return "*." + name, nil
+	}
+	return name, nil
+}
+
 func (f *Filter) Validate(kind string) error {
 	if f == nil {
 		return nil
@@ -65,11 +78,11 @@ func (f *Filter) Validate(kind string) error {
 	}
 	var buf [64]byte
 	var size, packed int
-	for _, values := range [][]string{f.Values, f.Exceptions} {
+	for group, values := range [][]string{f.Values, f.Exceptions} {
 		for _, v := range values {
-			size += len(v) + 4
-			if kind != "ip" && size > MaxFilterBytes {
-				return errors.New("Security Feed: список превышает лимит развёртывания 1 МиБ")
+			size += len(v) + 1
+			if kind != "ip" && group == 0 && size > MaxDomainFile {
+				return errors.New("Security Feed: список превышает лимит развёртывания 12 МиБ")
 			}
 			if kind == "ip" {
 				if strings.Contains(v, ":") {
@@ -87,7 +100,11 @@ func (f *Filter) Validate(kind string) error {
 				}
 				continue
 			}
-			norm, err := CanonicalDomain(v)
+			normalize := CanonicalDomain
+			if group == 1 {
+				normalize = canonicalException
+			}
+			norm, err := normalize(v)
 			if err != nil || v != norm {
 				return fmt.Errorf("Security Feed: некорректная запись %q", v)
 			}
@@ -97,34 +114,21 @@ func (f *Filter) Validate(kind string) error {
 }
 
 func NewFilter(kind, sha string, normalized []byte, exceptions []string) (*Filter, error) {
-	limit := MaxFilterBytes
+	limit := MaxDomainFile
 	if kind == "ip" {
 		limit = MaxIPFile
 	}
 	if len(normalized) > limit {
 		return nil, fmt.Errorf("Security Feed: размер списка %.2f МиБ, допустимо до %d МиБ", float64(len(normalized))/(1<<20), limit>>20)
 	}
-	if len(exceptions) > MaxExceptions {
-		return nil, fmt.Errorf("Security Feed: указано %d исключений, допустимо до %d", len(exceptions), MaxExceptions)
+	excluded, err := NormalizeExceptions(kind, exceptions)
+	if err != nil {
+		return nil, err
 	}
-	normalize := CanonicalDomain
-	if kind == "ip" {
-		normalize = CanonicalIP
-	}
-	excluded := make([]string, 0, len(exceptions))
-	for _, value := range exceptions {
-		value = strings.TrimSpace(value)
-		norm, err := normalize(value)
-		if err != nil {
-			return nil, fmt.Errorf("Security Feed: неверное исключение %q", value)
-		}
-		excluded = append(excluded, norm)
-	}
-	slices.Sort(excluded)
 	f := &Filter{
 		SHA256:     sha,
 		Values:     strings.Split(strings.TrimSuffix(string(normalized), "\n"), "\n"),
-		Exceptions: slices.Compact(excluded),
+		Exceptions: excluded,
 	}
 	return f, f.Validate(kind)
 }
@@ -140,4 +144,25 @@ func (f *Filter) Summary() *FilterSummary {
 		return nil
 	}
 	return &FilterSummary{SHA256: f.SHA256, Count: len(f.Values), Exceptions: len(f.Exceptions)}
+}
+
+func NormalizeExceptions(kind string, exceptions []string) ([]string, error) {
+	if len(exceptions) > MaxExceptions {
+		return nil, fmt.Errorf("Security Feed: указано %d исключений, допустимо до %d", len(exceptions), MaxExceptions)
+	}
+	normalize := canonicalException
+	if kind == "ip" {
+		normalize = CanonicalIP
+	}
+	excluded := make([]string, 0, len(exceptions))
+	for _, value := range exceptions {
+		value = strings.TrimSpace(value)
+		norm, err := normalize(value)
+		if err != nil {
+			return nil, fmt.Errorf("Security Feed: неверное исключение %q", value)
+		}
+		excluded = append(excluded, norm)
+	}
+	slices.Sort(excluded)
+	return slices.Compact(excluded), nil
 }
