@@ -62,6 +62,7 @@ function directionIcon(kind) {
 
 const panelNav = (() => {
   Object.assign(titles, {
+    analytics:['Аналитика трафика',''],
     routes:['Статические маршруты',''], multiwan:['Шлюзы и Multi-WAN',''], qos:['Управление полосой QoS',''],
     addresses:['Группы адресов','Адреса и сети для многократного использования в правилах.'],
     ports:['Группы сервисов','Протоколы, порты и диапазоны для правил.'],
@@ -94,7 +95,7 @@ const panelNav = (() => {
   }
   const groups = [
     ['home','Главная',{overview:'Дашборд',portal:'Личный кабинет'}],
-    ['chart','Отчёты',{health:'Система',bandwidth:'Трафик и XDP',queries:'Запросы DNS'}],
+    ['chart','Отчёты',{health:'Система',bandwidth:'Трафик и XDP',analytics:'Аналитика трафика',queries:'Запросы DNS'}],
     ['system','Система',{
       updates:'Обновления', 'Доступ':{users:'Пользователи и вход'}, 'Конфигурация':{setup:'Мастер подключения',backups:'Резервные копии',backupSchedule:'Расписание копий',backupHistory:'История изменений'},
       'Маршрутизация':modules.routing, 'Настройки':{sysctl:'Производительность',logsettings:'Сбор и ClickHouse'},
@@ -118,7 +119,7 @@ const panelNav = (() => {
   const related = [
     ['backups','backupSchedule','backupHistory'],
     ...Object.values(modules).filter(items => items !== modules.netservices).map(items => Object.keys(items)),
-    ['running','incidents','notifications'], ['health','bandwidth'], ['objects','addresses','ports'], ['redirect','nat'], ['diagnose','limits'],
+    ['running','incidents','notifications'], ['health','bandwidth','analytics'], ['objects','addresses','ports'], ['redirect','nat'], ['diagnose','limits'],
     ['processing','flow','xdp','qos'], ['traffic','states','logsettings']
   ];
   const policyPages = new Set(['firewall','objects','addresses','ports','nat','redirect','processing','changes','flow','diagnose']);

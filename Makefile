@@ -34,6 +34,7 @@ check:
 	node --check internal/web/assets/feed.js
 	node --check internal/web/assets/ids.js
 	node --check internal/web/assets/traffic.js
+	node --check internal/web/assets/reports.js
 	node --check internal/web/assets/capture.js
 	node --check internal/web/assets/xdp.js
 	node --check internal/web/assets/flow.js

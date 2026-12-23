@@ -71,6 +71,7 @@ async function api(path, options = {}) {
       netDiagnostics.reset();
       stopTrafficSearch();
   queueMonitor.page(name);
+  trafficReports.page(name);
       resetSIEM();
       if (typeof resetOverview === 'function') resetOverview();
     }

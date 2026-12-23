@@ -59,6 +59,7 @@ func (s *Server) trafficRoutes(api *http.ServeMux) {
 	api.HandleFunc("PUT /api/v1/traffic/queue", s.trafficQueue)
 	api.HandleFunc("PUT /api/v1/traffic/config", s.trafficConfig)
 	api.HandleFunc("GET /api/v1/traffic/events", s.trafficEvents)
+	api.HandleFunc("GET /api/v1/traffic/report", s.trafficReport)
 }
 
 func (s *Server) trafficStatus(w http.ResponseWriter, r *http.Request) {
@@ -360,4 +361,18 @@ func (s *Server) deliverTraffic(ctx context.Context) bool {
 	m.pendingID, m.lastError = "", ""
 	m.lastWrite = time.Now().UTC()
 	return count == traffic.BatchSize
+}
+
+func (s *Server) trafficReport(w http.ResponseWriter, r *http.Request) {
+	c := s.trafficClient(w)
+	if c == nil {
+		return
+	}
+	v, err := c.Report(r.Context(), r.URL.Query())
+	if err != nil {
+		fail(w, 422, err.Error())
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	respond(w, 200, v)
 }

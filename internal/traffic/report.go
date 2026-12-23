@@ -1,0 +1,70 @@
+package traffic
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"strconv"
+)
+
+type ReportRow struct {
+	Label   string `json:"label"`
+	Events  uint64 `json:"events,string"`
+	Volume  uint64 `json:"volume,string"`
+	Missing uint64 `json:"missing,string"`
+}
+
+type Report struct {
+	Data   []ReportRow `json:"data"`
+	Totals ReportRow   `json:"totals"`
+}
+
+// Only use fixed SQL expressions. Count a connection once when it closes,
+// not on each conntrack update. NFLOG has per-packet bytes, not flow bytes.
+func (c *ClickHouse) Report(ctx context.Context, args url.Values) (Report, error) {
+	var out Report
+	field := args.Get("field")
+	expr := map[string]string{
+		"src": "src", "dst": "dst", "rule": "concat(toString(revision),' · ',rule)",
+		"port": "if(proto IN (6,17),concat(if(proto=6,'TCP','UDP'),'/',toString(dport)),concat('IP/',toString(proto)))",
+		"app":  `multiIf(proto NOT IN (6,17),'Другой IP',dport=53,'DNS',proto=17 AND dport=443,'QUIC / HTTPS',proto=17 AND dport=123,'NTP',proto=17 AND dport IN (67,68),'DHCP',proto=17 AND dport IN (500,4500),'IPsec',proto=17 AND dport=51820,'WireGuard',dport=1194,'OpenVPN',proto=6,transform(dport,[22,25,80,110,143,443,465,587,853,993,995,3389,8080,8443],['SSH','SMTP','HTTP','POP3','IMAP','HTTPS','SMTP','SMTP','DNS over TLS','IMAPS','POP3S','RDP','HTTP','HTTPS'],'Другой TCP'),'Другой UDP')`,
+	}[field]
+	geo := field == "src_country" || field == "dst_country"
+	if geo {
+		col := "src"
+		if field == "dst_country" {
+			col = "dst"
+		}
+		expr = fmt.Sprintf(`multiIf(isIPv4String(%[1]s),dictGetOrDefault('gfw_geoip','country',tuple(toUInt32(toIPv4OrDefault(%[1]s))),'—'),isIPv6String(%[1]s),dictGetOrDefault('gfw_geoip','country',tuple(IPv6StringToNum(%[1]s)),'—'),'—')`, col)
+	}
+	minutes, err := strconv.Atoi(args.Get("minutes"))
+	limit, e := strconv.Atoi(args.Get("limit"))
+	mode, order := args.Get("mode"), args.Get("sort")
+	if expr == "" || err != nil || minutes != 15 && minutes != 60 && minutes != 1440 && minutes != 10080 || e != nil || limit != 10 && limit != 25 && limit != 50 || mode != "blocks" && mode != "flows" || field == "rule" && mode != "blocks" || order != "events" && order != "volume" {
+		return out, errors.New("Проверьте параметры отчёта")
+	}
+	filter := "kind='destroy'"
+	volume := "ifNull(bytes,0)+ifNull(reply_bytes,0)"
+	missing := "isNull(bytes) OR isNull(reply_bytes)"
+	if mode == "blocks" {
+		filter = "kind='rule' AND action IN ('drop','reject')"
+		volume = "ifNull(bytes,0)"
+		missing = "isNull(bytes)"
+	}
+	sql := fmt.Sprintf(`SELECT %s AS label,toString(count()) AS events,toString(sum(%s)) AS volume,toString(countIf(%s)) AS missing
+ FROM %s FINAL WHERE at_ms >= toUnixTimestamp64Milli(now64(3))-%d AND at_ms <= toUnixTimestamp64Milli(now64(3)) AND %s
+ GROUP BY label WITH TOTALS ORDER BY toUInt64(%s) DESC,label LIMIT %d FORMAT JSON`, expr, volume, missing, table, minutes*60000, filter, order, limit)
+	b, err := c.request(ctx, sql, nil, url.Values{"max_execution_time": {"7"}, "max_threads": {"2"}, "max_memory_usage": {"268435456"}})
+	if err != nil {
+		if geo {
+			return out, fmt.Errorf("GeoIP недоступен. Проверьте словарь gfw_geoip в ClickHouse. %w", err)
+		}
+		return out, err
+	}
+	if json.Unmarshal(b, &out) != nil || out.Data == nil {
+		return Report{}, errors.New("Неполный ответ ClickHouse")
+	}
+	return out, nil
+}
