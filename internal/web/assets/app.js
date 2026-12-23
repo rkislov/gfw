@@ -89,6 +89,7 @@ function page(name) {
   const view = panelNav.show(name);
   queueMonitor.page(name);
   trafficReports.page(name);
+  securityView.page(name);
   serviceMonitor.page(name);
   netDiagnostics.page(view === "netdiag" ? name : "");
   if (view === "updates") void updates.refresh(); else updates.leave();
@@ -311,6 +312,7 @@ async function refreshAudit() {
 
 async function refresh() {
   $('message').hidden = true;
+  if (!$('page-security').hidden) return securityView.page('security');
   if (!isAdmin()) return refreshPortal();
   if (!$('page-updates').hidden) void updates.refresh();
   if (!$('page-backups').hidden) void backups.refresh();

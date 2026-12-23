@@ -522,3 +522,14 @@ body:has(dialog[open]) { overflow: hidden; }
   .list-tools input[type=search] {width:100%;}
   #report-form label {flex:1 1 190px}
 }
+
+.ops-card{background:white;border:1px solid #dbe3ec;border-radius:7px;min-width:0;padding:16px;margin-bottom:16px;color:#213451}
+.ops-card h2{font-size:16px;font-weight:650;margin-bottom:12px}
+.ops-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,390px),1fr));gap:0 16px}
+.ops-tools{display:flex;flex-wrap:wrap;align-items:end;gap:12px}
+.ops-tools>*{max-width:100%;min-width:0}
+.ops-action{color:#006e66;font-weight:550;cursor:pointer;overflow-wrap:anywhere}
+.ops-action:hover{text-decoration:underline}
+.ops-card>div:not(.ops-tools){overflow-x:auto}
+.ops-rank{display:grid;grid-template-columns:minmax(90px,1fr) 1fr auto;align-items:center;text-align:left;width:100%;gap:8px;font-size:13px;margin:6px 0}
+.ops-rank progress{max-width:100%;height:8px;accent-color:#078577}
