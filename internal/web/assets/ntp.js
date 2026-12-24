@@ -159,3 +159,133 @@ async function refreshClock() {
   } finally { clockBusy = false; }
 }
 setInterval(() => { if (!document.hidden) void refreshClock(); }, 15000);
+
+// NFLOG gives individual decisions. Chrony's counters describe a separate
+// time range, and remain useful when no traffic store is connected.
+const ntpJournal = (() => {
+  const form = $('ntp-search'), client = form.elements.client;
+  let active = false, number = 1, applied, pending, timer;
+
+  function clientLink(address) {
+    if (!address) return '—';
+    const button = node('button',address,'text-link');
+    button.type = 'button';
+    button.title = 'Показать запросы клиента';
+    button.onclick = () => {
+      client.value = address;
+      search();
+      form.scrollIntoView({block:'nearest'});
+    };
+    return button;
+  }
+
+  function showEvents(events) {
+    const rows = events.slice(0,100);
+    const rules = trafficRules();
+    $('ntp-rows').replaceChildren(...rows.map(e => {
+      const row = node('tr');
+      const verdict = node('span',trafficActions[e.action] || e.action,'verdict');
+      if (Object.hasOwn(trafficActions,e.action)) {
+        verdict.classList.add(e.action);
+        verdict.prepend(uiIcon(e.action));
+      }
+      const name = !dirty && snapshot?.revision === e.revision && rules.get(e.rule);
+      const rule = node('span',name || trafficSystemRules[e.rule] || e.rule || '—');
+      rule.title = (e.rule || '') + ' · Ревизия ' + e.revision;
+      for (const value of [new Date(e.at_ms).toLocaleString('ru-RU'),clientLink(e.src),e.sport || '—',
+        trafficEndpoint(e.dst,e.dport),verdict,rule]) row.insertCell().append(value);
+      return row;
+    }));
+    $('ntp-results').hidden = !rows.length;
+    $('ntp-pages').hidden = number === 1 && events.length <= 100;
+    $('ntp-prev').disabled = number === 1;
+    $('ntp-next').disabled = events.length <= 100 || number >= 10000;
+    $('ntp-page').textContent = 'Страница ' + number;
+    $('ntp-note').textContent = (rows.length ? 'Событий на странице · ' + rows.length : 'Запросов за выбранный период не найдено') +
+      ' · ' + new Date().toLocaleTimeString('ru-RU') + (number > 1 ? ' · Обновление приостановлено' : '');
+  }
+
+  function showClients(report) {
+    const list = report.clients || [];
+    $('ntp-client-title').textContent = 'Клиенты chrony · ' + list.length + (report.truncated ? '+' : '');
+    $('ntp-client-note').textContent = 'Счётчики запросов по данным chrony. Фильтры журнала на них не влияют.' +
+      (report.truncated ? ' Показаны 10 000 последних клиентов.' : '');
+    policyTable('ntp-client-list',['Клиент','Последний запрос','Запросы NTP','Отброшено chrony'],
+      list.map(c => [clientLink(c.address), c.last ? new Date(c.last*1000).toLocaleString('ru-RU') : '—',
+        trafficNumber(c.requests),trafficNumber(c.dropped)]),'У chrony пока нет записей о клиентах NTP.');
+  }
+
+  function stop() {
+    clearTimeout(timer);
+    pending?.abort();
+    pending = null;
+  }
+
+  async function refresh(background = false) {
+    stop();
+    if (!active || !isAdmin() || $('app').hidden) return;
+    pending = new AbortController();
+    const {signal} = pending;
+    const q = new URLSearchParams(applied);
+    q.set('page',String(number));
+    const query = async (path,render,fail) => {
+      try {
+        const data = await api(path,{signal});
+        if (!signal.aborted) render(data);
+      } catch (e) {
+        if (!signal.aborted) fail(e.message);
+      }
+    };
+    const tasks = [query('/traffic/events?'+q,showEvents,error => {
+      $('ntp-results').hidden = $('ntp-pages').hidden = true;
+      $('ntp-note').textContent = error;
+    })];
+    if ($('ntp-clients').open && !(background && $('ntp-client-list').contains(document.activeElement))) tasks.push(query('/network/ntp/clients',showClients,error => {
+      $('ntp-client-title').textContent = 'Клиенты chrony';
+      $('ntp-client-note').textContent = error;
+      $('ntp-client-list').replaceChildren();
+    }));
+    await Promise.all(tasks);
+    if (!signal.aborted && number === 1 && $('ntp-live').checked && !document.hidden) {
+      timer = setTimeout(() => {
+        if (!document.hidden) void refresh(true);
+      },15000);
+    }
+  }
+
+  function search() {
+    number = 1;
+    applied = new URLSearchParams({kind:'rule',proto:'17',hours:form.elements.hours.value});
+    applied.append('filter','direction:eq:input');
+    applied.append('filter','dport:eq:123');
+    if (client.value.trim()) applied.append('filter','src:eq:'+client.value.trim());
+    if (form.elements.verdict.value) applied.set('action',form.elements.verdict.value);
+    $('ntp-note').textContent = 'Поиск…';
+    void refresh();
+  }
+
+  form.onsubmit = e => { e.preventDefault(); search(); };
+  form.onreset = () => queueMicrotask(() => { if (active) search(); });
+  $('ntp-prev').onclick = () => { if (number>1) { number--; void refresh(); } };
+  $('ntp-next').onclick = () => { number++; void refresh(); };
+  $('ntp-live').onchange = () => void refresh();
+  $('ntp-clients').ontoggle = () => { if (active && $('ntp-clients').open) void refresh(); };
+  document.addEventListener('visibilitychange',() => {
+    if (active && !document.hidden && number === 1 && $('ntp-live').checked) void refresh();
+  });
+  return {refresh, page(name) {
+    stop();
+    active = name === 'ntplog';
+    if (active) return search();
+    $('ntp-rows').replaceChildren();
+    $('ntp-client-list').replaceChildren();
+    $('ntp-results').hidden = $('ntp-pages').hidden = true;
+    if (!name) {
+      form.reset();
+      $('ntp-clients').open = false;
+      $('ntp-client-title').textContent = 'Клиенты chrony';
+      $('ntp-client-note').textContent = '';
+      tableViews.delete('ntp-client-list');
+    }
+  }};
+})();

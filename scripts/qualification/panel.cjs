@@ -326,8 +326,81 @@ await click('#services-save');
 await p.waitForFunction(()=>servicesSnapshot?.dns_feed?.exceptions?.includes('*.safe.example'));
 await go('feed');
 assert.equal(await p.inputValue('#feed-dns-exceptions'),'*.safe.example\ncdn.blocked.example');
+if(await p.isVisible('#message button'))await click('#message button');
+const ntpQueries=[];
+const ntpEvents=async route=>{
+ const params=new URL(route.request().url()).searchParams;
+ ntpQueries.push(params);
+ const rows=Array.from({length:params.get('page')==='2'?1:params.getAll('filter').length===3?3:101},(_,i)=>({
+  at_ms:Date.now()-i*68000,kind:'rule',src:'192.0.2.12',dst:'192.0.2.1',sport:38120+i,dport:123,
+  proto:17,direction:'input',action:i===2?'drop':'accept',rule:i===2?'@default':'ntp-lan',revision:42
+ }));
+ return route.fulfill({json:rows});
+};
+await p.route('**/api/v1/traffic/events?*',ntpEvents);
+await p.route('**/api/v1/network/ntp/clients',r=>r.fulfill({json:{clients:[
+ {address:'192.0.2.12',requests:28,dropped:0,last:Math.floor(Date.now()/1000)-13},
+ {address:'2001:db8::10',requests:154,dropped:2,last:Math.floor(Date.now()/1000)-40}
+]}}));
+await go('ntplog');
+await p.waitForSelector('#ntp-rows tr:nth-child(100)');
+assert.deepEqual(ntpQueries[0].getAll('filter'),['direction:eq:input','dport:eq:123']);
+assert.equal(ntpQueries[0].get('proto'),'17');
+assert.equal(ntpQueries[0].get('kind'),'rule');
+await click('#ntp-next');
+await p.waitForFunction(()=>document.querySelector('#ntp-page').textContent==='Страница 2');
+assert.equal(await p.locator('#ntp-rows tr').count(),1);
+await click('#ntp-rows button');
+await p.waitForFunction(()=>document.querySelectorAll('#ntp-rows tr').length===3);
+assert.equal(ntpQueries.at(-1).get('page'),'1');
+assert(ntpQueries.at(-1).getAll('filter').includes('src:eq:192.0.2.12'));
+assert.match(await p.innerText('#ntp-rows'),/Блокировка по умолчанию/);
+await click('#ntp-clients summary');
+await p.waitForSelector('#ntp-client-list tbody tr');
+assert.match(await p.innerText('#ntp-client-list'),/2001:db8::10/);
+await shot('ntp-journal');
+await p.unroute('**/api/v1/traffic/events?*',ntpEvents);
+const samplesXDP=Array.from({length:62},(_,i)=>({
+ uptime_ms:1000+2000*i,cpu:{total:String(i*100),idle:String(80*i)},memory_total:1e9,memory_available:5e8,
+ interfaces:[],xdp:i===60?{busy:true,error:'Агент занят'}:{mode:'native',interfaces:['eth0'],
+ ports:[{name:'eth0',program:12,ifindex:2,passed:String(i*30),manual_drops:'0',feed_drops:String(i)}]}
+}));
+await p.route('**/api/v1/metrics/history*',r=>r.fulfill({json:{reset:true,samples:samplesXDP}}));
+await go('bandwidth');
+await p.waitForFunction(()=>document.querySelector('#overview-xdp-note').textContent.includes('Пунктир'));
+assert.match(await p.innerText('#overview-xdp-passed'),/15 пак/);
+await shot('xdp-gap');
+samplesXDP.at(-1).xdp.ports[0].program++;
+await p.waitForFunction(()=>document.querySelector('#overview-xdp-note').textContent.includes('Собираем'));
+assert.equal(await p.innerText('#overview-xdp-passed'),'—');
+samplesXDP.at(-1).xdp={busy:true,error:'Агент занят'};
+await p.waitForFunction(()=>document.querySelector('#overview-xdp-status').textContent==='Ждём замер');
+await p.unroute('**/api/v1/metrics/history*');
+const iocTime=Math.floor(Date.now()/1000);
+await p.route('**/api/v1/ids/state',r=>r.fulfill({json:{enabled:true,ips_hooked:true,runtime:{
+ running:true,mode:'ips',interfaces:['eth0'],file_ioc_snapshot:'a'.repeat(64),
+ file_activity:{hashes:72000,hashed:297,incomplete:4,alerts:1,started:iocTime-7213,last_file:iocTime-12,last_alert:iocTime-840}
+}}}));
+await p.route('**/api/v1/ids/alerts?ioc=1',r=>r.fulfill({json:[{at:new Date((iocTime-840)*1000).toISOString(),
+ src:'192.0.2.2',src_port:80,dst:'192.0.2.1',dst_port:39000,protocol:'TCP',severity:3,sid:3980003,
+ message:'Security Feed: файловый IOC sha256, снимок '+ 'a'.repeat(64)}]}));
+await p.route('**/api/v1/xdp/state',r=>r.fulfill({json:{confirmed:{feed:{sha256:'b'.repeat(64)}},runtime:[{feed_drops:303}]}}));
+await p.route('**/api/v1/services/state',r=>r.fulfill({json:{runtime:{dns_running:true,dns_filter:{count:182234},queries:189,blocked:16}}}));
+await go('overview');
+await p.waitForSelector('#overview-file-activity .ioc-counts');
+assert.match(await p.innerText('#overview-file-activity'),/297/);
+assert.match(await p.innerText('#overview-ioc-work'),/303 пакетов/);
+assert.match(await p.innerText('#overview-ioc-work'),/16 блокировок из 189/);
+if(process.env.GFW_TEST_SHOTS)await p.locator('[data-widget=ioc]').screenshot({path:path.join(process.env.GFW_TEST_SHOTS,'ioc-widget.png')});
+await click('#overview-file-activity a');
+await p.waitForSelector('#ids-file-activity .ioc-counts');
+await p.waitForSelector('#ids-alerts li');
+assert.match(await p.innerText('#ids-alerts'),/3980003/);
+await shot('ioc-journal');
+await p.unroute('**/api/v1/services/state');
+await p.unroute('**/api/v1/xdp/state');
 await p.setViewportSize({width:390,height:844});
-for (const key of ['firewall','quarantine','nginx','haproxy','vrrp','setup','pki','security','access','journal','readiness','plugins','traffic','qos','analytics','diagnose','ports','nat','peers','zones','pools','dns','dnsblocks']){
+for (const key of ['firewall','quarantine','nginx','haproxy','vrrp','setup','pki','security','access','journal','readiness','plugins','traffic','qos','analytics','diagnose','ports','nat','peers','zones','pools','dns','dnsblocks','ntplog','ioclog']){
  await go(key);
  await p.waitForTimeout(140);
  const width=await p.evaluate(()=>document.documentElement.scrollWidth);console.log(key,width);
@@ -347,6 +420,7 @@ assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/plugins')).status)
 assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/services/dns-blocks')).status),403);
 assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/updates/plugins')).status),403);
 assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/proxies/nginx')).status),403);
+assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/network/ntp/clients')).status),403);
 await op.close();
 assert.deepEqual(errors,[]);
 console.log('PASS lists, NAT, diagnostics, reports, CSV, queue UI, security, flags, roles, readiness, plugins');

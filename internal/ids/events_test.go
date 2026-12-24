@@ -27,7 +27,7 @@ func TestPassiveRulesRejectInlineAndFileOptions(t *testing.T) {
 
 func TestStoreKeepsOnlyAlertMetadata(t *testing.T) {
 	raw := []byte(`{"event_type":"alert","in_iface":"lan0","timestamp":"2026-11-11T07:30:00.000001+0000","src_ip":"192.0.2.2","dest_ip":"192.0.2.1","src_port":42555,"dest_port":53,"proto":"UDP","payload":"private-payload","alert":{"signature_id":1000001,"severity":2,"signature":"Test"}}`)
-	e, ok := parseAlert(raw, strings.Repeat("a", 64))
+	e, ok := parseEVE(raw, strings.Repeat("a", 64), nil)
 	if !ok || e.IFace != "lan0" || e.DstPort != 53 || e.At != "2026-11-11T07:30:00.000001Z" {
 		t.Fatalf("bad event: %+v", e)
 	}
@@ -51,7 +51,7 @@ func TestStoreKeepsOnlyAlertMetadata(t *testing.T) {
 	if err != nil || len(alerts) != 1 || alerts[0].ID != 1 || alerts[0].Message != "Test" {
 		t.Fatalf("bad cursor read: %+v, %v", alerts, err)
 	}
-	if _, ok := parseAlert([]byte(`{"event_type":"flow","payload":"private-payload"}`), ""); ok {
+	if _, ok := parseEVE([]byte(`{"event_type":"flow","payload":"private-payload"}`), "", nil); ok {
 		t.Fatal("non-alert event accepted")
 	}
 }
@@ -89,5 +89,43 @@ func TestSuricataBatchBoundaries(t *testing.T) {
 		if r.SID != int64(len(rows)-i) || r.Action != "blocked" {
 			t.Fatal(i, r)
 		}
+	}
+}
+
+func TestFileActivityAndIOCJournal(t *testing.T) {
+	f := &fileCounters{config: &FileIOC{Lists: map[string]string{"sha256": "active"}}}
+	digest := strings.Repeat("a", 64)
+	raw := `{"event_type":"fileinfo","app_proto":"http","fileinfo":{"filename":"private-name","state":"CLOSED","gaps":false,"sha256":"` + digest + `"}}`
+	for _, value := range []string{raw, strings.Replace(raw, "http", "smtp", 1), strings.Replace(raw, "false", "true", 1), strings.Replace(raw, "CLOSED", "TRUNCATED", 1), strings.Replace(raw, digest, "", 1)} {
+		e, ok := parseEVE([]byte(value), "", f)
+		if !ok || e != (Alert{}) {
+			t.Fatal(e, ok)
+		}
+	}
+	valid := Alert{SID: 3980003, Message: "Security Feed: файловый IOC sha256, снимок " + digest}
+	batch := []Alert{valid, {SID: 3980001, Message: "Unrelated"}, valid, {SID: 100, Message: valid.Message}}
+	for _, e := range batch {
+		f.alert(e)
+	}
+	var stats FileActivity
+	f.addTo(&stats)
+	if stats.Hashed != 1 || stats.Incomplete != 3 || stats.Alerts != 2 || stats.LastAlert == 0 || stats.LastFile == 0 {
+		t.Fatal(stats)
+	}
+	db, err := openEvents(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err = writeEvents(db, batch); err != nil {
+		t.Fatal(err)
+	}
+	latest, err := readIOCEvents(db, 1, 0)
+	if err != nil || len(latest) != 1 || latest[0].ID != 3 {
+		t.Fatal(latest, err)
+	}
+	older, err := readIOCEvents(db, 100, latest[0].ID)
+	if err != nil || len(older) != 1 || older[0].ID != 1 {
+		t.Fatal(older, err)
 	}
 }

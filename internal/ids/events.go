@@ -51,16 +51,18 @@ func cleanText(s string, limit int) string {
 	return s[:end]
 }
 
-func parseAlert(raw []byte, hash string) (Alert, bool) {
+func parseEVE(raw []byte, hash string, counters *fileCounters) (Alert, bool) {
 	var e struct {
-		EventType  string `json:"event_type"`
-		Timestamp  string `json:"timestamp"`
-		IFace      string `json:"in_iface"`
-		Source     string `json:"src_ip"`
-		Target     string `json:"dest_ip"`
-		SourcePort int    `json:"src_port"`
-		TargetPort int    `json:"dest_port"`
-		Protocol   string `json:"proto"`
+		AppProto   string   `json:"app_proto"`
+		File       fileInfo `json:"fileinfo"`
+		EventType  string   `json:"event_type"`
+		Timestamp  string   `json:"timestamp"`
+		IFace      string   `json:"in_iface"`
+		Source     string   `json:"src_ip"`
+		Target     string   `json:"dest_ip"`
+		SourcePort int      `json:"src_port"`
+		TargetPort int      `json:"dest_port"`
+		Protocol   string   `json:"proto"`
 		Alert      struct {
 			SID      int64  `json:"signature_id"`
 			Severity int    `json:"severity"`
@@ -68,7 +70,14 @@ func parseAlert(raw []byte, hash string) (Alert, bool) {
 			Action   string `json:"action"`
 		} `json:"alert"`
 	}
-	if json.Unmarshal(raw, &e) != nil || e.EventType != "alert" || e.Alert.SID <= 0 {
+	if json.Unmarshal(raw, &e) != nil {
+		return Alert{}, false
+	}
+	if e.EventType == "fileinfo" {
+		counters.observe(e.AppProto, e.File)
+		return Alert{}, true
+	}
+	if e.EventType != "alert" || e.Alert.SID <= 0 {
 		return Alert{}, false
 	}
 	src, se := netip.ParseAddr(e.Source)
@@ -191,4 +200,12 @@ func queryEvents(db *sql.DB, order string, args ...any) ([]Alert, error) {
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+func readIOCEvents(db *sql.DB, limit int, before int64) ([]Alert, error) {
+	const filter = " WHERE sid BETWEEN 3980001 AND 3980003 AND msg LIKE 'Security Feed: файловый IOC %'"
+	if before > 0 {
+		return queryEvents(db, filter+" AND id<? ORDER BY id DESC LIMIT ?", before, limit)
+	}
+	return queryEvents(db, filter+" ORDER BY id DESC LIMIT ?", limit)
 }

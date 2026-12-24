@@ -9,7 +9,7 @@ func TestNetworkRoutesAreAuthenticatedAndRevisionProtected(t *testing.T) {
 	_, h := setup(t)
 	headers := map[string]string{"Authorization": "Bearer " + testToken, "If-Match": `"1"`}
 	body := `{"interfaces":[{"name":"v100","type":"vlan","parent":"eth0","vlan":100,"members":[],"bond_mode":"","mtu":1500,"up":true,"addresses":["192.0.2.1/24"],"adopt":false}],"routes":[]}`
-	for _, path := range []string{"/api/v1/network/config", "/api/v1/network/state", "/api/v1/network/ntp"} {
+	for _, path := range []string{"/api/v1/network/config", "/api/v1/network/state", "/api/v1/network/ntp", "/api/v1/network/ntp/clients"} {
 		if w := request(h, "GET", path, "", nil); w.Code != 401 {
 			t.Fatal(path, w.Code)
 		}

@@ -1,6 +1,41 @@
 'use strict';
 let idsDraft = null, idsState = null, idsDirty = false, idsBusy = false;
 let idsAlertsBefore = 0, idsAlertsBusy = false, idsSession = 0;
+function showFileActivity(target, state) {
+  const box = $(target), runtime = state?.runtime, count = runtime?.file_activity;
+  const online = runtime?.running && runtime.file_ioc_snapshot;
+  const paused = runtime?.mode === 'ips' && !state?.ips_hooked;
+  const status = !runtime ? 'Нет данных' : !online ? 'Выключена' : paused ? 'Нет перехвата IPS' :
+    runtime.mode === 'ips' ? 'IPS' : 'IDS';
+  const heading = node('div','','ioc-caption');
+  const link = node('a','Файлы HTTP','text-link');
+  link.href = target === 'ids-file-activity' ? '#idspolicy' : '#ioclog';
+  const badge = node('span',status + (online ? ' · ' + [...(runtime.interfaces || []),...(runtime.passive || [])].join(', ') : ''),'wan-badge');
+  badge.classList.toggle('healthy',Boolean(online && !paused));
+  heading.append(link,badge);
+  box.replaceChildren(heading);
+  if (!online || !count) {
+    box.append(node('p',!runtime ? 'Состояние Suricata недоступно.' : !online ?
+      'Проверка файлов по IOC не активна.' : 'Счётчики файлов недоступны на этом агенте.','wan-hint'));
+    return;
+  }
+  const metrics = node('dl','','ioc-counts');
+  for (const [label,value] of [['Хешей в работе',count.hashes],['Файлов с хешем',count.hashed],
+    ['Без полного хеша',count.incomplete],['Срабатываний',count.alerts]]) {
+    const cell = node('div');
+    cell.append(node('dt',label),node('dd',value.toLocaleString('ru-RU')));
+    metrics.append(cell);
+  }
+  const date = t => new Date(t*1000).toLocaleString('ru-RU');
+  const note = ['С запуска ' + date(count.started)];
+  if (count.last_file) note.push('Последний файл с хешем ' + date(count.last_file));
+  if (count.last_alert) note.push('Срабатывание ' + date(count.last_alert));
+  if (runtime.dropped_events) note.push('Пропуски событий Suricata · ' + runtime.dropped_events);
+  const times = node('div','','ioc-times wan-hint');
+  times.append(...note.map(text => node('span',text)));
+  box.append(metrics,times);
+}
+let alertRequest = 0;
 const idsForm = $('ids-form');
 let idsFeed = null, idsFeedRequest = 0;
 function idsSources(reset = false) {
@@ -258,6 +293,7 @@ async function pollIDS() {
     const state = await api('/ids/state');
     if (session !== idsSession) return;
     idsState = state;
+    showFileActivity('ids-file-activity',state);
     const runtime = state.runtime;
     const mode = runtime.mode === 'ips' ? 'IPS' : 'IDS';
     const revision = state.confirmed_revision || 'ещё нет';
@@ -278,6 +314,7 @@ async function pollIDS() {
   } catch (error) {
     if (session !== idsSession) return;
     idsState = null;
+    showFileActivity('ids-file-activity',null);
     $('ids-state').textContent = error.message;
     $('ips-state').textContent = '';
   }
@@ -285,6 +322,7 @@ async function pollIDS() {
 }
 
 async function refreshIDS() {
+  if (location.hash === '#ioclog') return Promise.all([pollIDS(),loadIDSAlerts()]);
   const session = idsSession;
   await Promise.all([
     (async () => {
@@ -300,7 +338,7 @@ async function refreshIDS() {
     })(),
     idsLoadSources(),
     pollIDS(),
-    loadIDSAlerts()
+    location.hash === '#alerts' && loadIDSAlerts()
   ]);
 }
 
@@ -407,15 +445,30 @@ $('ids-logs').addEventListener('click', async () => {
 });
 
 async function loadIDSAlerts(older = false) {
-  if (idsAlertsBusy || older && !idsAlertsBefore) return;
+  if (older && (idsAlertsBusy || !idsAlertsBefore)) return;
+  const request = ++alertRequest;
+  const onlyIOC = location.hash === '#ioclog';
+  const params = new URLSearchParams();
+  if (onlyIOC) params.set('ioc','1');
+  if (older) params.set('before',idsAlertsBefore);
+  else {
+    idsAlertsBefore = 0;
+    $('ids-alert-heading').textContent = onlyIOC ? 'Совпадения по хешам файлов' : 'Алерты Suricata';
+    $('ids-alerts').replaceChildren();
+    $('ids-alert-status').textContent = 'Загрузка…';
+    $('ids-alert-more').hidden = true;
+  }
   const session = idsSession;
   idsAlertsBusy = true;
   idsButtons();
   try {
-    const alerts = await api('/ids/alerts' + (older ? '?before=' + idsAlertsBefore : ''));
-    if (session !== idsSession) return;
+    const alerts = await api('/ids/alerts' + (params.size ? '?' + params : ''));
+    if (session !== idsSession || request !== alertRequest) return;
+    if (onlyIOC && alerts.some(a => a.sid < 3980001 || a.sid > 3980003 || !a.message?.startsWith('Security Feed: файловый IOC '))) {
+      throw new Error('Для фильтра по IOC обновите агент GFW.');
+    }
     const list = $('ids-alerts');
-    if (!older) list.replaceChildren();
+
     for (const alert of alerts) {
       const item = node('li', '', 'py-3');
       const address = (host, port) => port ? (host.includes(':') ? '[' + host + ']:' + port : host + ':' + port) : host;
@@ -426,11 +479,11 @@ async function loadIDSAlerts(older = false) {
     }
     idsAlertsBefore = alerts.length === 100 && list.children.length < 1000 ? alerts.at(-1).id : 0;
     $('ids-alert-more').hidden = !idsAlertsBefore;
-    $('ids-alert-status').textContent = list.children.length ? `Показано ${list.children.length} алертов` : 'Алертов пока нет.';
+    $('ids-alert-status').textContent = list.children.length ? `Событий в журнале · ${list.children.length}` : onlyIOC ? 'В журнале нет совпадений по файловым IOC.' : 'Алертов пока нет.';
   } catch (error) {
-    if (session === idsSession) $('ids-alert-status').textContent = error.message;
+    if (session === idsSession && request === alertRequest) $('ids-alert-status').textContent = error.message;
   } finally {
-    if (session === idsSession) {
+    if (session === idsSession && request === alertRequest) {
       idsAlertsBusy = false;
       idsButtons();
     }
@@ -476,6 +529,7 @@ $('ioc-file-form').addEventListener('submit', async event => {
 
 function resetIDS() {
   idsSession++;
+  $('ids-file-activity').replaceChildren();
   $('ioc-file-form').reset();
   $('ioc-file-result').replaceChildren();
   $('ioc-file-result').hidden = true;

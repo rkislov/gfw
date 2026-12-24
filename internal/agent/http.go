@@ -72,14 +72,16 @@ func Handler(m *Manager) http.Handler {
 		jsonResponse(w, 200, v)
 	})
 	mux.HandleFunc("GET /v1/metrics", func(w http.ResponseWriter, r *http.Request) {
+		var xdp *metrics.XDP
+		if m != nil {
+			xdp = m.xdpMetrics(r.Context())
+		}
 		sample, err := metrics.Read()
 		if err != nil {
 			jsonResponse(w, 503, map[string]string{"error": "system metrics unavailable"})
 			return
 		}
-		if m != nil {
-			sample.XDP = m.xdpMetrics()
-		}
+		sample.XDP = xdp
 		jsonResponse(w, 200, sample)
 	})
 	mux.HandleFunc("GET /v1/capabilities", func(w http.ResponseWriter, r *http.Request) {
@@ -204,6 +206,18 @@ func Handler(m *Manager) http.Handler {
 				jsonResponse(w, 400, map[string]string{"error": "invalid alert cursor"})
 				return
 			}
+		}
+		if r.URL.Query().Get("ioc") == "1" {
+			source, ok := m.ids.(interface {
+				IOCAlerts(int, int64) ([]ids.Alert, error)
+			})
+			if !ok {
+				jsonResponse(w, 503, map[string]string{"error": "Журнал IOC недоступен"})
+				return
+			}
+			v, e := source.IOCAlerts(100, before)
+			call(w, v, e)
+			return
 		}
 		v, e := m.ids.Alerts(100, before)
 		call(w, v, e)
@@ -543,6 +557,17 @@ func Handler(m *Manager) http.Handler {
 			return
 		}
 		jsonResponse(w, 200, netconfig.QueueReport{Revision: s.ConfirmedRevision, Sampled: time.Now().UnixMilli(), Queues: rows})
+	})
+	mux.HandleFunc("GET /v1/network/ntp/clients", func(w http.ResponseWriter, r *http.Request) {
+		if !enabled(w) {
+			return
+		}
+		clients, err := netconfig.ReadNTPClients(r.Context())
+		if err != nil {
+			jsonResponse(w, 503, map[string]string{"error": "Не удалось получить счётчики клиентов chrony."})
+			return
+		}
+		jsonResponse(w, 200, clients)
 	})
 	mux.HandleFunc("GET /v1/network/ntp", func(w http.ResponseWriter, r *http.Request) {
 		if m == nil {

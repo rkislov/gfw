@@ -81,14 +81,15 @@ type Status struct {
 	Passive []string `json:"passive,omitempty"`
 	ETCount int      `json:"et_count,omitempty"`
 
-	FileIOCSnapshot string       `json:"file_ioc_snapshot,omitempty"`
-	Mode            string       `json:"mode,omitempty"`
-	Queue           *QueueStatus `json:"queue,omitempty"`
-	Running         bool         `json:"running"`
-	Interfaces      []string     `json:"interfaces"`
-	RuleSHA256      string       `json:"rule_sha256,omitempty"`
-	Error           string       `json:"error,omitempty"`
-	Dropped         uint64       `json:"dropped_events"`
+	FileActivity    *FileActivity `json:"file_activity,omitempty"`
+	FileIOCSnapshot string        `json:"file_ioc_snapshot,omitempty"`
+	Mode            string        `json:"mode,omitempty"`
+	Queue           *QueueStatus  `json:"queue,omitempty"`
+	Running         bool          `json:"running"`
+	Interfaces      []string      `json:"interfaces"`
+	RuleSHA256      string        `json:"rule_sha256,omitempty"`
+	Error           string        `json:"error,omitempty"`
+	Dropped         uint64        `json:"dropped_events"`
 }
 
 var interfaceName = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,15}$`)

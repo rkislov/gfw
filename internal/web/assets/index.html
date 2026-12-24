@@ -332,11 +332,14 @@
               <ul id="overview-vpn" class="mt-3 max-h-52 overflow-auto divide-y divide-slate-100 text-sm"></ul>
               <p id="overview-vpn-note" class="mt-2 text-xs text-slate-500">Проверяем состояние…</p>
             </section>
-            <section data-widget="ioc" data-title="Актуальность IOC" class="min-w-0 rounded-xl border border-slate-200 bg-white p-5">
-              <div class="flex flex-wrap items-baseline justify-between gap-2"><h2 class="font-semibold">Актуальность IOC</h2><a href="#feed" class="text-sm text-teal-800 hover:underline">Security Feed</a></div>
+            <section data-widget="ioc" data-title="Проверка трафика по IOC" class="min-w-0 rounded-xl border border-slate-200 bg-white p-5">
+              <div class="flex flex-wrap items-baseline justify-between gap-2"><h2 class="font-semibold">Проверка трафика по IOC</h2><a href="#feed" class="text-sm text-teal-800 hover:underline">Security Feed</a></div>
+              <div id="overview-file-activity"></div>
+              <ul id="overview-ioc-work" class="mt-2 divide-y divide-slate-100 text-sm"></ul>
+              <details class="mt-2 text-sm"><summary class="cursor-pointer">Снимок Security Feed</summary>
               <p id="overview-ioc-status" class="mt-3 font-medium">Проверяем подписку…</p>
               <dl id="overview-ioc-details" class="mt-2 space-y-1 text-sm text-slate-600"></dl>
-              <p id="overview-ioc-error" class="mt-2 text-xs text-red-700"></p>
+              <p id="overview-ioc-error" class="mt-2 text-xs text-red-700"></p></details>
             </section>
             <section data-widget="audit" data-title="Последние изменения" class="min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white">
               <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4">
@@ -1032,9 +1035,14 @@
       <p id="ioc-file-pin" class="mt-2 break-all text-sm text-slate-600"></p>
     </div>
   </section>
-  <section class="mt-5 rounded-xl border border-slate-200 bg-white p-5" data-view="alerts">
+  <section class="mt-5 rounded-xl border border-slate-200 bg-white p-5" data-view="alerts ioclog">
+    <div data-view="ioclog">
+      <div id="ids-file-activity"></div>
+      <p class="wan-hint">Учитываются файлы открытого HTTP, для которых Suricata получила хеш из числа используемых алгоритмов. Содержимое HTTPS без расшифровки недоступно. Один файл может вызвать несколько оповещений.</p>
+      <p class="wan-hint">Ниже — сохранённые события, включая предыдущие запуски. Совпадение по хешу создаёт оповещение. Блокировка зависит от других правил.</p>
+    </div>
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <h2 class="font-semibold">Алерты Suricata</h2>
+      <h2 class="font-semibold" id="ids-alert-heading">Алерты Suricata</h2>
       <button id="ids-alert-refresh" class="rounded-lg border px-3 py-2 text-sm">Обновить алерты</button>
     </div>
     <p id="ids-alert-status" class="mt-2 text-sm text-slate-600" role="status"></p>
@@ -1363,6 +1371,41 @@
     <p class="text-sm text-slate-600">Отдельный снимок на момент открытия страницы. OpenVPN учитывает текущие сеансы, WireGuard — счётчики пиров с момента запуска туннеля. Период отчёта на них не влияет.</p>
     <p id="volume-note" role="status"></p><div id="volume-users"></div>
   </div>
+</section>
+<section id="page-ntplog" class="page" hidden>
+  <section class="module-panel">
+    <div class="module-title">
+      <h2>Запросы к шлюзу</h2>
+      <label class="live-toggle"><input type="checkbox" id="ntp-live" checked> Обновлять каждые 15 с</label>
+    </div>
+    <form id="ntp-search">
+      <input type="search" name="client" aria-label="Адрес клиента" placeholder="IP клиента или подсеть" maxlength="64" spellcheck="false">
+      <select name="hours" aria-label="Период журнала NTP">
+        <option value="1">За час</option><option value="24" selected>За сутки</option><option value="168">За неделю</option><option value="720">За 30 дней</option>
+      </select>
+      <select name="verdict" aria-label="Решение межсетевого экрана">
+        <option value="">Все решения МСЭ</option><option value="accept">Разрешено</option><option value="drop">Отброшено</option><option value="reject">Отклонено</option>
+      </select>
+      <button class="control primary">Найти</button><button type="reset" class="control">Сбросить</button>
+    </form>
+    <div class="module-title">
+      <span class="wan-hint" id="ntp-note" role="status"></span>
+      <div id="ntp-pages" hidden><button type="button" class="control" id="ntp-prev">Назад</button>
+        <span id="ntp-page"></span><button type="button" class="control" id="ntp-next">Далее</button></div>
+    </div>
+    <div class="table-wrap" id="ntp-results" hidden>
+      <table class="grid-table">
+        <thead><tr><th>Дата и время</th><th>Клиент</th><th>Порт</th><th>Сервер NTP</th><th>Решение МСЭ</th><th>Правило</th></tr></thead>
+        <tbody id="ntp-rows"></tbody>
+      </table>
+    </div>
+    <p class="wan-hint">NFLOG фиксирует решение межсетевого экрана по UDP/123. Разрешение пакета само по себе не подтверждает синхронизацию.</p>
+  </section>
+  <details class="module-panel" id="ntp-clients">
+    <summary id="ntp-client-title">Клиенты chrony</summary>
+    <p class="wan-hint" role="status" id="ntp-client-note"></p>
+    <div id="ntp-client-list" class="table-wrap"></div>
+  </details>
 </section>
 <section id="page-traffic" class="page" hidden>
 

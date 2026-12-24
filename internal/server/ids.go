@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 
@@ -227,13 +228,20 @@ func (s *Server) idsApply(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) idsAlerts(w http.ResponseWriter, r *http.Request) {
 	path := "/v1/ids/alerts"
+	q := url.Values{}
 	if cursor := r.URL.Query().Get("before"); cursor != "" {
 		n, err := strconv.ParseInt(cursor, 10, 64)
 		if err != nil || n < 1 {
 			fail(w, 400, "некорректная граница журнала")
 			return
 		}
-		path += "?before=" + strconv.FormatInt(n, 10)
+		q.Set("before", strconv.FormatInt(n, 10))
+	}
+	if r.URL.Query().Get("ioc") == "1" {
+		q.Set("ioc", "1")
+	}
+	if len(q) > 0 {
+		path += "?" + q.Encode()
 	}
 	alerts := []ids.Alert{}
 	if s.AgentSocket != "" {

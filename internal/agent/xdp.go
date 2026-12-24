@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -79,9 +80,24 @@ func (m *Manager) checkXDPZones(config xdpguard.Config, firewall *policy.Config)
 }
 
 // Sample only the active profile and counters, without copying filter lists or history.
-func (m *Manager) xdpMetrics() *metrics.XDP {
+func (m *Manager) xdpMetrics(ctx context.Context) *metrics.XDP {
+	// Periodic health checks also take the manager lock. Give short reads
+	// time to finish, without queuing a waiter behind a long policy apply.
 	if !m.mu.TryLock() {
-		return &metrics.XDP{Error: "Агент занят. Ожидаем следующий замер."}
+		wait, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		defer cancel()
+		tick := time.NewTicker(10 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-wait.Done():
+				return &metrics.XDP{Busy: true, Error: "Агент занят. Ожидаем следующий замер."}
+			case <-tick.C:
+			}
+			if m.mu.TryLock() {
+				break
+			}
+		}
 	}
 	defer m.mu.Unlock()
 	if m.xdp == nil {

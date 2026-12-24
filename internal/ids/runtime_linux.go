@@ -38,6 +38,7 @@ type Runtime struct {
 }
 
 type sensor struct {
+	files     fileCounters
 	cmd       *exec.Cmd
 	done      chan struct{}
 	stopIO    func()
@@ -301,6 +302,9 @@ outputs:
             payload: no
             packet: no
 `, "["+strings.Join(c.HomeNet, ",")+"]", filepath.Join(dir, "output"), dir, filepath.Join(dir, "classification.config"), filepath.Join(dir, "reference.config"), pendingPackets, yesNo(c.Inline()), filepath.Join(dir, "eve.sock"))
+	if c.FileIOC != nil {
+		b.WriteString("        - files:\n            force-magic: no\n")
+	}
 	if c.Inline() {
 		fmt.Fprintf(&b, "nfq:\n  mode: accept\n  fail-open: %s\n", yesNo(c.FailurePolicy == "open"))
 		return b.String()
@@ -439,7 +443,7 @@ func (r *Runtime) listen(dir string) (*net.UnixConn, error) {
 	return sock, nil
 }
 
-func (r *Runtime) collect(sock *net.UnixConn, hash string) func() {
+func (r *Runtime) collect(sock *net.UnixConn, hash string, files *fileCounters) func() {
 	queue := make(chan Alert, 1024)
 	readerDone, writerDone := make(chan struct{}), make(chan struct{})
 	go func() {
@@ -455,11 +459,15 @@ func (r *Runtime) collect(sock *net.UnixConn, hash string) func() {
 				r.dropped.Add(1)
 				continue
 			}
-			e, ok := parseAlert(buf[:n], hash)
+			e, ok := parseEVE(buf[:n], hash, files)
 			if !ok {
 				r.dropped.Add(1)
 				continue
 			}
+			if e.SID == 0 {
+				continue
+			}
+			files.alert(e)
 			select {
 			case queue <- e:
 			default:
@@ -592,7 +600,10 @@ func (r *Runtime) start(c Config) error {
 		return err
 	}
 	s := &sensor{dir: dir, config: c, links: links, done: make(chan struct{}), log: newSensorLog()}
-	s.stopIO = r.collect(sock, RuleHash(c))
+	s.files.config = c.FileIOC
+	s.files.hashes = c.FileIOC.Count()
+	s.files.started = time.Now().Unix()
+	s.stopIO = r.collect(sock, RuleHash(c), &s.files)
 	s.cmd = r.command(context.Background(), dir, c, true)
 	s.cmd.Stdout, s.cmd.Stderr = s.log, s.log
 	if err = s.cmd.Start(); err != nil {
@@ -684,6 +695,8 @@ func (r *Runtime) Status() Status {
 		}
 		if c.FileIOC != nil {
 			s.FileIOCSnapshot = c.FileIOC.Snapshot
+			s.FileActivity = &FileActivity{Hashes: r.current.files.hashes, Started: r.current.files.started}
+			r.current.files.addTo(s.FileActivity)
 		}
 		if err := r.verify(c); err != nil {
 			s.Error = err.Error()
@@ -694,6 +707,9 @@ func (r *Runtime) Status() Status {
 	s.Dropped += r.passive.dropped.Load()
 	if p := r.passive.current; p != nil {
 		s.Passive = p.config.Interfaces
+		if s.FileActivity != nil {
+			p.files.addTo(s.FileActivity)
+		}
 		if err := r.passive.verify(p.config); err != nil {
 			s.Running = false
 			s.Error = err.Error()
@@ -704,6 +720,10 @@ func (r *Runtime) Status() Status {
 
 func (r *Runtime) Alerts(limit int, before int64) ([]Alert, error) {
 	return readEvents(r.db, limit, before)
+}
+
+func (r *Runtime) IOCAlerts(limit int, before int64) ([]Alert, error) {
+	return readIOCEvents(r.db, limit, before)
 }
 
 func (r *Runtime) AlertsAfter(id int64) ([]Alert, error) {

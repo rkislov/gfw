@@ -121,14 +121,20 @@ const [syncOverview, resetOverview] = (() => {
       ctx.lineWidth = 2;
       let previousX, previousY, previousTime;
       for (const point of points) {
-        if (point[field] == null) { previousTime = undefined; continue; }
+        if (point[field] == null) {
+          if (!(point.busy && xdpSeries.includes(field))) previousTime = undefined;
+          continue;
+        }
         const x = x1 - (last - point.time) * (x1 - x0) / windowMS;
         const y = y1 - Math.min(point[field] / max, 1) * (y1 - y0);
         ctx.beginPath();
-        if (previousTime !== undefined && point.time - previousTime < 2 * sampleMS) {
+        const averaged = point.averaged && xdpSeries.includes(field);
+        if (previousTime !== undefined && (point.time - previousTime < 2 * sampleMS || averaged)) {
+          ctx.setLineDash(averaged ? [5,3] : []);
           ctx.moveTo(previousX, previousY);
           ctx.lineTo(x, y);
           ctx.stroke();
+          ctx.setLineDash([]);
         } else {
           ctx.arc(x, y, 2, 0, 2 * Math.PI);
           ctx.fill();
@@ -167,6 +173,7 @@ const [syncOverview, resetOverview] = (() => {
     const ports = x => (x?.ports || []).filter(p => !name || p.name === name);
     const current = ports(sample.xdp), before = ports(previous.xdp);
     if (!current.length || current.length !== before.length || sample.xdp.error || previous.xdp.error) return;
+    if (!name && [previous,sample].some(s => s.xdp.interfaces?.some(n => !s.xdp.ports.some(p => p.name === n)))) return;
     const rates = [0,0,0];
     for (const port of current) {
       const old = before.find(p => p.name === port.name && p.ifindex === port.ifindex && p.program === port.program);
@@ -208,7 +215,14 @@ const [syncOverview, resetOverview] = (() => {
   function updateMetrics() {
     const sample = samples.at(-1);
     if (!sample) return;
-    const xdpName = renderXDP(sample.xdp);
+    const lastXDP = samples.findLast(s => !s.xdp?.busy);
+    const waiting = sample.xdp?.busy && lastXDP?.xdp?.ports?.length && !lastXDP.xdp.error &&
+      sample.uptime_ms - lastXDP.uptime_ms <= 2.5 * sampleMS;
+    const xdpName = renderXDP(waiting ? lastXDP.xdp : sample.xdp);
+    if (waiting) {
+      $('overview-xdp-status').dataset.state = 'pending';
+      $('overview-xdp-status').textContent = 'Ждём замер';
+    }
     const names = sample.interfaces.map(link => link.name);
     if (!names.every((name, i) => name === select.options[i]?.value) || names.length !== select.options.length) {
       select.replaceChildren(...names.map(name => new Option(name, name)));
@@ -221,6 +235,16 @@ const [syncOverview, resetOverview] = (() => {
       const previous = samples[i-1];
       const p = {time:s.uptime_ms, memory:(1 - s.memory_available / s.memory_total) * 100};
       const dt = s.uptime_ms - previous?.uptime_ms;
+      p.busy = s.xdp?.busy;
+      if (dt > 0 && dt < 2 * sampleMS && !p.busy) {
+        let start = i - 1;
+        while (start > 0 && samples[start].xdp?.busy && i - start < 3) start--;
+        const base = samples[start];
+        if (s.uptime_ms - base.uptime_ms <= 3.5 * sampleMS) {
+          xdpRate(p,s,base,xdpName);
+          p.averaged = start !== i - 1 && p.passed != null;
+        }
+      }
       if (!(dt > 0 && dt < 2 * sampleMS)) return p;
       const total = difference(s.cpu.total, previous.cpu.total);
       const idle = difference(s.cpu.idle, previous.cpu.idle);
@@ -233,14 +257,15 @@ const [syncOverview, resetOverview] = (() => {
         if (rx != null) p.rx = rx * 8000 / dt;
         if (tx != null) p.tx = tx * 8000 / dt;
       }
-      xdpRate(p,s,previous,xdpName);
       return p;
     }).filter(p => now - p.time <= windowMS);
     const point = points.at(-1);
     $('overview-xdp-passed').textContent = packets(point.passed);
     $('overview-xdp-feed').textContent = packets(point.feed_drops);
     $('overview-xdp-manual').textContent = packets(point.manual_drops);
-    $('overview-xdp-note').textContent = point.passed == null ? 'Собираем замеры…' : 'Последние 2 минуты · шаг 2 с';
+    $('overview-xdp-note').textContent = waiting ? 'Агент занят. Ждём новые показания счётчиков.' :
+      point.passed == null ? 'Собираем замеры…' : 'Последние 2 минуты · шаг 2 с' +
+      (points.some(p => p.averaged) ? ' · Пунктир показывает среднюю скорость за интервал между замерами.' : '');
     $('overview-cpu').textContent = percent(point.cpu);
     $('overview-memory').textContent = percent(point.memory) + ' · ' + format.format((sample.memory_total - sample.memory_available) / 2**30) + ' ГиБ';
     $('overview-rx').textContent = rateLabel(point.rx);
@@ -332,7 +357,21 @@ const [syncOverview, resetOverview] = (() => {
     $('overview-vpn-note').textContent = note + 'Для WireGuard показаны пиры с handshake за 3 минуты.';
   }
 
-  function renderIOC(feed, ids) {
+  function renderIOC(feed, ids, xdp, services) {
+    showFileActivity('overview-file-activity',ids);
+    const dns = services?.runtime;
+    const drops = xdp?.runtime?.reduce((n,p) => n + p.feed_drops,0);
+    const xdpFeed = xdp?.confirmed?.feed;
+    const latest = feed?.entries?.find(e => e.name === 'ips.txt')?.sha256;
+    const stale = latest && xdpFeed && latest !== xdpFeed.sha256;
+    const rows = [
+      ['IP · XDP',!xdp || xdp.error ? 'Нет данных' : !xdp.runtime?.length ? 'XDP выключен' :
+        xdp.target ? 'Ожидает подтверждения' : !xdpFeed ? 'Фид выключен' :
+        format.format(drops) + ' пакетов заблокировано' + (stale ? ' · есть новый снимок' : ''),'xdp'],
+      ['Домены · DNS',!dns ? 'Нет данных' : !dns.dns_running ? 'DNS выключен' : !dns.dns_filter ? 'Фид выключен' :
+        format.format(dns.blocked) + ' блокировок из ' + format.format(dns.queries) + ' запросов','dnsblocks']
+    ];
+    renderRows('overview-ioc-work',rows);
     const status = $('overview-ioc-status');
     status.textContent = !feed ? 'Данные подписки недоступны' : !feed.success_at ? 'Снимок ещё не загружен' :
       feed.stale ? 'Снимок устарел' : 'Снимок актуален';
@@ -384,7 +423,7 @@ const [syncOverview, resetOverview] = (() => {
       firewall: '/changes/state', services: '/services/state', fess: '/fess/state', ids: '/ids/state',
       xdp: '/xdp/state', flow: '/firewall/flow', capture: '/captures', traffic: '/traffic/status'
     });
-    if (enabled('ioc')) Object.assign(requests, {feed: '/feed', ids: '/ids/state'});
+    if (enabled('ioc')) Object.assign(requests, {feed: '/feed', ids: '/ids/state', xdp:'/xdp/state', services:'/services/state'});
     const bounded = AbortSignal.any([signal, AbortSignal.timeout(7000)]);
     const data = Object.fromEntries(await Promise.all(Object.entries(requests).map(async ([key, path]) => {
       return [key, await api(path, {signal: bounded}).catch(() => null)];
@@ -393,7 +432,7 @@ const [syncOverview, resetOverview] = (() => {
     if (signal.aborted || !active()) return;
     if (enabled('modules')) renderServices(data);
     if (enabled('vpn')) renderVPN(data);
-    if (enabled('ioc')) renderIOC(data.feed, data.ids);
+    if (enabled('ioc')) renderIOC(data.feed, data.ids, data.xdp, data.services);
     runtimeTimer = setTimeout(() => collectRuntime(signal), 20_000);
   }
 

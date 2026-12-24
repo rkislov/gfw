@@ -643,3 +643,18 @@ body:has(dialog[open]) { overflow: hidden; }
 .dns-metrics dt { font-size:12px; color:var(--muted); }
 .dns-metrics dd { margin-top:4px; font-variant-numeric:tabular-nums; font-weight:600; }
 #dns-filter-status[data-on=true] { color:#00766e; }
+
+#ntp-search { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:14px 0; }
+#ntp-search input { flex:1 1 200px; min-width:0; max-width:440px; }
+#ntp-search select { width:auto; }
+#ntp-pages:not([hidden]) { display:flex; align-items:center; gap:10px; white-space:nowrap; }
+#ntp-client-title { cursor:pointer; font-weight:600; }
+#page-ntplog .grid-table td { white-space:nowrap; font-variant-numeric:tabular-nums; }
+#page-ntplog .wan-hint { font-size:12px; }
+.ioc-caption { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-block:12px; font-size:14px; font-weight:600; }
+.ioc-counts { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,115px),1fr)); gap:10px; padding:12px; background:#f4f8fb; border-radius:6px; }
+.ioc-counts dt { font-size:12px; color:var(--muted); }
+.ioc-counts dd { font-weight:600; font-variant-numeric:tabular-nums; font-size:19px; }
+:is(#ids-file-activity,#overview-file-activity) .wan-hint { font-size:12px; margin:8px 0 12px; }
+.ioc-caption .wan-badge { white-space:normal; overflow-wrap:anywhere; }
+.ioc-times { display:flex; flex-wrap:wrap; gap:3px 16px; }

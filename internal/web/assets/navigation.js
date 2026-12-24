@@ -69,7 +69,7 @@ const panelNav = (() => {
     nginx:['Nginx','Публикация сайтов по HTTP и HTTPS. Правила межсетевого экрана задаются отдельно.'],
     haproxy:['HAProxy','Балансировка HTTP, HTTPS и TCP с проверкой доступности серверов.'],
     plugins:['Плагины','Установленные расширения и каталог.'],
-    analytics:['Аналитика трафика',''],
+    analytics:['Аналитика трафика',''], ntplog:['Журнал запросов NTP',''],
     routes:['Статические маршруты',''], multiwan:['Шлюзы и Multi-WAN',''], qos:['Управление полосой QoS',''],
     addresses:['Группы адресов','Адреса и сети для многократного использования в правилах.'],
     ports:['Группы сервисов','Протоколы, порты и диапазоны для правил.'],
@@ -90,7 +90,7 @@ const panelNav = (() => {
     wireguard:{wireguard:'Туннели WireGuard',peers:'Пиры и трафик',wgdevice:'Подключить устройство'},
     openvpn:{openvpn:'Экземпляры OpenVPN',profiles:'Профили клиентов',sessions:'Сеансы OpenVPN',ovpnlog:'Журнал OpenVPN'},
     ipsec:{ipsec:'Туннели IPsec',ikesessions:'Сеансы IKEv2',ikelog:'Журнал IKE'},
-    ids:{ids:'Настройки IDS / IPS',idset:'Подписки ET',idspolicy:'Правила и IOC',alerts:'События',ioc:'Проверка файла',idslog:'Журнал Suricata'},
+    ids:{ids:'Настройки IDS / IPS',idset:'Подписки ET',idspolicy:'Правила и IOC',alerts:'События',ioclog:'Файловые IOC в трафике',ioc:'Проверка файла',idslog:'Журнал Suricata'},
     capture:{capture:'Новый захват',captures:'Сеансы и файлы PCAP'}
   };
   const views = {nginx:'proxy',haproxy:'proxy',backupSchedule:'backups',backupHistory:'backups',qos:'network',redirect:'nat',health:'overview',bandwidth:'overview',running:'monitor',notifications:'monitor',incidents:'monitor'};
@@ -111,6 +111,7 @@ const panelNav = (() => {
     pki:'Начните с тестового выпуска. Проверьте домены и срок действия сертификата перед установкой.',
     setup:'Сначала выберите WAN, затем проверьте клиентскую сеть. На последнем шаге сохраняются черновики.',
     readiness:'Проверьте хранилища и свободное место перед обновлением. Проверка копии не меняет конфигурацию.',
+    ntplog:'Входящие запросы к шлюзу по UDP/123. Нажмите на адрес клиента, чтобы отобрать его события.',
     ntp:'Серверы задают источники времени шлюза. Подсети определяют, каким клиентам он отвечает.',
     access:'Проверяйте права роли и активные сеансы перед изменением доступа.',
     security:'Выберите источник события и период. Сопоставление выполняется по IP и времени.',
@@ -152,12 +153,12 @@ const panelNav = (() => {
     }],
     ['vpn','VPN',{IPsec:modules.ipsec,OpenVPN:modules.openvpn,WireGuard:modules.wireguard}],
     ['services','Службы',{
-      'DHCP · GoDHCP':modules.dhcp,...modules.netservices, 'DNS · GoDNS':{dns:modules.dns.dns,dnsblocks:modules.dns.dnsblocks,zones:modules.dns.zones},
+      'DHCP · GoDHCP':modules.dhcp,relay:modules.netservices.relay, 'NTP':{ntp:modules.netservices.ntp,ntplog:'Журнал запросов NTP'},ra:modules.netservices.ra, 'DNS · GoDNS':{dns:modules.dns.dns,dnsblocks:modules.dns.dnsblocks,zones:modules.dns.zones},
       'Suricata · IDS / IPS':modules.ids, feed:'Security Feed',fess:'Reverse proxy и WAF', nginx:'Nginx', haproxy:'HAProxy'
     }]
   ];
   const related = [
-    ['backups','backupSchedule','backupHistory'],
+    ['ntp','ntplog'], ['backups','backupSchedule','backupHistory'],
     ...Object.values(modules).filter(items => items !== modules.netservices).map(items => Object.keys(items)),
     ['running','incidents','notifications'], ['health','bandwidth','analytics'], ['objects','addresses','ports'], ['redirect','nat'], ['diagnose','limits'],
     ['processing','flow','xdp','qos'], ['traffic','states','logsettings']

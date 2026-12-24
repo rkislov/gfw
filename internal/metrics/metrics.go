@@ -38,6 +38,7 @@ type XDPPort struct {
 }
 
 type XDP struct {
+	Busy     bool      `json:"busy,omitempty"`
 	Mode     string    `json:"mode,omitempty"`
 	Expected []string  `json:"interfaces,omitempty"`
 	Pending  bool      `json:"pending,omitempty"`
