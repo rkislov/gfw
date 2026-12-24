@@ -24,6 +24,7 @@ type Rule struct {
 	Limits            *Limits             `json:"limits,omitempty"`
 	Schedule          *Schedule           `json:"schedule,omitempty"`
 	FastPath          bool                `json:"fast_path,omitempty"`
+	LogMode           string              `json:"log_mode,omitempty"`
 	LogRequired       bool                `json:"log_required,omitempty"`
 	SourceZone        string              `json:"source_zone,omitempty"`
 	DestinationZone   string              `json:"destination_zone,omitempty"`
@@ -84,6 +85,9 @@ func Validate(c Config) error {
 	}
 	ids := map[string]bool{}
 	for i, r := range c.Rules {
+		if err := validateLogging(c, r); err != nil {
+			return fmt.Errorf("правило %d: %w", i+1, err)
+		}
 		if err := validateInspection(c, r); err != nil {
 			return fmt.Errorf("правило %d: %w", i+1, err)
 		}

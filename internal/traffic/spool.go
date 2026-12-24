@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"hash/crc32"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -19,45 +21,9 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// Skip empty fields only in the on-disk JSON. The explicit conversion from
-// Event checks field names, types and order at compile time. Old agents can
-// read these records on rollback, and ClickHouse still receives every column.
-type spoolEvent struct {
-	EventID              string  `json:"event_id,omitempty"`
-	Device               string  `json:"device,omitempty"`
-	Boot                 string  `json:"boot,omitempty"`
-	Namespace            string  `json:"namespace,omitempty"`
-	At                   int64   `json:"at_ms,omitempty"`
-	Kind                 string  `json:"kind,omitempty"`
-	FlowID               string  `json:"flow_id,omitempty"`
-	Zone                 uint16  `json:"zone,omitempty"`
-	SourceCountry        string  `json:"src_country,omitempty"`
-	Source               string  `json:"src,omitempty"`
-	Destination          string  `json:"dst,omitempty"`
-	SourcePort           uint16  `json:"sport,omitempty"`
-	DestinationPort      uint16  `json:"dport,omitempty"`
-	ReplySource          string  `json:"reply_src,omitempty"`
-	ReplyDestination     string  `json:"reply_dst,omitempty"`
-	ReplySourcePort      uint16  `json:"reply_sport,omitempty"`
-	ReplyDestinationPort uint16  `json:"reply_dport,omitempty"`
-	Protocol             uint8   `json:"proto,omitempty"`
-	NAT                  bool    `json:"nat,omitempty"`
-	Bytes                *uint64 `json:"bytes,omitempty"`
-	Packets              *uint64 `json:"packets,omitempty"`
-	ReplyBytes           *uint64 `json:"reply_bytes,omitempty"`
-	ReplyPackets         *uint64 `json:"reply_packets,omitempty"`
-	RuleName             string  `json:"rule_name,omitempty"`
-	Rule                 string  `json:"rule,omitempty"`
-	Revision             int64   `json:"revision,omitempty"`
-	Action               string  `json:"action,omitempty"`
-	Direction            string  `json:"direction,omitempty"`
-	In                   uint32  `json:"in_ifindex,omitempty"`
-	Out                  uint32  `json:"out_ifindex,omitempty"`
-}
-
 const spoolSchema = `PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=2500;
 	PRAGMA journal_size_limit=25165824; PRAGMA wal_autocheckpoint=4096;
-	CREATE TABLE IF NOT EXISTS spool(seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, body BLOB NOT NULL);
+	CREATE TABLE IF NOT EXISTS spool(seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, body BLOB NOT NULL,n INTEGER NOT NULL DEFAULT 1);
 	CREATE TABLE IF NOT EXISTS writer_checkpoint(id INTEGER PRIMARY KEY CHECK(id=1), last_event TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS totals(id INTEGER PRIMARY KEY CHECK(id=1), evicted INTEGER NOT NULL);
 	INSERT OR IGNORE INTO totals VALUES(1,0);
@@ -68,13 +34,15 @@ const (
 	burstCapacity = 1 << 17
 	normalBatch   = 512
 	burstBatch    = 4096
-	// RunTraffic polls an idle spool every two seconds.
+	// Allow several idle polling intervals for the exporter to catch up.
 	exportGrace = 5 * time.Second
 )
 
 var errAwaitExport = errors.New("waiting for traffic ACK")
 
 type Collector struct {
+	history                          queueHistory
+	confirmed                        atomic.Uint64
 	rates                            queueRates
 	db, reader                       *sql.DB
 	cancelWriter                     context.CancelFunc
@@ -190,7 +158,8 @@ func (c *Collector) startWriter() {
 	c.spaceChanged = make(chan struct{}, 1)
 	c.draining = make(chan struct{})
 	c.rates.started = time.Now()
-	c.writer.Add(1)
+	c.writer.Add(2)
+	go c.recordHistory(ctx)
 	go c.write(ctx)
 }
 
@@ -289,12 +258,17 @@ func (c *Collector) write(ctx context.Context) {
 	t := time.NewTicker(250 * time.Millisecond)
 	defer t.Stop()
 	var journal natJournal
+	var sessions sessionLog
 	batch := make([]Event, 0, burstBatch)
 	for {
 		closed := false
 		select {
 		case e, open := <-c.queue:
 			if open {
+				if c.nflogConntrack.Load() && sessions.deferClose(e) {
+					continue
+				}
+				sessions.observe(e)
 				if journal.current.observe(e) {
 					continue
 				}
@@ -305,9 +279,11 @@ func (c *Collector) write(ctx context.Context) {
 			} else {
 				closed = true
 				batch = journal.flush(batch, true)
+				batch = sessions.flush(batch, true)
 			}
 		case <-t.C:
 			batch = journal.flush(batch, false)
+			batch = sessions.flush(batch, false)
 		}
 		for rest := batch; len(rest) > 0; {
 			n := min(len(rest), burstBatch)
@@ -389,56 +365,41 @@ func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, 
 	if protect && depth+written > capacity {
 		return errAwaitExport
 	}
-	var evicted int64
-	if trim > 0 {
-		res, err := tx.ExecContext(ctx, "DELETE FROM spool WHERE seq < (SELECT min(seq) FROM spool)+?", trim)
-		if err != nil {
+	var last int64
+	if err := tx.QueryRowContext(ctx, "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='spool'),0)").Scan(&last); err != nil {
+		return err
+	}
+	// An explicit key is the last logical event of a block. AUTOINCREMENT
+	// preserves this high-water mark even after the last block is ACKed.
+	cut := max(min(trim, depth), depth+written-capacity)
+	if cut > 0 {
+		if _, err = trimPrefix(ctx, tx, last-int64(depth)+int64(cut)); err != nil {
 			return err
 		}
-		if evicted, err = res.RowsAffected(); err != nil {
+		if _, err = tx.ExecContext(ctx, "UPDATE totals SET evicted=evicted+? WHERE id=1", cut); err != nil {
 			return err
+		}
+		if cut > depth {
+			batch = batch[cut-depth:]
+			last += int64(cut - depth)
 		}
 	}
-	// Keep each statement below the legacy SQLite host-parameter limit.
-	// Only the last rowid of the transaction is needed for FIFO eviction.
-	const rows = 128
-	var last int64
-	args := make([]any, 0, 2*min(len(batch), rows))
 	for len(batch) > 0 {
-		n := min(len(batch), rows)
-		args = args[:0]
-		for _, e := range batch[:n] {
-			body, err := json.Marshal(spoolEvent(e))
-			if err != nil {
-				return err
+		n := min(len(batch), 512)
+		data := make([]byte, blockHeader, blockHeader+n*320)
+		for i := range n {
+			if i == n-1 {
+				binary.LittleEndian.PutUint32(data[5:], uint32(len(data)-blockHeader))
 			}
-			payloadBytes += int64(len(body))
-			args = append(args, e.At, body)
+			data = appendRow(data, &batch[i])
 		}
-		query := "INSERT INTO spool(at,body) VALUES(?,?)" + strings.Repeat(",(?,?)", n-1)
-		result, err := tx.ExecContext(ctx, query, args...)
-		if err != nil {
-			return err
-		}
-		last, err = result.LastInsertId()
-		if err != nil {
+		sealBlock(data)
+		payloadBytes += int64(len(data))
+		last += int64(n)
+		if _, err = tx.ExecContext(ctx, "INSERT INTO spool(seq,at,body,n) VALUES(?,?,?,?)", last, batch[0].At, data, n); err != nil {
 			return err
 		}
 		batch = batch[n:]
-	}
-	result, err := tx.ExecContext(ctx, "DELETE FROM spool WHERE seq<=?-(SELECT capacity FROM queue_config WHERE id=1)", last)
-	if err != nil {
-		return err
-	}
-	n, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	n += evicted
-	if n > 0 {
-		if _, err = tx.ExecContext(ctx, "UPDATE totals SET evicted=evicted+? WHERE id=1", n); err != nil {
-			return err
-		}
 	}
 	var over bool
 	if err := tx.QueryRowContext(ctx, "SELECT page_count*page_size > limit_mib*1048576 FROM pragma_page_count,pragma_page_size,queue_disk WHERE id=1").Scan(&over); err != nil {
@@ -453,38 +414,173 @@ func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, 
 	return err
 }
 
+// A version byte, CRC and last-row offset protect the fast path without
+// having to parse every row on the way from SQLite to ClickHouse.
+const blockHeader = 9
+
+func sealBlock(data []byte) {
+	data[0] = 1
+	binary.LittleEndian.PutUint32(data[1:], crc32.ChecksumIEEE(data[5:]))
+}
+func unpack(data []byte, n int) ([]byte, int, error) {
+	if len(data) > 0 && data[0] != '\x01' && n == 1 {
+		// Pending JSON from agents through dev.46.5.
+		var e Event
+		if err := json.Unmarshal(data, &e); err != nil {
+			return nil, 0, err
+		}
+		return appendRow(nil, &e), 0, nil
+	}
+	if n < 1 || n > 512 || len(data) <= blockHeader || data[0] != 1 || binary.LittleEndian.Uint32(data[1:]) != crc32.ChecksumIEEE(data[5:]) {
+		return nil, 0, errRow
+	}
+	off := int(binary.LittleEndian.Uint32(data[5:]))
+	if off < 0 || off >= len(data)-blockHeader {
+		return nil, 0, errRow
+	}
+	return data[blockHeader:], off, nil
+}
+
+// ACK and capacity eviction can end inside a block (legacy 1000-row API).
+func trimPrefix(ctx context.Context, tx *sql.Tx, seq int64) (int64, error) {
+	var first, last int64
+	if err := tx.QueryRowContext(ctx, "SELECT COALESCE((SELECT seq-n FROM spool ORDER BY seq LIMIT 1),0),COALESCE((SELECT max(seq) FROM spool),0)").Scan(&first, &last); err != nil {
+		return 0, err
+	}
+	if seq <= first || last == 0 {
+		return 0, nil
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM spool WHERE seq<=?", seq); err != nil {
+		return 0, err
+	}
+	if seq >= last {
+		return last - first, nil
+	}
+	var end int64
+	var n int
+	if err := tx.QueryRowContext(ctx, "SELECT seq,n FROM spool ORDER BY seq LIMIT 1").Scan(&end, &n); err != nil {
+		return 0, err
+	}
+	if skip := n - int(end-seq); skip > 0 {
+		var data []byte
+		if err := tx.QueryRowContext(ctx, "SELECT body FROM spool WHERE seq=?", end).Scan(&data); err != nil {
+			return 0, err
+		}
+		body, off, err := unpack(data, n)
+		if err != nil {
+			return 0, err
+		}
+		for range skip {
+			_, body, err = readRow(body)
+			if err != nil {
+				return 0, err
+			}
+		}
+		e, _, err := readRow(body)
+		if err != nil {
+			return 0, err
+		}
+		off -= len(data) - blockHeader - len(body)
+		data = append(data[:blockHeader], body...)
+		binary.LittleEndian.PutUint32(data[5:], uint32(off))
+		sealBlock(data)
+		if _, err = tx.ExecContext(ctx, "UPDATE spool SET n=?,at=?,body=? WHERE seq=?", n-skip, e.At, data, end); err != nil {
+			return 0, err
+		}
+	}
+	return seq - first, nil
+}
+
 func (c *Collector) Peek(ctx context.Context) (Batch, error) {
-	out := Batch{Events: []Event{}}
-	rows, err := c.reader.QueryContext(ctx, "SELECT seq,body FROM spool ORDER BY seq LIMIT ?", BatchSize)
+	b, err := c.PeekBulk(ctx, BatchSize)
 	if err != nil {
-		return out, err
+		return Batch{}, err
+	}
+	events, err := b.Decode()
+	return Batch{Cursor: b.Cursor, Events: events}, err
+}
+
+func (c *Collector) PeekBulk(ctx context.Context, limit int) (Bulk, error) {
+	var b Bulk
+	rows, err := c.reader.QueryContext(ctx, "SELECT seq,n,body FROM spool ORDER BY seq LIMIT ?", limit)
+	if err != nil {
+		return b, err
 	}
 	defer rows.Close()
+	var last int
 	for rows.Next() {
-		var body []byte
-		var e Event
-		if err = rows.Scan(&out.Cursor, &body); err != nil {
-			return out, err
+		var seq int64
+		var n int
+		var data sql.RawBytes
+		if err = rows.Scan(&seq, &n, &data); err != nil {
+			return b, err
 		}
-		if err = json.Unmarshal(body, &e); err != nil {
-			return out, err
+		body, off, err := unpack(data, n)
+		if err != nil {
+			return b, err
 		}
-		out.Events = append(out.Events, e)
+		if len(b.Body)+len(body) > BulkBytes {
+			if b.Count == 0 {
+				return b, errRow
+			}
+			break
+		}
+		if b.Count+n > limit {
+			if limit == BulkSize {
+				break
+			}
+			p := body
+			for range limit - b.Count {
+				off = len(body) - len(p)
+				_, p, err = readRow(p)
+				if err != nil {
+					return b, err
+				}
+			}
+			body = body[:len(body)-len(p)]
+			seq -= int64(b.Count + n - limit)
+			n = limit - b.Count
+		}
+		last = len(b.Body) + off
+		if b.Count == 0 && n >= 256 {
+			b.Body = make([]byte, 0, min(limit, 8192)*300)
+		}
+		b.Body = append(b.Body, body...)
+		b.Cursor = seq
+		b.Count += n
+		if b.Count == limit {
+			break
+		}
 	}
-	return out, rows.Err()
+	if b.Count > 0 {
+		e, tail, err := readRow(b.Body[last:])
+		if err != nil || len(tail) != 0 {
+			return b, errRow
+		}
+		b.LastID = e.EventID
+	}
+	return b, rows.Err()
 }
 
 func (c *Collector) Ack(ctx context.Context, seq int64) error {
-	result, err := c.db.ExecContext(ctx, "DELETE FROM spool WHERE seq<=?", seq)
+	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	n, err := result.RowsAffected()
+	defer tx.Rollback()
+	n, err := trimPrefix(ctx, tx, seq)
+	if err != nil {
+		return err
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
 	if n > 0 {
+		c.confirmed.Add(uint64(n))
 		c.rates.add(time.Now(), 0, n, 0)
 		c.notifySpace()
 	}
-	return err
+	return nil
 }
 
 func (c *Collector) notifySpace() {
@@ -510,7 +606,7 @@ func (c *Collector) Status(ctx context.Context) (Status, error) {
 	s := Status{
 		Run: c.run, ConntrackReceived: ct, NFLOGReceived: nf,
 		Buffered: buffered, BufferPeak: peak, BufferOverflow: overflow,
-		BufferLimit: cap(c.queue) + burstBatch + 2*natWindowLimit, WriteRetries: c.retries.Load(),
+		BufferLimit: cap(c.queue) + burstBatch + 2*natWindowLimit + 2*closeWindowLimit, WriteRetries: c.retries.Load(),
 		NFLOGInvalid: c.nflogInvalid.Load(), Conntrack: c.conntrack.Load(), NFLOG: c.nflog.Load(),
 		NFLOGConntrack: c.nflogConntrack.Load(), Lost: c.lost.Load(), IncompleteSnapshots: c.incompleteSnapshots.Load(),
 		Error: message, Accounting: strings.TrimSpace(string(acct)) == "1",

@@ -61,7 +61,7 @@ func (d *diskJournal) load() (journal, error) {
 	if err = json.Unmarshal(raw, &j); err != nil {
 		return j, err
 	}
-	if j.Version < 1 || j.Version > 20 {
+	if j.Version < 1 || j.Version > 21 {
 		return j, fmt.Errorf("unsupported journal version %d", j.Version)
 	}
 	if j.Pending != nil && ((j.Pending.Record.Kind == "network") != (j.Pending.Network != nil)) {
@@ -89,6 +89,9 @@ func (d *diskJournal) load() (journal, error) {
 	return j, nil
 }
 func (d *diskJournal) save(j journal) error {
+	if j.FirewallConfig.RequiresRuleV21() || (j.Pending != nil && j.Pending.FirewallConfig.RequiresRuleV21()) {
+		j.Version = max(j.Version, 21)
+	}
 	// Older agents do not understand the profile label namespace or listeners.
 	if j.FirewallConfig.RequiresRuleV20() || (j.Pending != nil && j.Pending.FirewallConfig.RequiresRuleV20()) {
 		j.Version = max(j.Version, 20)

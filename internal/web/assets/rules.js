@@ -278,7 +278,7 @@ function ruleRow(r,i,filtered,pos) {
     schedule.dataset.scheduleRule = r.id;
     description.append(schedule);
   }
-  const flags = [r.limits && 'Лимиты',r.fast_path && 'Ускорение',r.log_required && 'Журнал'].filter(Boolean);
+  const flags = [r.limits && 'Лимиты',r.fast_path && 'Ускорение',r.log_required && 'Журнал',({start:'Журнал · начало',session:'Журнал · начало и завершение',off:'Без журнала правил'})[r.log_mode]].filter(Boolean);
   if (flags.length) description.append(node('small',flags.join(' · ')));
   if (r.inspection) description.append(node('small',inspectionSummary(r.inspection),'inspection-label'));
   const hit = row.insertCell();

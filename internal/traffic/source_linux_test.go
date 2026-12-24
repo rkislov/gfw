@@ -66,3 +66,13 @@ func TestNATPrefixes(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionNFLOG(t *testing.T) {
+	var c Collector
+	var a attrSet
+	a[10] = []byte("gfw:42:forward:session:lan")
+	e, ok := c.parseLog(a, 11)
+	if !ok || !e.sessionStart || e.Action != "accept" || e.Rule != "lan" || e.Revision != 42 {
+		t.Fatal(e, ok)
+	}
+}

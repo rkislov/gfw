@@ -614,6 +614,15 @@
   </div>
   <p id="inspection-note" class="mt-2 text-xs text-slate-600" role="status"></p>
 </fieldset>
+<div class="sm:col-span-2 xl:col-span-3">
+  <label>Журналирование правила<select name="log_mode">
+    <option value="">Каждый пакет</option>
+    <option value="start">Начало соединения</option>
+    <option value="session">Начало и завершение соединения</option>
+    <option value="off">Не записывать срабатывания</option>
+  </select></label>
+  <p id="log-mode-note" class="mt-2 text-xs text-slate-600"></p>
+</div>
 <details class="rounded-lg border border-slate-200 p-4" id="schedule-details"><summary class="cursor-pointer text-sm font-medium">Расписание и временный доступ</summary><fieldset id="schedule-fields" class="space-y-3 sm:col-span-2 xl:col-span-3"><div class="schedule-shortcuts"><button type="button" class="control" data-preset="week">Пн–Пт · 09:00–18:00</button><button type="button" class="control" data-preset="weekend">Выходные</button><button type="button" class="control" data-preset="daily">Каждый день</button><select aria-label="Взять расписание правила" class="schedule-from"></select></div>
 <label class="flex items-center gap-3"><input name="schedule_enabled" type="checkbox" class="w-4">Включить расписание</label>
 <label class="flex items-center gap-3"><input name="schedule_reset_states" type="checkbox" class="w-4">Сбросить состояния при окончании доступа</label>
@@ -1254,6 +1263,7 @@
       <div><small>До заполнения очереди</small><strong id="queue-eta">—</strong><small id="queue-factor"></small></div>
       <div><small>Диск ClickHouse · default</small><strong id="delivery-space">—</strong><small id="delivery-volume"></small></div>
     </div>
+    <div id="queue-history" aria-label="Динамика очереди за две минуты"></div>
     <p id="delivery-warning" role="alert" class="text-sm text-red-700"></p>
     <p id="traffic-status" role="status" class="mt-3 text-sm text-slate-600"></p>
     <p id="traffic-health-error" role="alert" class="mt-2 text-sm text-red-700"></p>

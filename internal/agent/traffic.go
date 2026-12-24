@@ -3,6 +3,7 @@ package agent
 import (
 	"encoding/json"
 	"net/http"
+	"strconv"
 
 	"github.com/rkislov/gfw/internal/traffic"
 )
@@ -38,9 +39,26 @@ func registerTraffic(mux *http.ServeMux, m *Manager) {
 		if nft, ok := m.backend.(NFT); ok {
 			s.RateLimited = nft.trafficRateLimited()
 		}
+		if r.URL.Query().Get("history") == "1" {
+			s.History = m.traffic.History()
+		}
 		jsonResponse(w, 200, s)
 	})
 	mux.HandleFunc("GET /v1/traffic/batch", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("format") == "rowbinary-v1" {
+			b, err := m.traffic.PeekBulk(r.Context(), traffic.BulkSize)
+			if err != nil {
+				jsonResponse(w, 503, map[string]string{"error": "traffic spool unavailable"})
+				return
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Length", strconv.Itoa(len(b.Body)))
+			w.Header().Set("X-GFW-Count", strconv.Itoa(b.Count))
+			w.Header().Set("X-GFW-Cursor", strconv.FormatInt(b.Cursor, 10))
+			w.Header().Set("X-GFW-Last", b.LastID)
+			w.Write(b.Body)
+			return
+		}
 		b, err := m.traffic.Peek(r.Context())
 		if err != nil {
 			jsonResponse(w, 503, map[string]string{"error": "traffic spool unavailable"})

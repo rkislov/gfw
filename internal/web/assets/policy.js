@@ -137,9 +137,18 @@ function syncRuleForm(){
  const fast = f.elements.flow_policy.querySelector('option[value="fast"]');
  fast.disabled = !allowed;
  if (!allowed && f.elements.flow_policy.value === 'fast') f.elements.flow_policy.value = 'normal';
+ const mode=f.elements.log_mode;
+ const normal=f.elements.flow_policy.value==='normal';
+ const stateful=policyConfig()?.stateful && f.elements.action.value==='accept';
+ for(const item of mode.options) item.disabled=!!item.value && (!normal || (item.value!=='off' && !stateful));
+ if (mode.selectedOptions[0]?.disabled) mode.value='';
+ mode.disabled=!normal;
+ const note=!normal?'Для выбора режима укажите обычную обработку трафика.':!stateful?'Для учёта соединений нужны разрешающее правило и отслеживание состояний.':
+   mode.value==='session'?'Агент связывает завершение с правилом по идентификатору conntrack.':'';
+ $('log-mode-note').textContent=[note,'Режим влияет только на журнал правила. Проверки Suricata, счётчики и общий журнал conntrack работают отдельно.'].filter(Boolean).join(' ');
  syncRuleVisual();
 }
-for(const name of ['service','source_group','destination_group','chain','protocol','action','inspection_mode','inspection_signatures','inspection_files'])$('rule-form').elements[name].addEventListener('change',syncRuleForm);
+for(const name of ['service','source_group','destination_group','chain','protocol','action','flow_policy','log_mode','inspection_mode','inspection_signatures','inspection_files'])$('rule-form').elements[name].addEventListener('change',syncRuleForm);
 for (const button of document.querySelectorAll('[data-rule-chain]')) {
   const kind = button.dataset.ruleChain;
   button.title = directions[kind];

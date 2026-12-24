@@ -205,7 +205,7 @@ func ruleLines(c Config, r Rule, tag string, revision *int64) []string {
 		if c.Stateful && r.Action == "accept" && proto == "icmpv6" {
 			nd := append([]string{}, p...)
 			nd = append(nd, "ip6 hoplimit 255 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, nd-router-advert }")
-			if revision != nil {
+			if revision != nil && r.LogMode == "" {
 				out = append(out, logRule(strings.Join(nd, " "), *revision, r.Chain, r.Action, r.ID))
 			}
 			nd = append(nd, "counter name "+RuleCounterName(r.ID)+" accept comment "+strconv.Quote("gfw:nd:"+r.ID))
@@ -214,8 +214,18 @@ func ruleLines(c Config, r Rule, tag string, revision *int64) []string {
 		if c.Stateful && r.Action == "accept" {
 			p = append(p, "ct direction original ct state { new, established, related }")
 		}
-		if revision != nil {
-			out = append(out, logRule(strings.Join(p, " "), *revision, r.Chain, r.Action, r.ID))
+		if revision != nil && r.LogMode != "off" {
+			match := strings.Join(p, " ")
+			action := r.Action
+			if r.LogMode == "start" || r.LogMode == "session" {
+				// Only gate the log expression. Repeated SYNs already carry the
+				// stamp, and inspection and counters must still see every packet.
+				match += " ct state new ct label & " + labelMask(0, 63) + " != " + labelValue(ruleTag(c, r, tag))
+				if r.LogMode == "session" {
+					action = "session"
+				}
+			}
+			out = append(out, logRule(match, *revision, r.Chain, action, r.ID))
 		}
 		if c.Stateful && r.Action == "accept" {
 			stampTag := ruleTag(c, r, tag)

@@ -355,6 +355,10 @@ func (c *Collector) parseLog(a attrSet, at int64) (Event, bool) {
 	if strings.Contains(rest, ":") || p[0] != "gfw" || p[4] == "" || len(p[4]) > 80 {
 		return Event{}, false
 	}
+	session := p[3] == "session" && p[2] != "nat"
+	if session {
+		p[3] = "accept"
+	}
 	if p[2] == "nat" {
 		id, found := strings.CutPrefix(p[4], "@nat-")
 		if !found || len(id) > 64 || !exportRuleID.MatchString(id) ||
@@ -368,7 +372,7 @@ func (c *Collector) parseLog(a attrSet, at int64) (Event, bool) {
 	if err != nil || rev < 0 {
 		return Event{}, false
 	}
-	e := Event{At: at, Kind: "rule", Revision: rev, Direction: p[2], Action: p[3], Rule: p[4], In: u32(a[4]), Out: u32(a[5])}
+	e := Event{sessionStart: session, At: at, Kind: "rule", Revision: rev, Direction: p[2], Action: p[3], Rule: p[4], In: u32(a[4]), Out: u32(a[5])}
 	if stamp := a[3]; len(stamp) == 16 {
 		e.At = int64(binary.BigEndian.Uint64(stamp))*1000 + int64(binary.BigEndian.Uint64(stamp[8:]))/1000
 	}

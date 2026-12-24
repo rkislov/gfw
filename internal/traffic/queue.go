@@ -35,11 +35,28 @@ func migrateQueue(db *sql.DB) error {
 			return err
 		}
 	}
+	if err = ensureBlockColumn(tx); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
+// A backup can restore queue limits before the upgraded agent first runs.
+func ensureBlockColumn(tx *sql.Tx) error {
+	var columns int
+	if err := tx.QueryRow("SELECT count(*) FROM pragma_table_info('spool') WHERE name='n'").Scan(&columns); err != nil {
+		return err
+	}
+	if columns == 0 {
+		if _, err := tx.Exec("ALTER TABLE spool ADD COLUMN n INTEGER NOT NULL DEFAULT 1"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Only prefix deletions are allowed. Indexed endpoints avoid scanning up to 10M rows.
-const queueSize = "COALESCE((SELECT max(seq) FROM spool)-(SELECT min(seq) FROM spool)+1,0)"
+const queueSize = "COALESCE((SELECT max(seq) FROM spool)-(SELECT seq-n FROM spool ORDER BY seq LIMIT 1),0)"
 
 type QueueConfig struct {
 	Limit   int `json:"limit"`
@@ -57,6 +74,9 @@ func StoreQueueConfig(ctx context.Context, db *sql.DB, cfg QueueConfig) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err = ensureBlockColumn(tx); err != nil {
+		return err
+	}
 	res, err := tx.ExecContext(ctx, "UPDATE queue_config SET capacity=? WHERE id=1 AND "+queueSize+"<=?", cfg.Limit, cfg.Limit)
 	if err != nil {
 		return err

@@ -36,6 +36,56 @@ function queueDuration(seconds) {
   return '≈ '+trafficNumber(Math.floor(seconds/86400))+' дн. '+Math.floor(seconds%86400/3600)+' ч';
 }
 
+function renderQueueCharts(points) {
+  const box=$('queue-history');
+  box.replaceChildren();
+  if (!points?.length) {
+    box.append(node('p','Нет измерений за последние две минуты','text-sm text-slate-500'));
+    return;
+  }
+  const last=points.at(-1), start=last.at_ms-119000;
+  const svgNode=(tag,attrs)=>{
+    const el=document.createElementNS('http://www.w3.org/2000/svg',tag);
+    for(const [name,value] of Object.entries(attrs)) el.setAttribute(name,value);
+    return el;
+  };
+  const x=p=>Math.max(0,(p.at_ms-start)*400/119000);
+  for(const [title,unit,series] of [
+    ['Скорость доставки','соб./с',[['input','Вход','#087d76'],['delivered','ClickHouse','#3565bf']]],
+    ['Очередь','соб.',[['depth','На диске и в памяти','#087d76']]],
+    ['Возраст старейшего события','с',[['age_ms','На диске','#9e5a10']]],
+    ['Потери и вытеснения','соб.',[['losses','За интервал','#b72d51']]]
+  ]) {
+    const card=node('div','','queue-plot');
+    const chart=svgNode('svg',{viewBox:'0 0 400 72',preserveAspectRatio:'none','aria-hidden':'true'});
+    const legend=node('div','','queue-legend');
+    const yValue=(p,k)=>k==='age_ms'?p[k]/1000:p[k];
+    const peak=Math.max(0,...points.flatMap(p=>series.map(([k])=>yValue(p,k))));
+    const fmt=v=>trafficNumber(Math.round(v*100)/100);
+    const head=node('div','','queue-plot-heading');
+    head.append(node('strong',title),node('small','Пик '+fmt(peak)+' '+unit));
+    for(const y of [5,36,67]) chart.append(svgNode('path',{d:'M0 '+y+'H400',stroke:'#dce4ee'}));
+    for(const [key,name,color] of series) {
+      let d='',prev;
+      for(const p of points) {
+        const y=67-62*yValue(p,key)/(peak||1);
+        d+=(!prev || p.at_ms-prev.at_ms>2200?'M':'L')+x(p).toFixed(1)+' '+y.toFixed(1);
+        if(!prev || p.at_ms-prev.at_ms>2200 || p===last) chart.append(svgNode('circle',{cx:x(p),cy:y,r:2.5,fill:color}));
+        prev=p;
+      }
+      chart.append(svgNode('path',{d,stroke:color,fill:'none','stroke-width':2,'vector-effect':'non-scaling-stroke'}));
+      const label=node('span',name+' ');
+      label.append(node('b',fmt(yValue(last,key))+' '+unit));
+      label.style.color=color;
+      legend.append(label);
+    }
+    const axis=node('div','','queue-axis');
+    axis.append(node('small','−2 мин'),node('small','−1 мин'),node('small',new Date(last.at_ms).toLocaleTimeString('ru-RU')));
+    card.append(head,legend,chart,axis);
+    box.append(card);
+  }
+}
+
 async function renderDelivery(state,session,seq) {
   const a=state.agent;
   const connected=state.ready && !state.error;
@@ -56,6 +106,7 @@ async function renderDelivery(state,session,seq) {
   $('queue-ack').textContent=metrics ? 'Подтверждено ClickHouse · '+rate(a.ack_rate) : '';
   $('queue-eta').textContent=!metrics ? 'Нет данных' : a.fill_seconds==null ? 'Очередь не растёт' : queueDuration(a.fill_seconds);
   $('queue-factor').textContent=!metrics ? '' : a.fill_seconds==null ? 'По текущей скорости' : a.fill_limit==='disk' ? 'По объёму на диске' : 'По числу событий';
+  renderQueueCharts(capacity && a.history);
   const warning=trafficWarning(state);
   $('delivery-warning').textContent=warning;
   const queue=$('queue-form'),retention=$('retention-form');
@@ -358,7 +409,7 @@ function trafficRow(event) {
     return b;
   };
   row.append(node('td',new Date(event.at_ms).toLocaleString('ru-RU')));
-  const kind = node('span',trafficActions[event.action] || trafficKinds[event.kind] || event.kind,'verdict');
+  const kind = node('span',event.kind==='destroy' ? trafficKinds.destroy : trafficActions[event.action] || trafficKinds[event.kind] || event.kind,'verdict');
   const translation = event.direction === 'nat' && Object.hasOwn(natActions,event.action);
   if (translation) {
     const button = filter('action',event.action,natActions[event.action]);
@@ -503,6 +554,7 @@ function resetTraffic() {
   resetConnections();
   trafficSession++;
   previousTraffic=null;
+  $('queue-history').replaceChildren();
   for (const id of ['queue-form','retention-form']) {
     $(id).reset();
     delete $(id).dataset.editing;

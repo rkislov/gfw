@@ -419,6 +419,7 @@ $('rule-form').addEventListener('submit', e => {
   rule.fast_path = rule.flow_policy === 'fast';
   rule.log_required = rule.flow_policy === 'required';
   delete rule.flow_policy;
+  if (!rule.log_mode) delete rule.log_mode;
   try {
     readRuleAddresses(rule,e.target);
     readInspection(rule);

@@ -85,14 +85,17 @@ await p.evaluate(()=>document.querySelector('#rule-form [name=source_invert]').s
 assert.equal(await p.innerText('#rule-error'),'');
 await shot('rule-inversion');
 await p.evaluate(()=>document.querySelector('#rule-inspection').scrollIntoView({block:'center'}));
+await p.selectOption('#rule-form [name=log_mode]','session');
 await shot('rule-inspection');
 assert(await p.locator('#rule-form option[value=fast]').isDisabled());
 await click('#rule-form [type=submit]');
 assert.deepEqual(await p.evaluate(()=>snapshot.config.rules[0].inspection),{signatures:'alert',files:'drop'});
+assert.equal(await p.evaluate(()=>snapshot.config.rules[0].log_mode),'session');
 assert.match(await p.innerText('#rules'),/IOC · блокировка/);
 assert.equal(await p.evaluate(()=>snapshot.config.rules[0].source),'192.0.2.10/32');
 assert.match(await p.innerText('#rules'),/НЕ/);
 await p.evaluate(()=>openRule(snapshot.config.rules[0],true));
+assert.equal(await p.inputValue('#rule-form [name=log_mode]'),'session');
 assert.equal(await p.inputValue('#rule-form [name=inspection_files]'),'drop');
 for(const side of ['source','destination'])assert(await p.isChecked('#rule-form [name='+side+'_invert]'));
 await click('#rule-form [data-rule-action=drop]');
@@ -105,6 +108,7 @@ for(const side of ['source','destination']){
 }
 await fill('#rule-form [name=destination_port]','443');
 await p.selectOption('#rule-form [name=inspection_mode]','inherit');
+await p.selectOption('#rule-form [name=log_mode]','');
 await click('#rule-form [type=submit]');
 assert.equal(await p.evaluate(()=>snapshot.config.rules[0].inspection),undefined);
 await p.unroute('**/api/v1/ids/state',previewIPS);
@@ -278,7 +282,8 @@ assert.match(await p.innerText('#traffic-chips'),/Срабатывания NAT/)
 await p.unroute('**/api/v1/traffic/events?*',natRoute);
 await click('#traffic-clear');
 await p.check('#traffic-live');
-const agentQueue={capacity:2000000,queued:500000,disk_mib:2048,disk_used_bytes:342224896,disk_allocated_bytes:342224896,write_rate:125000,ack_rate:0,fill_seconds:12,fill_limit:'events',conntrack:true,nflog:true,evicted:0,lost:0};
+const history=Array.from({length:120},(_,i)=>({at_ms:Date.now()-(119-i)*1000,input:Math.round(125000*(.9+.1*Math.cos(i/7))),delivered:i<116?110000:0,depth:Math.round(i*500000/119),age_ms:Math.round(i*4000/119),losses:0}));
+const agentQueue={history,capacity:2000000,queued:500000,disk_mib:2048,disk_used_bytes:342224896,disk_allocated_bytes:342224896,write_rate:125000,ack_rate:0,fill_seconds:12,fill_limit:'events',conntrack:true,nflog:true,evicted:0,lost:0};
 await p.route('**/api/v1/traffic/status',r=>r.fulfill({json:{agent:agentQueue}}));
 let savedQueue;
 await p.route('**/api/v1/traffic/queue',r=>{
@@ -291,6 +296,7 @@ await p.getByText('≈ 12 с',{exact:true}).waitFor();
 await click('#page-logsettings details:has(#queue-form) summary');
 assert.equal(await p.inputValue('#queue-form [name=limit]'),'2000000');
 assert.equal(await p.inputValue('#queue-form [name=disk_mib]'),'2048');
+assert.equal(await p.locator('#queue-history svg').count(),4);
 await shot('traffic-queue');
 await p.fill('#queue-form [name=limit]','10000000');
 await p.fill('#queue-form [name=disk_mib]','8192');

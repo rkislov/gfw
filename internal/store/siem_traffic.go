@@ -34,6 +34,11 @@ func (s *Store) SIEMTrafficStats(ctx context.Context) (SIEMTrafficStats, error) 
 }
 
 func (s *Store) EnqueueSIEMTraffic(ctx context.Context, events []traffic.Event) error {
+	return s.EnqueueSIEMBatch(ctx, events, nil)
+}
+
+// Only decode RowBinary when a SIEM subscription actually needs the events.
+func (s *Store) EnqueueSIEMBatch(ctx context.Context, events []traffic.Event, bulk *traffic.Bulk) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -61,6 +66,12 @@ func (s *Store) EnqueueSIEMTraffic(ctx context.Context, events []traffic.Event) 
 		return err
 	}
 	defer stmt.Close()
+	if bulk != nil {
+		events, err = bulk.Decode()
+		if err != nil {
+			return err
+		}
+	}
 	queued := false
 	for _, event := range events {
 		if event.EventID == "" || !match(event) {

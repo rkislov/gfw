@@ -2,11 +2,14 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -90,7 +93,7 @@ func (s *Server) trafficStatus(w http.ResponseWriter, r *http.Request) {
 	if s.AgentSocket != "" {
 		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		defer cancel()
-		if err := agentclient.Call(ctx, s.AgentSocket, "GET", "/v1/traffic/status", nil, &agent); err != nil {
+		if err := agentclient.Call(ctx, s.AgentSocket, "GET", "/v1/traffic/status?history=1", nil, &agent); err != nil {
 			agentError = "Коллектор агента недоступен"
 		}
 	} else {
@@ -275,8 +278,7 @@ func (s *Server) RunTraffic(ctx context.Context) {
 	if s.traffic == nil {
 		return
 	}
-	// An idle collector polls every two seconds. A full, acknowledged batch
-	// means there may be more on disk, so continue without a fixed throughput cap.
+	// Drain large backlogs immediately. Coalesce smaller inserts between polls.
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
@@ -286,9 +288,44 @@ func (s *Server) RunTraffic(ctx context.Context) {
 		case <-timer.C:
 			for ctx.Err() == nil && s.deliverTraffic(ctx) {
 			}
-			timer.Reset(2 * time.Second)
+			m := s.traffic
+			m.mu.Lock()
+			idle := m.lastError != "" || m.client == nil || time.Since(m.lastWrite) > time.Second
+			m.mu.Unlock()
+			if idle {
+				timer.Reset(time.Second)
+			} else {
+				timer.Reset(150 * time.Millisecond)
+			}
 		}
 	}
+}
+
+func (s *Server) readTraffic(ctx context.Context, batch *traffic.Batch) (*traffic.Bulk, error) {
+	res, err := agentclient.Open(ctx, s.AgentSocket, "GET", "/v1/traffic/batch?format=rowbinary-v1", nil)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		return nil, fmt.Errorf("Коллектор трафика вернул HTTP %d", res.StatusCode)
+	}
+	if res.Header.Get("Content-Type") != "application/octet-stream" {
+		return nil, json.NewDecoder(io.LimitReader(res.Body, 8<<20)).Decode(batch)
+	}
+	count, err1 := strconv.Atoi(res.Header.Get("X-GFW-Count"))
+	cursor, err2 := strconv.ParseInt(res.Header.Get("X-GFW-Cursor"), 10, 64)
+	last := res.Header.Get("X-GFW-Last")
+	n := res.ContentLength
+	if err1 != nil || err2 != nil || count < 0 || count > traffic.BulkSize || n < 0 || n > traffic.BulkBytes || (count == 0) != (n == 0) || count > 0 && (last == "" || cursor < 1) {
+		return nil, errors.New("Некорректная партия трафика")
+	}
+	data := make([]byte, n)
+	if _, err = io.ReadFull(res.Body, data); err != nil {
+		return nil, err
+	}
+	batch.Cursor = cursor
+	return &traffic.Bulk{Count: count, Cursor: cursor, LastID: last, Body: data}, nil
 }
 
 func (s *Server) deliverTraffic(ctx context.Context) bool {
@@ -322,38 +359,58 @@ func (s *Server) deliverTraffic(ctx context.Context) bool {
 	op, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	var batch traffic.Batch
-	err := agentclient.Call(op, s.AgentSocket, "GET", "/v1/traffic/batch", nil, &batch)
+	bulk, err := s.readTraffic(op, &batch)
 	// Only the single RunTraffic worker consumes this FIFO. An ACK may
 	// time out after the agent committed it. Read the queue again instead
 	// of blindly reusing a cursor or re-sending a confirmed prefix.
 	count := len(batch.Events)
-	if err == nil && pending != "" {
-		for i, event := range batch.Events {
-			if event.EventID == pending {
-				batch.Events = batch.Events[i+1:]
-				break
+	more := count == traffic.BatchSize
+	var inserted bool
+	if err == nil && bulk != nil {
+		count = bulk.Count
+		more = count >= 8192
+		if pending != "" {
+			err = bulk.SkipThrough(pending)
+		}
+		if err == nil && bulk.Count > 0 {
+			err = client.InsertBulk(op, *bulk)
+			if err == nil {
+				pending = bulk.LastID
+				inserted = true
+			}
+		}
+	} else if err == nil {
+		if pending != "" {
+			for i, event := range batch.Events {
+				if event.EventID == pending {
+					batch.Events = batch.Events[i+1:]
+					break
+				}
+			}
+		}
+		if len(batch.Events) > 0 {
+			err = client.Insert(op, batch)
+			if err == nil {
+				pending = batch.Events[len(batch.Events)-1].EventID
+				inserted = true
 			}
 		}
 	}
-	if err == nil && len(batch.Events) > 0 {
-		err = client.Insert(op, batch)
-		if err == nil {
-			pending = batch.Events[len(batch.Events)-1].EventID
-			// Forwarding has its own durable queue and never gates the ClickHouse ACK.
-			queueCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			queueErr := s.Store.EnqueueSIEMTraffic(queueCtx, batch.Events)
-			cancel()
-			s.siemMu.Lock()
-			if queueErr != nil {
-				if s.siemTrafficQueueError == "" {
-					slog.Warn("SIEM traffic queue write failed", "error", queueErr)
-				}
-				s.siemTrafficQueueError = "Не удалось сохранить пакет событий в очереди SIEM"
-			} else {
-				s.siemTrafficQueueError = ""
+	if inserted {
+		// Forwarding has its own durable queue and never gates the ClickHouse ACK.
+		queueCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		queueErr := s.Store.EnqueueSIEMBatch(queueCtx, batch.Events, bulk)
+		cancel()
+		s.siemMu.Lock()
+		if queueErr != nil {
+			if s.siemTrafficQueueError == "" {
+				slog.Warn("SIEM traffic queue write failed", "error", queueErr)
 			}
-			s.siemMu.Unlock()
+			s.siemTrafficQueueError = "Не удалось сохранить пакет событий в очереди SIEM"
+		} else {
+			s.siemTrafficQueueError = ""
 		}
+		s.siemMu.Unlock()
 	}
 	m.ackMu.Lock()
 	defer m.ackMu.Unlock()
@@ -399,7 +456,7 @@ func (s *Server) deliverTraffic(ctx context.Context) bool {
 	}
 	m.pendingID, m.lastError = "", ""
 	m.lastWrite = time.Now().UTC()
-	return count == traffic.BatchSize
+	return more
 }
 
 func (s *Server) trafficReport(w http.ResponseWriter, r *http.Request) {

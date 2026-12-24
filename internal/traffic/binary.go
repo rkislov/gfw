@@ -1,0 +1,167 @@
+package traffic
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"net/url"
+)
+
+// Keep the wire order in sync with gfw_traffic_v1. The two display-only
+// fields (country and rule name) are resolved at query time.
+func appendRow(b []byte, e *Event) []byte {
+	str := func(s string) { b = binary.AppendUvarint(b, uint64(len(s))); b = append(b, s...) }
+	le := binary.LittleEndian
+	str(e.EventID)
+	str(e.Device)
+	str(e.Boot)
+	str(e.Namespace)
+	b = le.AppendUint64(b, uint64(e.At))
+	str(e.Kind)
+	str(e.FlowID)
+	b = le.AppendUint16(b, e.Zone)
+	str(e.Source)
+	str(e.Destination)
+	b = le.AppendUint16(b, e.SourcePort)
+	b = le.AppendUint16(b, e.DestinationPort)
+	str(e.ReplySource)
+	str(e.ReplyDestination)
+	b = le.AppendUint16(b, e.ReplySourcePort)
+	b = le.AppendUint16(b, e.ReplyDestinationPort)
+	b = append(b, e.Protocol, 0)
+	if e.NAT {
+		b[len(b)-1] = 1
+	}
+	for _, v := range []*uint64{e.Bytes, e.Packets, e.ReplyBytes, e.ReplyPackets} {
+		if v == nil {
+			b = append(b, 1)
+		} else {
+			b = le.AppendUint64(append(b, 0), *v)
+		}
+	}
+	str(e.Rule)
+	b = le.AppendUint64(b, uint64(e.Revision))
+	str(e.Action)
+	str(e.Direction)
+	b = le.AppendUint32(b, e.In)
+	return le.AppendUint32(b, e.Out)
+}
+
+var errRow = errors.New("invalid traffic RowBinary data")
+
+func readRow(b []byte) (Event, []byte, error) {
+	var e Event
+	str := func(s *string) bool {
+		n, k := binary.Uvarint(b)
+		if k <= 0 || n > uint64(len(b)-k) {
+			return false
+		}
+		*s = string(b[k : k+int(n)])
+		b = b[k+int(n):]
+		return true
+	}
+	le := binary.LittleEndian
+	if !str(&e.EventID) || !str(&e.Device) || !str(&e.Boot) || !str(&e.Namespace) || len(b) < 8 {
+		return e, nil, errRow
+	}
+	e.At = int64(le.Uint64(b))
+	b = b[8:]
+	if !str(&e.Kind) || !str(&e.FlowID) || len(b) < 2 {
+		return e, nil, errRow
+	}
+	e.Zone = le.Uint16(b)
+	b = b[2:]
+	if !str(&e.Source) || !str(&e.Destination) || len(b) < 4 {
+		return e, nil, errRow
+	}
+	e.SourcePort = le.Uint16(b)
+	e.DestinationPort = le.Uint16(b[2:])
+	b = b[4:]
+	if !str(&e.ReplySource) || !str(&e.ReplyDestination) || len(b) < 6 || b[5] > 1 {
+		return e, nil, errRow
+	}
+	e.ReplySourcePort = le.Uint16(b)
+	e.ReplyDestinationPort = le.Uint16(b[2:])
+	e.Protocol = b[4]
+	e.NAT = b[5] != 0
+	b = b[6:]
+	for _, p := range []**uint64{&e.Bytes, &e.Packets, &e.ReplyBytes, &e.ReplyPackets} {
+		if len(b) == 0 || b[0] > 1 {
+			return e, nil, errRow
+		}
+		if b[0] == 1 {
+			b = b[1:]
+			continue
+		}
+		if len(b) < 9 {
+			return e, nil, errRow
+		}
+		v := le.Uint64(b[1:])
+		*p = &v
+		b = b[9:]
+	}
+	if !str(&e.Rule) || len(b) < 8 {
+		return e, nil, errRow
+	}
+	e.Revision = int64(le.Uint64(b))
+	b = b[8:]
+	if !str(&e.Action) || !str(&e.Direction) || len(b) < 8 {
+		return e, nil, errRow
+	}
+	e.In = le.Uint32(b)
+	e.Out = le.Uint32(b[4:])
+	return e, b[8:], nil
+}
+
+const BulkSize = 32768
+const BulkBytes = 16 << 20
+
+type Bulk struct {
+	Cursor int64
+	Count  int
+	LastID string
+	Body   []byte
+}
+
+func (b Bulk) Decode() ([]Event, error) {
+	events := make([]Event, 0, b.Count)
+	for range b.Count {
+		e, rest, err := readRow(b.Body)
+		if err != nil {
+			return nil, err
+		}
+		events = append(events, e)
+		b.Body = rest
+	}
+	if len(b.Body) != 0 {
+		return nil, errRow
+	}
+	return events, nil
+}
+
+// After an ambiguous ACK, skip only an identifiable confirmed prefix.
+func (b *Bulk) SkipThrough(id string) error {
+	p := b.Body
+	for i := range b.Count {
+		e, rest, err := readRow(p)
+		if err != nil {
+			return err
+		}
+		if e.EventID == id {
+			b.Body = rest
+			b.Count -= i + 1
+			return nil
+		}
+		p = rest
+	}
+	return nil
+}
+
+func (c *ClickHouse) InsertBulk(ctx context.Context, b Bulk) error {
+	body, err := c.request(ctx, "INSERT INTO "+table+" FORMAT RowBinary", bytes.NewReader(b.Body), url.Values{"async_insert": {"0"}})
+	if err == nil && len(bytes.TrimSpace(body)) != 0 {
+		return errors.New("ClickHouse не подтвердил запись RowBinary")
+	}
+	return err
+}
