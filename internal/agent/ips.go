@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/rkislov/gfw/internal/ids"
+	"github.com/rkislov/gfw/internal/inspection"
+	"github.com/rkislov/gfw/internal/policy"
 )
 
 func (m *Manager) SetIPSBackend(b Backend) { m.ips = b }
@@ -19,9 +21,20 @@ func ipsSnapshot(c ids.Config) Snapshot {
 	for _, name := range c.InlineInterfaces() {
 		names = append(names, strconv.Quote(name))
 	}
-	queue := fmt.Sprintf("counter queue num %d", ids.QueueNumber)
-	if c.FailurePolicy == "open" {
-		queue += " bypass"
+	queue := func(number int) string {
+		q := fmt.Sprintf("counter queue num %d", number)
+		if c.FailurePolicy == "open" {
+			q += " bypass"
+		}
+		return q
+	}
+	var overrides strings.Builder
+	for _, profile := range inspection.All() {
+		verdict := "counter return"
+		if profile.Inspect() {
+			verdict = queue(profile.Queue())
+		}
+		fmt.Fprintf(&overrides, "    %s %s\n", policy.InspectionMatch(profile), verdict)
 	}
 	return Snapshot{Exists: true, Rules: fmt.Sprintf(`table inet gfw_ips {
   comment "gfw-ips-managed-v1"
@@ -31,14 +44,17 @@ func ipsSnapshot(c ids.Config) Snapshot {
   }
   chain inspect {
     type filter hook forward priority 10; policy accept;
-    iifname @monitored %s
+%s    iifname @monitored %s
     iifname != @monitored oifname @monitored %s
   }
 }
-`, strings.Join(names, ", "), queue, queue)}
+`, strings.Join(names, ", "), overrides.String(), queue(ids.QueueNumber), queue(ids.QueueNumber))}
 }
 
 func (m *Manager) checkIPS(target, prior ids.Config) error {
+	if err := ids.ValidateProfiles(target, m.j.FirewallConfig.InspectionProfiles()); err != nil {
+		return err
+	}
 	if !target.Inline() && !prior.Inline() {
 		return nil
 	}
@@ -73,7 +89,7 @@ func (m *Manager) applyIDS(p *idsPending) error {
 			return err
 		}
 	}
-	if err := m.ids.Activate(p.Target); err != nil {
+	if err := m.restoreIDS(p.Target); err != nil {
 		return err
 	}
 	if p.Target.Inline() {

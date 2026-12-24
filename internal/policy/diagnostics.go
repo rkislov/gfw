@@ -203,11 +203,20 @@ func Diagnose(c Config, safety *Safety, p Probe) (Diagnosis, error) {
 			continue
 		}
 		if zoneContains(c, r.SourceZone, p.Incoming) && zoneContains(c, r.DestinationZone, p.Outgoing) &&
-			addressMatches(c, r.SourceGroup, r.Source, source) && addressMatches(c, r.DestinationGroup, r.Destination, destination) && serviceMatches(c, r, p) {
+			addressMatches(c, r.SourceGroup, r.Source, source) != r.SourceInvert &&
+			addressMatches(c, r.DestinationGroup, r.Destination, destination) != r.DestinationInvert && serviceMatches(c, r, p) {
 			if r.Limits != nil && !inNetworks(r.Limits.Exemptions, source) {
 				return finish("unknown", "Подходит правило «"+r.Name+"», результат зависит от текущих счётчиков лимитов на узле", r.ID)
 			}
-			return finish(r.Action, "Первое подходящее правило «"+r.Name+"»", r.ID)
+			reason := "Первое подходящее правило «" + r.Name + "»"
+			if r.Inspection != nil {
+				if r.Inspection.Inspect() {
+					reason += fmt.Sprintf(" · Suricata NFQUEUE %d, итог зависит от проверки трафика", r.Inspection.Queue())
+				} else {
+					reason += " · без IPS"
+				}
+			}
+			return finish(r.Action, reason, r.ID)
 		}
 	}
 	if translated != nil && translated.AllowForward && c.Stateful && p.Direction == "forward" && zoneContains(c, translated.DestinationZone, p.Outgoing) {

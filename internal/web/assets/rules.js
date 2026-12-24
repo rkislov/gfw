@@ -62,7 +62,7 @@ function inRuleScope(r) {
   const c = snapshot.config;
   const service = r.service && c.service_groups.find(x => x.id === r.service);
   const values = [r.name,r.groups,r.separator,r.id,r.family,ruleVerdicts[r.action],directions[r.chain],policyRuleAddresses(r),
-    policyRuleService(r),service?.protocol,service?.ports];
+    policyRuleService(r),service?.protocol,service?.ports,inspectionSummary(r.inspection)];
   for (const id of [r.source_group,r.destination_group]) {
     if (id) values.push(c.address_groups.find(x => x.id === id)?.networks);
   }
@@ -96,6 +96,7 @@ function revealRule(id) {
 function openRule(rule, copy = false) {
   const form = $('rule-form'), fields = form.elements;
   form.reset();
+  ruleInspectionState=null;
   fields.id.value = '';
   fields.action.value = 'accept';
   $('rule-error').textContent = '';
@@ -122,6 +123,14 @@ function openRule(rule, copy = false) {
   }
   fields.groups.value = (rule?.groups || ($('rule-group').value ? [$('rule-group').value] : [])).join(', ');
   fields.separator.value = copy ? '' : rule?.separator || '';
+  fields.source_invert.checked=!!rule?.source_invert;
+  fields.destination_invert.checked=!!rule?.destination_invert;
+  if (rule?.inspection) {
+    const {signatures,files}=rule.inspection;
+    fields.inspection_mode.value=signatures==='off' && files==='off'?'off':'custom';
+    fields.inspection_signatures.value=signatures;
+    fields.inspection_files.value=files;
+  }
   groupChoices(form);
   $('rule-enabled').checked = rule?.enabled ?? true;
   $('editor-title').textContent = copy ? 'Копия правила' : rule ? 'Изменить правило' : 'Новое правило';
@@ -130,6 +139,12 @@ function openRule(rule, copy = false) {
   $('rule-editor').showModal();
   $('rule-editor').scrollTop = 0;
   fields.name.focus();
+  void api('/ids/state').then(state=>{
+    if (!$('rule-editor').open || $('app').hidden) return;
+    ruleInspectionState=state;
+    syncRuleForm();
+  }).catch(()=>{});
+
 }
 $('rule-add').onclick = () => openRule();
 $('rule-reset').onclick = () => $('rule-editor').close();
@@ -211,6 +226,7 @@ function ruleEndpoint(r,side) {
   const local = side === 'source' ? r.chain === 'output' : r.chain === 'input';
   const address = group ? objectName(c.address_groups,group) : r[side];
   const cell = node('td',address || (local ? 'Устройство' : 'Любой'));
+  if (r[side+'_invert']) cell.prepend(node('span','НЕ','negated-address'));
   if (zone) cell.prepend(node('strong',objectName(c.zones,zone),'zone-label'));
   if (group) {
     const item = c.address_groups.find(x => x.id === group);
@@ -264,6 +280,7 @@ function ruleRow(r,i,filtered,pos) {
   }
   const flags = [r.limits && 'Лимиты',r.fast_path && 'Ускорение',r.log_required && 'Журнал'].filter(Boolean);
   if (flags.length) description.append(node('small',flags.join(' · ')));
+  if (r.inspection) description.append(node('small',inspectionSummary(r.inspection),'inspection-label'));
   const hit = row.insertCell();
   hit.className = 'rule-hit';
   paintHit(hit,r);

@@ -1,7 +1,7 @@
 'use strict';
 function policyConfig(){if(!snapshot)return null;const c=snapshot.config;for(const k of ['zones','address_groups','service_groups','nat'])c[k]??=[];return c;}
 function objectName(list,id){return id?(list.find(x=>x.id===id)?.name||id):'Любая';}
-function policyRuleAddresses(r){const c=policyConfig();const src=r.source_group?objectName(c.address_groups,r.source_group):(r.source||'Любой');const dst=r.destination_group?objectName(c.address_groups,r.destination_group):(r.destination||'Любой');return `${r.source_zone?objectName(c.zones,r.source_zone)+': ':''}${src} → ${r.destination_zone?objectName(c.zones,r.destination_zone)+': ':''}${dst}`;}
+function policyRuleAddresses(r){const c=policyConfig();const src=r.source_group?objectName(c.address_groups,r.source_group):(r.source||'Любой');const dst=r.destination_group?objectName(c.address_groups,r.destination_group):(r.destination||'Любой');return `${r.source_zone?objectName(c.zones,r.source_zone)+': ':''}${r.source_invert?'НЕ ':''}${src} → ${r.destination_zone?objectName(c.zones,r.destination_zone)+': ':''}${r.destination_invert?'НЕ ':''}${dst}`;}
 function policyRuleService(r){const c=policyConfig();return r.service?objectName(c.service_groups,r.service):`${r.protocol.toUpperCase()}${r.destination_port?':'+r.destination_port:''}`;}
 function splitValues(s){return String(s||'').split(/[\s,]+/).filter(Boolean);}
 function updateSelect(el,values,empty){const selected=el.value;el.replaceChildren();const option=node('option',empty);option.value='';el.append(option);for(const x of values){const o=node('option',x.name);o.value=x.id;el.append(o);}el.value=values.some(x=>x.id===selected)?selected:'';}
@@ -65,6 +65,65 @@ function renderPolicyObjects(){
  for(const el of document.querySelectorAll('[data-policy-service]'))updateSelect(el,c.service_groups,'Задать протокол и порт вручную');
  renderNAT();syncRuleForm();
 }
+let ruleInspectionState;
+function inspectionSummary(profile) {
+ if (!profile) return '';
+ if (profile.signatures==='off' && profile.files==='off') return 'Без IPS';
+ const labels={off:'выкл.',policy:'по сигнатурам',alert:'оповещение',drop:'блокировка'};
+ return 'Suricata · '+labels[profile.signatures]+' / IOC · '+labels[profile.files];
+}
+
+function syncInspection(f,transport) {
+ const fields=f.elements, mode=fields.inspection_mode.value;
+ const transit=fields.chain.value==='forward' && fields.action.value==='accept';
+ $('rule-inspection').hidden=!transit;
+ $('inspection-options').hidden=mode!=='custom';
+ const tcp=['any','tcp','tcp_udp'].includes(transport);
+ fields.inspection_files.disabled=!tcp;
+ if (!tcp) fields.inspection_files.value='off';
+ const note=$('inspection-note');
+ const state=ruleInspectionState?.runtime;
+ let message='';
+ if (mode==='off') message='Трафик правила не отправляется в очередь IPS. Пассивное наблюдение IDS на интерфейсе сохраняется.';
+ if (mode==='custom') {
+  if (!tcp) message='Файловая проверка доступна для TCP.';
+  else if (!state) message='Для применения нужен активный IPS. Готовность проверит агент перед применением.';
+  else if (!state.running || !ruleInspectionState.ips_hooked) message='Включите IPS в настройках Suricata и подтвердите изменения.';
+  else if (fields.inspection_files.value!=='off' && !state.file_ioc_snapshot) message='Выберите и примените снимок файловых IOC в разделе «Правила и IOC».';
+  else message='Правило направляет трафик в IPS даже за пределами выбранных интерфейсов.';
+  if (state?.running && ruleInspectionState.ips_hooked) message+=' При отказе очереди трафик '+(ruleInspectionState.failure_policy==='open'?'пропускается.':'блокируется.');
+ }
+ if (mode!=='inherit' && !snapshot?.config?.stateful) message='Включите отслеживание соединений в настройках МСЭ.';
+ note.textContent=message;
+ note.hidden=!message;
+ return transit && mode!=='inherit';
+}
+
+$('rule-form').addEventListener('input',()=>{ $('rule-error').textContent=''; });
+
+function readRuleAddresses(rule,form) {
+ for(const side of ['source','destination']) {
+  const key=side+'_invert';
+  rule[side]=rule[side].trim();
+  if (rule[side] && !rule[side].includes('/')) rule[side]+=rule[side].includes(':')?'/128':'/32';
+  if (!form.elements[key].checked) {delete rule[key]; continue;}
+  if (!rule[side] && !rule[side+'_group']) throw new Error('Для «НЕ» в поле «'+(side==='source'?'Откуда':'Куда')+'» выберите группу или укажите IP/CIDR.');
+  if (rule[side].endsWith('/0')) throw new Error('Инверсия сети /0 исключает все адреса.');
+  rule[key]=true;
+ }
+}
+
+function readInspection(rule) {
+ const {inspection_mode:mode,inspection_signatures:signatures,inspection_files:files}=rule;
+ delete rule.inspection_mode;
+ delete rule.inspection_signatures;
+ delete rule.inspection_files;
+ if (rule.chain!=='forward' || rule.action!=='accept' || mode==='inherit') return;
+ if (!snapshot.config.stateful) throw new Error('Включите отслеживание соединений для настройки проверки по правилу.');
+ if (mode==='custom' && signatures==='off' && (!files || files==='off')) throw new Error('Выберите проверку сигнатур или файлов. Для отключения выберите «Без проверки IPS».');
+ rule.inspection=mode==='off'?{signatures:'off',files:'off'}:{signatures,files:files||'off'};
+}
+
 function syncRuleForm(){
  const f=$('rule-form');if(!f.elements.service)return;
  for(const [group,direct]of [['source_group','source'],['destination_group','destination']]){f.elements[direct].disabled=!!f.elements[group].value;if(f.elements[group].value)f.elements[direct].value='';}
@@ -73,13 +132,14 @@ function syncRuleForm(){
  f.elements.destination_zone.disabled=f.elements.chain.value==='input';if(f.elements.destination_zone.disabled)f.elements.destination_zone.value='';
  f.elements.source_zone.disabled=f.elements.chain.value==='output';if(f.elements.source_zone.disabled)f.elements.source_zone.value='';
  const transport = service ? policyConfig()?.service_groups.find(group => group.id === f.elements.service.value)?.protocol : f.elements.protocol.value;
- const allowed = f.elements.chain.value === 'forward' && f.elements.action.value === 'accept' && ['tcp','udp','tcp_udp'].includes(transport);
+ const inspected=syncInspection(f,transport);
+ const allowed = !inspected && f.elements.chain.value === 'forward' && f.elements.action.value === 'accept' && ['tcp','udp','tcp_udp'].includes(transport);
  const fast = f.elements.flow_policy.querySelector('option[value="fast"]');
  fast.disabled = !allowed;
  if (!allowed && f.elements.flow_policy.value === 'fast') f.elements.flow_policy.value = 'normal';
  syncRuleVisual();
 }
-for(const name of ['service','source_group','destination_group','chain','protocol','action'])$('rule-form').elements[name].addEventListener('change',syncRuleForm);
+for(const name of ['service','source_group','destination_group','chain','protocol','action','inspection_mode','inspection_signatures','inspection_files'])$('rule-form').elements[name].addEventListener('change',syncRuleForm);
 for (const button of document.querySelectorAll('[data-rule-chain]')) {
   const kind = button.dataset.ruleChain;
   button.title = directions[kind];

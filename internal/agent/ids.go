@@ -77,7 +77,7 @@ func (m *Manager) IDSPlan(c ids.Config) (ids.Plan, error) {
 	if m.ids == nil {
 		return ids.Plan{}, errors.New("IDS backend disabled")
 	}
-	p, err := m.ids.Prepare(c)
+	p, err := m.ids.Prepare(m.inspectionConfig(c))
 	if err == nil {
 		err = m.checkIPS(c, m.idsConfig())
 	}
@@ -136,7 +136,7 @@ func (m *Manager) IDSApply(req IDSRequest) (Record, error) {
 	if req.AutoFrom != 0 && (m.j.IDSRevision != req.AutoFrom || req.Revision != req.AutoFrom+1 || !allowedIDSUpdate(m.idsConfig(), req.Config)) {
 		return Record{}, ErrConflict
 	}
-	if _, err = m.ids.Prepare(req.Config); err != nil {
+	if _, err = m.ids.Prepare(m.inspectionConfig(req.Config)); err != nil {
 		return Record{}, err
 	}
 	if err = m.checkIPS(req.Config, m.idsConfig()); err != nil {
@@ -208,5 +208,5 @@ func (m *Manager) restoreIDS(c ids.Config) error {
 		}
 		return nil
 	}
-	return m.ids.Activate(c)
+	return m.ids.Activate(m.inspectionConfig(c))
 }

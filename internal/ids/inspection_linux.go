@@ -1,0 +1,115 @@
+package ids
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+
+	"github.com/rkislov/gfw/internal/inspection"
+)
+
+func (r *Runtime) queueNumber() int {
+	if r.profile.Inspect() {
+		return r.profile.Queue()
+	}
+	return QueueNumber
+}
+
+func (r *Runtime) worker(p inspection.Profile) *Runtime {
+	return &Runtime{path: r.path, work: r.work, db: r.db, uid: r.uid, gid: r.gid, profile: p}
+}
+
+// Each unique combination owns one NFQUEUE, independently of the rule count.
+// Keep prior listeners until the new table has been confirmed or rolled back.
+func (r *Runtime) SyncProfiles(c Config, profiles []inspection.Profile) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	main, _ := c.split()
+	return r.syncProfiles(main, profiles)
+}
+
+func (r *Runtime) syncProfiles(main Config, profiles []inspection.Profile) error {
+	if err := ValidateProfiles(main, profiles); err != nil {
+		return err
+	}
+	if r.workers == nil {
+		r.workers = make(map[inspection.Profile]*Runtime)
+	}
+	for _, p := range profiles {
+		if !p.Inspect() {
+			continue
+		}
+		cfg := profileConfig(main, p)
+		child := r.workers[p]
+		if child != nil {
+			if err := child.verify(cfg); err == nil {
+				continue
+			}
+			if err := child.stop(); err != nil {
+				return err
+			}
+		} else {
+			child = r.worker(p)
+			r.workers[p] = child
+		}
+		if err := child.start(cfg); err != nil {
+			return fmt.Errorf("Suricata NFQUEUE %d: %w", p.Queue(), err)
+		}
+	}
+	for p, child := range r.workers {
+		if !slices.Contains(profiles, p) {
+			if err := child.stop(); err != nil {
+				return err
+			}
+			delete(r.workers, p)
+		}
+	}
+	return nil
+}
+
+func (r *Runtime) verifyProfiles(main Config) error {
+	for p, child := range r.workers {
+		if err := child.verify(profileConfig(main, p)); err != nil {
+			return fmt.Errorf("Suricata NFQUEUE %d: %w", p.Queue(), err)
+		}
+	}
+	return nil
+}
+
+func (r *Runtime) stopProfiles() error {
+	var err error
+	for p, child := range r.workers {
+		if e := child.stop(); e != nil {
+			err = errors.Join(err, e)
+		} else {
+			delete(r.workers, p)
+		}
+	}
+	return err
+}
+
+func (r *Runtime) profileStatus(s *Status) {
+	for _, p := range inspection.All() {
+		child := r.workers[p]
+		if child == nil {
+			continue
+		}
+		s.Dropped += child.dropped.Load()
+		status := InspectionStatus{Profile: p, Queue: p.Queue()}
+		if worker := child.current; worker != nil && child.verify(worker.config) == nil {
+			status.Running = true
+			status.Stats, _ = readQueue(p.Queue())
+			if worker.config.FileIOC != nil {
+				status.Files = &FileActivity{Hashes: worker.files.hashes, Started: worker.files.started}
+				worker.files.addTo(status.Files)
+				if s.FileActivity != nil {
+					worker.files.addTo(s.FileActivity)
+				}
+			}
+		} else {
+			s.Running = false
+			s.Error = fmt.Sprintf("Недоступен профиль Suricata NFQUEUE %d", p.Queue())
+		}
+		s.Inspections = append(s.Inspections, status)
+	}
+}

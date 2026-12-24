@@ -2,7 +2,7 @@
 set -eu
 cd "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 gfw_arch=${GFW_PACKAGE_ARCH:-$(go env GOARCH)}
-gfw_version=${GFW_PACKAGE_VERSION:-0.22.7-dev.46.4}
+gfw_version=${GFW_PACKAGE_VERSION:-0.22.7-dev.46.5}
 gfw_build=${GFW_PACKAGE_RELEASE:-1}
 case "$gfw_build" in ''|0*|*[!0-9]*) echo 'Invalid package release' >&2; exit 1;; esac
 gfw_target=${1:-altp10}

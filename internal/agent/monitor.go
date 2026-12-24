@@ -131,9 +131,16 @@ func (m *Manager) monitorState() MonitorState {
 		s.EVEDrops = &dropped
 		s.Checks = append(s.Checks, monitor.Loss("eve", "События Suricata", st.Dropped))
 		if q := st.Queue; q != nil {
-			total := uint64(q.UserDropped) + uint64(q.KernelDropped)
+			kernel, user := q.KernelDropped, q.UserDropped
+			for _, profile := range st.Inspections {
+				if stats := profile.Stats; stats != nil {
+					kernel += stats.KernelDropped
+					user += stats.UserDropped
+				}
+			}
+			total := uint64(user) + uint64(kernel)
 			s.NFQDrops = &total
-			s.Checks = append(s.Checks, monitor.Loss("nfqueue", "NFQUEUE", q.UserDropped+q.KernelDropped))
+			s.Checks = append(s.Checks, monitor.Loss("nfqueue", "NFQUEUE", user+kernel))
 		}
 	}
 	wg := m.wireGuardConfig()

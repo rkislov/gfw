@@ -61,7 +61,12 @@ func reservedFileSID(line string) bool {
 	return false
 }
 
-func (f *FileIOC) AddRules(files map[string]string) {
+func (f *FileIOC) AddRules(files map[string]string) { f.addRules(files, "alert") }
+
+func (f *FileIOC) addRules(files map[string]string, action string) {
+	if action != "drop" {
+		action = "alert"
+	}
 	if f == nil {
 		return
 	}
@@ -69,7 +74,7 @@ func (f *FileIOC) AddRules(files map[string]string) {
 		if list := f.Lists[algorithm]; list != "" {
 			name := "ioc-" + algorithm + ".txt"
 			files[name] = list
-			files["local.rules"] += fmt.Sprintf("alert http any any -> any any (msg:\"Security Feed: файловый IOC %s, снимок %s\"; file%s:%s; sid:%d; rev:1;)\n", algorithm, f.Snapshot, algorithm, name, 3980001+i)
+			files["local.rules"] += fmt.Sprintf("%s http any any -> any any (msg:\"Security Feed: файловый IOC %s, снимок %s\"; file%s:%s; sid:%d; rev:1;)\n", action, algorithm, f.Snapshot, algorithm, name, 3980001+i)
 		}
 	}
 }

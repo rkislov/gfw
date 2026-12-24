@@ -165,7 +165,11 @@ func (s *Schedule) Next(now time.Time) time.Time {
 func scheduleName(r Rule) string { return symbol("schedule", r.ID) }
 func scheduleTag(tag string, r Rule) string {
 	sum := sha256.Sum256([]byte(tag + "/" + r.ID))
-	return fmt.Sprintf("0x4746%x", sum[:6])
+	label := fmt.Sprintf("0x4746%x", sum[:6])
+	if r.Inspection != nil {
+		return inspectionTag(label, *r.Inspection)
+	}
+	return label
 }
 func emitScheduleSets(b *strings.Builder, c Config, now time.Time) {
 	for _, r := range c.Rules {

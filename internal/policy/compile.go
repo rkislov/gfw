@@ -156,18 +156,20 @@ func ruleLines(c Config, r Rule, tag string, revision *int64) []string {
 		}
 		add(&p, zoneMatch("iifname", r.SourceZone))
 		add(&p, zoneMatch("oifname", r.DestinationZone))
-		if r.Source != "" {
-			p = append(p, ip+" saddr "+r.Source)
+		address := func(field, value, group string, invert bool) {
+			if group != "" {
+				value = "@" + symbol("addr", group)
+			}
+			if value == "" {
+				return
+			}
+			if invert {
+				value = "!= " + value
+			}
+			p = append(p, ip+" "+field+" "+value)
 		}
-		if r.Destination != "" {
-			p = append(p, ip+" daddr "+r.Destination)
-		}
-		if r.SourceGroup != "" {
-			p = append(p, ip+" saddr @"+symbol("addr", r.SourceGroup))
-		}
-		if r.DestinationGroup != "" {
-			p = append(p, ip+" daddr @"+symbol("addr", r.DestinationGroup))
-		}
+		address("saddr", r.Source, r.SourceGroup, r.SourceInvert)
+		address("daddr", r.Destination, r.DestinationGroup, r.DestinationInvert)
 		if proto != "any" {
 			v := proto
 			if v == "vrrp" {
@@ -369,7 +371,7 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 	}
 	tag := generation(c, safety)
 	var b strings.Builder
-	b.WriteString("# Generated GFW table; transactional application through gfw-agent only.\n# Reserve low 64 conntrack label bits for GFW; high bits are preserved.\n# Future IPS inspection must precede the stateful reply rule.\ntable inet gfw {\n  comment \"" + Owner + "\"\n")
+	b.WriteString("# Generated GFW table; transactional application through gfw-agent only.\n# Reserve low 64 conntrack label bits for GFW; high bits are preserved.\n# Suricata inspects allowed transit after this hook.\ntable inet gfw {\n  comment \"" + Owner + "\"\n")
 	if revision != nil {
 		fmt.Fprintf(&b, "  counter %s { }\n  counter %s { }\n", traffic.SeenCounter, traffic.LoggedCounter)
 	}
@@ -402,6 +404,11 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 			}
 			b.WriteString("    ct state invalid counter drop comment \"gfw:state-invalid\"\n")
 			fmt.Fprintf(&b, "    ct direction reply ct state { established, related } ct label & %s == %s counter accept comment \"gfw:state-reply\"\n", labelMask(0, 63), labelValue(tag))
+			if chain == "forward" {
+				for _, profile := range c.InspectionProfiles() {
+					fmt.Fprintf(&b, "    ct direction reply ct state { established, related } ct label & %s == %s counter accept comment \"gfw:inspection-reply-%d\"\n", labelMask(0, 63), labelValue(inspectionTag(tag, profile)), profile.ID())
+				}
+			}
 			if chain == "forward" && c.Flowtable != nil && c.FlowRuleCount() > 0 {
 				fmt.Fprintf(&b, "    ct direction reply ct state { established, related } ct label & %s == %s counter accept comment \"gfw:flow-reply\"\n", labelMask(flowPairBits, 63), labelValue(fastGeneration(tag)))
 			}

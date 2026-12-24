@@ -658,3 +658,14 @@ body:has(dialog[open]) { overflow: hidden; }
 :is(#ids-file-activity,#overview-file-activity) .wan-hint { font-size:12px; margin:8px 0 12px; }
 .ioc-caption .wan-badge { white-space:normal; overflow-wrap:anywhere; }
 .ioc-times { display:flex; flex-wrap:wrap; gap:3px 16px; }
+#rule-inspection { min-width:0; }
+.inspection-heading { display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; }
+#app .inspection-heading select { width:auto; max-width:100%; }
+#rule-inspection:has(#inspection-options:not([hidden])) { border-color:#81c7bd; background:#f7fcfb; }
+#app #rules .inspection-label { display:block; font-size:12px; color:#00665d; }
+#inspection-workers:not(:empty) { margin:18px 0; min-width:0; }
+#inspection-workers table { margin-top:10px; white-space:nowrap; }
+#app .rule-invert, .negated-address { display:inline-flex; align-items:center; gap:6px; border-radius:4px; padding:3px 7px; font-size:12px; font-weight:600; }
+#app .rule-invert { cursor:pointer; color:#465b71; border:1px solid #cbd5e1; background:white; }
+#app .rule-invert:has(:checked), .negated-address { background:#fff1d7; color:#8a4300; border-color:#efb75c; }
+.negated-address { margin-right:5px; }

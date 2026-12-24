@@ -12,30 +12,34 @@ import (
 	"unicode/utf8"
 
 	"github.com/rkislov/gfw/internal/feed"
+	"github.com/rkislov/gfw/internal/inspection"
 )
 
 type Rule struct {
-	Groups           []string  `json:"groups,omitempty"`
-	Separator        string    `json:"separator,omitempty"`
-	Limits           *Limits   `json:"limits,omitempty"`
-	Schedule         *Schedule `json:"schedule,omitempty"`
-	FastPath         bool      `json:"fast_path,omitempty"`
-	LogRequired      bool      `json:"log_required,omitempty"`
-	SourceZone       string    `json:"source_zone,omitempty"`
-	DestinationZone  string    `json:"destination_zone,omitempty"`
-	SourceGroup      string    `json:"source_group,omitempty"`
-	DestinationGroup string    `json:"destination_group,omitempty"`
-	Service          string    `json:"service,omitempty"`
-	ID               string    `json:"id"`
-	Name             string    `json:"name"`
-	Chain            string    `json:"chain"`
-	Family           string    `json:"family"`
-	Source           string    `json:"source"`
-	Destination      string    `json:"destination"`
-	Protocol         string    `json:"protocol"`
-	DestinationPort  int       `json:"destination_port"`
-	Action           string    `json:"action"`
-	Enabled          bool      `json:"enabled"`
+	SourceInvert      bool                `json:"source_invert,omitempty"`
+	DestinationInvert bool                `json:"destination_invert,omitempty"`
+	Inspection        *inspection.Profile `json:"inspection,omitempty"`
+	Groups            []string            `json:"groups,omitempty"`
+	Separator         string              `json:"separator,omitempty"`
+	Limits            *Limits             `json:"limits,omitempty"`
+	Schedule          *Schedule           `json:"schedule,omitempty"`
+	FastPath          bool                `json:"fast_path,omitempty"`
+	LogRequired       bool                `json:"log_required,omitempty"`
+	SourceZone        string              `json:"source_zone,omitempty"`
+	DestinationZone   string              `json:"destination_zone,omitempty"`
+	SourceGroup       string              `json:"source_group,omitempty"`
+	DestinationGroup  string              `json:"destination_group,omitempty"`
+	Service           string              `json:"service,omitempty"`
+	ID                string              `json:"id"`
+	Name              string              `json:"name"`
+	Chain             string              `json:"chain"`
+	Family            string              `json:"family"`
+	Source            string              `json:"source"`
+	Destination       string              `json:"destination"`
+	Protocol          string              `json:"protocol"`
+	DestinationPort   int                 `json:"destination_port"`
+	Action            string              `json:"action"`
+	Enabled           bool                `json:"enabled"`
 }
 
 type Config struct {
@@ -80,6 +84,9 @@ func Validate(c Config) error {
 	}
 	ids := map[string]bool{}
 	for i, r := range c.Rules {
+		if err := validateInspection(c, r); err != nil {
+			return fmt.Errorf("правило %d: %w", i+1, err)
+		}
 		if err := validateLimits(c, r); err != nil {
 			return fmt.Errorf("правило %d: %w", i+1, err)
 		}
@@ -93,6 +100,12 @@ func Validate(c Config) error {
 			return fmt.Errorf("правило %d: ускорение несовместимо с расписанием", i+1)
 		}
 		fail := func(s string) error { return fmt.Errorf("правило %d: %s", i+1, s) }
+		if r.SourceInvert && r.Source == "" && r.SourceGroup == "" {
+			return fail("для «НЕ» в поле «Откуда» выберите группу или укажите IP/CIDR")
+		}
+		if r.DestinationInvert && r.Destination == "" && r.DestinationGroup == "" {
+			return fail("для «НЕ» в поле «Куда» выберите группу или укажите IP/CIDR")
+		}
 		if r.Separator != "" && !validCaption(r.Separator, 100) {
 			return fail("укажите до 100 символов в заголовке разделителя")
 		}
@@ -135,7 +148,7 @@ func Validate(c Config) error {
 		if r.DestinationPort != 0 && r.Protocol != "tcp" && r.Protocol != "udp" {
 			return fail("порт допустим только для TCP/UDP")
 		}
-		for _, s := range []string{r.Source, r.Destination} {
+		for side, s := range []string{r.Source, r.Destination} {
 			if s == "" {
 				continue
 			}
@@ -148,6 +161,9 @@ func Validate(c Config) error {
 			}
 			if (p.Addr().Is4() && r.Family != "ipv4") || (!p.Addr().Is4() && r.Family != "ipv6") {
 				return fail("CIDR не соответствует семейству")
+			}
+			if p.Bits() == 0 && (side == 0 && r.SourceInvert || side == 1 && r.DestinationInvert) {
+				return fail("инверсия сети /0 исключает все адреса")
 			}
 			if p != p.Masked() {
 				return fail("CIDR содержит биты хоста; укажите адрес сети")

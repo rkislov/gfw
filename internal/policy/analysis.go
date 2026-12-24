@@ -83,23 +83,10 @@ func Analyze(c Config) Review {
 					contains = false
 				}
 			}
-			for _, p := range []struct {
-				a, b netip.Prefix
-				g, h string
-			}{{x.src, src, a.SourceGroup, r.SourceGroup}, {x.dst, dst, a.DestinationGroup, r.DestinationGroup}} {
-				if p.g != p.h && (p.a.IsValid() || p.b.IsValid() || p.g != "" && p.h != "") {
-					intersects = false
-				}
-				if p.g != p.h && p.g != "" {
-					contains = false
-				}
-				if p.a.IsValid() && p.b.IsValid() && !p.a.Overlaps(p.b) {
-					intersects = false
-				}
-				if p.a.IsValid() && (!p.b.IsValid() || p.a.Bits() > p.b.Bits()) {
-					contains = false
-				}
-			}
+			srcContains, srcIntersects := addressRelation(x.src, src, a.SourceGroup, r.SourceGroup, a.SourceInvert, r.SourceInvert)
+			dstContains, dstIntersects := addressRelation(x.dst, dst, a.DestinationGroup, r.DestinationGroup, a.DestinationInvert, r.DestinationInvert)
+			contains = contains && srcContains && dstContains
+			intersects = intersects && srcIntersects && dstIntersects
 			if !intersects {
 				continue
 			}
@@ -126,4 +113,35 @@ func Analyze(c Config) Review {
 		prev = append(prev, selector{r, src, dst})
 	}
 	return out
+}
+
+// addressRelation reports proven containment and overlap of two selectors
+// within an already compatible family. Distinct named sets can change on
+// refresh, so comparisons that depend on their contents are skipped.
+func addressRelation(a, b netip.Prefix, groupA, groupB string, notA, notB bool) (bool, bool) {
+	if groupA == "" && !a.IsValid() {
+		return true, true
+	}
+	if groupB == "" && !b.IsValid() {
+		return false, true
+	}
+	if groupA != "" || groupB != "" {
+		same := groupA == groupB && notA == notB
+		return same, same
+	}
+	overlap := a.Overlaps(b)
+	covers := overlap && a.Bits() <= b.Bits()
+	covered := overlap && b.Bits() <= a.Bits()
+	// Opposite /1s partition the address family.
+	partition := a.Bits() == 1 && b.Bits() == 1 && !overlap
+	switch {
+	case notA && notB:
+		return covered, !partition
+	case notA:
+		return !overlap, !covers
+	case notB:
+		return partition || a.Bits() == 0, !covered
+	default:
+		return covers, overlap
+	}
 }

@@ -420,6 +420,8 @@ $('rule-form').addEventListener('submit', e => {
   rule.log_required = rule.flow_policy === 'required';
   delete rule.flow_policy;
   try {
+    readRuleAddresses(rule,e.target);
+    readInspection(rule);
     rule.groups = parseGroups(rule.groups);
     rule.separator = rule.separator.trim();
     rule.schedule = readRuleSchedule(e.target);

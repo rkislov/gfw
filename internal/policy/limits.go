@@ -95,6 +95,9 @@ func ruleTag(c Config, r Rule, tag string) string {
 	if r.Schedule != nil {
 		return scheduleTag(tag, r)
 	}
+	if r.Inspection != nil {
+		return inspectionTag(tag, *r.Inspection)
+	}
 	if c.Flowtable != nil && r.FastPath && !r.LogRequired && !HasSchedules(c) {
 		return fastGeneration(tag)
 	}

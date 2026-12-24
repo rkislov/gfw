@@ -11,16 +11,20 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/rkislov/gfw/internal/inspection"
 )
 
 const QueueNumber = 43013
 
 type Config struct {
-	ET      *Subscription `json:"et,omitempty"`
-	Passive []string      `json:"passive,omitempty"`
-	AutoET  bool          `json:"auto_et,omitempty"`
-	AutoIOC bool          `json:"auto_ioc,omitempty"`
-	Hours   int           `json:"update_hours,omitempty"`
+	// Derived from the confirmed firewall at the agent boundary, never from an IDS request.
+	Profiles []inspection.Profile `json:"-"`
+	ET       *Subscription        `json:"et,omitempty"`
+	Passive  []string             `json:"passive,omitempty"`
+	AutoET   bool                 `json:"auto_et,omitempty"`
+	AutoIOC  bool                 `json:"auto_ioc,omitempty"`
+	Hours    int                  `json:"update_hours,omitempty"`
 
 	FileIOC       *FileIOC `json:"file_ioc,omitempty"`
 	Mode          string   `json:"mode,omitempty"`
@@ -51,6 +55,7 @@ func (c Config) InlineInterfaces() []string {
 }
 
 func (c Config) split() (Config, Config) {
+	c.Profiles = nil
 	if !c.Inline() || len(c.Passive) == 0 {
 		return c, Empty()
 	}
@@ -78,8 +83,9 @@ type Plan struct {
 }
 
 type Status struct {
-	Passive []string `json:"passive,omitempty"`
-	ETCount int      `json:"et_count,omitempty"`
+	Inspections []InspectionStatus `json:"inspections,omitempty"`
+	Passive     []string           `json:"passive,omitempty"`
+	ETCount     int                `json:"et_count,omitempty"`
 
 	FileActivity    *FileActivity `json:"file_activity,omitempty"`
 	FileIOCSnapshot string        `json:"file_ioc_snapshot,omitempty"`
@@ -96,6 +102,9 @@ var interfaceName = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,15}$`)
 var forbiddenOption = regexp.MustCompile(`(?i)\b(dataset|datarep|lua|luajit|filestore|filemd5|filesha1|filesha256|tag|bypass)\s*[:;]`)
 
 func Validate(c Config) error {
+	if err := ValidateProfiles(c, c.Profiles); err != nil {
+		return err
+	}
 	if err := c.FileIOC.Validate(); err != nil {
 		return err
 	}

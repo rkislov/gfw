@@ -21,9 +21,13 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/rkislov/gfw/internal/inspection"
 )
 
 type Runtime struct {
+	workers  map[inspection.Profile]*Runtime
+	profile  inspection.Profile
 	passive  *Runtime
 	mu       sync.Mutex
 	path     string
@@ -192,8 +196,8 @@ func (r *Runtime) stage(c Config) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	files["local.rules"] += et
-	c.FileIOC.AddRules(files)
+	files["local.rules"] = signatureActions(files["local.rules"]+et, r.profile.Signatures)
+	c.FileIOC.addRules(files, r.profile.Files)
 	for _, name := range []string{"classification.config", "reference.config"} {
 		source, err := os.Open(filepath.Join("/etc/gfw/ids", name))
 		if err != nil {
@@ -323,7 +327,7 @@ func yesNo(v bool) string {
 	return "no"
 }
 
-func readQueue() (*QueueStatus, error) {
+func readQueue(number int) (*QueueStatus, error) {
 	raw, err := os.ReadFile("/proc/net/netfilter/nfnetlink_queue")
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -333,7 +337,7 @@ func readQueue() (*QueueStatus, error) {
 	}
 	for _, line := range strings.Split(string(raw), "\n") {
 		fields := strings.Fields(line)
-		if len(fields) < 8 || fields[0] != strconv.Itoa(QueueNumber) {
+		if len(fields) < 8 || fields[0] != strconv.Itoa(number) {
 			continue
 		}
 		var q QueueStatus
@@ -352,7 +356,7 @@ func readQueue() (*QueueStatus, error) {
 func (r *Runtime) command(ctx context.Context, dir string, c Config, capture bool) *exec.Cmd {
 	args := []string{"-c", filepath.Join(dir, "suricata.yaml"), "--init-errors-fatal"}
 	if capture && c.Inline() {
-		args = append(args, "-q", strconv.Itoa(QueueNumber))
+		args = append(args, "-q", strconv.Itoa(r.queueNumber()))
 	} else if capture {
 		args = append(args, "--af-packet")
 	} else {
@@ -380,6 +384,14 @@ func (r *Runtime) Prepare(c Config) (Plan, error) {
 		return p, err
 	}
 	main, passive := c.split()
+	for _, profile := range c.Profiles {
+		if !profile.Inspect() {
+			continue
+		}
+		if _, err := r.worker(profile).prepare(profileConfig(main, profile)); err != nil {
+			return p, err
+		}
+	}
 	if _, err := r.prepare(main); err != nil {
 		return p, err
 	}
@@ -468,6 +480,9 @@ func (r *Runtime) collect(sock *net.UnixConn, hash string, files *fileCounters) 
 				continue
 			}
 			files.alert(e)
+			if r.profile.Inspect() {
+				e.Message += fmt.Sprintf(" · Правила МСЭ · NFQUEUE %d", r.queueNumber())
+			}
 			select {
 			case queue <- e:
 			default:
@@ -539,7 +554,7 @@ func (r *Runtime) stop() error {
 }
 
 func (r *Runtime) stopSensors() error {
-	if err := errors.Join(r.stop(), r.passive.stop()); err != nil {
+	if err := errors.Join(r.stopProfiles(), r.stop(), r.passive.stop()); err != nil {
 		return err
 	}
 	return restoreOffloads(r.work)
@@ -562,6 +577,9 @@ func (r *Runtime) Activate(c Config) error {
 	if err == nil && passive.Enabled {
 		err = r.passive.start(passive)
 	}
+	if err == nil {
+		err = r.syncProfiles(main, c.Profiles)
+	}
 	r.error = ""
 	if err != nil {
 		err = errors.Join(err, r.stopSensors())
@@ -582,12 +600,12 @@ func (r *Runtime) start(c Config) error {
 		return err
 	}
 	if c.Inline() {
-		q, err := readQueue()
+		q, err := readQueue(r.queueNumber())
 		if err != nil {
 			return err
 		}
 		if q != nil {
-			return fmt.Errorf("Очередь NFQUEUE %d уже занята", QueueNumber)
+			return fmt.Errorf("Очередь NFQUEUE %d уже занята", r.queueNumber())
 		}
 	}
 	dir, err := r.stage(c)
@@ -603,7 +621,7 @@ func (r *Runtime) start(c Config) error {
 	s.files.config = c.FileIOC
 	s.files.hashes = c.FileIOC.Count()
 	s.files.started = time.Now().Unix()
-	s.stopIO = r.collect(sock, RuleHash(c), &s.files)
+	s.stopIO = r.collect(sock, profileHash(c, r.profile), &s.files)
 	s.cmd = r.command(context.Background(), dir, c, true)
 	s.cmd.Stdout, s.cmd.Stderr = s.log, s.log
 	if err = s.cmd.Start(); err != nil {
@@ -627,7 +645,7 @@ func (r *Runtime) start(c Config) error {
 		}
 		if c.Inline() {
 			var q *QueueStatus
-			q, err = readQueue()
+			q, err = readQueue(r.queueNumber())
 			if err == nil && q != nil {
 				s.queuePeer = q.PortID
 			}
@@ -657,7 +675,7 @@ func (r *Runtime) verify(c Config) error {
 	default:
 	}
 	if c.Inline() {
-		q, err := readQueue()
+		q, err := readQueue(r.queueNumber())
 		if err != nil || q == nil || s.queuePeer == 0 || q.PortID != s.queuePeer {
 			return errors.New("Suricata не владеет очередью NFQUEUE")
 		}
@@ -673,7 +691,7 @@ func (r *Runtime) Verify(c Config) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	main, passive := c.split()
-	return errors.Join(r.verify(main), r.passive.verify(passive))
+	return errors.Join(r.verify(main), r.passive.verify(passive), r.verifyProfiles(main))
 }
 
 func (r *Runtime) Status() Status {
@@ -685,7 +703,7 @@ func (r *Runtime) Status() Status {
 		s.Mode = "ids"
 		if c.Inline() {
 			s.Mode = "ips"
-			if q, _ := readQueue(); q != nil && q.PortID == r.current.queuePeer {
+			if q, _ := readQueue(r.queueNumber()); q != nil && q.PortID == r.current.queuePeer {
 				s.Queue = q
 			}
 		}
@@ -715,6 +733,7 @@ func (r *Runtime) Status() Status {
 			s.Error = err.Error()
 		}
 	}
+	r.profileStatus(&s)
 	return s
 }
 

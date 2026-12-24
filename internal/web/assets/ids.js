@@ -287,6 +287,24 @@ function renderIDS(links) {
   idsButtons();
 }
 
+function showInspectionWorkers(rows) {
+  const box=$('inspection-workers');
+  box.replaceChildren();
+  if (!rows?.length) return;
+  const title=node('h3','Очереди правил МСЭ','font-semibold');
+  const list=node('div','','table-wrap');
+  const table=node('table','','grid-table');
+  const head=table.createTHead().insertRow();
+  for (const label of ['NFQUEUE','Проверки','Состояние','Файлы с хешем','Срабатывания IOC']) head.append(node('th',label));
+  const body=table.createTBody();
+  for (const item of rows) {
+    const row=body.insertRow();
+    for (const value of [item.queue,inspectionSummary(item.profile),item.running?'Работает':'Остановлена',item.files?.hashed??'—',item.files?.alerts??'—']) row.insertCell().textContent=value;
+  }
+  list.append(table);
+  box.append(title,list);
+}
+
 async function pollIDS() {
   const session = idsSession;
   try {
@@ -294,6 +312,7 @@ async function pollIDS() {
     if (session !== idsSession) return;
     idsState = state;
     showFileActivity('ids-file-activity',state);
+    showInspectionWorkers(state.runtime?.inspections);
     const runtime = state.runtime;
     const mode = runtime.mode === 'ips' ? 'IPS' : 'IDS';
     const revision = state.confirmed_revision || 'ещё нет';
@@ -315,6 +334,7 @@ async function pollIDS() {
     if (session !== idsSession) return;
     idsState = null;
     showFileActivity('ids-file-activity',null);
+    showInspectionWorkers();
     $('ids-state').textContent = error.message;
     $('ips-state').textContent = '';
   }
@@ -530,6 +550,7 @@ $('ioc-file-form').addEventListener('submit', async event => {
 function resetIDS() {
   idsSession++;
   $('ids-file-activity').replaceChildren();
+  showInspectionWorkers();
   $('ioc-file-form').reset();
   $('ioc-file-result').replaceChildren();
   $('ioc-file-result').hidden = true;

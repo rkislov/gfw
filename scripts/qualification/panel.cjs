@@ -64,6 +64,50 @@ await click('#rule-columns .column-picker');
 await click('.column-dialog .editor-footer button:first-child');
 await click('.column-dialog .primary');
 assert.ok(await p.locator('#rules tr:first-child td:nth-child(9)').isVisible());
+const previewIPS = r=>r.fulfill({json:{enabled:true,ips_hooked:true,failure_policy:'closed',runtime:{
+ running:true,interfaces:['eth0'],mode:'ips',file_ioc_snapshot:'a'.repeat(64)
+}}});
+await p.route('**/api/v1/ids/state',previewIPS);
+await p.evaluate(()=>openRule(snapshot.config.rules[0]));
+for(const side of ['source','destination'])await p.check('#rule-form [name='+side+'_invert]');
+await click('#rule-form [type=submit]');
+assert.match(await p.innerText('#rule-error'),/Откуда/);
+await fill('#rule-form [name=source]','192.0.2.10');
+await click('#rule-form [type=submit]');
+assert.match(await p.innerText('#rule-error'),/Куда/);
+await fill('#rule-form [name=destination]','198.51.100.0/24');
+await fill('#rule-form [name=destination_port]','80');
+await p.selectOption('#rule-form [name=inspection_mode]','custom');
+await p.selectOption('#rule-form [name=inspection_signatures]','alert');
+await p.selectOption('#rule-form [name=inspection_files]','drop');
+await p.waitForFunction(()=>document.querySelector('#inspection-note').textContent.includes('отказе очереди'));
+await p.evaluate(()=>document.querySelector('#rule-form [name=source_invert]').scrollIntoView({block:'center'}));
+assert.equal(await p.innerText('#rule-error'),'');
+await shot('rule-inversion');
+await p.evaluate(()=>document.querySelector('#rule-inspection').scrollIntoView({block:'center'}));
+await shot('rule-inspection');
+assert(await p.locator('#rule-form option[value=fast]').isDisabled());
+await click('#rule-form [type=submit]');
+assert.deepEqual(await p.evaluate(()=>snapshot.config.rules[0].inspection),{signatures:'alert',files:'drop'});
+assert.match(await p.innerText('#rules'),/IOC · блокировка/);
+assert.equal(await p.evaluate(()=>snapshot.config.rules[0].source),'192.0.2.10/32');
+assert.match(await p.innerText('#rules'),/НЕ/);
+await p.evaluate(()=>openRule(snapshot.config.rules[0],true));
+assert.equal(await p.inputValue('#rule-form [name=inspection_files]'),'drop');
+for(const side of ['source','destination'])assert(await p.isChecked('#rule-form [name='+side+'_invert]'));
+await click('#rule-form [data-rule-action=drop]');
+assert(!await p.isVisible('#rule-inspection'));
+await click('#rule-reset');
+await p.evaluate(()=>openRule(snapshot.config.rules[0]));
+for(const side of ['source','destination']){
+ await p.uncheck('#rule-form [name='+side+'_invert]');
+ await fill('#rule-form [name='+side+']','');
+}
+await fill('#rule-form [name=destination_port]','443');
+await p.selectOption('#rule-form [name=inspection_mode]','inherit');
+await click('#rule-form [type=submit]');
+assert.equal(await p.evaluate(()=>snapshot.config.rules[0].inspection),undefined);
+await p.unroute('**/api/v1/ids/state',previewIPS);
 await p.route('**/api/v1/policy/quarantine',r=>r.fulfill({json:{enabled:true,active:[{ip:'203.0.113.1',sid:101,until:new Date().toISOString()}]}}));
 await go('quarantine');
 await p.waitForSelector('#ban-active tbody button');
@@ -379,6 +423,7 @@ await p.unroute('**/api/v1/metrics/history*');
 const iocTime=Math.floor(Date.now()/1000);
 await p.route('**/api/v1/ids/state',r=>r.fulfill({json:{enabled:true,ips_hooked:true,runtime:{
  running:true,mode:'ips',interfaces:['eth0'],file_ioc_snapshot:'a'.repeat(64),
+ inspections:[{profile:{signatures:'alert',files:'drop'},queue:43110,running:true,files:{hashed:95,alerts:1}}],
  file_activity:{hashes:72000,hashed:297,incomplete:4,alerts:1,started:iocTime-7213,last_file:iocTime-12,last_alert:iocTime-840}
 }}}));
 await p.route('**/api/v1/ids/alerts?ioc=1',r=>r.fulfill({json:[{at:new Date((iocTime-840)*1000).toISOString(),

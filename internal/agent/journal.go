@@ -61,7 +61,7 @@ func (d *diskJournal) load() (journal, error) {
 	if err = json.Unmarshal(raw, &j); err != nil {
 		return j, err
 	}
-	if j.Version < 1 || j.Version > 19 {
+	if j.Version < 1 || j.Version > 20 {
 		return j, fmt.Errorf("unsupported journal version %d", j.Version)
 	}
 	if j.Pending != nil && ((j.Pending.Record.Kind == "network") != (j.Pending.Network != nil)) {
@@ -89,6 +89,10 @@ func (d *diskJournal) load() (journal, error) {
 	return j, nil
 }
 func (d *diskJournal) save(j journal) error {
+	// Older agents do not understand the profile label namespace or listeners.
+	if j.FirewallConfig.RequiresRuleV20() || (j.Pending != nil && j.Pending.FirewallConfig.RequiresRuleV20()) {
+		j.Version = max(j.Version, 20)
+	}
 	// Older agents must not interpret a packed list as an empty filter.
 	if j.XDPConfirmed != nil && j.XDPConfirmed.Feed != nil && j.XDPConfirmed.Feed.UsesPackedIPs() ||
 		j.FirewallConfig != nil && j.FirewallConfig.SecurityFeed != nil && j.FirewallConfig.SecurityFeed.UsesPackedIPs() ||

@@ -218,6 +218,9 @@ func (m *Manager) plan(c policy.Config, revision int64) (Plan, error) {
 	if err != nil {
 		return Plan{}, err
 	}
+	if err = m.checkInspections(&c); err != nil {
+		return Plan{}, err
+	}
 	if err = m.validateLAN(); err != nil {
 		return Plan{}, err
 	}
@@ -233,6 +236,9 @@ func (m *Manager) plan(c policy.Config, revision int64) (Plan, error) {
 		return Plan{}, err
 	}
 	warnings := []string{"Доступ к панели через LAN защищён системным правилом перед пользовательскими правилами.", "Другие таблицы nftables и сетевые настройки могут ограничить доступ независимо от GFW.", "После применения подтвердите доступ до окончания таймера, иначе агент восстановит предыдущие правила."}
+	if len(c.InspectionProfiles()) > 0 {
+		warnings = append(warnings, "Suricata проверяет оба направления соединения. Каждая комбинация действий запускает отдельный сенсор. Проверьте запас памяти и политику отказа IPS.")
+	}
 	if f := c.SecurityFeed; f != nil {
 		warnings = append(warnings, fmt.Sprintf("Security Feed: %d сетей, %d исключений; блокировка транзита по адресу источника или назначения.", len(f.Values), len(f.Exceptions)))
 	}
@@ -335,7 +341,10 @@ func (m *Manager) apply(req ApplyRequest) (Record, error) {
 	}
 	// Once the durable intent exists, client cancellation cannot interrupt the
 	// transaction. Ambiguous nft timeouts always trigger compensating rollback.
-	if err = m.pauseFlow(); err == nil {
+	if err = m.syncInspections(p.FirewallConfig, m.j.FirewallConfig, true); err == nil {
+		err = m.pauseFlow()
+	}
+	if err == nil {
 		err = m.replaceFirewall(p.Target, p.FirewallConfig)
 	}
 	if err == nil {
@@ -448,6 +457,9 @@ func (m *Manager) rollback(reason string) (Record, error) {
 		}
 	} else {
 		err = m.replaceFirewall(p.Previous, m.j.FirewallConfig)
+		if err == nil && m.ipsConfirmed != nil {
+			err = m.syncInspections(m.j.FirewallConfig, p.FirewallConfig, false)
+		}
 	}
 	if err == nil && p.Network == nil && p.Services == nil && p.WireGuard == nil && p.OpenVPN == nil && p.IPsec == nil && p.IDS == nil && p.XDP == nil {
 		var actual Snapshot
@@ -602,6 +614,9 @@ func (m *Manager) confirm(id string) (Record, error) {
 		var current Snapshot
 		current, err = m.backend.Snapshot()
 		drift = current != p.Observed
+		if err == nil && !drift && p.FirewallConfig != nil {
+			err = m.checkInspections(p.FirewallConfig)
+		}
 		if err == nil && !drift {
 			err = m.verifyFlow()
 		}
@@ -657,6 +672,13 @@ func (m *Manager) confirm(id string) (Record, error) {
 	if err = m.save(m.j); err != nil {
 		m.j = old
 		return Record{}, fmt.Errorf("confirmation not durable: %w", err)
+	}
+	if p.FirewallConfig != nil {
+		// The committed table cannot dispatch to retired listeners. Surface any
+		// cleanup error without rolling back an already durable confirmation.
+		if err := m.syncInspections(p.FirewallConfig, old.FirewallConfig, false); err != nil {
+			return r, fmt.Errorf("политика подтверждена, ошибка освобождения очереди Suricata: %w", err)
+		}
 	}
 	if p.IDS != nil {
 		m.ipsConfirmed = nil
