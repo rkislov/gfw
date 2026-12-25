@@ -162,6 +162,8 @@ func run() error {
 	}
 	api.EnableFESS(ctx, reserved...)
 	defer api.CloseFESS()
+	api.StartHTTPS()
+	defer api.CloseHTTPS()
 	if err := api.EnableTraffic(filepath.Join(*data, "traffic")); err != nil {
 		slog.Error("traffic logging unavailable", "error", err)
 	}

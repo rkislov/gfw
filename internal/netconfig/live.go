@@ -254,3 +254,12 @@ func (l Linux) live() (map[string]RuntimeLink, []RuntimeRoute, error) {
 	}
 	return out, routes, nil
 }
+
+// ProtectedLinks resolves the full live LAN dependency graph before tuning.
+func (l Linux) ProtectedLinks() ([]string, error) {
+	live, _, err := l.live()
+	if err != nil {
+		return nil, err
+	}
+	return protected(live, l.LAN)
+}

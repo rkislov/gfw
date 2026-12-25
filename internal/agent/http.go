@@ -46,6 +46,7 @@ func jsonRequestLimit(w http.ResponseWriter, r *http.Request, v any, limit int64
 func Handler(m *Manager) http.Handler {
 	mux := http.NewServeMux()
 	registerTraffic(mux, m)
+	registerDownload(mux, m)
 	registerMonitor(mux, m)
 	registerDiagnostics(mux, m)
 	registerConnections(mux, m)
@@ -113,11 +114,23 @@ func Handler(m *Manager) http.Handler {
 		return true
 	}
 
+	mux.HandleFunc("POST /v1/sysctl/adapters/{action}", func(w http.ResponseWriter, r *http.Request) {
+		if !enabled(w) {
+			return
+		}
+		var in tuning.Request
+		if jsonRequest(w, r, &in) != nil {
+			jsonResponse(w, 400, map[string]string{"error": "invalid adapter request"})
+			return
+		}
+		v, e := m.adaptersRun(r.PathValue("action"), in)
+		call(w, v, e)
+	})
 	mux.HandleFunc("GET /v1/sysctl", func(w http.ResponseWriter, r *http.Request) {
 		if !enabled(w) {
 			return
 		}
-		p, err := tuning.Execute("plan", "")
+		p, err := tuning.ExecuteProfile("plan", "", r.URL.Query().Get("profile"))
 		call(w, p, err)
 	})
 	mux.HandleFunc("POST /v1/sysctl/{action}", func(w http.ResponseWriter, r *http.Request) {
@@ -126,7 +139,8 @@ func Handler(m *Manager) http.Handler {
 		}
 		action := r.PathValue("action")
 		var in struct {
-			Token string `json:"token"`
+			Profile string `json:"profile"`
+			Token   string `json:"token"`
 		}
 		if action != "apply" && action != "restore" || jsonRequest(w, r, &in) != nil {
 			jsonResponse(w, 400, map[string]string{"error": "invalid sysctl request"})
@@ -138,7 +152,7 @@ func Handler(m *Manager) http.Handler {
 			call(w, nil, ErrConflict)
 			return
 		}
-		p, err := tuning.Execute(action, in.Token)
+		p, err := tuning.ExecuteProfile(action, in.Token, in.Profile)
 		call(w, p, err)
 	})
 
@@ -172,6 +186,17 @@ func Handler(m *Manager) http.Handler {
 		}
 		v, e := m.IDSApply(in)
 		call(w, v, e)
+	})
+	mux.HandleFunc("GET /v1/ids/tls", func(w http.ResponseWriter, r *http.Request) {
+		if !enabled(w) {
+			return
+		}
+		v, ok := m.ids.(interface{ TLSLog() []ids.TLSEvent })
+		if !ok {
+			jsonResponse(w, 503, map[string]string{"error": "Suricata недоступна"})
+			return
+		}
+		call(w, v.TLSLog(), nil)
 	})
 	mux.HandleFunc("GET /v1/ids/alerts", func(w http.ResponseWriter, r *http.Request) {
 		if !enabled(w) {

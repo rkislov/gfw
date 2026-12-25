@@ -130,6 +130,9 @@ func (m *Manager) NetworkApply(req NetworkRequest) (Record, error) {
 	req.Config = netconfig.Canonical(req.Config)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.adapters.Pending() {
+		return Record{}, ErrConflict
+	}
 	if m.stopping {
 		return Record{}, fmt.Errorf("%w: agent shutting down", ErrConflict)
 	}

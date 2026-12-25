@@ -5,6 +5,7 @@ let sysctlBusy = false;
 
 function renderSysctl() {
   $('sysctl-plan').disabled = sysctlBusy;
+  $('kernel-profile').disabled=sysctlBusy||!!sysctlPlan?.managed;
   $('sysctl-apply').disabled = sysctlBusy || !sysctlPlan || sysctlPlan.managed || !sysctlPlan.settings.some(v => v.target > v.current);
   $('sysctl-restore').disabled = sysctlBusy || !sysctlPlan?.managed;
   const list = $('sysctl-settings');
@@ -29,8 +30,8 @@ async function refreshSysctl(action) {
   renderSysctl();
   try {
     sysctlPlan = action
-      ? await api('/sysctl/' + action, {method: 'POST', body: JSON.stringify({token: sysctlPlan?.token || ''})})
-      : await api('/sysctl');
+      ? await api('/sysctl/' + action, {method: 'POST', body: JSON.stringify({profile:$('kernel-profile').value,token: sysctlPlan?.token || ''})})
+      : await api('/sysctl?profile='+$('kernel-profile').value);
     if (action) message(action === 'apply' ? 'Профиль sysctl применён и сохранён.' : 'Прежние значения sysctl восстановлены.');
   } catch (e) {
     sysctlPlan = null;
@@ -41,6 +42,7 @@ async function refreshSysctl(action) {
   }
 }
 
+$('kernel-profile').onchange=()=>void refreshSysctl();
 $('sysctl-plan').addEventListener('click', () => void refreshSysctl());
 $('sysctl-apply').addEventListener('click', () => void refreshSysctl('apply'));
 $('sysctl-restore').addEventListener('click', () => void refreshSysctl('restore'));

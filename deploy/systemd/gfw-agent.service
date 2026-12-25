@@ -33,7 +33,7 @@ ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictAddressFamilies=AF_UNIX AF_PACKET AF_NETLINK AF_INET AF_INET6
-ReadWritePaths=/var/lib/gfw-agent /run /etc/net/ifaces /proc/sys/net/ipv6/conf /etc/sysctl.d -/proc/sys/net/core/somaxconn -/proc/sys/net/core/netdev_max_backlog -/proc/sys/net/netfilter/nf_conntrack_max
+ReadWritePaths=/var/lib/gfw-agent /run /etc/net/ifaces /proc/sys/net/ipv6/conf /etc/sysctl.d -/proc/sys/net/core/netdev_budget -/proc/sys/net/core/netdev_budget_usecs -/proc/sys/net/core/somaxconn -/proc/sys/net/core/netdev_max_backlog -/proc/sys/net/netfilter/nf_conntrack_max
 
 [Install]
 WantedBy=multi-user.target

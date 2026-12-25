@@ -52,6 +52,9 @@ func cleanText(s string, limit int) string {
 }
 
 func parseEVE(raw []byte, hash string, counters *fileCounters) (Alert, bool) {
+	return parseSensorEVE(raw, hash, counters, nil)
+}
+func parseSensorEVE(raw []byte, hash string, counters *fileCounters, history *tlsHistory) (Alert, bool) {
 	var e struct {
 		AppProto   string   `json:"app_proto"`
 		File       fileInfo `json:"fileinfo"`
@@ -72,6 +75,9 @@ func parseEVE(raw []byte, hash string, counters *fileCounters) (Alert, bool) {
 	}
 	if json.Unmarshal(raw, &e) != nil {
 		return Alert{}, false
+	}
+	if e.EventType == "tls" && history != nil {
+		return Alert{}, history.observe(raw)
 	}
 	if e.EventType == "fileinfo" {
 		counters.observe(e.AppProto, e.File)

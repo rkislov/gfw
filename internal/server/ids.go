@@ -27,6 +27,16 @@ func (s *Server) idsRoutes(api *http.ServeMux) {
 	api.HandleFunc("POST /api/v1/ids/changes/{id}/confirm", s.confirm)
 	api.HandleFunc("POST /api/v1/ids/changes/{id}/rollback", s.rollback)
 	api.HandleFunc("GET /api/v1/ids/alerts", s.idsAlerts)
+	api.HandleFunc("GET /api/v1/ids/tls", func(w http.ResponseWriter, r *http.Request) {
+		v := []ids.TLSEvent{}
+		if s.AgentSocket != "" {
+			if e := agentclient.Call(r.Context(), s.AgentSocket, "GET", "/v1/ids/tls", nil, &v); e != nil {
+				s.agentError(w, e)
+				return
+			}
+		}
+		respond(w, 200, v)
+	})
 	api.HandleFunc("GET /api/v1/ids/logs", s.idsLogs)
 }
 

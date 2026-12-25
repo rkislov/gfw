@@ -16,7 +16,7 @@ func (r *Runtime) queueNumber() int {
 }
 
 func (r *Runtime) worker(p inspection.Profile) *Runtime {
-	return &Runtime{path: r.path, work: r.work, db: r.db, uid: r.uid, gid: r.gid, profile: p}
+	return &Runtime{tlsLog: r.tlsLog, path: r.path, work: r.work, db: r.db, uid: r.uid, gid: r.gid, profile: p}
 }
 
 // Each unique combination owns one NFQUEUE, independently of the rule count.

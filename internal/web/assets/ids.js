@@ -200,7 +200,7 @@ function idsConfig() {
   const enabled = idsPolicies();
   const ips = enabled.some(s => s.value === 'ips');
   return {
-    enabled: form.has('enabled'),
+    enabled: form.has('enabled'), tls_log:form.has('tls_log'),
     file_ioc_snapshot: form.get('file_ioc_snapshot'),
     mode: ips ? 'ips' : 'ids',
     failure_policy: ips ? form.get('failure_policy') : '',
@@ -259,6 +259,7 @@ function renderIDS(links) {
   const c = idsDraft.config;
   idsSources(true);
   idsForm.elements.enabled.checked = c.enabled;
+  idsForm.elements.tls_log.checked=!!c.tls_log;
   idsForm.elements.auto_et.checked = !!c.auto_et;
   idsForm.elements.auto_ioc.checked = !!c.auto_ioc;
   idsForm.elements.update_hours.value = c.update_hours || 24;

@@ -26,6 +26,7 @@ import (
 )
 
 type Runtime struct {
+	tlsLog   *tlsHistory
 	workers  map[inspection.Profile]*Runtime
 	profile  inspection.Profile
 	passive  *Runtime
@@ -151,8 +152,9 @@ func NewRuntime(path, work, state string, uid, gid uint32) (*Runtime, error) {
 	if err != nil {
 		return fail(err)
 	}
-	secondary := &Runtime{path: path, work: work, db: db, uid: uid, gid: gid}
-	return &Runtime{path: path, work: work, db: db, lock: lock, uid: uid, gid: gid, passive: secondary}, nil
+	history := &tlsHistory{}
+	secondary := &Runtime{tlsLog: history, path: path, work: work, db: db, uid: uid, gid: gid}
+	return &Runtime{tlsLog: history, path: path, work: work, db: db, lock: lock, uid: uid, gid: gid, passive: secondary}, nil
 }
 
 func interfaces(c Config) ([]int, error) {
@@ -306,8 +308,14 @@ outputs:
             payload: no
             packet: no
 `, "["+strings.Join(c.HomeNet, ",")+"]", filepath.Join(dir, "output"), dir, filepath.Join(dir, "classification.config"), filepath.Join(dir, "reference.config"), pendingPackets, yesNo(c.Inline()), filepath.Join(dir, "eve.sock"))
+	if c.TLSLog {
+		b.WriteString("        - tls:\n            extended: yes\n            session-resumption: yes\n")
+	}
 	if c.FileIOC != nil {
 		b.WriteString("        - files:\n            force-magic: no\n")
+	}
+	if c.TLSLog {
+		b.WriteString("app-layer:\n  protocols:\n    tls:\n      enabled: yes\n      ja3-fingerprints: yes\n      ja4-fingerprints: yes\n")
 	}
 	if c.Inline() {
 		fmt.Fprintf(&b, "nfq:\n  mode: accept\n  fail-open: %s\n", yesNo(c.FailurePolicy == "open"))
@@ -471,7 +479,7 @@ func (r *Runtime) collect(sock *net.UnixConn, hash string, files *fileCounters) 
 				r.dropped.Add(1)
 				continue
 			}
-			e, ok := parseEVE(buf[:n], hash, files)
+			e, ok := parseSensorEVE(buf[:n], hash, files, r.tlsLog)
 			if !ok {
 				r.dropped.Add(1)
 				continue
@@ -770,3 +778,4 @@ func (r *Runtime) Close() error {
 	}
 	return errors.Join(r.db.Close(), r.lock.Close())
 }
+func (r *Runtime) TLSLog() []TLSEvent { return r.tlsLog.list() }

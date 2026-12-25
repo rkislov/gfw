@@ -41,6 +41,7 @@ type session struct {
 const sessionLifetime = 30 * 24 * time.Hour
 
 type Server struct {
+	https                 httpsService
 	mirror                mirrorState
 	dataDir               string
 	backups               *http.Client
@@ -131,6 +132,7 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("POST /api/v1/ha/preview", s.previewHA)
 	s.identityRoutes(api)
 	s.sysctlRoutes(api)
+	s.httpsRoutes(api)
 	s.pkiRoutes(api)
 	s.proxyRoutes(api)
 	s.feedRoutes(api)
@@ -398,7 +400,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, map[string]bool{"ok": true})
 }
 
-var version = "0.22.7-dev.46.6"
+var version = "0.22.7-dev.53"
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.Store.Read(r.Context())

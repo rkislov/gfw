@@ -24,6 +24,7 @@ import (
 	"github.com/rkislov/gfw/internal/policy"
 	"github.com/rkislov/gfw/internal/services"
 	"github.com/rkislov/gfw/internal/traffic"
+	"github.com/rkislov/gfw/internal/tuning"
 	"github.com/rkislov/gfw/internal/wireguard"
 	"github.com/rkislov/gfw/internal/xdpguard"
 )
@@ -108,6 +109,8 @@ type Plan struct {
 	Warnings        []string      `json:"warnings"`
 }
 type Manager struct {
+	adapters     *tuning.Controller
+	adapterIP    string
 	bans         quarantineState
 	banSync      bool
 	banCursor    int64
@@ -842,7 +845,7 @@ func (m *Manager) Tick() error {
 		_, err := m.rollback("confirmation timeout or recovery retry")
 		return err
 	}
-	result := errors.Join(m.maintainQuarantine(), m.maintainSchedules(), m.maintainXDP(), m.maintainFlow(), m.maintainMultiWAN())
+	result := errors.Join(m.adapters.Expire(m.now(), false), m.maintainQuarantine(), m.maintainSchedules(), m.maintainXDP(), m.maintainFlow(), m.maintainMultiWAN())
 	if m.openvpn != nil {
 		result = errors.Join(result, m.openvpn.Maintain(m.openVPNActive()))
 	}
@@ -859,5 +862,5 @@ func (m *Manager) Shutdown() error {
 	if m.j.Pending != nil {
 		_, err = m.rollback("agent shutdown: unconfirmed change")
 	}
-	return errors.Join(err, m.pauseFlow())
+	return errors.Join(err, m.adapters.Expire(m.now(), true), m.pauseFlow())
 }

@@ -23,7 +23,11 @@ const titles = {
   backupSchedule: ['Расписание копий',''],
   backupHistory: ['История изменений',''],
   users: ['Пользователи и вход', 'Учётные записи, источники паролей и назначения VPN.'],
-  sysctl: ['Производительность', 'Параметры очередей и conntrack по ресурсам Linux-узла.'],
+  adapters:['Сетевые адаптеры','Проверьте расчёт, примените на 90 секунд и подтвердите доступ. Профиль действует до перезагрузки.'],
+  accelerators:['Ускорители','Возможности узла и результаты локальных тестов.'],
+  tlslog:['Метаданные TLS','Последние сеансы Suricata. Для сбора включите журнал TLS в настройках IDS / IPS.'],
+  tlsproxy:['HTTPS-прокси','Явный прокси для управляемых клиентов с доверенным центром сертификации.'],
+  sysctl: ['Ядро Linux', 'Параметры очередей и conntrack по ресурсам Linux-узла.'],
   portal: ['Личный кабинет', 'Второй фактор и персональные профили VPN.'],
   overview: ['Обзор системы', 'Состояние устройства и последние изменения конфигурации.'],
   setup: ['Мастер подключения', 'Базовая настройка LAN, DHCP, DNS и доступа в интернет.'],
@@ -132,6 +136,7 @@ function page(name) {
   if (name === 'portal') void refreshPortal();
   if (name === 'audit') { void refreshSIEM(); void refreshAudit(); }
   if (name === 'users') void refreshIdentityUsers();
+  performanceView.page(name);
   if (name === 'sysctl') void refreshSysctl();
   if (view === 'ipsec' && typeof refreshIPsec === 'function') void refreshIPsec().then(() => {
     if (location.hash === '#ikelog') $('ipsec-logs').click();

@@ -21,8 +21,9 @@ const lockPath = "/var/lib/gfw-agent/sysctl.lock"
 
 type system struct{ proc, config, lock string }
 
-func Execute(action, token string) (Plan, error) {
-	return (system{"/proc", config, lockPath}).execute(action, token)
+func Execute(action, token string) (Plan, error) { return ExecuteProfile(action, token, "") }
+func ExecuteProfile(action, token, profile string) (Plan, error) {
+	return (system{"/proc", config, lockPath}).executeProfile(action, token, profile)
 }
 
 func (s system) read(key string) (uint64, error) {
@@ -61,7 +62,7 @@ func (s system) baseline() ([]Setting, error) {
 	return settings, nil
 }
 
-func (s system) plan(baseline []Setting) (Plan, error) {
+func (s system) plan(baseline []Setting, profile string) (Plan, error) {
 	raw, err := os.ReadFile(filepath.Join(s.proc, "meminfo"))
 	p := Plan{CPUs: runtime.NumCPU(), Settings: []Setting{}, Skipped: []string{}, Managed: len(baseline) != 0}
 	if err != nil {
@@ -80,6 +81,21 @@ func (s system) plan(baseline []Setting) (Plan, error) {
 		return p, errors.New("не удалось определить объём памяти")
 	}
 	targets := recommendation(p.MemoryMiB, p.CPUs)
+	switch profile {
+	case "", "auto":
+	case "latency":
+		targets[1] = 1000
+		targets[3] = 300
+		targets[4] = 2000
+	case "throughput":
+		targets[1] = min(32768, targets[1]*2)
+		targets[3] = min(1600, targets[3]*2)
+		targets[4] = min(6000, targets[4]*2)
+	case "firewall":
+		targets[3] = max(600, targets[3])
+	default:
+		return p, errors.New("неизвестный профиль ядра")
+	}
 	for i, key := range keys {
 		current, err := s.read(key)
 		if errors.Is(err, os.ErrNotExist) {
@@ -177,6 +193,9 @@ func (s system) restore(settings []Setting) error {
 }
 
 func (s system) execute(action, token string) (Plan, error) {
+	return s.executeProfile(action, token, "")
+}
+func (s system) executeProfile(action, token, profile string) (Plan, error) {
 	f, err := os.OpenFile(s.lock, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return Plan{}, err
@@ -189,7 +208,7 @@ func (s system) execute(action, token string) (Plan, error) {
 	if err != nil {
 		return Plan{}, err
 	}
-	p, err := s.plan(before)
+	p, err := s.plan(before, profile)
 	if err != nil {
 		return Plan{}, err
 	}
@@ -230,5 +249,5 @@ func (s system) execute(action, token string) (Plan, error) {
 	if err != nil {
 		return Plan{}, err
 	}
-	return s.plan(settings)
+	return s.plan(settings, profile)
 }

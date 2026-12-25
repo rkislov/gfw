@@ -18,6 +18,7 @@ import (
 const QueueNumber = 43013
 
 type Config struct {
+	TLSLog bool `json:"tls_log,omitempty"`
 	// Derived from the confirmed firewall at the agent boundary, never from an IDS request.
 	Profiles []inspection.Profile `json:"-"`
 	ET       *Subscription        `json:"et,omitempty"`

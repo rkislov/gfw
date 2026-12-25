@@ -139,7 +139,7 @@ const panelNav = (() => {
     ['chart','Отчёты',{security:'Центр безопасности',health:'Система',bandwidth:'Трафик и XDP',analytics:'Аналитика трафика',queries:'Запросы DNS'}],
     ['system','Система',{
       updates:'Обновления', plugins:'Плагины', 'Доступ':{access:'Роли и сеансы',users:'Пользователи и вход'}, 'Конфигурация':{setup:'Мастер подключения',backups:'Резервные копии',backupSchedule:'Расписание копий',backupHistory:'История изменений'},
-      'Маршрутизация':modules.routing, 'Настройки':{sysctl:'Производительность',logsettings:'Сбор и ClickHouse'},
+      'Маршрутизация':modules.routing, 'Производительность':{adapters:'Сетевые адаптеры',sysctl:'Ядро Linux',accelerators:'Ускорители'},'Настройки':{logsettings:'Сбор и ClickHouse'},
       'Доверие':{pki:'Сертификаты и ACME'}, 'Журналы':{journal:'Журнал действий',audit:'Аудит и SIEM'},
       'Диагностика':{readiness:'Готовность системы',running:'Состояние служб',incidents:'История событий',notifications:'Уведомления и восстановление'}
     }],
@@ -154,11 +154,11 @@ const panelNav = (() => {
     ['vpn','VPN',{IPsec:modules.ipsec,OpenVPN:modules.openvpn,WireGuard:modules.wireguard}],
     ['services','Службы',{
       'DHCP · GoDHCP':modules.dhcp,relay:modules.netservices.relay, 'NTP':{ntp:modules.netservices.ntp,ntplog:'Журнал запросов NTP'},ra:modules.netservices.ra, 'DNS · GoDNS':{dns:modules.dns.dns,dnsblocks:modules.dns.dnsblocks,zones:modules.dns.zones},
-      'Suricata · IDS / IPS':modules.ids, feed:'Security Feed',fess:'Reverse proxy и WAF', nginx:'Nginx', haproxy:'HAProxy'
+      'Suricata · IDS / IPS':modules.ids,'TLS':{tlslog:'Метаданные TLS',tlsproxy:'HTTPS-прокси'}, feed:'Security Feed',fess:'Reverse proxy и WAF', nginx:'Nginx', haproxy:'HAProxy'
     }]
   ];
   const related = [
-    ['ntp','ntplog'], ['backups','backupSchedule','backupHistory'],
+    ['adapters','sysctl','accelerators'],['tlslog','tlsproxy'],['ntp','ntplog'], ['backups','backupSchedule','backupHistory'],
     ...Object.values(modules).filter(items => items !== modules.netservices).map(items => Object.keys(items)),
     ['running','incidents','notifications'], ['health','bandwidth','analytics'], ['objects','addresses','ports'], ['redirect','nat'], ['diagnose','limits'],
     ['processing','flow','xdp','qos'], ['traffic','states','logsettings']

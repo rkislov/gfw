@@ -450,8 +450,36 @@ assert.match(await p.innerText('#ids-alerts'),/3980003/);
 await shot('ioc-journal');
 await p.unroute('**/api/v1/services/state');
 await p.unroute('**/api/v1/xdp/state');
+await p.route('**/api/v1/sysctl/adapters/plan',r=>r.fulfill({json:[{
+ name:'eth0',driver:'virtio_net',family:'VM',mac:'02:00:00:00:01:01',profile:'vm',numa:'0',cpu:'0 1 2 3',rx:4,tx:4,
+ changes:[{key:'gro',before:'0',after:'1',writable:true},{key:'rx-hashing',before:'1',after:'1',writable:false}],
+ counters:{rx_packets:531205,tx_packets:85312,rx_dropped:0,tx_dropped:0,rx_errors:0,tx_errors:0}}]}));
+await go('adapters');
+await p.waitForSelector('#nic-table tbody tr');
+assert.equal(await p.isEnabled('#nic-apply'),true);
+await shot('adapters');
+await go('accelerators');await click('#hw-run');
+await p.waitForSelector('#hw-rates tbody tr');
+await shot('accelerators');
+await p.route('**/api/v1/ids/tls',r=>r.fulfill({json:[{
+ at:'2026-12-24T18:24:15Z',client:'10.2.0.10',server:'192.0.2.15',sni:'download.example.org',version:'TLS 1.3',ja3:'',ja4:'',subject:'',issuer:'',fingerprint:''}]}));
+await go('tlslog');
+await p.waitForSelector('#tls-rows tbody tr');
+await fill('#tls-filter','no-match');
+assert.equal(await p.locator('#tls-rows tbody tr').count(),0);
+await fill('#tls-filter','example.org');
+await shot('tlslog');
+await go('tlsproxy');await click('#https-ca');
+await p.waitForFunction(()=>!document.querySelector('#https-cert').disabled);
+await fill('#https-form [name=listen]','127.0.0.1:39119');
+await fill('#https-form [name=clients]','127.0.0.1/32');
+await fill('#https-form [name=inspect]','download.example.org');
+await fill('#https-form [name=bypass]','login.example.org');
+await click('#https-save');
+await p.waitForFunction(()=>document.querySelector('#https-error').textContent.includes('сохранена'));
+await shot('tlsproxy');
 await p.setViewportSize({width:390,height:844});
-for (const key of ['firewall','quarantine','nginx','haproxy','vrrp','setup','pki','security','access','journal','readiness','plugins','traffic','qos','analytics','diagnose','ports','nat','peers','zones','pools','dns','dnsblocks','ntplog','ioclog']){
+for (const key of ['adapters','accelerators','tlsproxy','tlslog','firewall','quarantine','nginx','haproxy','vrrp','setup','pki','security','access','journal','readiness','plugins','traffic','qos','analytics','diagnose','ports','nat','peers','zones','pools','dns','dnsblocks','ntplog','ioclog']){
  await go(key);
  await p.waitForTimeout(140);
  const width=await p.evaluate(()=>document.documentElement.scrollWidth);console.log(key,width);
@@ -466,6 +494,7 @@ await op.fill('#personal-login [name=password]','isolated test observer');
 await op.click('#personal-login button');await op.waitForSelector('#report-form');
 assert.equal(await op.isVisible('#geo-form'),false);
 assert.equal(await op.locator('#navigation a[data-page=plugins]').count(),0);
+for (const route of ['pki/https','ids/tls','sysctl/hardware'])assert.equal(await op.evaluate(async route=>(await fetch('/api/v1/'+route)).status,route),403);
 assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/policy/quarantine')).status),403);
 assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/plugins')).status),403);
 assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/services/dns-blocks')).status),403);

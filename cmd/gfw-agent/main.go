@@ -292,6 +292,11 @@ func run() error {
 				defer guard.Deactivate()
 			}
 		}
+		if *netEnabled {
+			if err = manager.EnableAdapters(*stateDir, *ipPath); err != nil {
+				slog.Error("adapter recovery", "error", err)
+			}
+		}
 		if err = manager.Recover(); err != nil {
 			return err
 		}

@@ -167,6 +167,9 @@ func (m *Manager) XDPApply(req XDPRequest) (Record, error) {
 	digest := hex.EncodeToString(sum[:])
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.adapters.Pending() {
+		return Record{}, ErrConflict
+	}
 	if m.xdp == nil || m.stopping {
 		return Record{}, errors.New("ранняя фильтрация XDP недоступна")
 	}

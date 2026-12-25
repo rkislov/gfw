@@ -107,6 +107,9 @@ func allowedIDSUpdate(old, next ids.Config) bool {
 func (m *Manager) IDSApply(req IDSRequest) (Record, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.adapters.Pending() {
+		return Record{}, ErrConflict
+	}
 	if m.stopping || m.ids == nil {
 		return Record{}, fmt.Errorf("%w: IDS backend disabled or agent stopping", ErrConflict)
 	}

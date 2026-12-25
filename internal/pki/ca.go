@@ -121,7 +121,11 @@ func certificateEntry(name, kind, ca, usage string, cert, key []byte, now time.T
 func validTitle(s string) bool {
 	return len(strings.TrimSpace(s)) > 0 && len(s) <= 200 && !strings.ContainsAny(s, "\x00\r\n")
 }
-func (m *Manager) CreateCA(r CARequest) (Certificate, error) {
+func (m *Manager) CreateCA(r CARequest) (Certificate, error) { return m.createCA(r, "ca") }
+func (m *Manager) CreateInspectionCA() (Certificate, error) {
+	return m.createCA(CARequest{Name: "GFW HTTPS inspection", CommonName: "GFW managed HTTPS inspection", Days: 730}, "inspection")
+}
+func (m *Manager) createCA(r CARequest, kind string) (Certificate, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !validTitle(r.Name) || !validTitle(r.CommonName) || r.Days < 1 || r.Days > 3650 {
@@ -141,7 +145,7 @@ func (m *Manager) CreateCA(r CARequest) (Certificate, error) {
 	if e != nil {
 		return Certificate{}, e
 	}
-	record, e := certificateEntry(r.Name, "ca", "", "ca", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), keyPEM, now)
+	record, e := certificateEntry(r.Name, kind, "", "ca", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), keyPEM, now)
 	if e != nil {
 		return Certificate{}, e
 	}
