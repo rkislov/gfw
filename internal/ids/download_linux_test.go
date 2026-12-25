@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -35,6 +36,9 @@ func TestDownloadSensor(t *testing.T) {
 	v, e := b.ScanDownload(ctx, c, d)
 	if e != nil || !v.IOC || len(v.SIDs) != 2 {
 		t.Fatalf("%+v %v", v, e)
+	}
+	if dirs, err := filepath.Glob(filepath.Join(dir, "ids-*")); err != nil || len(dirs) != 0 {
+		t.Fatalf("scan left runtime files: %v %v", dirs, err)
 	}
 	d.Data = make([]byte, MaxDownload)
 	v, e = b.ScanDownload(ctx, c, d)

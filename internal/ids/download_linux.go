@@ -109,7 +109,7 @@ func (r *Runtime) ScanDownload(ctx context.Context, c Config, d Download) (Verdi
 	if unix.Statfs(r.work, &fs) != nil || fs.Type != unix.TMPFS_MAGIC {
 		return v, errors.New("для проверки требуется tmpfs")
 	}
-	dir, e := r.stage(c)
+	dir, e := r.stageOutput(c, true)
 	if e != nil {
 		return v, e
 	}
@@ -156,6 +156,19 @@ outputs:
 	if e = os.Chmod(path, 0640); e != nil {
 		return v, e
 	}
+	// Hold the original descriptor throughout the scan. Only the sensor
+	// group can append output, including with the service umask of 0077.
+	f, e := os.OpenFile(filepath.Join(dir, "output", "eve.json"), os.O_CREATE|os.O_EXCL|os.O_RDONLY|unix.O_NOFOLLOW, 0600)
+	if e != nil {
+		return v, e
+	}
+	defer f.Close()
+	if e = f.Chown(0, int(r.gid)); e != nil {
+		return v, e
+	}
+	if e = f.Chmod(0620); e != nil {
+		return v, e
+	}
 	cmd := r.command(ctx, dir, c, false)
 	cmd.Args = append(cmd.Args[:len(cmd.Args)-1], "-l", filepath.Join(dir, "output"), "-r", path, "--runmode", "single")
 	log := newSensorLog()
@@ -164,11 +177,6 @@ outputs:
 	if e = cmd.Run(); e != nil {
 		return v, fmt.Errorf("Suricata не завершила проверку: %w", e)
 	}
-	f, e := os.OpenFile(filepath.Join(dir, "output", "eve.json"), os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
-	if e != nil {
-		return v, e
-	}
-	defer f.Close()
 	if st, e := f.Stat(); e != nil || !st.Mode().IsRegular() || st.Size() > 16<<20 {
 		return v, errors.New("недопустимый отчёт Suricata")
 	}

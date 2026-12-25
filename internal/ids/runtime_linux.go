@@ -170,6 +170,10 @@ func interfaces(c Config) ([]int, error) {
 }
 
 func (r *Runtime) stage(c Config) (string, error) {
+	return r.stageOutput(c, false)
+}
+
+func (r *Runtime) stageOutput(c Config, download bool) (string, error) {
 	dir, err := os.MkdirTemp(r.work, "ids-")
 	if err != nil {
 		return "", err
@@ -190,7 +194,17 @@ func (r *Runtime) stage(c Config) (string, error) {
 	if err = os.Mkdir(output, 0700); err != nil {
 		return "", err
 	}
-	if err = os.Chown(output, int(r.uid), int(r.gid)); err != nil {
+	if download {
+		// The agent lacks CAP_DAC_OVERRIDE. Keep the directory agent-owned
+		// so it can read and remove the report without giving the sensor
+		// permission to replace it. Suricata requires a writable log directory.
+		if err = os.Chown(output, 0, int(r.gid)); err != nil {
+			return "", err
+		}
+		if err = os.Chmod(output, os.ModeSticky|0770); err != nil {
+			return "", err
+		}
+	} else if err = os.Chown(output, int(r.uid), int(r.gid)); err != nil {
 		return "", err
 	}
 	files := map[string]string{"suricata.yaml": render(c, dir), "local.rules": c.Rules + "\n"}
