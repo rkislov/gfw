@@ -450,6 +450,7 @@ assert.match(await p.innerText('#ids-alerts'),/3980003/);
 await shot('ioc-journal');
 await p.unroute('**/api/v1/services/state');
 await p.unroute('**/api/v1/xdp/state');
+await p.route('**/api/v1/sysctl/cpu',r=>r.fulfill({json:{active:true,panel:[4],workers:[0,1,2,3]}}));
 await p.route('**/api/v1/sysctl/adapters/plan',r=>r.fulfill({json:[{
  name:'eth0',driver:'virtio_net',family:'VM',mac:'02:00:00:00:01:01',profile:'vm',numa:'0',cpu:'0 1 2 3',rx:4,tx:4,
  changes:[{key:'gro',before:'0',after:'1',writable:true},{key:'rx-hashing',before:'1',after:'1',writable:false}],
@@ -457,7 +458,15 @@ await p.route('**/api/v1/sysctl/adapters/plan',r=>r.fulfill({json:[{
 await go('adapters');
 await p.waitForSelector('#nic-table tbody tr');
 assert.equal(await p.isEnabled('#nic-apply'),true);
+await p.waitForSelector('#nic-reserve:text("Резерв активен")');
+assert.equal(await p.textContent('#nic-panel-cpu'),'CPU 4');
 await shot('adapters');
+await p.check('#nic-steer');
+await p.fill('#nic-cpus','1,3');
+assert.equal(await p.isEnabled('#nic-apply'),false);
+const manualPlan=p.waitForRequest(r=>r.url().endsWith('/sysctl/adapters/plan')&&r.postDataJSON().cpus==='1,3');
+await click('#nic-plan');
+assert.equal((await manualPlan).postDataJSON().steering,true);
 await go('accelerators');await click('#hw-run');
 await p.waitForSelector('#hw-rates tbody tr');
 await shot('accelerators');
@@ -494,7 +503,7 @@ await op.fill('#personal-login [name=password]','isolated test observer');
 await op.click('#personal-login button');await op.waitForSelector('#report-form');
 assert.equal(await op.isVisible('#geo-form'),false);
 assert.equal(await op.locator('#navigation a[data-page=plugins]').count(),0);
-for (const route of ['pki/https','ids/tls','sysctl/hardware'])assert.equal(await op.evaluate(async route=>(await fetch('/api/v1/'+route)).status,route),403);
+for (const route of ['pki/https','ids/tls','sysctl/hardware','sysctl/cpu'])assert.equal(await op.evaluate(async route=>(await fetch('/api/v1/'+route)).status,route),403);
 assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/policy/quarantine')).status),403);
 assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/plugins')).status),403);
 assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/services/dns-blocks')).status),403);

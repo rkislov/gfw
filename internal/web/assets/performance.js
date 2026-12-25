@@ -4,6 +4,23 @@ const performanceView = (() => {
   const preset=$('nic-preset'), device=$('nic-device'), steer=$('nic-steer');
   for(const [k,v] of Object.entries(labels)) preset.add(new Option(v,k));
   let selected, draft={}, timer, busy=false;
+  const cpus=$('nic-cpus');
+  async function allocation(){
+    const status=$('nic-reserve');
+    const format=ids=>ids?.length?'CPU '+ids.join(', '):'—';
+    try{
+      const data=await api('/sysctl/cpu');
+      status.textContent=data.active?'Резерв активен':'Нет отдельного резерва';
+      status.className=data.active?'text-teal-700':'text-amber-700';
+      $('nic-panel-cpu').textContent=data.active?format(data.panel):'—';
+      $('nic-workers').textContent=data.active||!data.panel?.length?format(data.workers):'—';
+      $('nic-cpu-info').textContent=[data.warning,data.active?'Агент и запускаемые им службы получают рабочие CPU. Резерв действует независимо от настроек очередей. Системные службы и прерывания Linux могут использовать все ядра.':''].filter(Boolean).join(' ');
+    }catch(e){
+      status.textContent='Статус недоступен';status.className='text-amber-700';
+      $('nic-panel-cpu').textContent=$('nic-workers').textContent='—';
+      $('nic-cpu-info').textContent=e.message;
+    }
+  }
   function grid(box,headers,rows) {
     const table=node('table','','grid-table'), head=table.createTHead().insertRow(),body=table.createTBody();
     for(const title of headers) head.append(node('th',title));
@@ -20,7 +37,7 @@ const performanceView = (() => {
     if(!a){$('nic-status').textContent='Нет доступных физических или виртуальных адаптеров.';return;}
     const trial=a.active;
     $('nic-title').textContent=a.name+' · '+labels[trial?.profile||a.profile];
-    $('nic-status').textContent=[a.family,a.driver,a.mac,'RX / TX '+a.rx+' / '+a.tx,'NUMA '+(a.numa>=0&&a.numa?a.numa:'—'),'ЦП '+(a.cpu||'—')].join(' · ');
+    $('nic-status').textContent=[a.family,a.driver,a.mac,'RX / TX '+a.rx+' / '+a.tx,'NUMA '+(a.numa>=0&&a.numa?a.numa:'—'),'Расчёт для очередей · CPU '+(a.cpu||'—')].join(' · ');
     $('nic-notes').textContent=(a.notes||[]).join(' ');
     $('nic-apply').hidden=!!trial;
     $('nic-apply').disabled=!(a.changes||[]).some(v=>v.writable&&v.before!==v.after);
@@ -52,8 +69,9 @@ const performanceView = (() => {
   async function load(action='plan',all=false){
     if(busy)return;
     busy=true;clearInterval(timer);
-    const name=device.value, form={name:all?'':name,profile:preset.value,steering:steer.checked,custom:draft,token:selected?.active?.token||selected?.token||''};
-    const controls=[device,preset,steer,...$('page-adapters').querySelectorAll('button')];
+    if(all)void allocation();
+    const name=device.value, form={name:all?'':name,profile:preset.value,steering:steer.checked,cpus:steer.checked?cpus.value.trim():'',custom:draft,token:selected?.active?.token||selected?.token||''};
+    const controls=[device,preset,steer,cpus,...$('page-adapters').querySelectorAll('button')];
     controls.forEach(el=>el.disabled=true);
     try{
       const data=await api('/sysctl/adapters/'+action,{method:'POST',body:JSON.stringify(form)});
@@ -66,7 +84,12 @@ const performanceView = (() => {
       $('nic-apply').disabled=true;
     }finally{busy=false;}
   }
-  device.onchange=preset.onchange=steer.onchange=()=>{draft={};void load();};
+  device.onchange=preset.onchange=steer.onchange=e=>{
+    if(e.target===device)cpus.value='';
+    $('nic-cpu-field').hidden=$('nic-cpu-hint').hidden=!steer.checked;
+    draft={};void load();
+  };
+  cpus.oninput=()=>{$('nic-apply').disabled=true;};
   $('nic-refresh').onclick=()=>{draft={};void load('plan',true);};
   for(const action of ['apply','confirm','restore','plan']) $('nic-'+action).onclick=()=>void load(action);
   let sessions=[];
@@ -176,7 +199,7 @@ const performanceView = (() => {
     if(name==='tlslog') $('tls-refresh').click();
     else {sessions=[];$('tls-rows').replaceChildren();}
     clearInterval(timer);
-    if(name==='adapters'){draft={};void load('plan',true);}
+    if(name==='adapters'){cpus.value='';draft={};void load('plan',true);}
   }
   return {page,grid};
 })();

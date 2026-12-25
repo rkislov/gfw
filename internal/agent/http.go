@@ -114,6 +114,11 @@ func Handler(m *Manager) http.Handler {
 		return true
 	}
 
+	mux.HandleFunc("GET /v1/sysctl/cpu", func(w http.ResponseWriter, r *http.Request) {
+		if enabled(w) {
+			jsonResponse(w, 200, tuning.CurrentCPUs())
+		}
+	})
 	mux.HandleFunc("POST /v1/sysctl/adapters/{action}", func(w http.ResponseWriter, r *http.Request) {
 		if !enabled(w) {
 			return

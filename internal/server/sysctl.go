@@ -9,6 +9,19 @@ import (
 )
 
 func (s *Server) sysctlRoutes(api *http.ServeMux) {
+	api.HandleFunc("GET /api/v1/sysctl/cpu", func(w http.ResponseWriter, r *http.Request) {
+		if s.AgentSocket == "" {
+			fail(w, 503, "нужен Linux-агент")
+			return
+		}
+		var a tuning.CPUAllocation
+		if err := agentclient.Call(r.Context(), s.AgentSocket, "GET", "/v1/sysctl/cpu", nil, &a); err != nil {
+			s.agentError(w, err)
+			return
+		}
+		a.CheckPanel()
+		respond(w, 200, a)
+	})
 	api.HandleFunc("GET /api/v1/sysctl/hardware", func(w http.ResponseWriter, r *http.Request) { respond(w, 200, tuning.Hardware()) })
 	api.HandleFunc("POST /api/v1/sysctl/benchmark", func(w http.ResponseWriter, r *http.Request) {
 		if e := s.Store.LogAuditActor(r.Context(), requestIdentity(r).Name, "sysctl.benchmark", 0); e != nil {

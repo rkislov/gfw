@@ -142,6 +142,8 @@ func run() error {
 		if runtime.GOOS != "linux" || os.Geteuid() != 0 {
 			return errors.New("apply requires Linux and root; local development remains read-only")
 		}
+		cpus := tuning.ReservePanelCPU()
+		slog.Info("GFW CPU allocation", "panel", cpus.Panel, "workers", cpus.Workers, "active", cpus.Active, "warning", cpus.Warning)
 		if !filepath.IsAbs(*nft) {
 			return errors.New("nft path must be absolute")
 		}

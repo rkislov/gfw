@@ -13,6 +13,7 @@ import (
 )
 
 type Request struct {
+	CPUs     string         `json:"cpus,omitempty"`
 	Name     string         `json:"name"`
 	Profile  string         `json:"profile"`
 	Custom   map[string]int `json:"custom,omitempty"`

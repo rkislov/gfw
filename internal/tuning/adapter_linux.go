@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -159,6 +158,7 @@ func inventory(r Request, g Guard) ([]Adapter, error) {
 	if err != nil {
 		return nil, err
 	}
+	allocation := CurrentCPUs()
 	aa := []Adapter{}
 	for _, l := range links {
 		n := l.Name
@@ -244,18 +244,28 @@ func inventory(r Request, g Guard) ([]Adapter, error) {
 				}
 			}
 		}
+		ids, err := workerCPUs(allocation, cpus(sys(base+"/device/local_cpulist")), r.CPUs, l.Index)
+		if err != nil {
+			return nil, err
+		}
+		if len(ids) == 0 {
+			a.Notes = append(a.Notes, "Распределение по CPU недоступно.")
+			a.seal()
+			aa = append(aa, a)
+			continue
+		}
 		if ch, err := e.GetChannels(n); err == nil && ch.MaxCombined > 0 {
-			a.Notes = append(a.Notes, fmt.Sprintf("RSS · совмещённые очереди %d из %d, ориентир %d", ch.CombinedCount, ch.MaxCombined, min(int(ch.MaxCombined), runtime.NumCPU())))
+			a.Notes = append(a.Notes, fmt.Sprintf("RSS · совмещённые очереди %d из %d, ориентир %d", ch.CombinedCount, ch.MaxCombined, min(int(ch.MaxCombined), len(ids))))
 		}
 		if a.RX > 1 {
 			if cur, e := rss(n, ""); e == nil {
-				target := strconv.Itoa(min(a.RX, runtime.NumCPU()))
+				target := strconv.Itoa(min(a.RX, len(ids)))
 				a.Changes = append(a.Changes, Change{"rss", cur, target, safe && !busy && r.Steering})
 			} else {
 				a.Notes = append(a.Notes, "Таблица RSS недоступна или настроена вручную.")
 			}
 		}
-		a.steer(base, r.Steering && safe)
+		a.steer(base, ids, r.Steering && safe)
 		a.seal()
 		aa = append(aa, a)
 	}
@@ -291,16 +301,51 @@ func queueMask(ids []int, num, total int) string {
 	}
 	return mask(bits.Text(16))
 }
-func (a *Adapter) steer(base string, enable bool) {
-	online := cpus(sys("/sys/devices/system/cpu/online"))
-	local := cpus(sys(base + "/device/local_cpulist"))
-	ids := slices.DeleteFunc(local, func(id int) bool { return !slices.Contains(online, id) })
-	if len(ids) == 0 {
-		ids = online
+
+// Prefer device-local CPUs and rotate the starting point by interface index
+// so single-queue adapters don't always target the same worker.
+func workerCPUs(a CPUAllocation, local []int, requested string, index int) ([]int, error) {
+	if requested != "" {
+		ids := cpus(requested)
+		if len(ids) == 0 {
+			return nil, errors.New("укажите CPU списком или диапазоном, например 0,2-3")
+		}
+		for i, id := range ids {
+			if slices.Contains(a.Panel, id) {
+				return nil, fmt.Errorf("CPU %d зарезервирован для панели", id)
+			}
+			if !slices.Contains(a.Workers, id) || slices.Contains(ids[:i], id) {
+				return nil, fmt.Errorf("CPU %d недоступен или указан дважды", id)
+			}
+		}
+		if len(a.Panel) == 0 {
+			return nil, errors.New("нет отдельного рабочего CPU")
+		}
+		return ids, nil
+	}
+	if len(a.Panel) == 0 || len(a.Workers) == 0 {
+		return nil, nil
+	}
+	var ids []int
+	for _, id := range a.Workers {
+		if slices.Contains(local, id) {
+			ids = append(ids, id)
+		}
 	}
 	if len(ids) == 0 {
-		return
+		ids = slices.Clone(a.Workers)
 	}
+	offset := index % len(ids)
+	return append(ids[offset:], ids[:offset]...), nil
+}
+
+func receiveMask(ids []int, num, total int) string {
+	if total >= len(ids) {
+		return queueMask(ids, num%len(ids), len(ids))
+	}
+	return queueMask(ids, num, total)
+}
+func (a *Adapter) steer(base string, ids []int, enable bool) {
 	a.CPU = strings.Trim(fmt.Sprint(ids), "[]")
 	add := func(key, target string, allow bool) {
 		cur, e := readKnob(a.Name, key)
@@ -311,11 +356,7 @@ func (a *Adapter) steer(base string, enable bool) {
 		a.Changes = append(a.Changes, Change{key, cur, target, writable && enable})
 	}
 	for i := 0; i < a.RX; i++ {
-		m := "0"
-		if a.RX < len(ids) {
-			m = queueMask(ids, i, a.RX)
-		}
-		add(fmt.Sprintf("rx-%d/rps_cpus", i), m, true)
+		add(fmt.Sprintf("rx-%d/rps_cpus", i), receiveMask(ids, i, a.RX), true)
 	}
 	if a.TX > 1 {
 		for i := 0; i < a.TX; i++ {
@@ -348,6 +389,6 @@ func (a *Adapter) steer(base string, enable bool) {
 		i++
 	}
 	if enable {
-		a.Notes = append(a.Notes, "Маски распределены по локальным ЦП NUMA. Недоступные для записи параметры оставлены ядру.")
+		a.Notes = append(a.Notes, "Расчёт исключает резерв панели. Недоступные для записи параметры остаются под управлением Linux.")
 	}
 }

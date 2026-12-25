@@ -270,13 +270,23 @@
         </section>
         <section id="page-adapters" class="page" hidden>
           <div class="module-panel">
+            <div class="module-title"><h2>Распределение нагрузки</h2><strong id="nic-reserve" role="status">Проверка резерва…</strong></div>
+            <div class="flex flex-wrap gap-4 text-sm">
+              <span>Резерв веб-панели · <strong id="nic-panel-cpu">—</strong></span>
+              <span>Рабочие CPU агента · <strong id="nic-workers">—</strong></span>
+            </div>
+            <p class="mt-3 text-sm text-slate-500" id="nic-cpu-info"></p>
+          </div>
+          <div class="module-panel mt-4">
             <div class="module-title"><h2>Профиль адаптера</h2><button class="control" id="nic-refresh">Обновить</button></div>
             <div class="flex flex-wrap gap-4 items-end">
               <label>Интерфейс<select id="nic-device"></select></label>
               <label>Нагрузка<select id="nic-preset"></select></label>
               <label class="flex items-center gap-2"><input type="checkbox" id="nic-steer">Распределять по ЦП</label>
+              <label id="nic-cpu-field" hidden>CPU для очередей<input id="nic-cpus" placeholder="Авто · NUMA" maxlength="512" aria-describedby="nic-cpu-hint"></label>
               <button id="nic-plan" class="control">Рассчитать</button>
             </div>
+            <p id="nic-cpu-hint" class="mt-3 text-sm text-slate-500" hidden>Укажите номера рабочих CPU через запятую или диапазон, например 0,2-3. Пустое поле включает автоматический выбор для этого адаптера.</p>
             <p class="mt-3 text-sm" role="status" id="nic-status"></p>
           </div>
           <div class="module-panel mt-4" id="nic-preview" hidden>
