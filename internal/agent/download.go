@@ -9,7 +9,10 @@ import (
 )
 
 func registerDownload(mux *http.ServeMux, m *Manager) {
-	slot := make(chan struct{}, 1)
+	// One active PCAP and up to 15 queued requests. Limit memory before
+	// decoding the (up to 1 MiB) bodies. Pick the current rules at dispatch.
+	slot := make(chan struct{}, 16)
+	active := make(chan struct{}, 1)
 	mux.HandleFunc("POST /v1/ids/download", func(w http.ResponseWriter, r *http.Request) {
 		if m == nil {
 			jsonResponse(w, 503, map[string]string{"error": "нет агента"})
@@ -32,16 +35,26 @@ func registerDownload(mux *http.ServeMux, m *Manager) {
 			jsonResponse(w, 400, map[string]string{"error": "неверный запрос"})
 			return
 		}
+		queued := time.Now()
+		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+		defer cancel()
+		select {
+		case active <- struct{}{}:
+			defer func() { <-active }()
+		case <-ctx.Done():
+			jsonResponse(w, 503, map[string]string{"error": "истекло время ожидания сканера"})
+			return
+		}
+		wait := time.Since(queued)
 		m.mu.Lock()
 		c := m.idsConfig()
 		m.mu.Unlock()
-		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
-		defer cancel()
 		v, e := scanner.ScanDownload(ctx, c, d)
 		if e != nil {
 			jsonResponse(w, 422, map[string]string{"error": "проверка загрузки не завершена"})
 			return
 		}
+		v.WaitMS = wait.Milliseconds()
 		jsonResponse(w, 200, v)
 	})
 }

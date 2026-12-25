@@ -98,7 +98,11 @@ func TestManagedHTTPS(t *testing.T) {
 				}
 				if sensor != nil {
 					cfg := ids.Config{Enabled: true, Mode: "ips", FailurePolicy: "closed", Interfaces: []string{"eth0"}, HomeNet: []string{"127.0.0.0/8"}, Rules: `alert http any any -> any any (msg:"GFW download test"; file.data; content:"/sid"; sid:1000101; rev:1;)`, FileIOC: &ids.FileIOC{Snapshot: strings.Repeat("a", 64), Lists: map[string]string{"sha256": fmt.Sprintf("%x\n", sha256.Sum256([]byte("/ioc")))}}}
-					return sensor.ScanDownload(ctx, cfg, d)
+					result, err := sensor.ScanDownload(ctx, cfg, d)
+					if err != nil {
+						t.Log(err)
+					}
+					return result, err
 				}
 				return ids.Verdict{IOC: string(d.Data) == "/ioc", Signature: string(d.Data) == "/sid"}, nil
 			}, func(ev Event) { events <- ev })

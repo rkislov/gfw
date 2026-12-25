@@ -145,9 +145,14 @@ const performanceView = (() => {
   }
   function showPolicy(data,logsOnly){
     const labels={block:'Блокировка',alert:'Срабатывание',clean:'Проверено',proxy:'Без анализа',bypass:'Исключение',empty:'Нет тела',unavailable:'Сканер недоступен',limit:'Лимит или обрыв',unsupported:'Формат не поддержан',error:'Ошибка соединения'};
-    grid($('https-log'),['Время','Клиент','Домен','Обработка','Байт','Решение','SID'],(data.events||[]).map(v=>[
-      new Date(v.time).toLocaleString('ru-RU'),v.client,v.host,v.engine||'—',v.bytes,labels[v.result]||v.result,v.verdict.sids?.join(', ')||'—'
-    ]));
+    grid($('https-log'),['Время','Клиент','Домен','Обработка','Байт','Решение','Suricata','В очереди, мс','Проверка, мс','SID'],(data.events||[]).map(v=>{
+      const checked=['clean','alert','block'].includes(v.result);
+      return [
+        new Date(v.time).toLocaleString('ru-RU'),v.client,v.host,v.engine||'—',v.bytes,labels[v.result]||v.result,
+        checked?(v.verdict.reused?'Повторное использование':'Запуск'):'—',
+        checked?v.verdict.wait_ms:'—',checked?(v.verdict.scan_ms||'<1'):'—',v.verdict.sids?.join(', ')||'—'
+      ];
+    }));
     $('https-state').textContent=data.running?'Работает':data.error?'Ошибка':'Выключен';
     $('https-state').classList.toggle('healthy',data.running);
     if(logsOnly)return;

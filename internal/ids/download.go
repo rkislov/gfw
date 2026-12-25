@@ -16,6 +16,9 @@ type Download struct {
 	IOC        bool       `json:"ioc"`
 }
 type Verdict struct {
+	Reused    bool    `json:"reused"`
+	ScanMS    int64   `json:"scan_ms"`
+	WaitMS    int64   `json:"wait_ms"`
 	Signature bool    `json:"signature"`
 	SIDs      []int64 `json:"sids"`
 	IOC       bool    `json:"ioc"`

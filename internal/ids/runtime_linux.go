@@ -26,20 +26,21 @@ import (
 )
 
 type Runtime struct {
-	tlsLog   *tlsHistory
-	workers  map[inspection.Profile]*Runtime
-	profile  inspection.Profile
-	passive  *Runtime
-	mu       sync.Mutex
-	path     string
-	work     string
-	uid, gid uint32
-	db       *sql.DB
-	lock     *os.File
-	current  *sensor
-	error    string
-	dropped  atomic.Uint64
-	lastLogs []string
+	downloads downloadService
+	tlsLog    *tlsHistory
+	workers   map[inspection.Profile]*Runtime
+	profile   inspection.Profile
+	passive   *Runtime
+	mu        sync.Mutex
+	path      string
+	work      string
+	uid, gid  uint32
+	db        *sql.DB
+	lock      *os.File
+	current   *sensor
+	error     string
+	dropped   atomic.Uint64
+	lastLogs  []string
 }
 
 type sensor struct {
@@ -785,6 +786,7 @@ func (r *Runtime) Logs() []string {
 }
 
 func (r *Runtime) Close() error {
+	r.downloads.close()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := r.stopSensors(); err != nil {

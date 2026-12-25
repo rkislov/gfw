@@ -1,7 +1,6 @@
 package ids
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -9,8 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
-	"path/filepath"
+	"net/netip"
 	"regexp"
 	"strings"
 	"time"
@@ -23,16 +21,13 @@ import (
 
 // Reconstruct one HTTP download for offline inspection. Never inject these
 // packets into the network or include the original request headers.
-func downloadCapture(d Download) ([]byte, error) {
+func downloadCapture(d Download, port uint16) ([]byte, error) {
 	var buf bytes.Buffer
 	writer := pcapgo.NewWriter(&buf)
-	if e := writer.WriteFileHeader(65535, layers.LinkTypeEthernet); e != nil {
-		return nil, e
-	}
 	src, dst := d.Client.AsSlice(), d.Server.AsSlice()
 	eth := &layers.Ethernet{SrcMAC: net.HardwareAddr{2, 0, 0, 0, 0, 1}, DstMAC: net.HardwareAddr{2, 0, 0, 0, 0, 2}, EthernetType: layers.EthernetTypeIPv4}
 	seq := [2]uint32{300, 700}
-	ports := [2]layers.TCPPort{50000, 80}
+	ports := [2]layers.TCPPort{layers.TCPPort(port), 80}
 	t := time.Now()
 	var err error
 	send := func(i int, syn, fin bool, data []byte) {
@@ -85,13 +80,26 @@ func downloadCapture(d Download) ([]byte, error) {
 
 var simpleHost = regexp.MustCompile(`^[a-z0-9.-]{1,253}$`)
 
+// The confirmed lists are already validated. Avoid recounting every entry
+// on every download, especially when the snapshot contains millions of IOCs.
+func hasDownloadIOC(ioc *FileIOC) bool {
+	if ioc != nil {
+		for _, list := range ioc.Lists {
+			if strings.Contains(list, "\n") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (r *Runtime) ScanDownload(ctx context.Context, c Config, d Download) (Verdict, error) {
 	var v Verdict
 	if !c.Enabled || !d.Client.IsValid() || d.Client.BitLen() != d.Server.BitLen() || !simpleHost.MatchString(d.Host) || len(d.Data) == 0 || len(d.Data) > MaxDownload || (!d.IOC && !d.Signatures) {
 		return v, errors.New("неверный запрос проверки загрузки")
 	}
 	if d.IOC {
-		if c.FileIOC.Count() == 0 {
+		if !hasDownloadIOC(c.FileIOC) {
 			return v, errors.New("нет подтверждённого снимка IOC")
 		}
 		v.Snapshot = c.FileIOC.Snapshot
@@ -109,11 +117,10 @@ func (r *Runtime) ScanDownload(ctx context.Context, c Config, d Download) (Verdi
 	if unix.Statfs(r.work, &fs) != nil || fs.Type != unix.TMPFS_MAGIC {
 		return v, errors.New("для проверки требуется tmpfs")
 	}
-	dir, e := r.stageOutput(c, true)
-	if e != nil {
-		return v, e
-	}
-	defer os.RemoveAll(dir)
+	return r.downloads.scan(ctx, r, c, d, v)
+}
+
+func downloadYAML(c Config, dir string) string {
 	// Stage creates private rules owned by root, readable by the sensor group.
 	yaml, _, _ := strings.Cut(render(c, dir), "\noutputs:\n")
 	yaml = strings.Replace(yaml, "depth: 1mb", "depth: 2mb", 1)
@@ -129,7 +136,8 @@ outputs:
   - eve-log:
       enabled: yes
       filetype: regular
-      filename: eve.json
+      filename: /proc/self/fd/3
+      buffer-size: 0
       types:
         - alert:
             payload: no
@@ -139,78 +147,104 @@ outputs:
             force-magic: no
             force-hash: [sha256]
 `
-	if e = os.WriteFile(filepath.Join(dir, "suricata.yaml"), []byte(yaml), 0640); e != nil {
-		return v, e
-	}
-	data, e := downloadCapture(d)
+	return yaml
+}
+
+func (w *downloadWorker) inspect(ctx context.Context, d Download, v Verdict) (Verdict, error) {
+	w.seq++
+	port, markerPort := w.seq+32768, w.seq+1024
+	data, e := downloadCapture(d, port)
 	if e != nil {
 		return v, e
 	}
-	path := filepath.Join(dir, "download.pcap")
-	if e = os.WriteFile(path, data, 0640); e != nil {
-		return v, e
-	}
-	if e = os.Chown(path, 0, int(r.gid)); e != nil {
-		return v, e
-	}
-	if e = os.Chmod(path, 0640); e != nil {
-		return v, e
-	}
-	// Hold the original descriptor throughout the scan. Only the sensor
-	// group can append output, including with the service umask of 0077.
-	f, e := os.OpenFile(filepath.Join(dir, "output", "eve.json"), os.O_CREATE|os.O_EXCL|os.O_RDONLY|unix.O_NOFOLLOW, 0600)
+	// Single mode processes packets in order. A separate flow marks the end
+	// of all alerts (including alerts emitted after the fileinfo record).
+	marker := Download{Client: netip.MustParseAddr("192.0.2.1"), Server: netip.MustParseAddr("192.0.2.2"), Host: "marker.invalid", Data: []byte("GFW scan boundary")}
+	end, e := downloadCapture(marker, markerPort)
 	if e != nil {
 		return v, e
 	}
-	defer f.Close()
-	if e = f.Chown(0, int(r.gid)); e != nil {
+	deadline, _ := ctx.Deadline()
+	if e = w.read.SetReadDeadline(deadline); e != nil {
 		return v, e
 	}
-	if e = f.Chmod(0620); e != nil {
+	if e = w.write.SetWriteDeadline(deadline); e != nil {
 		return v, e
 	}
-	cmd := r.command(ctx, dir, c, false)
-	cmd.Args = append(cmd.Args[:len(cmd.Args)-1], "-l", filepath.Join(dir, "output"), "-r", path, "--runmode", "single")
-	log := newSensorLog()
-	cmd.Stderr = log
-	cmd.Stdout = log
-	if e = cmd.Run(); e != nil {
-		return v, fmt.Errorf("Suricata не завершила проверку: %w", e)
-	}
-	if st, e := f.Stat(); e != nil || !st.Mode().IsRegular() || st.Size() > 16<<20 {
-		return v, errors.New("недопустимый отчёт Suricata")
-	}
-	complete := false
+	stop := context.AfterFunc(ctx, func() { w.read.Close(); w.write.Close() })
+	defer stop()
+	// Drain EVE concurrently. A noisy rule can fill the report pipe before
+	// the worker finishes reading a large response.
+	sent := make(chan error, 1)
+	go func() {
+		_, err := w.write.Write(data)
+		if err == nil {
+			_, err = w.write.Write(end)
+		}
+		if err != nil {
+			w.read.Close()
+		}
+		sent <- err
+	}()
 	want := fmt.Sprintf("%x", sha256.Sum256(d.Data))
-	s := bufio.NewScanner(f)
-	for s.Scan() {
+	boundary := fmt.Sprintf("%x", sha256.Sum256(marker.Data))
+	complete := false
+	remaining := 16 << 20
+	for w.input.Scan() {
+		line := w.input.Bytes()
+		remaining -= len(line)
+		if remaining < 0 {
+			return v, errors.New("слишком большой отчёт Suricata")
+		}
 		var ev struct {
 			Event string   `json:"event_type"`
+			Src   uint16   `json:"src_port"`
+			Dst   uint16   `json:"dest_port"`
 			File  fileInfo `json:"fileinfo"`
 			Alert struct {
 				SID int64 `json:"signature_id"`
 			}
 		}
-		if e = json.Unmarshal(s.Bytes(), &ev); e != nil {
+		if e = json.Unmarshal(line, &ev); e != nil {
 			return v, e
 		}
-		if ev.Event == "fileinfo" && ev.File.State == "CLOSED" && !ev.File.Gaps && ev.File.SHA256 == want {
-			complete = true
+		src := ev.Src
+		if src == 80 {
+			src = ev.Dst
 		}
-		if ev.Event == "alert" {
-			id := ev.Alert.SID
-			if d.IOC && id >= 3980001 && id <= 3980003 {
-				v.IOC = true
-			} else {
-				v.Signature = true
+		closed := ev.Event == "fileinfo" && ev.File.State == "CLOSED" && !ev.File.Gaps
+		switch src {
+		case markerPort:
+			if closed && ev.File.SHA256 == boundary {
+				if e = <-sent; e != nil {
+					return v, e
+				}
+				if complete {
+					return v, ctx.Err()
+				}
+				return v, errors.New("Suricata не подтвердила полный хеш загрузки")
 			}
-			if len(v.SIDs) < 32 {
-				v.SIDs = append(v.SIDs, id)
+		case port:
+			if closed && ev.File.SHA256 == want {
+				complete = true
 			}
+			if ev.Event == "alert" {
+				id := ev.Alert.SID
+				if d.IOC && id >= 3980001 && id <= 3980003 {
+					v.IOC = true
+				} else {
+					v.Signature = true
+				}
+				if len(v.SIDs) < 32 {
+					v.SIDs = append(v.SIDs, id)
+				}
+			}
+		default:
+			return v, errors.New("неожиданный поток Suricata")
 		}
 	}
-	if s.Err() != nil || !complete {
-		return v, errors.New("Suricata не подтвердила полный хеш загрузки")
+	if e = w.input.Err(); e != nil {
+		return v, e
 	}
-	return v, nil
+	return v, errors.New("нет полного отчёта Suricata")
 }
