@@ -1413,10 +1413,11 @@
 
 <div class="ops-card">
  <div class="ops-tools"><label>Период<select id="sec-hours"><option value="1">За час</option><option value="24">За сутки</option></select></label>
- <label>Источник данных<select id="sec-kind"><option value="">Все</option><option>Suricata</option><option>Файловый IOC</option><option>DNS</option><option>NFLOG</option></select></label>
+ <label>Источник данных<select id="sec-kind"><option value="">Все</option><option>Suricata</option><option>Файловый IOC</option><option>DNS</option><option>NFLOG</option><option>HTTPS</option><option>XDP</option></select></label>
  <label>IP, домен или правило<input id="sec-search" type="search"></label>
  <label><input id="sec-linked" type="checkbox"> Только связанные</label>
  <button class="control" id="sec-clear">Сбросить</button></div>
+ <div class="ops-tools mt-3" id="sec-source" hidden></div>
  <p class="text-sm text-slate-600 mt-3" role="status" id="sec-status"></p>
 </div>
 <div class="ops-grid">

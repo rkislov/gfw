@@ -160,6 +160,7 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("POST /api/v1/auth/logout", s.logout)
 	api.HandleFunc("GET /api/v1/status", s.status)
 	api.HandleFunc("GET /api/v1/interfaces", s.interfaces)
+	api.HandleFunc("GET /api/v1/security/events", s.securityJournal)
 	api.HandleFunc("GET /api/v1/metrics", s.metrics)
 	api.HandleFunc("GET /api/v1/metrics/history", s.metricsHistory)
 
@@ -400,7 +401,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, map[string]bool{"ok": true})
 }
 
-var version = "0.22.7-dev.55"
+var version = "0.22.7-dev.56"
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.Store.Read(r.Context())

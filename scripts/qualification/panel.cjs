@@ -188,8 +188,18 @@ await go('analytics');await p.selectOption('#report-form [name=field]','app');aw
 const dl=p.waitForEvent('download');await click('#report-export');assert.match((await dl).suggestedFilename(),/flows-app/);
 await p.route('**/api/v1/traffic/events?*',r=>r.fulfill({json:[{at_ms:Date.now(),kind:'rule',src:'192.0.2.2',src_country:'DE',action:'drop',proto:6,dport:22,dst:'10.0.0.1',direction:'input'}]}));
 await p.route('**/api/v1/ids/alerts',r=>r.fulfill({json:[{at:new Date().toISOString(),src:'192.0.2.2',sid:3980001,message:'Sample'}]}));
+await p.route('**/api/v1/security/events',r=>r.fulfill({json:{
+ https:[{time:new Date().toISOString(),client:'192.0.2.2',host:'test.example.org',result:'block',verdict:{ioc:true}}],
+ xdp:[{at:new Date().toISOString(),port:'eth0',duration_ms:2000,manual:0,feed:7}]
+}}));
 await go('security');await p.waitForSelector('#sec-list tbody button');
-await p.check('#sec-linked');await p.waitForFunction(()=>document.querySelectorAll('#sec-list tbody tr').length===2);await shot('security');
+await p.selectOption('#sec-kind','XDP');
+assert.match(await p.innerText('#sec-list'),/Security Feed 7/);
+await p.selectOption('#sec-kind','HTTPS');
+await click('#sec-list tbody button');
+assert.match(await p.innerText('#sec-source'),/192\.0\.2\.2/);
+await click('#sec-clear');
+await p.check('#sec-linked');await p.waitForFunction(()=>document.querySelectorAll('#sec-list tbody tr').length===3);await shot('security');
 await p.evaluate(()=>api('/users',{method:'PUT',body:JSON.stringify({name:'observer',source:'local',role:'user',password:'isolated test observer'})}));
 await go('access');await click('#role-new');await fill('#role-form [name=role]','Reports');
 await p.check('#role-rights [value=analytics]');await p.check('#role-members [value=observer]');await click('#role-form button:not([type=button])');await p.waitForSelector('#role-list tbody button');await shot('access');

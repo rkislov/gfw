@@ -13,7 +13,7 @@ import (
 // session administration, credentials or other users' personal profiles.
 var operatorRights = map[string][]string{
 	"readiness": {"GET /readiness"},
-	"security":  {"GET /ids/alerts", "GET /services/dns-logs", "GET /traffic/events", "GET /xdp/state"},
+	"security":  {"GET /security/events", "GET /ids/alerts", "GET /services/dns-logs", "GET /traffic/events", "GET /xdp/state"},
 	"traffic":   {"GET /traffic/events", "GET /traffic/activity"},
 	"analytics": {"GET /traffic/report", "GET /traffic/geoip", "GET /traffic/vpn-volume"},
 	"geoUpdate": {"POST /traffic/geoip", "PUT /traffic/geoip"},

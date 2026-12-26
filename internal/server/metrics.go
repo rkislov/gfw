@@ -46,9 +46,12 @@ func (s *Server) metricsError(w http.ResponseWriter, err error) {
 
 // Keep one extra baseline for the first rate in the two-minute chart.
 type metricWindow struct {
-	mu      sync.Mutex
-	samples []metrics.Sample
-	err     error
+	lastSample int64
+	lastPorts  map[int]metrics.XDPPort
+	drops      []xdpInterval
+	mu         sync.Mutex
+	samples    []metrics.Sample
+	err        error
 }
 
 func (h *metricWindow) add(sample metrics.Sample, err error) {
@@ -58,6 +61,7 @@ func (h *metricWindow) add(sample metrics.Sample, err error) {
 	if err != nil {
 		return
 	}
+	h.recordDrops(sample, time.Now().UTC())
 	n := len(h.samples)
 	if n > 0 && sample.UptimeMS <= h.samples[n-1].UptimeMS {
 		h.samples = nil
