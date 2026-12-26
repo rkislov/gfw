@@ -1,12 +1,19 @@
-# GFW
+# GFW · Межсетевой экран для Linux
 
-Автор — Кислов Роман Сергеевич. [Apache License 2.0](LICENSE) · [Уведомления](NOTICE).
+GFW объединяет правила nftables, NAT, VPN и мониторинг в одной веб-панели. Если после применения сетевых настроек доступ пропадёт, агент вернёт последнюю подтверждённую конфигурацию.
 
-[Руководство администратора](docs/administrator.md) · [Руководство пользователя](docs/user.md)
+**[Посмотреть интерфейс](https://rkislov.github.io/gfw/#panel)** · [Выбрать пакет](https://rkislov.github.io/gfw/#download) · [Зеркало плагинов](https://rkislov.github.io/gfw/#plugins) · [Все выпуски](https://github.com/rkislov/gfw/releases)
 
-Система управления NGFW на Go. Один RPM для ALT Linux p10/p11 или один DEB для Ubuntu 26.04 LTS на архитектуру. На ALT поддерживаются VLAN, bridge/bond, IP и маршруты через etcnet. На Ubuntu панель управляет выделенными интерфейсами через Netplan и systemd-networkd. Правила nftables, stateful, NAT, подтверждение и автооткат доступны через Linux-агент. Интерфейс Tailwind CSS встроен в Go-бинарник, внешние CDN не используются.
+| Канал | Установка | Документация |
+| --- | --- | --- |
+| Стабильный | [Последний стабильный выпуск](https://github.com/rkislov/gfw/releases/latest) | [Установка](docs/single-package.md) · [Администратору](docs/administrator.md) · [Пользователю](docs/user.md) |
+| Предварительный | [0.22.7-dev.54 и проверка подписи](https://github.com/rkislov/gfw/releases/tag/v0.22.7-dev.54) | [HTTPS-инспекция](https://github.com/rkislov/gfw/blob/v0.22.7-dev.54/docs/performance-tls.md) · [Плагины](https://github.com/rkislov/gfw/blob/v0.22.7-dev.54/docs/plugins.md) · [Обновления](https://github.com/rkislov/gfw/blob/v0.22.7-dev.54/docs/updates.md) |
 
-[Релизы на GitHub](https://github.com/rkislov/gfw/releases) · [Сборка и установка пакетов](docs/single-package.md).
+Для **ALT Linux p10 и p11** выберите RPM, для **Ubuntu 26.04 LTS** — DEB. Обе платформы поддерживают x86-64 и ARM64. Начните с базового пакета `gfw`. В dev.54 системные плагины Nginx, HAProxy и Prometheus Exporter можно установить из панели.
+
+Ветка `main` содержит стабильную версию. [Исходный код dev.54](https://github.com/rkislov/gfw/tree/v0.22.7-dev.54) доступен по тегу. В этом выпуске можно включить прозрачную HTTPS-инспекцию в отдельном правиле и выбрать действия для сигнатур Suricata и файловых IOC. Функция экспериментальная и по умолчанию выключена.
+
+## Интерфейс
 
 Дашборд показывает загрузку CPU и памяти, трафик интерфейса, запущенные службы, VPN-сеансы и актуальность IOC. Виджеты можно скрывать и переставлять.
 
@@ -15,6 +22,12 @@
 [Правила межсетевого экрана](docs/screenshots/firewall.png) · [Настройка захвата пакетов](docs/screenshots/packet-capture.png) · [Сертификаты и ACME](docs/screenshots/certificates.png). Скриншоты сделаны на изолированном тестовом узле с демонстрационными данными.
 
 Об ошибках и предложениях сообщайте в [Issues](https://github.com/rkislov/gfw/issues). Изменения кода предлагайте через pull request из своего форка. Запись в основной репозиторий и слияние PR выполняет владелец.
+
+## Быстрая навигация
+
+[Правила](#управление-политикой) · [Сеть](#управление-сетью) · [DNS и DHCP](#dns-dhcp-и-единая-установка) · [WireGuard](#wireguard-vpn) · [Сертификаты](#сертификаты) · [Security Feed](#подписка-security-feed) · [Обнаружение угроз](#обнаружение-угроз) · [WAF](#сайты-и-waf)
+
+На ALT настройками VLAN, bridge/bond, IP и маршрутами управляет etcnet. На Ubuntu панель управляет выделенными интерфейсами через Netplan и systemd-networkd. Интерфейс Tailwind CSS встроен в Go-бинарник и работает без внешних CDN.
 
 ## Запуск
 
@@ -111,3 +124,7 @@ API использует `/api/v1`: `auth/login`, `auth/me`, `auth/logout`, `sta
 ### OpenVPN: сервер, клиент и профили
 
 Управление экземплярами через Linux-агент: IPv4 TUN, локальный CA, UDP/TCP, допуск клиентов по сертификатам, постоянные адреса, явные маршруты клиента, состояние и журналы. Общая транзакция подтверждения/отката и anti-lockout на LAN. CRL доставляется при отзыве и фоновым циклом; номер CRL не понижается при откате. Всё входит в единый RPM. [Инструкция и ограничения](docs/openvpn.md).
+
+---
+
+Автор — Кислов Роман Сергеевич. [Apache License 2.0](LICENSE) · [Уведомления](NOTICE).
