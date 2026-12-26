@@ -467,7 +467,9 @@
 <section data-view="vrrp" id="advanced-vrrp" class="module-panel"></section>
 <section data-view="vrrp" class="module-panel">
  <h2>Состояние виртуального адреса</h2><p id="ha-status" role="status"></p>
- <h2>Синхронизация политики</h2><p>Загрузите подтверждённые правила транзита, действие по умолчанию для транзита и NAT. Зоны и объекты должны совпадать по идентификаторам. Правила управления и настройки интерфейсов останутся локальными.</p>
+ <div class="ops-tools my-3"><button id="ha-check" class="control" type="button">Сравнить узлы</button><label><input id="ha-watch" type="checkbox"> Проверять каждые 30 с</label></div>
+ <p id="ha-pair" role="status"></p><div id="ha-nodes"></div>
+ <h2>Синхронизация политики</h2><p>Загрузите подтверждённые правила транзита, действие по умолчанию для транзита и NAT. Недостающие статические группы адресов и сервисов попадут в черновик. Конфликтующие объекты нужно согласовать вручную. Зоны и внешние списки настраиваются отдельно. Правила управления и настройки интерфейсов останутся локальными.</p>
  <button type="button" class="control" id="ha-import">Получить с соседнего узла</button><p id="ha-result" role="status"></p>
 </section>
 <section data-view="vip" id="advanced-vip" class="module-panel"></section>

@@ -143,8 +143,42 @@ $('ha-import').onclick=async()=>{
     if(!snapshot||dirty||savingPolicy||firewallState?.pending)throw new Error('Сначала завершите изменения правил.');
     const data=await api('/ha/preview',{method:'POST',body:'{}'});
     if(!snapshot||snapshot.revision!==data.local||dirty||savingPolicy||firewallState?.pending)throw new Error('Обновите политику и повторите.');
-    if(!confirm('Сосед, ревизия №'+data.peer+'. Заменить в черновике правила транзита ('+data.count+'), NAT ('+data.config.nat.length+') и действие транзита ('+data.config.default_forward+')?'))return;
+    if(!confirm('Сосед, ревизия №'+data.peer+'. Новых групп '+(data.added||0)+'. Заменить в черновике правила транзита ('+data.count+'), NAT ('+data.config.nat.length+') и действие транзита ('+data.config.default_forward+')?'))return;
     snapshot.config=data.config;markDirty();renderRules();
     result.textContent='Проверьте правила, затем сохраните и примените черновик.';location.hash='firewall';
   }catch(e){result.textContent=e.message;}
 };
+
+
+let pairTimer, pairSequence=0;
+async function comparePair(){
+  const seq=++pairSequence;
+  clearTimeout(pairTimer);
+  const el=$('ha-pair');
+  $('ha-check').disabled=true;
+  el.textContent='Проверяем состояние пары…';
+  $('ha-nodes').replaceChildren();
+  try{
+    const pair=await api('/ha/pair');
+    if(seq!==pairSequence||location.hash!=='#vrrp'||$('app').hidden)return;
+    const row=(name,n)=>[name,n.vip||'—',n.vrid||'—',n.master==null?'Нет данных':n.master?'Активный':'Резервный',
+      n.revision||'Нет подтверждения',n.digest?.slice(0,12)||'—'];
+    policyTable('ha-nodes',['Узел','VIP','VRID','Роль','Ревизия','Транзит и NAT'],[row('Этот узел',pair.local),row('Сосед',pair.peer)]);
+    el.textContent=pair.status+' · '+new Date().toLocaleTimeString('ru');
+  }catch(e){if(seq===pairSequence)el.textContent=e.message;}
+  finally{
+    if(seq===pairSequence){
+      $('ha-check').disabled=false;
+      if($('ha-watch').checked)pairTimer=setTimeout(()=>{
+        if(location.hash==='#vrrp'&&!$('app').hidden)void comparePair();
+      },30000);
+    }
+  }
+}
+$('ha-check').onclick=comparePair;
+$('ha-watch').onchange=()=>{clearTimeout(pairTimer);if($('ha-watch').checked)void comparePair();};
+window.addEventListener('hashchange',()=>{
+  clearTimeout(pairTimer);pairSequence++;
+  $('ha-watch').checked=false;$('ha-check').disabled=false;
+  $('ha-pair').textContent='';$('ha-nodes').replaceChildren();
+});

@@ -366,6 +366,9 @@ await p.selectOption('#acme-provider',{label:'Let’s Encrypt · рабочий'
 assert.equal(await p.inputValue('#pki-acme-form [name=directory_url]'),'https://acme-v02.api.letsencrypt.org/directory');
 await go('vrrp');
 await p.waitForSelector('#advanced-vrrp');
+await p.route('**/api/v1/ha/pair',r=>r.fulfill({json:{local:{master:true,revision:7},peer:{master:false,revision:9},status:'Транзит и NAT совпадают'}}));
+await click('#ha-check');await p.waitForSelector('#ha-nodes tbody tr');
+assert.match(await p.innerText('#ha-nodes'),/Резервный/);
 await shot('ha');
 await p.route('**/api/v1/proxies/*',r=>r.fulfill({json:{revision:'test',running:true,deadline:0,message:'Настройки подтверждены',config:{enabled:true,
   pools:[{name:'shop',algorithm:'roundrobin'}],

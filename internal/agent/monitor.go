@@ -14,6 +14,8 @@ import (
 )
 
 type MonitorState struct {
+	VIP                string      `json:"vip,omitempty"`
+	VRID               int         `json:"vrid,omitempty"`
 	WAN                []WANStatus `json:"wan,omitempty"`
 	Master             *bool       `json:"master,omitempty"`
 	EVEDrops, NFQDrops *uint64
@@ -72,6 +74,8 @@ func (m *Manager) monitorState() MonitorState {
 		s.Checks = append(s.Checks, c)
 	}
 	if cfg := m.j.NetworkConfirmed; cfg != nil && cfg.VRRP != nil {
+		s.VIP = cfg.VRRP.VIP
+		s.VRID = cfg.VRRP.ID
 		healthy, master, detail := cfg.VRRP.VRRPState()
 		if healthy {
 			s.Master = &master

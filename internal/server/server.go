@@ -128,6 +128,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { respond(w, 200, map[string]string{"status": "ok"}) })
 	mux.HandleFunc("POST /api/v1/auth/login", s.login)
 	api := http.NewServeMux()
+	mux.HandleFunc("GET /ha/v1/health", s.exportHealth)
+	api.HandleFunc("GET /api/v1/ha/pair", s.checkPair)
 	mux.HandleFunc("GET /ha/v1/transit", s.exportHA)
 	api.HandleFunc("POST /api/v1/ha/preview", s.previewHA)
 	s.identityRoutes(api)
@@ -401,7 +403,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, map[string]bool{"ok": true})
 }
 
-var version = "0.22.7-dev.57"
+var version = "0.22.7-dev.58"
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.Store.Read(r.Context())

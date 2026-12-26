@@ -82,3 +82,38 @@ func TestHAMerge(t *testing.T) {
 		t.Fatal("overrode local input")
 	}
 }
+
+func TestHAStaticGroupsAndPair(t *testing.T) {
+	c := policy.Default()
+	c.AddressGroups = []policy.AddressGroup{{ID: "staff", Name: "Staff", Family: "ipv4", Networks: []string{"10.0.0.0/8"}}, {ID: "private", Name: "Unused", Family: "ipv4", Networks: []string{"192.168.0.0/16"}}}
+	c.Rules = []policy.Rule{{ID: "r", Name: "test", Chain: "forward", Family: "ipv4", Protocol: "tcp", SourceGroup: "staff", Action: "accept", Enabled: true}}
+	p := exportTransit(c, 10)
+	if len(p.Addresses) != 1 || p.Addresses[0].ID != "staff" {
+		t.Fatal(p)
+	}
+	out, err := mergeTransit(policy.Default(), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if transitDigest(exportTransit(out, 2)) != transitDigest(p) {
+		t.Fatal("different digest after import")
+	}
+	out.AddressGroups[0].Name = "local"
+	if _, err = mergeTransit(out, p); err == nil {
+		t.Fatal("overwritten local group")
+	}
+	master, standby := true, false
+	a := haHealth{VIP: "10.2.0.5", VRID: 3, Master: &master, Digest: "a"}
+	b := a
+	if !strings.Contains(pairState(a, b), "Конфликт") {
+		t.Fatal(pairState(a, b))
+	}
+	b.Master = &standby
+	if !strings.Contains(pairState(a, b), "совпадают") {
+		t.Fatal(pairState(a, b))
+	}
+	b.Digest = "b"
+	if !strings.Contains(pairState(a, b), "различаются") {
+		t.Fatal(pairState(a, b))
+	}
+}
