@@ -4,6 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>GFW · Управление шлюзом</title>
+  <link rel="icon" href="/assets/mark.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/assets/app.css">
   <script src="/assets/app.js" defer></script>
   <script src="/assets/navigation.js" defer></script>
@@ -1472,6 +1473,20 @@
  </dialog>
 </section>
 <section class="page" hidden id="page-plugins">
+ <dialog id="nut-dialog" aria-labelledby="nut-title">
+  <div class="dialog-heading"><h2 id="nut-title">Источник бесперебойного питания · NUT</h2><button class="control" type="button" id="nut-close">Закрыть</button></div>
+  <form id="nut-form" class="grid gap-4">
+   <div class="ops-tools">
+    <label>IP сервера NUT<input name="address" required maxlength="45" placeholder="127.0.0.1"></label>
+    <label>Имя ИБП<input name="name" required maxlength="63" placeholder="ups"></label>
+    <button class="control primary">Сохранить</button>
+    <button type="button" id="nut-refresh" class="control">Обновить</button>
+   </div>
+   <p class="text-slate-600">Укажите локальный или частный IP сервера NUT. Для USB нужен настроенный сервер NUT на шлюзе. Опрос по TCP 3493 каждые 30 секунд, пока окно открыто. Управление питанием отключено.</p>
+   <p role="status" id="nut-state"></p>
+   <div id="nut-data"></div>
+  </form>
+ </dialog>
  <p id="service-result" role="status"></p>
  <details class="ops-card"><summary>Зеркало и автообновление каталога</summary>
  <form id="mirror-form" class="grid gap-3">

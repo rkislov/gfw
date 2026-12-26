@@ -1,0 +1,13 @@
+name: gfw-__ID__
+arch: __GFW_ARCH__
+platform: linux
+version: __GFW_VERSION__
+release: __GFW_RELEASE__
+section: admin
+maintainer: 'Кислов Роман Сергеевич'
+description: GFW integration for __DEPENDENCY__
+license: Apache-2.0
+depends: [gfw, systemd, __DEPENDENCY__]
+contents:
+  - src: ./NOTICE
+    dst: /usr/share/gfw/integrations/__ID__/NOTICE

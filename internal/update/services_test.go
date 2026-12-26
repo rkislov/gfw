@@ -236,3 +236,66 @@ func TestUpgradeKeepsPreviousDependencies(t *testing.T) {
 		t.Fatal(deps, e)
 	}
 }
+
+func TestHardwarePluginLifecycle(t *testing.T) {
+	for _, ubuntu := range []bool{false, true} {
+		for _, id := range []string{"qemu-guest-agent", "open-vm-tools", "nut"} {
+			for _, prior := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/ubuntu=%v/preinstalled=%v", id, ubuntu, prior), func(t *testing.T) {
+					pm := packageManager{ubuntu: ubuntu, dir: t.TempDir()}
+					plugin, engine := "gfw-"+id, pm.engine(id)
+					if id == "nut" && ((engine == "nut-client") != ubuntu) {
+						t.Fatal(engine)
+					}
+					installed := map[string]bool{"gfw": true, engine: prior}
+					pm.run = func(cmd string, args ...string) (string, error) {
+						switch {
+						case cmd == "/usr/bin/dpkg-query" || cmd == "/usr/bin/rpm" && args[0] == "-qa":
+							var out string
+							for name, ok := range installed {
+								if ok {
+									out += name + " 1 installed\n"
+								}
+							}
+							return out, nil
+						case cmd == apt:
+							if args[0] == "-s" {
+								plan := "Inst " + plugin + " (1 local)"
+								if !prior {
+									plan += "\nInst " + engine + " (1 os)"
+								}
+								return plan, nil
+							}
+							installed[plugin] = true
+							installed[engine] = true
+						case cmd == systemctl:
+							if prior || args[0] == "mask" || args[0] == "is-active" {
+								t.Fatal("touched existing service or checked a nonexistent controller", args)
+							}
+							if args[0] == "show" {
+								return map[string]string{"--property=Virtualization": "vmware", "--property=ActiveState": "inactive", "--property=UnitFileState": "disabled"}[args[1]], nil
+							}
+						case cmd == "/usr/bin/apt-mark":
+							return engine, nil
+						case cmd == "/usr/bin/dpkg" || cmd == "/usr/bin/rpm":
+							if args[0] == "--remove" || args[0] == "-e" {
+								for _, n := range args[1:] {
+									delete(installed, n)
+								}
+							}
+						default:
+							t.Fatal(cmd, args)
+						}
+						return "", nil
+					}
+					if _, err := pm.install(id, "/local/"+plugin); err != nil || !installed[plugin] || !installed[engine] {
+						t.Fatal(installed, err)
+					}
+					if _, err := pm.remove(id); err != nil || installed[plugin] || installed[engine] != prior {
+						t.Fatal(installed, err)
+					}
+				})
+			}
+		}
+	}
+}

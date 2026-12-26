@@ -54,7 +54,7 @@ func syncDir(dir string) error {
 
 func command(program string, args ...string) (string, error) {
 	timeout := 4 * time.Minute
-	if program == "/usr/bin/dpkg-query" || len(args) > 0 && (args[0] == "-q" || args[0] == "is-active") {
+	if program == "/usr/bin/dpkg-query" || len(args) > 0 && (args[0] == "-q" || args[0] == "is-active" || args[0] == "show" || args[0] == "-qa") {
 		timeout = 5 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)

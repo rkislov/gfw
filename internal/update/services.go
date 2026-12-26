@@ -20,7 +20,64 @@ import (
 // binaries can be installed. Declarative mirrors cannot supply these IDs.
 var exporterSHA string // digest of the package bundled with gfw-agent
 
-var nginxSHA, haproxySHA string
+var nginxSHA, haproxySHA, qemuSHA, vmwareSHA, nutSHA string
+
+// Only these packages may be requested through the privileged updater.
+var bundled = map[string]*string{
+	"nginx": &nginxSHA, "haproxy": &haproxySHA, "prometheus": &exporterSHA,
+	"qemu-guest-agent": &qemuSHA, "open-vm-tools": &vmwareSHA, "nut": &nutSHA,
+}
+
+func (pm packageManager) engine(id string) string {
+	switch id {
+	case "prometheus":
+		return ""
+	case "nut":
+		if pm.ubuntu {
+			return "nut-client"
+		}
+	}
+	return id
+}
+
+func (pm packageManager) guestUnit(id string) string {
+	switch id {
+	case "qemu-guest-agent":
+		return "qemu-guest-agent.service"
+	case "open-vm-tools":
+		if pm.ubuntu {
+			return "open-vm-tools.service"
+		}
+		return "vmtoolsd.service"
+	}
+	return ""
+}
+
+const guestPort = "/dev/virtio-ports/org.qemu.guest_agent.0"
+
+func (pm packageManager) guestStatus(id string, installed bool) string {
+	if id == "qemu-guest-agent" {
+		if _, err := os.Stat(guestPort); err != nil {
+			return "Нет канала virtio. Подключите org.qemu.guest_agent.0 в гипервизоре."
+		}
+	}
+	if id == "open-vm-tools" {
+		if vm, err := pm.run(systemctl, "show", "--property=Virtualization", "--value"); err == nil && vm != "vmware" {
+			return "VMware не обнаружена."
+		}
+	}
+	if !installed {
+		return ""
+	}
+	active, err := pm.run(systemctl, "show", "--property=ActiveState", "--value", pm.guestUnit(id))
+	if err != nil {
+		return "Статус службы недоступен."
+	}
+	if active == "active" {
+		return "Агент работает."
+	}
+	return "Служба " + pm.guestUnit(id) + " · " + active
+}
 
 const apt = "/usr/bin/apt-get"
 const systemctl = "/usr/bin/systemctl"
@@ -31,6 +88,7 @@ type serviceTask struct {
 	Failed  bool   `json:"failed"`
 }
 type serviceEntry struct {
+	Status       string   `json:"status,omitempty"`
 	Release      string   `json:"release"`
 	ID           string   `json:"id"`
 	Installed    string   `json:"installed"`
@@ -106,12 +164,11 @@ func (m *manager) serviceInfo() (serviceView, error) {
 	if err != nil {
 		return view, err
 	}
-	for _, id := range []string{"nginx", "haproxy", "prometheus"} {
-		entry := serviceEntry{ID: id, Installed: pkgs["gfw-"+id], Engine: pkgs[id], Release: m.Current.Version}
+	for _, id := range []string{"nginx", "haproxy", "prometheus", "qemu-guest-agent", "open-vm-tools", "nut"} {
+		entry := serviceEntry{ID: id, Installed: pkgs["gfw-"+id], Engine: pkgs[pm.engine(id)], Release: m.Current.Version}
 		entry.Upgradeable, entry.Conflict = pluginUpdate(m.Current, entry.Installed)
-		if id == "prometheus" {
-
-			entry.Engine = ""
+		if pm.guestUnit(id) != "" {
+			entry.Status = pm.guestStatus(id, entry.Engine != "")
 		}
 		deps, e := pm.owned(id)
 		if e != nil {
@@ -129,7 +186,7 @@ func (m *manager) serviceInfo() (serviceView, error) {
 }
 
 func (m *manager) startServiceTask(id string, action string, actor string) error {
-	if id != "prometheus" && !proxy.ValidEngine(id) {
+	if bundled[id] == nil {
 		return errors.New("неизвестный плагин службы")
 	}
 	if m.Pending != nil || m.pluginTask.Running {
@@ -193,8 +250,8 @@ func pluginUpdate(p Platform, installed string) (bool, string) {
 	return false, "Установлен более новый пакет. Понижение запрещено"
 }
 func (pm packageManager) fetch(p Platform, id string) (string, error) {
-	hash := map[string]string{"nginx": nginxSHA, "haproxy": haproxySHA, "prometheus": exporterSHA}[id]
-	if hash == "" {
+	hash := bundled[id]
+	if hash == nil || *hash == "" {
 		return "", errors.New("нет встроенного пакета для этой версии GFW")
 	}
 	ext := ".rpm"
@@ -202,7 +259,7 @@ func (pm packageManager) fetch(p Platform, id string) (string, error) {
 		ext = ".deb"
 	}
 	path := "/usr/share/gfw/plugins/gfw-" + id + ext
-	c := Candidate{SHA: hash, Version: p.Version, Name: "gfw-" + id + strings.TrimPrefix(p.name(p.Version), "gfw")}
+	c := Candidate{SHA: *hash, Version: p.Version, Name: "gfw-" + id + strings.TrimPrefix(p.name(p.Version), "gfw")}
 	if err := verifyNamedPackage(path, c, "gfw-"+id); err != nil {
 		return "", err
 	}
@@ -283,7 +340,7 @@ func (pm packageManager) applyPackage(id, path string, p Platform, upgrade bool)
 	}
 	unit := id + ".service"
 	masked := false
-	if id != "prometheus" && before[id] == "" {
+	if proxy.ValidEngine(id) && before[id] == "" {
 		state, err := pm.run(systemctl, "show", "--property=LoadState", "--value", unit)
 		if err != nil || state != "not-found" && state != "masked" {
 			return "", errors.New("проверьте существующую службу " + unit)
@@ -331,11 +388,25 @@ func (pm packageManager) applyPackage(id, path string, p Platform, upgrade bool)
 	if installErr != nil {
 		return "", installErr
 	}
-	if after[plugin] == "" || (id != "prometheus" && after[id] == "") {
+	if after[plugin] == "" || (pm.engine(id) != "" && after[pm.engine(id)] == "") {
 		return "", errors.New("установка не завершена")
 	}
-	if _, e = pm.run(systemctl, "is-active", "--quiet", plugin+".service"); e != nil {
-		return "", e
+	if proxy.ValidEngine(id) || id == "prometheus" {
+		if _, e = pm.run(systemctl, "is-active", "--quiet", plugin+".service"); e != nil {
+			return "", e
+		}
+	} else if guest := pm.guestUnit(id); guest != "" && before[id] == "" {
+		// Never change startup policy on a guest agent supplied by the image.
+		if id == "qemu-guest-agent" {
+			if _, err := os.Stat(guestPort); err == nil {
+				_, e = pm.run(systemctl, "start", "--no-block", guest)
+			}
+		} else if vm, err := pm.run(systemctl, "show", "--property=Virtualization", "--value"); err == nil && vm == "vmware" {
+			_, e = pm.run(systemctl, "enable", "--now", guest)
+		}
+		if e != nil {
+			return "", fmt.Errorf("пакет установлен, проверьте службу %s: %w", guest, e)
+		}
 	}
 	if upgrade {
 		return "Обновлён " + plugin + " · " + after[plugin], nil
@@ -379,7 +450,7 @@ func (pm packageManager) remove(id string) (string, error) {
 		}
 		automatic := strings.Fields(auto)
 		stockInUse := false
-		if _, ok := owned[id]; ok {
+		if _, ok := owned[id]; ok && proxy.ValidEngine(id) {
 			active, err := pm.run(systemctl, "show", "--property=ActiveState", "--value", id+".service")
 			if err != nil {
 				return "", err
@@ -389,6 +460,15 @@ func (pm packageManager) remove(id string) (string, error) {
 				return "", err
 			}
 			stockInUse = active != "inactive" || enabled != "disabled"
+		}
+		// Do not remove a NUT client that is now monitoring shutdowns independently.
+		if id == "nut" && owned[pm.engine(id)] != "" {
+			for _, prop := range []string{"ActiveState", "UnitFileState"} {
+				state, err := pm.run(systemctl, "show", "--property="+prop, "--value", "nut-monitor.service")
+				if err != nil || state != "inactive" && state != "disabled" {
+					stockInUse = true
+				}
+			}
 		}
 		for name, version := range owned {
 			if !stockInUse && depName.MatchString(name) && name != "gfw" && !strings.HasPrefix(name, "gfw-") && version != "" && before[name] == version && slices.Contains(automatic, name) {

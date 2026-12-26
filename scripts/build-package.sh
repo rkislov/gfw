@@ -2,7 +2,7 @@
 set -eu
 cd "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 gfw_arch=${GFW_PACKAGE_ARCH:-$(go env GOARCH)}
-gfw_version=${GFW_PACKAGE_VERSION:-0.22.7-dev.61}
+gfw_version=${GFW_PACKAGE_VERSION:-0.22.7-dev.62}
 gfw_build=${GFW_PACKAGE_RELEASE:-1}
 case "$gfw_build" in ''|0*|*[!0-9]*) echo 'Invalid package release' >&2; exit 1;; esac
 gfw_target=${1:-altp10}
@@ -66,16 +66,31 @@ else
     digest=$(shasum -a 256 "$gfw_exporter")
 fi
 GFW_PACKAGE_VERSION="$gfw_version" GFW_PACKAGE_ARCH="$gfw_arch" GFW_PROXY_TARGET="$gfw_target" GFW_PROXY_OUT="$gfw_stage" scripts/build-proxies.sh
-proxy_flags=""
+plugin_flags=""
 for engine in nginx haproxy; do
     file="$gfw_stage/gfw-$engine.$gfw_format"
     mv "$gfw_stage/gfw-$engine"*".$gfw_format" "$file"
     if command -v sha256sum >/dev/null; then hash=$(sha256sum "$file"); else hash=$(shasum -a 256 "$file"); fi
-    proxy_flags="$proxy_flags -X github.com/rkislov/gfw/internal/update.${engine}SHA=${hash%% *}"
+    plugin_flags="$plugin_flags -X github.com/rkislov/gfw/internal/update.${engine}SHA=${hash%% *}"
+done
+# Separate opt-in packages depend on vendor-maintained tools, never on a mirror executable.
+for integration in qemu-guest-agent open-vm-tools nut; do
+    dependency=$integration
+    case "$integration" in
+        qemu-guest-agent) key=qemu ;;
+        open-vm-tools) key=vmware ;;
+        nut) key=nut; if [ "$gfw_format" = deb ]; then dependency=nut-client; fi ;;
+    esac
+    sed -e "s/__GFW_ARCH__/$gfw_arch/g" -e "s/__GFW_VERSION__/$gfw_version/g" -e "s/__GFW_RELEASE__/$gfw_release/g" \
+        -e "s/__ID__/$integration/g" -e "s/__DEPENDENCY__/$dependency/g" deploy/integrations/nfpm.yaml > "$gfw_stage/$integration.yaml"
+    file="$gfw_stage/gfw-$integration.$gfw_format"
+    "$gfw_nfpm" package -p "$gfw_format" -f "$gfw_stage/$integration.yaml" -t "$file"
+    if command -v sha256sum >/dev/null; then hash=$(sha256sum "$file"); else hash=$(shasum -a 256 "$file"); fi
+    plugin_flags="$plugin_flags -X github.com/rkislov/gfw/internal/update.${key}SHA=${hash%% *}"
 done
 for gfw_command in gfwd gfw-agent; do
     CGO_ENABLED=0 GOOS=linux GOARCH="$gfw_arch" go build -trimpath \
-        -ldflags "$proxy_flags -X github.com/rkislov/gfw/internal/server.version=$gfw_version -X github.com/rkislov/gfw/internal/update.exporterSHA=${digest%% *}" \
+        -ldflags "$plugin_flags -X github.com/rkislov/gfw/internal/server.version=$gfw_version -X github.com/rkislov/gfw/internal/update.exporterSHA=${digest%% *}" \
         -o "$gfw_stage/$gfw_command" "./cmd/$gfw_command"
 done
 # Use the release manifest even when building outside a Git checkout.

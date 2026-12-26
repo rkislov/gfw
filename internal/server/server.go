@@ -153,6 +153,9 @@ func (s *Server) Handler() http.Handler {
 	for _, method := range []string{"GET", "PUT", "DELETE"} {
 		api.HandleFunc(method+" /api/v1/plugins", s.plugins)
 	}
+	api.HandleFunc("GET /api/v1/plugins/nut", s.ups)
+	api.HandleFunc("GET /api/v1/plugins/nut/status", s.ups)
+	api.HandleFunc("PUT /api/v1/plugins/nut", s.ups)
 	api.HandleFunc("PUT /api/v1/plugins/source", s.setMirror)
 	api.HandleFunc("POST /api/v1/plugins/refresh", s.plugins)
 	api.HandleFunc("GET /api/v1/readiness", s.readiness)
@@ -403,7 +406,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, map[string]bool{"ok": true})
 }
 
-var version = "0.22.7-dev.61"
+var version = "0.22.7-dev.62"
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.Store.Read(r.Context())

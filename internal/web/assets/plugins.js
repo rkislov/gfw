@@ -49,9 +49,89 @@ const pluginsView=(()=>{
       if(seq===id)void page('plugins');
     }catch(e){if(id===seq)$('plugin-error').textContent=e.message;}
   }
+  const ups=$('nut-dialog'), upsForm=$('nut-form'), upsState=$('nut-state'), upsData=$('nut-data');
+  let upsTimer,upsSeq=0;
+  const labels={OL:'Питание от сети',OB:'Питание от батареи',LB:'Низкий заряд',RB:'Замените батарею',CHRG:'Зарядка',DISCHRG:'Разрядка',BYPASS:'Байпас',OVER:'Перегрузка',OFF:'Отключён',FSD:'Принудительное отключение',ALARM:'Авария',BOOST:'Повышение напряжения',TRIM:'Понижение напряжения',CAL:'Калибровка'};
+  function clearUPS(){
+    clearTimeout(upsTimer);upsSeq++;
+    upsData.replaceChildren();upsState.textContent='';
+  }
+  async function pollUPS(){
+    clearTimeout(upsTimer);
+    const id=++upsSeq;
+    upsState.textContent='Опрос ИБП…';
+    try{
+      const data=await api('/plugins/nut/status');
+      if(id!==upsSeq)return;
+      const state=data['ups.status'].split(/\s+/);
+      upsState.className=state.some(v=>['OB','LB','RB','OVER','FSD','ALARM','OFF'].includes(v))?'text-red-700':'text-teal-700';
+      upsState.textContent=state.map(v=>labels[v]||v).join(' · ')+' · '+new Date().toLocaleTimeString('ru');
+      const value=(k,unit)=>data[k]==null?'—':data[k]+' '+unit;
+      const seconds=Number(data['battery.runtime']);
+      const metrics=node('dl','','grid gap-4 md:grid-cols-3');
+      const rows=[
+        ['Модель',data['device.model']||data['ups.model']||'—'],
+        ['Заряд батареи',value('battery.charge','%')],['Нагрузка',value('ups.load','%')],
+        ['Осталось времени',Number.isFinite(seconds)&&seconds>=0?Math.floor(seconds/60)+' мин '+Math.floor(seconds%60)+' с':'—'],
+        ['Входное напряжение',value('input.voltage','В')],['Выходное напряжение',value('output.voltage','В')],
+        ['Температура батареи',value('battery.temperature','°C')]
+      ];
+      for(const [key,val] of rows){
+        const item=node('div','','min-w-0');
+        item.append(node('dt',key,'text-sm text-slate-600'),node('dd',val,'font-semibold break-all'));
+        metrics.append(item);
+      }
+      upsData.replaceChildren(metrics);
+    }catch(e){
+      if(id!==upsSeq)return;
+      upsData.replaceChildren();upsState.className='text-red-700';upsState.textContent=e.message;
+    }
+    if(id===upsSeq&&ups.open)upsTimer=setTimeout(pollUPS,30000);
+  }
+  async function openUPS(){
+    clearUPS();
+    const id=upsSeq;
+    upsForm.reset();ups.showModal();
+    upsState.textContent='Загрузка…';
+    for(const field of upsForm.elements)field.disabled=true;
+    try{
+      const cfg=await api('/plugins/nut');
+      if(id!==upsSeq)return;
+      for(const field of upsForm.elements)field.disabled=false;
+      for(const k of ['address','name'])upsForm.elements.namedItem(k).value=cfg[k];
+      void pollUPS();
+    }catch(e){if(id===upsSeq)upsState.textContent=e.message;}
+  }
+  upsForm.oninput=()=>{
+    clearUPS();$('nut-refresh').disabled=true;
+    upsState.className='';upsState.textContent='Сохраните изменения для опроса ИБП.';
+  };
+  upsForm.onsubmit=async e=>{
+    e.preventDefault();clearUPS();
+    const id=upsSeq,body=JSON.stringify(Object.fromEntries(new FormData(upsForm)));
+    for(const field of upsForm.elements)field.disabled=true;
+    try{
+      await api('/plugins/nut',{method:'PUT',body});
+    }catch(e){
+      if(id!==upsSeq)return;
+      for(const field of upsForm.elements)field.disabled=false;
+      $('nut-refresh').disabled=true;
+      upsState.className='text-red-700';upsState.textContent=e.message;
+      return;
+    }
+    if(id!==upsSeq)return;
+    for(const field of upsForm.elements)field.disabled=false;
+    void pollUPS();
+  };
+  $('nut-refresh').onclick=pollUPS;
+  $('nut-close').onclick=()=>ups.close();
+  ups.onclose=clearUPS;
   let serviceTimer, catalog, native;
-  const services={nginx:'Nginx',haproxy:'HAProxy',prometheus:'Prometheus Exporter'};
+  const services={nginx:'Nginx',haproxy:'HAProxy',prometheus:'Prometheus Exporter','qemu-guest-agent':'QEMU Guest Agent','open-vm-tools':'VMware Tools (open-vm-tools)',nut:'ИБП · Network UPS Tools'};
   const descriptions={
+    'qemu-guest-agent':'Гостевой агент QEMU/KVM для связи с гипервизором через virtio.',
+    'open-vm-tools':'Гостевые службы для VMware ESXi и Workstation.',
+    nut:'Контроль питания от сети и батареи, заряда, нагрузки и времени автономной работы через NUT.',
     nginx:'Обратный прокси для HTTP и HTTPS.',
     haproxy:'Балансировка HTTP, HTTPS и TCP.',
     prometheus:'Метрики GFW, XDP, GeoIP и IOC · 127.0.0.1:9797/metrics'
@@ -59,7 +139,9 @@ const pluginsView=(()=>{
   async function changeService(entry,upgrade=false){
     const remove=!!entry.installed&&!upgrade;
     let prompt=remove?'Удалить gfw-'+entry.id+'?':'Установить gfw-'+entry.id+' через APT?';
-    if(entry.id==='prometheus'){
+    if(['qemu-guest-agent','open-vm-tools','nut'].includes(entry.id)){
+      prompt+=remove?' GFW удалит собственные зависимости, если они больше не нужны. Пакеты, установленные до плагина, останутся.':entry.id==='nut'?' Будет установлен клиент NUT для чтения показателей ИБП.':' Гипервизор получит доступ к функциям гостевой ОС. Устанавливайте только на доверенной платформе.';
+    }else if(entry.id==='prometheus'){
       prompt+=remove?' Сбор метрик Prometheus прекратится.':' Метрики будут доступны на шлюзе по адресу 127.0.0.1:9797/metrics.';
     }else if(remove){
       prompt+=' Соединения прервутся. Профиль и TLS останутся на диске.';
@@ -121,11 +203,12 @@ const pluginsView=(()=>{
       if(!Object.hasOwn(services,entry.id))continue;
       const label=()=>node('span','Системный','system-plugin');
       const name=services[entry.id],release=entry.release;
-      const description=descriptions[entry.id]+(entry.engine?' Версия в ОС — '+entry.engine+'.':'');
+      const description=[descriptions[entry.id],entry.engine?'Версия в ОС — '+entry.engine+'.':'',entry.status].filter(Boolean).join(' ');
       const busy=native.pending||native.task.running;
       if(entry.installed){
         const actions=node('div','','ops-tools');
-        if(entry.id!=='prometheus')actions.append(btn('Настроить',()=>{location.hash=entry.id;}));
+        if(entry.id==='nut'&&!busy)actions.append(btn('Настроить',openUPS));
+        if(entry.id==='nginx'||entry.id==='haproxy')actions.append(btn('Настроить',()=>{location.hash=entry.id;}));
         if(!busy&&entry.upgradeable)actions.append(btn('Обновить до '+release,()=>changeService(entry,true)));
         if(!busy)actions.append(btn('Удалить',()=>changeService(entry)));
         installed.push([name,label(),entry.installed,[description,entry.conflict,entry.dependencies?.length?"Зависимости GFW — "+entry.dependencies.join(", "):""].filter(Boolean).join(" "),actions]);
@@ -141,7 +224,7 @@ const pluginsView=(()=>{
   async function page(key,force=false){
     const id=++seq;
     clearTimeout(serviceTimer);
-    if(key!=='plugins')return;
+    if(key!=='plugins'){if(ups.open)ups.close();return;}
     catalog=native=null;
     $('plugin-error').textContent='';$('plugin-source').textContent='Загрузка…';
     $('service-result').textContent='';

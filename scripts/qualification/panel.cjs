@@ -216,7 +216,7 @@ await p.route('**/api/v1/updates/plugins**',async route=>{
  const req=route.request();
  if(req.method()==='POST'){
   const {id}=req.postDataJSON();
-  assert.ok(['nginx','prometheus'].includes(id));
+  assert.ok(['nginx','prometheus','qemu-guest-agent','open-vm-tools','nut'].includes(id));
   if(req.url().endsWith('/upgrade')){
    assert.ok(id==='nginx'&&nativePlugins.has(id));
    upgraded=true;
@@ -226,25 +226,42 @@ await p.route('**/api/v1/updates/plugins**',async route=>{
   if(nativePlugins.has(id))nativePlugins.delete(id);else nativePlugins.add(id);
   return route.fulfill({status:202,json:{running:true}});
  }
- return route.fulfill({json:{task:{message:''},release:'0.22.7-dev.45',entries:['nginx','haproxy','prometheus'].map(id=>({
+ return route.fulfill({json:{task:{message:''},release:'0.22.7-dev.45',entries:['nginx','haproxy','prometheus','qemu-guest-agent','open-vm-tools','nut'].map(id=>({
   id,release:'0.22.7-dev.45',upgradeable:id==='nginx'&&nativePlugins.has(id)&&!upgraded,engine:id==='haproxy'?'3.2':'',installed:nativePlugins.has(id)?(id==='nginx'&&!upgraded?'0.22.7~dev.40':'0.22.7~dev.45'):''
  }))}});
 });
 await go('plugins');
-for(const title of ['Nginx','Prometheus Exporter']){
+for(const title of ['Nginx','Prometheus Exporter','QEMU Guest Agent','open-vm-tools','Network UPS Tools']){
  await p.locator('#plugin-list tr').filter({hasText:title}).getByText('Установить',{exact:true}).click();
  await p.locator('#plugin-installed tr').filter({hasText:title}).getByText('Системный').waitFor();
 }
-assert.equal(await p.locator('#plugin-list .system-plugin').count(),3);
+assert.equal(await p.locator('#plugin-list .system-plugin').count(),6);
 await p.selectOption('#plugin-type','Системный');
-assert.equal(await p.locator('#plugin-list tbody tr').count(),3);
+assert.equal(await p.locator('#plugin-list tbody tr').count(),6);
 await p.selectOption('#plugin-type','');
 assert.match(await p.innerText('#plugin-installed'),/127.0.0.1:9797/);
 await p.locator('#plugin-installed').getByText('Обновить до 0.22.7-dev.45').click();
 await p.locator('#plugin-installed').getByText('Обновить до 0.22.7-dev.45').waitFor({state:'hidden'});
 assert.ok(upgraded);
 await shot('service-plugins');
-for(const title of ['Nginx','Prometheus Exporter']){
+assert.equal(await p.getAttribute('link[rel=icon]','href'),'/assets/mark.svg');
+let upsCfg={address:'127.0.0.1',name:'ups'};
+await p.route('**/api/v1/plugins/nut**',route=>{
+ const req=route.request();
+ if(req.url().endsWith('/status'))return route.fulfill({json:{'ups.status':upsCfg.name==='ups'?'OL':'OB LB','battery.charge':'15','battery.runtime':'380','device.model':'NUT test UPS'}});
+ if(req.method()==='PUT')upsCfg=req.postDataJSON();
+ return route.fulfill({json:upsCfg});
+});
+await p.locator('#plugin-installed tr').filter({hasText:'Network UPS Tools'}).getByText('Настроить').click();
+await p.locator('#nut-state').filter({hasText:'Питание от сети'}).waitFor();
+await p.fill('#nut-form [name=name]','rack');
+assert.equal(await p.isDisabled('#nut-refresh'),true);
+await click('#nut-form .primary');
+await p.locator('#nut-state').filter({hasText:'Низкий заряд'}).waitFor();
+assert.deepEqual(upsCfg,{address:'127.0.0.1',name:'rack'});
+assert.match(await p.innerText('#nut-data'),/6 мин 20 с/);
+await shot('ups');await click('#nut-close');
+for(const title of ['Nginx','Prometheus Exporter','QEMU Guest Agent','open-vm-tools','Network UPS Tools']){
  await p.locator('#plugin-installed tr').filter({hasText:title}).getByText('Удалить').click();
  await p.locator('#plugin-list tr').filter({hasText:title}).getByText('Установить',{exact:true}).waitFor();
 }

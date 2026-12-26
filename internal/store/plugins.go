@@ -126,3 +126,30 @@ func (s *Store) SavePluginSource(ctx context.Context, actor string, cfg plugins.
 	}
 	return tx.Commit()
 }
+
+func (s *Store) UPS(ctx context.Context) (plugins.UPS, error) {
+	var cfg plugins.UPS
+	err := s.db.QueryRowContext(ctx, "SELECT address,name FROM plugin_ups WHERE id=1").Scan(&cfg.Address, &cfg.Name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return plugins.UPS{Address: "127.0.0.1", Name: "ups"}, nil
+	}
+	return cfg, err
+}
+
+func (s *Store) SaveUPS(ctx context.Context, actor string, cfg plugins.UPS) error {
+	if !cfg.Valid() {
+		return errors.New("некорректные параметры ИБП")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, "INSERT OR REPLACE INTO plugin_ups(id,address,name) VALUES(1,?,?)", cfg.Address, cfg.Name); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "INSERT INTO audit(at,actor,action,revision) VALUES(?,?,?,?)", time.Now().UTC().Format(time.RFC3339Nano), actor, "plugin.nut.save", 0); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
