@@ -7,7 +7,7 @@
 <meta name="description" content="GFW 0.22.7-dev.54 для ALT Linux и Ubuntu. Прозрачная HTTPS-инспекция в правилах межсетевого экрана, Suricata и файловые IOC. Пакеты, проверка подписи и зеркало плагинов.">
 <meta name="theme-color" content="#071827">
 <link rel="icon" href="img/mark.svg" type="image/svg+xml">
-<link rel="stylesheet" href="site.css?v=54">
+<link rel="stylesheet" href="site.css?v=54-plugins">
 <script defer src="site.js?v=54"></script>
 </head>
 <body>
@@ -177,14 +177,39 @@ sha256sum --ignore-missing -c SHA256SUMS</code></pre>
 <a href="https://github.com/rkislov/gfw/releases/latest">Стабильная версия ↗</a></div>
 </div></section>
 <section class="wrap mirror" id="plugins">
-<p class="over">Расширения · API 1 · Подпись каталога действует до 25 марта 2027 г.</p>
-<h2>Зеркало плагинов</h2>
-<p>Зеркало распространяет два расширения для журналов и отчётов ClickHouse. GFW проверяет подпись каталога при каждом обновлении. Системные плагины доступны в панели независимо от зеркала.</p>
+<p class="over">Система → Плагины</p>
+<h2>Каталог плагинов GFW</h2>
+<p>В панели откройте «Система → Плагины», выберите плагин в каталоге и нажмите «Установить». Системные плагины входят в базовый пакет GFW. Остальные доступны из подписанного зеркала.</p>
+<ul class="plugin-list">
+  <li id="nginx">
+    <h3>Nginx</h3><span>Системный</span>
+    <p>Публикует сайты через обратный прокси HTTP и HTTPS.</p>
+    <a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.54/docs/proxies.md" aria-label="Настройка Nginx">Настройка ↗</a>
+  </li>
+  <li id="haproxy">
+    <h3>HAProxy</h3><span>Системный</span>
+    <p>Распределяет запросы HTTP, HTTPS и соединения TCP между серверами.</p>
+    <a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.54/docs/proxies.md" aria-label="Настройка HAProxy">Настройка ↗</a>
+  </li>
+  <li id="prometheus">
+    <h3>Prometheus Exporter</h3><span>Системный</span>
+    <p>Передаёт в Prometheus метрики GFW, включая блокировки XDP, состояние GeoIP и источников IOC.</p>
+    <a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.54/docs/prometheus.md" aria-label="Настройка Prometheus Exporter">Настройка ↗</a>
+  </li>
+  <li id="blocked-ssh" data-source="mirror">
+    <h3>Блокировки SSH</h3><span>Из зеркала</span>
+    <p>Открывает журнал трафика с фильтром по отброшенным пакетам TCP на порт 22. Требуется ClickHouse.</p>
+    <a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.54/docs/plugins.md#как-применить" aria-label="Установка плагина Блокировки SSH">Установка ↗</a>
+  </li>
+  <li id="countries" data-source="mirror">
+    <h3>География блокировок</h3><span>Из зеркала</span>
+    <p>Показывает на карте страны источников заблокированного трафика за последние сутки. Требуются ClickHouse и GeoIP.</p>
+    <a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.54/docs/plugins.md#как-применить" aria-label="Установка плагина География блокировок">Установка ↗</a>
+  </li>
+</ul>
+<h3 id="mirror">Зеркало плагинов</h3>
+<p>API 1 · Подпись каталога действует до 25 марта 2027 г. GFW проверяет её при каждом обновлении.</p>
 <div class="endpoint"><code id="mirror-url">https://rkislov.github.io/gfw/plugins/v1/index.json</code><button class="copy-action" data-copy="mirror-url" hidden>Копировать адрес</button></div>
-<div class="mirror-grid">
-<div><h3>Блокировки SSH</h3><p>Открывает журнал с фильтром по отброшенным пакетам TCP на порт 22.</p></div>
-<div><h3>География блокировок</h3><p>Показывает на карте страны источников за последние сутки. Требуется база GeoIP.</p></div>
-</div>
 <div class="links"><a href="plugins/v1/index.json">Каталог JSON ↗</a><a href="plugins/trust.pub" download>Открытый ключ зеркала ↓</a><a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.54/docs/plugins.md">Как создать и подключить плагин ↗</a></div>
 <details><summary>Подключение зеркала к GFW</summary>
 <ol><li>В панели откройте «Система → Плагины → Зеркало и автообновление каталога».</li>
