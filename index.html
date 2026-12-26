@@ -4,24 +4,24 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>GFW — межсетевой экран для Linux</title>
-<meta name="description" content="GFW 0.22.7-dev.53.2 для ALT Linux и Ubuntu. Проверка загрузок по HTTPS через Suricata, журнал TLS и распределение нагрузки по CPU. Пакеты, проверка подписи и зеркало плагинов.">
+<meta name="description" content="GFW 0.22.7-dev.54 для ALT Linux и Ubuntu. Прозрачная HTTPS-инспекция в правилах межсетевого экрана, Suricata и файловые IOC. Пакеты, проверка подписи и зеркало плагинов.">
 <meta name="theme-color" content="#071827">
 <link rel="icon" href="img/mark.svg" type="image/svg+xml">
-<link rel="stylesheet" href="site.css?v=532">
-<script defer src="site.js?v=532"></script>
+<link rel="stylesheet" href="site.css?v=54">
+<script defer src="site.js?v=54"></script>
 </head>
 <body>
 <div class="top">
 <header class="wrap"><a class="brand" href="./"><img src="img/mark.svg" width="32" height="36" alt="">GFW</a>
-<nav aria-label="Основное меню"><a href="#panel">Интерфейс</a><a href="#download">Скачать</a><a href="#plugins">Плагины</a><a href="#guide">Документация</a></nav>
+<nav aria-label="Основное меню"><a href="#download">Скачать</a><a href="#panel">Интерфейс</a><a href="#plugins">Плагины</a><a href="#guide">Документация</a></nav>
 <a class="repo" href="https://github.com/rkislov/gfw">GitHub <span aria-hidden="true">↗</span></a>
 </header>
 <main class="wrap intro">
 <div class="copy">
-<a class="label" href="https://github.com/rkislov/gfw/releases/tag/v0.22.7-dev.53.2"><i></i> 0.22.7-dev.53.2 <span>Предварительный выпуск ↗</span></a>
+<a class="label" href="https://github.com/rkislov/gfw/releases/tag/v0.22.7-dev.54"><i></i> 0.22.7-dev.54 <span>Предварительный выпуск ↗</span></a>
 <h1>Межсетевой экран<br>для <em>Linux</em></h1>
 <p>Настраивайте правила nftables, подключайте VPN и следите за трафиком в одной веб-панели. Если после изменения правил пропадёт доступ, агент вернёт подтверждённую конфигурацию.</p>
-<div class="actions"><a class="button" href="#download">Скачать GFW <span aria-hidden="true">↓</span></a><a class="secondary" href="#panel">Посмотреть интерфейс <span aria-hidden="true">→</span></a></div>
+<div class="actions"><a class="button" href="#download">Скачать dev.54 <span aria-hidden="true">↓</span></a><a class="secondary" href="#panel">Посмотреть интерфейс <span aria-hidden="true">→</span></a></div>
 </div>
 <svg class="map" viewBox="0 0 570 414" role="img" aria-label="Схема прохождения трафика между WAN, локальной сетью и VPN через GFW">
 <defs>
@@ -60,75 +60,132 @@
 <section class="wrap view" id="panel">
 <p class="over">Панель администратора</p>
 <h2>Как устроен GFW</h2>
-<div class="tabs" role="group" aria-label="Выберите экран">
-<button aria-pressed="true" data-page="tlsproxy">HTTPS-прокси</button><button aria-pressed="false" data-page="tlslog">Метаданные TLS</button><button aria-pressed="false" data-page="adapters">Сетевые адаптеры</button><button aria-pressed="false" data-page="rule-inspection">Suricata в правилах</button><button aria-pressed="false" data-page="rule-inversion">Исключения «НЕ»</button><button aria-pressed="false" data-page="ioc-journal">Файловые IOC</button><button aria-pressed="false" data-page="ntp-journal">Запросы NTP</button><button aria-pressed="false" data-page="traffic-nat">SNAT и DNAT</button><button aria-pressed="false" data-page="traffic-queue">Очередь ClickHouse</button><button aria-pressed="false" data-page="dns-blocks">Блокировки DNS</button><button aria-pressed="false" data-page="quarantine">Карантин IP</button><button aria-pressed="false" data-page="rule-columns">Столбцы правил</button><button aria-pressed="false" data-page="plugins">Плагины</button><button aria-pressed="false" data-page="nginx">Nginx</button><button aria-pressed="false" data-page="haproxy">HAProxy</button><button aria-pressed="false" data-page="ha">Отказоустойчивость</button><button aria-pressed="false" data-page="wizard">Мастер подключения</button><button aria-pressed="false" data-page="flags">Страны в журнале</button><button aria-pressed="false" data-page="geoip">GeoIP</button><button aria-pressed="false" data-page="diagnose">Анализ правил</button><button aria-pressed="false" data-page="qos">QoS</button><button aria-pressed="false" data-page="firewall">Правила</button><button aria-pressed="false" data-page="schedule">Расписания</button><button aria-pressed="false" data-page="ntp">NTP</button><button aria-pressed="false" data-page="multiwan">Multi-WAN</button><button aria-pressed="false" data-page="diagnostics">Диагностика</button><button aria-pressed="false" data-page="dashboard-xdp">Дашборд</button><button aria-pressed="false" data-page="updates">Обновления</button><button aria-pressed="false" data-page="backups">Резервные копии</button><button aria-pressed="false" data-page="monitor">Мониторинг</button><button aria-pressed="false" data-page="et">Suricata</button><button aria-pressed="false" data-page="traffic">Журнал трафика</button></div>
-<p id="info" aria-live="polite">Задайте клиентские сети, домены для проверки и исключения. Выберите действия для сигнатур и файловых IOC. Журнал покажет, сколько времени файл ждал в очереди и сколько заняла проверка.</p>
-<figure><a id="zoom" href="img/tlsproxy.png" target="_blank" rel="noopener"><img src="img/tlsproxy.png" id="screen" alt="Политика HTTPS и журнал проверки загрузок в GFW"></a>
-<figcaption>Демонстрационные данные <a id="full" href="img/tlsproxy.png" target="_blank" rel="noopener">Открыть целиком ↗</a></figcaption></figure>
+<div class="gallery-controls" hidden>
+<label>Экран панели<select id="choose">
+<optgroup label="Защита">
+<option value="rule-https">HTTPS в правиле МСЭ</option>
+<option value="tlsproxy">Политика HTTPS</option>
+<option value="tlslog">Метаданные TLS</option>
+<option value="rule-inspection">Suricata в правилах</option>
+<option value="et">Suricata</option>
+<option value="ioc-journal">Файловые IOC</option>
+<option value="quarantine">Карантин IP</option>
+<option value="dns-blocks">Блокировки DNS</option>
+</optgroup>
+<optgroup label="Межсетевой экран">
+<option value="firewall">Правила</option>
+<option value="rule-columns">Столбцы правил</option>
+<option value="rule-inversion">Исключения «НЕ»</option>
+<option value="schedule">Расписания</option>
+<option value="diagnose">Анализ правил</option>
+<option value="geoip">GeoIP</option>
+</optgroup>
+<optgroup label="Сеть">
+<option value="wizard">Мастер подключения</option>
+<option value="adapters">Сетевые адаптеры</option>
+<option value="multiwan">Multi-WAN</option>
+<option value="qos">QoS</option>
+<option value="ha">Отказоустойчивость</option>
+<option value="ntp">NTP</option>
+<option value="diagnostics">Диагностика</option>
+</optgroup>
+<optgroup label="Мониторинг">
+<option value="dashboard-xdp">Дашборд</option>
+<option value="traffic">Журнал трафика</option>
+<option value="traffic-nat">SNAT и DNAT</option>
+<option value="flags">Страны в журнале</option>
+<option value="traffic-queue">Очередь ClickHouse</option>
+<option value="ntp-journal">Запросы NTP</option>
+<option value="monitor">Мониторинг</option>
+</optgroup>
+<optgroup label="Система">
+<option value="plugins">Плагины</option>
+<option value="nginx">Nginx</option>
+<option value="haproxy">HAProxy</option>
+<option value="updates">Обновления</option>
+<option value="backups">Резервные копии</option>
+</optgroup>
+</select></label>
+<div class="steps"><span id="counter"></span><button type="button" id="prev" aria-label="Предыдущий экран">←</button><button type="button" id="next" aria-label="Следующий экран">→</button></div></div>
+<p id="info" aria-live="polite">Выберите действие для сигнатур Suricata и файловых IOC в правиле TCP/443. Укажите домены, для которых нужно сохранить сквозное TLS-соединение.</p>
+<figure><a id="zoom" href="img/rule-https.png" target="_blank" rel="noopener"><img src="img/rule-https.png" id="screen" alt="Прозрачная HTTPS-инспекция в правиле GFW"></a>
+<figcaption>Демонстрационные данные <a id="full" href="img/rule-https.png" target="_blank" rel="noopener">Открыть целиком ↗</a></figcaption></figure>
 </section>
 <section class="downloads" id="download"><div class="wrap">
-<p class="over">Сборка 1 · Предварительная версия</p><h2>Скачать GFW <span style="white-space:nowrap">0.22.7-dev.53.2</span></h2>
-<p><strong>Новое в dev.53.2</strong> · Теперь Suricata проверяет несколько загрузок по HTTPS в одном процессе. Журнал показывает время ожидания и проверки каждого файла. Экспериментальная инспекция выключена по умолчанию и поддерживает несжатые ответы HTTP/1.1 до 1 МиБ. <a class="verify" href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.53.2/docs/performance-tls.md">Настроить HTTPS-прокси ↗</a></p>
-<p>В разделе «Производительность» можно выбрать профиль сетевого адаптера и распределить очереди по рабочим CPU. Панель показывает, какие CPU зарезервированы для неё.</p>
-<p>Для каждого правила можно выбрать режим журналирования. На графиках ClickHouse видны нагрузка, длина очереди, задержки и потери. <a class="verify" href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.53.2/docs/traffic.md">Настроить журнал трафика ↗</a></p>
-<p>Для мониторинга доступен <a class="verify" href="https://raw.githubusercontent.com/rkislov/gfw/v0.22.7-dev.53.2/docs/gfw-grafana.json">дашборд Grafana из 16 панелей ↗</a>.</p>
-<p>Для групп GeoIP потребуется доступ на чтение сетей в ClickHouse. <a class="verify" href="https://github.com/rkislov/gfw/releases/tag/v0.22.7-dev.45#настройка-geoip">Права для GeoIP ↗</a></p>
-<p>Выберите <strong>GFW</strong> для своей системы и архитектуры. В базовый пакет входят установочные пакеты Nginx, HAProxy и Prometheus Exporter. Установите их в разделе «Система → Плагины». Для ручной установки прокси доступны отдельные пакеты. <a class="verify" href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.53.2/docs/prometheus.md">Подключение Prometheus ↗</a></p>
-<p><strong>Перед обновлением сохраните резервную копию.</strong> Начиная с dev.20 откройте «Система → Обновления» и выберите предварительный канал. После установки проверьте SSH и вход в панель, затем подтвердите доступ до истечения таймера отката.</p>
-<p>С dev.19 и более ранних версий <a class="verify" href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.53.2/docs/single-package.md">обновляйтесь вручную ↗</a>. При обновлении с версий до dev.42 отдельно сохраните профили прокси и файлы TLS.</p>
-<div class="packages">
-<article><h3>ALT Linux p10</h3>
-<h4>GFW</h4>
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.53.2/gfw-0.22.7-dev.53.2-1.altp10.x86_64.rpm" aria-label="GFW для ALT Linux p10, x86-64">x86-64 <span>RPM · 46,0 МиБ ↓</span></a>
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.53.2/gfw-0.22.7-dev.53.2-1.altp10.aarch64.rpm" aria-label="GFW для ALT Linux p10, ARM64">ARM64 <span>RPM · 42,7 МиБ ↓</span></a>
-<h4>Nginx</h4>
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.53.2/gfw-nginx-0.22.7-dev.53.2-1.altp10.x86_64.rpm" aria-label="Nginx для ALT Linux p10, x86-64">x86-64 <span>RPM · 2,9 МиБ ↓</span></a>
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.53.2/gfw-nginx-0.22.7-dev.53.2-1.altp10.aarch64.rpm" aria-label="Nginx для ALT Linux p10, ARM64">ARM64 <span>RPM · 2,6 МиБ ↓</span></a>
-<h4>HAProxy</h4>
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.53.2/gfw-haproxy-0.22.7-dev.53.2-1.altp10.x86_64.rpm" aria-label="HAProxy для ALT Linux p10, x86-64">x86-64 <span>RPM · 2,9 МиБ ↓</span></a>
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.53.2/gfw-haproxy-0.22.7-dev.53.2-1.altp10.aarch64.rpm" aria-label="HAProxy для ALT Linux p10, ARM64">ARM64 <span>RPM · 2,6 МиБ ↓</span></a>
-</article>
-<article><h3>ALT Linux p11</h3>
-<h4>GFW</h4>
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.53.2/gfw-0.22.7-dev.53.2-1.altp11.x86_64.rpm" aria-label="GFW для ALT Linux p11, x86-64">x86-64 <span>RPM · 46,0 МиБ ↓</span></a>
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.53.2/gfw-0.22.7-dev.53.2-1.altp11.aarch64.rpm" aria-label="GFW для ALT Linux p11, ARM64">ARM64 <span>RPM · 42,7 МиБ ↓</span></a>
-<h4>Nginx</h4>
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.53.2/gfw-nginx-0.22.7-dev.53.2-1.altp11.x86_64.rpm" aria-label="Nginx для ALT Linux p11, x86-64">x86-64 <span>RPM · 2,9 МиБ ↓</span></a>
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.53.2/gfw-nginx-0.22.7-dev.53.2-1.altp11.aarch64.rpm" aria-label="Nginx для ALT Linux p11, ARM64">ARM64 <span>RPM · 2,6 МиБ ↓</span></a>
-<h4>HAProxy</h4>
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.53.2/gfw-haproxy-0.22.7-dev.53.2-1.altp11.x86_64.rpm" aria-label="HAProxy для ALT Linux p11, x86-64">x86-64 <span>RPM · 2,9 МиБ ↓</span></a>
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.53.2/gfw-haproxy-0.22.7-dev.53.2-1.altp11.aarch64.rpm" aria-label="HAProxy для ALT Linux p11, ARM64">ARM64 <span>RPM · 2,6 МиБ ↓</span></a>
-</article>
-<article><h3>Ubuntu 26.04</h3>
-<h4>GFW</h4>
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.53.2/gfw_0.22.7-dev.53.2-1.ubuntu26.04_amd64.deb" aria-label="GFW для Ubuntu 26.04, x86-64">x86-64 <span>DEB · 45,1 МиБ ↓</span></a>
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.53.2/gfw_0.22.7-dev.53.2-1.ubuntu26.04_arm64.deb" aria-label="GFW для Ubuntu 26.04, ARM64">ARM64 <span>DEB · 41,9 МиБ ↓</span></a>
-<h4>Nginx</h4>
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.53.2/gfw-nginx_0.22.7-dev.53.2-1.ubuntu26.04_amd64.deb" aria-label="Nginx для Ubuntu 26.04, x86-64">x86-64 <span>DEB · 2,9 МиБ ↓</span></a>
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.53.2/gfw-nginx_0.22.7-dev.53.2-1.ubuntu26.04_arm64.deb" aria-label="Nginx для Ubuntu 26.04, ARM64">ARM64 <span>DEB · 2,6 МиБ ↓</span></a>
-<h4>HAProxy</h4>
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.53.2/gfw-haproxy_0.22.7-dev.53.2-1.ubuntu26.04_amd64.deb" aria-label="HAProxy для Ubuntu 26.04, x86-64">x86-64 <span>DEB · 2,9 МиБ ↓</span></a>
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.53.2/gfw-haproxy_0.22.7-dev.53.2-1.ubuntu26.04_arm64.deb" aria-label="HAProxy для Ubuntu 26.04, ARM64">ARM64 <span>DEB · 2,6 МиБ ↓</span></a>
-</article>
+<div class="release-intro"><p class="over">Предварительный выпуск</p><h2>Скачать GFW <span style="white-space:nowrap">0.22.7-dev.54</span></h2>
+<p>В dev.54 прозрачную HTTPS-инспекцию можно включить в отдельном правиле МСЭ. Она выключена по умолчанию. На управляемых устройствах потребуется доверие к сертификату GFW. <a class="verify" href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.54/docs/performance-tls.md">Настройка и ограничения ↗</a></p>
 </div>
-<p>Проверьте подпись общего списка SHA-256 и сверьте каждый скачанный пакет. <a class="verify" href="https://github.com/rkislov/gfw/releases/tag/v0.22.7-dev.53.2">Команды проверки ↗</a></p>
+<div class="chooser">
+<div id="platform" hidden>
+<label>Система<select id="os"><option value="ubuntu26.04">Ubuntu 26.04</option><option value="altp11">ALT Linux p11</option><option value="altp10">ALT Linux p10</option></select></label>
+<label>Архитектура<select id="arch"><option value="x86_64">x86-64 / amd64</option><option value="aarch64">ARM64 / aarch64</option></select></label>
+</div>
+<div class="packages" aria-live="polite">
+<article data-os="ubuntu26.04" data-arch="x86_64"><h3>Ubuntu 26.04 · x86-64</h3>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.54/gfw_0.22.7-dev.54-1.ubuntu26.04_amd64.deb" aria-label="Скачать GFW для Ubuntu 26.04, x86-64">Скачать GFW <span>DEB · 45,2 МиБ ↓</span></a>
+<details><summary>Отдельные пакеты прокси</summary>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.54/gfw-nginx_0.22.7-dev.54-1.ubuntu26.04_amd64.deb" aria-label="Nginx для Ubuntu 26.04, x86-64">Nginx <span>DEB · 2,9 МиБ ↓</span></a>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.54/gfw-haproxy_0.22.7-dev.54-1.ubuntu26.04_amd64.deb" aria-label="HAProxy для Ubuntu 26.04, x86-64">HAProxy <span>DEB · 2,9 МиБ ↓</span></a>
+</details></article>
+<article data-os="ubuntu26.04" data-arch="aarch64"><h3>Ubuntu 26.04 · ARM64</h3>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.54/gfw_0.22.7-dev.54-1.ubuntu26.04_arm64.deb" aria-label="Скачать GFW для Ubuntu 26.04, ARM64">Скачать GFW <span>DEB · 42,0 МиБ ↓</span></a>
+<details><summary>Отдельные пакеты прокси</summary>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.54/gfw-nginx_0.22.7-dev.54-1.ubuntu26.04_arm64.deb" aria-label="Nginx для Ubuntu 26.04, ARM64">Nginx <span>DEB · 2,6 МиБ ↓</span></a>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.54/gfw-haproxy_0.22.7-dev.54-1.ubuntu26.04_arm64.deb" aria-label="HAProxy для Ubuntu 26.04, ARM64">HAProxy <span>DEB · 2,6 МиБ ↓</span></a>
+</details></article>
+<article data-os="altp11" data-arch="x86_64"><h3>ALT Linux p11 · x86-64</h3>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.54/gfw-0.22.7-dev.54-1.altp11.x86_64.rpm" aria-label="Скачать GFW для ALT Linux p11, x86-64">Скачать GFW <span>RPM · 46,1 МиБ ↓</span></a>
+<details><summary>Отдельные пакеты прокси</summary>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.54/gfw-nginx-0.22.7-dev.54-1.altp11.x86_64.rpm" aria-label="Nginx для ALT Linux p11, x86-64">Nginx <span>RPM · 2,9 МиБ ↓</span></a>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.54/gfw-haproxy-0.22.7-dev.54-1.altp11.x86_64.rpm" aria-label="HAProxy для ALT Linux p11, x86-64">HAProxy <span>RPM · 2,9 МиБ ↓</span></a>
+</details></article>
+<article data-os="altp11" data-arch="aarch64"><h3>ALT Linux p11 · ARM64</h3>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.54/gfw-0.22.7-dev.54-1.altp11.aarch64.rpm" aria-label="Скачать GFW для ALT Linux p11, ARM64">Скачать GFW <span>RPM · 42,7 МиБ ↓</span></a>
+<details><summary>Отдельные пакеты прокси</summary>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.54/gfw-nginx-0.22.7-dev.54-1.altp11.aarch64.rpm" aria-label="Nginx для ALT Linux p11, ARM64">Nginx <span>RPM · 2,6 МиБ ↓</span></a>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.54/gfw-haproxy-0.22.7-dev.54-1.altp11.aarch64.rpm" aria-label="HAProxy для ALT Linux p11, ARM64">HAProxy <span>RPM · 2,6 МиБ ↓</span></a>
+</details></article>
+<article data-os="altp10" data-arch="x86_64"><h3>ALT Linux p10 · x86-64</h3>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.54/gfw-0.22.7-dev.54-1.altp10.x86_64.rpm" aria-label="Скачать GFW для ALT Linux p10, x86-64">Скачать GFW <span>RPM · 46,1 МиБ ↓</span></a>
+<details><summary>Отдельные пакеты прокси</summary>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.54/gfw-nginx-0.22.7-dev.54-1.altp10.x86_64.rpm" aria-label="Nginx для ALT Linux p10, x86-64">Nginx <span>RPM · 2,9 МиБ ↓</span></a>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.54/gfw-haproxy-0.22.7-dev.54-1.altp10.x86_64.rpm" aria-label="HAProxy для ALT Linux p10, x86-64">HAProxy <span>RPM · 2,9 МиБ ↓</span></a>
+</details></article>
+<article data-os="altp10" data-arch="aarch64"><h3>ALT Linux p10 · ARM64</h3>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.54/gfw-0.22.7-dev.54-1.altp10.aarch64.rpm" aria-label="Скачать GFW для ALT Linux p10, ARM64">Скачать GFW <span>RPM · 42,7 МиБ ↓</span></a>
+<details><summary>Отдельные пакеты прокси</summary>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.54/gfw-nginx-0.22.7-dev.54-1.altp10.aarch64.rpm" aria-label="Nginx для ALT Linux p10, ARM64">Nginx <span>RPM · 2,6 МиБ ↓</span></a>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.54/gfw-haproxy-0.22.7-dev.54-1.altp10.aarch64.rpm" aria-label="HAProxy для ALT Linux p10, ARM64">HAProxy <span>RPM · 2,6 МиБ ↓</span></a>
+</details></article>
+</div>
+<p class="hint">Для установки достаточно базового пакета GFW. Nginx, HAProxy и Prometheus Exporter доступны в разделе «Система → Плагины».</p>
+</div>
+<details class="instructions"><summary>Проверка подписи и SHA-256</summary>
+<p>Скачайте оба файла проверки и открытый ключ. Сверьте ключ с доверенной копией. Для проверки откройте папку с пакетом. Потребуются OpenSSL 3 и GNU coreutils. Убедитесь, что имя выбранного пакета есть в списке успешно проверенных.</p>
 <div class="links">
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.53.2/SHA256SUMS">SHA256SUMS ↓</a>
-<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.53.2/SHA256SUMS.sig">SHA256SUMS.sig ↓</a>
-<a href="https://raw.githubusercontent.com/rkislov/gfw/v0.22.7-dev.53.2/internal/update/release.pub">Открытый ключ Ed25519 ↗</a>
-<a href="https://github.com/rkislov/gfw/releases/tag/v0.22.7-dev.53.2">Что изменилось ↗</a>
-<a href="https://github.com/rkislov/gfw/releases/latest">Стабильная версия ↗</a>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.54/SHA256SUMS">SHA256SUMS ↓</a>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.54/SHA256SUMS.sig">SHA256SUMS.sig ↓</a>
+<a href="https://raw.githubusercontent.com/rkislov/gfw/v0.22.7-dev.54/internal/update/release.pub">Открытый ключ Ed25519 ↗</a>
 </div>
+<pre><code id="verify">openssl pkeyutl -verify -rawin -pubin -inkey release.pub -in SHA256SUMS -sigfile SHA256SUMS.sig &amp;&amp;
+sha256sum --ignore-missing -c SHA256SUMS</code></pre>
+<button class="copy-action" data-copy="verify" hidden>Копировать команды</button></details>
+<details class="instructions"><summary>Как обновить установленный GFW</summary>
+<p>Сохраните резервную копию. С версий до dev.42 отдельно сохраните профили прокси и файлы TLS. С dev.20 откройте «Система → Обновления» и выберите предварительный канал. Проверьте SSH и вход в панель, подтвердите доступ до окончания таймера отката. Обновите установленные плагины.</p>
+<p>Для dev.19 и более ранних версий используйте <a class="verify" href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.54/docs/single-package.md">ручную установку ↗</a>.</p></details>
+<div class="links"><a href="https://github.com/rkislov/gfw/releases/tag/v0.22.7-dev.54">Все 18 пакетов и описание выпуска ↗</a>
+<a href="https://github.com/rkislov/gfw/releases/latest">Стабильная версия ↗</a></div>
 </div></section>
 <section class="wrap mirror" id="plugins">
 <p class="over">Расширения · API 1 · Подпись каталога действует до 25 марта 2027 г.</p>
 <h2>Зеркало плагинов</h2>
 <p>Зеркало распространяет два расширения для журналов и отчётов ClickHouse. GFW проверяет подпись каталога при каждом обновлении. Системные плагины доступны в панели независимо от зеркала.</p>
+<div class="endpoint"><code id="mirror-url">https://rkislov.github.io/gfw/plugins/v1/index.json</code><button class="copy-action" data-copy="mirror-url" hidden>Копировать адрес</button></div>
 <div class="mirror-grid">
 <div><h3>Блокировки SSH</h3><p>Открывает журнал с фильтром по отброшенным пакетам TCP на порт 22.</p></div>
 <div><h3>География блокировок</h3><p>Показывает на карте страны источников за последние сутки. Требуется база GeoIP.</p></div>
 </div>
-<div class="links"><a href="plugins/v1/index.json">Каталог JSON ↗</a><a href="plugins/trust.pub" download>Открытый ключ зеркала ↓</a><a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.53.2/docs/plugins.md">Как создать и подключить плагин ↗</a></div>
+<div class="links"><a href="plugins/v1/index.json">Каталог JSON ↗</a><a href="plugins/trust.pub" download>Открытый ключ зеркала ↓</a><a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.54/docs/plugins.md">Как создать и подключить плагин ↗</a></div>
 <details><summary>Подключение зеркала к GFW</summary>
 <ol><li>В панели откройте «Система → Плагины → Зеркало и автообновление каталога».</li>
 <li>Выберите зеркало GFW. Открытый ключ уже встроен в панель.</li>
@@ -137,9 +194,12 @@
 </section>
 <section class="wrap docs" id="guide"><p class="over">Документация</p><h2>С чего начать</h2>
 <div class="guides">
-<a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.53.2/docs/single-package.md"><b>Установка и обновление ↗</b>Выбор пакета, резервная копия и запуск служб.</a>
-<a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.53.2/docs/administrator.md"><b>Администратору ↗</b>Сети, политики, резервные копии и мониторинг.</a>
-<a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.53.2/docs/user.md"><b>Пользователю ↗</b>Личный кабинет, второй фактор и профили VPN.</a></div>
+<a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.54/docs/single-package.md"><b>Установка и обновление ↗</b>Выбор пакета, резервная копия и запуск служб.</a>
+<a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.54/docs/administrator.md"><b>Администратору ↗</b>Сети, политики, резервные копии и мониторинг.</a>
+<a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.54/docs/user.md"><b>Пользователю ↗</b>Личный кабинет, второй фактор и профили VPN.</a>
+<a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.54/docs/traffic.md"><b>Журнал трафика ↗</b>События, очереди и запись в ClickHouse.</a>
+<a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.54/docs/prometheus.md"><b>Prometheus и Grafana ↗</b>Экспорт метрик и готовый дашборд.</a>
+<a href="https://github.com/rkislov/gfw/releases/tag/v0.22.7-dev.45#настройка-geoip"><b>GeoIP ↗</b>Права доступа к сетям в ClickHouse.</a></div>
 </section>
 <footer><div class="wrap"><span>GFW · Кислов Роман Сергеевич</span><a href="https://github.com/rkislov/gfw/blob/main/LICENSE">Apache 2.0</a><a href="https://github.com/rkislov/gfw/issues">Сообщить о проблеме ↗</a></div></footer>
 </body></html>

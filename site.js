@@ -1,4 +1,5 @@
 const previews = {
+  "rule-https": ["Прозрачная HTTPS-инспекция в правиле GFW", "Выберите действие для сигнатур Suricata и файловых IOC в правиле TCP/443. Укажите домены, для которых нужно сохранить сквозное TLS-соединение."],
   tlsproxy: ["Политика HTTPS и журнал проверки загрузок в GFW", "Задайте клиентские сети, домены для проверки и исключения. Выберите действия для сигнатур и файловых IOC. Журнал покажет, сколько времени файл ждал в очереди и сколько заняла проверка."],
   tlslog: ["Поиск сеансов TLS по имени сервера в журнале Suricata", "Ищите сеансы по IP, имени сервера, сертификату или отпечатку. Поля зависят от того, какие данные рукопожатия видит Suricata."],
   adapters: ["Резерв CPU для веб-панели и профиль сетевого адаптера", "Проверьте резерв CPU для панели и выберите профиль сетевой карты. Перед применением сравните текущие и предложенные значения. Пробные изменения можно отменить."],
@@ -32,14 +33,51 @@ const previews = {
   et: ['Подписки Emerging Threats', 'Выбирайте категории ET Open или ET Pro, задавайте действия и интервал обновления сигнатур и файловых IOC.'],
   traffic: ['Поиск по журналу трафика', 'Ищите соединения и срабатывания правил по IP, сети, порту или протоколу. Объединяйте несколько условий поиска.']
 };
-const buttons = document.querySelectorAll('.tabs button');
-for (const tab of buttons) tab.addEventListener('click', () => {
-  for (const other of buttons) other.setAttribute('aria-pressed',String(tab===other));
-  const key=tab.dataset.page;
-  const url = 'img/'+key+'.png';
-  const picture=document.querySelector('#screen');
-  picture.alt=previews[key][0];
-  picture.src=url;
-  document.querySelector('#info').textContent=previews[key][1];
-  for (const a of document.querySelectorAll('#full,#zoom')) a.href=url;
-});
+const choose = document.querySelector('#choose');
+function showScreen(step) {
+  const count = choose.options.length;
+  choose.selectedIndex = (choose.selectedIndex + step + count) % count;
+  const key = choose.value;
+  const picture = document.querySelector('#screen');
+  picture.alt = previews[key][0];
+  picture.src = 'img/' + key + '.png';
+  document.querySelector('#info').textContent = previews[key][1];
+  document.querySelector('#counter').textContent = (choose.selectedIndex + 1) + ' / ' + count;
+  for (const link of document.querySelectorAll('#full,#zoom')) link.href = picture.src;
+}
+choose.addEventListener('change', () => showScreen(0));
+document.querySelector('#prev').addEventListener('click', () => showScreen(-1));
+document.querySelector('#next').addEventListener('click', () => showScreen(1));
+showScreen(0);
+document.querySelector('.gallery-controls').hidden = false;
+
+const os = document.querySelector('#os');
+const arch = document.querySelector('#arch');
+function showPackages() {
+  for (const item of document.querySelectorAll('.packages article')) {
+    item.hidden = item.dataset.os !== os.value || item.dataset.arch !== arch.value;
+  }
+}
+os.addEventListener('change', showPackages);
+arch.addEventListener('change', showPackages);
+showPackages();
+document.querySelector('#platform').hidden = false;
+
+if (navigator.clipboard?.writeText) {
+  for (const button of document.querySelectorAll('[data-copy]')) {
+    const label = button.textContent;
+    button.hidden = false;
+    button.setAttribute('aria-live', 'polite');
+    button.addEventListener('click', async () => {
+      const source = document.getElementById(button.dataset.copy);
+      try {
+        await navigator.clipboard.writeText(source.textContent);
+        button.textContent = 'Скопировано';
+      } catch {
+        window.getSelection().selectAllChildren(source);
+        button.textContent = 'Скопируйте выделенный текст';
+      }
+      setTimeout(() => { button.textContent = label; }, 2500);
+    });
+  }
+}
