@@ -3,11 +3,13 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -106,15 +108,21 @@ func TestTrafficAckRecovery(t *testing.T) {
 			inserts := make(chan string, 4)
 			acks := make(chan int64, 2)
 			s := deliveryServer(t, func(w http.ResponseWriter, r *http.Request) {
-				dec := json.NewDecoder(r.Body)
-				for dec.More() {
-					var e traffic.Event
-					if err := dec.Decode(&e); err != nil {
-						t.Error(err)
-						return
-					}
-					inserts <- e.EventID
+				// Each successful write in this scenario contains exactly one
+				// new row, even when the previous ACK was lost.
+				raw, err := io.ReadAll(r.Body)
+				if err != nil || !strings.HasSuffix(r.URL.Query().Get("query"), "FORMAT RowBinary") {
+					t.Error("unexpected insert", err, r.URL)
+					w.WriteHeader(400)
+					return
 				}
+				rows, err := (traffic.Bulk{Body: raw, Count: 1}).Decode()
+				if err != nil {
+					t.Error(err)
+					w.WriteHeader(400)
+					return
+				}
+				inserts <- rows[0].EventID
 			}, func(w http.ResponseWriter, r *http.Request) { respond(w, 200, <-batches) },
 				func(w http.ResponseWriter, r *http.Request) {
 					var body struct{ Cursor int64 }

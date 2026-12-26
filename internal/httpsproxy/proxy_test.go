@@ -345,3 +345,16 @@ func TestDownloadBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestConnectionMetadata(t *testing.T) {
+	h := http.Header{"Connection": {"close", "keep-alive"}}
+	if invalidConnection(h) {
+		t.Fatal("standard connection header")
+	}
+	for _, k := range []string{"Content-Encoding", "content-range", "content-LENGTH", "Transfer-Encoding"} {
+		h["Connection"][1] = "keep-alive, " + k
+		if !invalidConnection(h) {
+			t.Fatal(k)
+		}
+	}
+}

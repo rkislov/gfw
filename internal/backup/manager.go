@@ -361,6 +361,14 @@ func (m *manager) activate(target files, seconds int) error {
 	if err = atomic(m.path("undo.gfw"), undo, -1); err != nil {
 		return err
 	}
+	// Check the durable image before replacing any live files.
+	saved, err := readFile(m.path("undo.gfw"), MaxArchive)
+	if err != nil {
+		return err
+	}
+	if _, err = unseal(saved, "", &k, m.trust[0]); err != nil {
+		return fmt.Errorf("verify undo: %w", err)
+	}
 	s := m.state
 	p := *s.Pending
 	p.Phase = "applying"
@@ -419,9 +427,8 @@ func (m *manager) rollback(actor string) error {
 			slog.Error("cannot update rollback phase", "error", e)
 			m.Pending = &p
 		}
-		if e := m.services("stop"); e != nil {
-			return e
-		}
+		// Keep the current panel and agent available if the undo image
+		// cannot be read or authenticated. Leave the marker for retry.
 		data, e := readFile(m.path("undo.gfw"), MaxArchive)
 		if e != nil {
 			return e
@@ -429,6 +436,9 @@ func (m *manager) rollback(actor string) error {
 		previous, e := unseal(data, "", m.Undo, m.trust[0])
 		if e != nil {
 			return fmt.Errorf("undo: %w", e)
+		}
+		if e := m.services("stop"); e != nil {
+			return e
 		}
 		live, e := readFile(filepath.Join(m.layout.dirs["agent"], "journal.json"), 96<<20)
 		if e != nil && !errors.Is(e, fs.ErrNotExist) {

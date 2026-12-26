@@ -83,6 +83,31 @@ func TestOperatorRoleAndRevoke(t *testing.T) {
 	if w := request(h, "GET", "/api/v1/audit", "", user); w.Code != 403 {
 		t.Fatal(w.Code)
 	}
+	if w := request(h, "PUT", roles, `{"name":"Аналитики","rights":["security","readiness"],"members":["alice"]}`, admin); w.Code != 200 {
+		t.Fatal(w.Body)
+	}
+	for _, path := range []string{"/security/events", "/readiness", "/xdp/state"} {
+		w := request(h, "GET", "/api/v1"+path, "", user)
+		if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatal(path, w.Code, w.Header())
+		}
+		if path == "/xdp/state" {
+			var data map[string]any
+			if json.Unmarshal(w.Body.Bytes(), &data) != nil || len(data) != 2 || data["runtime"] == nil || data["error"] == nil {
+				t.Fatal("unredacted XDP state")
+			}
+		}
+	}
+	for _, path := range []string{"/pki/https", "/access/sessions", "/config", "/ha/pair", "/plugins", "/backups/state"} {
+		if w := request(h, "GET", "/api/v1"+path, "", user); w.Code != 403 {
+			t.Fatal(path, w.Code)
+		}
+	}
+	for _, path := range []string{"/security/events", "/readiness", "/pki/https", "/plugins", "/access/roles"} {
+		if w := request(h, "PUT", "/api/v1"+path, "{}", user); w.Code != 403 {
+			t.Fatal(path, w.Code)
+		}
+	}
 	list := request(h, "GET", "/api/v1/access/sessions", "", admin)
 	var rows []struct{ Ref string }
 	if json.Unmarshal(list.Body.Bytes(), &rows) != nil || len(rows) != 1 || rows[0].Ref == cookie.Value || rows[0].Ref == auth["csrf"] {

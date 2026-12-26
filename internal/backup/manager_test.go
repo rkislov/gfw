@@ -131,7 +131,7 @@ func TestRestoreConfirmExpiryAndCrash(t *testing.T) {
 		t.Fatal("wrong password")
 	}
 	verify("after")
-	for _, scenario := range []string{"timeout", "crash", "start-error", "confirm"} {
+	for _, scenario := range []string{"timeout", "crash", "damaged-undo", "start-error", "confirm"} {
 		t.Run(scenario, func(t *testing.T) {
 			fn, e := m.restore(entry.ID, "admin", password, 60)
 			must(t, e)
@@ -162,6 +162,20 @@ func TestRestoreConfirmExpiryAndCrash(t *testing.T) {
 				if m.confirm(m.Pending.ID, "admin") == nil {
 					t.Fatal("expired")
 				}
+				must(t, m.tick())
+			case "damaged-undo":
+				path := m.path("undo.gfw")
+				good, err := os.ReadFile(path)
+				must(t, err)
+				must(t, os.WriteFile(path, good[:len(good)/2], 0600))
+				run := m.services
+				m.services = func(string) error { t.Fatal("services stopped before verification"); return nil }
+				if m.rollback("watchdog") == nil || m.Pending == nil || m.Pending.Phase != "rollback" {
+					t.Fatal("expected retryable rollback")
+				}
+				verify("before")
+				m.services = run
+				must(t, os.WriteFile(path, good, 0600))
 				must(t, m.tick())
 			case "crash":
 				n, err := open(m.dir, m.layout)

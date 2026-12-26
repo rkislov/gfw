@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/rkislov/gfw/internal/backup"
@@ -40,13 +42,22 @@ func (s *Server) archiveCheck(ctx context.Context) monitor.Check {
 	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&view) != nil {
 		return c
 	}
+	return archiveStatus(view, time.Now())
+}
+
+func archiveStatus(view backup.View, now time.Time) monitor.Check {
+	c := monitor.Probe("archives", "Резервные копии", true, false, "")
 	switch {
 	case view.Pending != nil:
 		c.Detail = "Восстановление ещё не подтверждено"
 	case view.LastError != "":
 		c.Detail = "Проверьте ошибку в истории резервирования"
+	case view.Schedule.Minutes > 0 && (view.Schedule.Next.IsZero() || now.Sub(view.Schedule.Next) > 5*time.Minute):
+		c.Detail = "Просрочен запуск копирования по расписанию. Проверьте службу резервирования"
 	case len(view.Entries) == 0:
 		c.Detail = "Создайте первую копию"
+	case view.Entries[0].Created.IsZero() || view.Entries[0].Created.After(now.Add(5*time.Minute)):
+		c.Detail = "Проверьте время создания последней копии и часы шлюза"
 	default:
 		c.State = "ok"
 		c.Detail = fmt.Sprintf("Копий %d · последняя %s UTC", len(view.Entries), view.Entries[0].Created.UTC().Format("02.01.2006 15:04"))
@@ -55,6 +66,20 @@ func (s *Server) archiveCheck(ctx context.Context) monitor.Check {
 		}
 	}
 	return c
+}
+
+// Report only the result, never filesystem paths or credential contents.
+func privateCredentials(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	for _, name := range []string{"admin.token", "identity/identity.db"} {
+		st, err := os.Lstat(filepath.Join(dir, name))
+		if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) readiness(w http.ResponseWriter, r *http.Request) {
@@ -70,8 +95,28 @@ func (s *Server) readiness(w http.ResponseWriter, r *http.Request) {
 	}
 	add("db", "SQLite · конфигурация", s.Store.QuickCheck(ctx))
 	add("identity", "SQLite · учётные записи", s.identity != nil && s.identity.QuickCheck(ctx))
+	checks = append(checks, monitor.Probe("credentials", "Защита токена и базы учётных записей", true, privateCredentials(s.dataDir), "Только обычные файлы без доступа для группы и остальных пользователей"))
 	snap, err := s.Store.Read(ctx)
 	add("policy", "Правила и ссылки на объекты", err == nil && policy.Validate(snap.Config) == nil)
+	if s.AgentSocket != "" && err == nil {
+		agentCtx, stop := context.WithTimeout(ctx, 1500*time.Millisecond)
+		fw, e := s.agentState(r.WithContext(agentCtx))
+		stop()
+		check := monitor.Probe("confirmed", "Действующая политика МСЭ", true, false, "Нет ответа агента")
+		switch {
+		case e != nil:
+		case fw.Pending != nil:
+			check.Detail = "Изменения ожидают подтверждения или отката"
+		case !fw.Enabled:
+			check.Detail = "Фильтрация GFW отключена"
+		case fw.ConfirmedRevision != snap.Revision:
+			check.Detail = "Сохранённая ревизия отличается от подтверждённой. Проверьте черновик"
+		default:
+			check.State = "ok"
+			check.Detail = "Сохранённая ревизия подтверждена"
+		}
+		checks = append(checks, check)
+	}
 	network, err := s.Store.ReadNetwork(ctx)
 	add("network", "Сеть и зависимости интерфейсов", err == nil && netconfig.Validate(network.Config) == nil)
 	installed, err := s.Store.Installed(ctx)

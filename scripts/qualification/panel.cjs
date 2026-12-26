@@ -205,6 +205,9 @@ await go('access');await click('#role-new');await fill('#role-form [name=role]',
 await p.check('#role-rights [value=analytics]');await p.check('#role-members [value=observer]');await click('#role-form button:not([type=button])');await p.waitForSelector('#role-list tbody button');await shot('access');
 await go('journal');await p.waitForSelector('#op-journal table');
 await go('readiness');await p.waitForSelector('#ready-checks table');await shot('readiness');
+await p.check('#ready-issues');
+assert.equal(await p.locator('#ready-checks .text-teal-700').count(),0);
+await p.uncheck('#ready-issues');
 // The local panel has no privileged updater. Exercise both click paths
 // against the same contract without installing software on the test host.
 const nativePlugins=new Set();

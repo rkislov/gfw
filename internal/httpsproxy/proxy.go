@@ -307,6 +307,11 @@ func (p *Proxy) exchange(ctx context.Context, req *http.Request, host string, ip
 		return
 	}
 	defer res.Body.Close()
+	if check && invalidConnection(res.Header) {
+		ev.Result = "unsupported"
+		fail(502)
+		return
+	}
 	strip(res.Header)
 	res.Header.Del("Alt-Svc")
 	res.Close = true
@@ -358,6 +363,21 @@ func (p *Proxy) exchange(ctx context.Context, req *http.Request, host string, ip
 		ev.Result = "error"
 	}
 }
+
+// Reject ambiguous response framing before removing hop-by-hop fields.
+// Decoding and range checks must see the actual representation metadata.
+func invalidConnection(h http.Header) bool {
+	for _, v := range h.Values("Connection") {
+		for _, field := range strings.Split(v, ",") {
+			switch strings.ToLower(strings.TrimSpace(field)) {
+			case "content-encoding", "content-range", "content-length", "transfer-encoding":
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func strip(h http.Header) {
 	for _, s := range h.Values("Connection") {
 		for _, k := range strings.Split(s, ",") {
