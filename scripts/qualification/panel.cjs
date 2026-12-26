@@ -383,18 +383,54 @@ await p.route('**/api/v1/proxies/*',r=>r.fulfill({json:{revision:'test',running:
 for(const engine of ['nginx','haproxy']){
  await go(engine);
  await p.waitForSelector('#proxy-editor:not([hidden])');
- await click('#proxy-tabs button:nth-child(2)');
+ await p.waitForSelector('#proxy-table [name=connections]');
+ await fill('#proxy-table [name=connections]','8192');
+ await click('#proxy-groups [data-tab=servers]');
  await click('#proxy-add');
  await fill('#proxy-fields [name=name]','web2');
  await fill('#proxy-fields [name=address]','10.0.0.3');
  await click('#proxy-form [type=submit]');
  await p.waitForSelector('#proxy-table tbody tr:nth-child(2)');
  await shot(engine);
- await click('#proxy-tabs button:nth-child(3)');
+ await click('#proxy-groups [data-tab=frontends]');
  await click('#proxy-add');
  await p.selectOption('#proxy-fields [name=mode]','https');
  assert(await p.isVisible('#proxy-fields [name=certificate]'));
  await click('#proxy-cancel');
+ await click('#proxy-groups [data-tab=general]');
+ assert.equal(await p.inputValue('#proxy-table [name=connections]'),'8192');
+ await shot(engine+'-general');
+ await click('#proxy-groups [data-tab=acls]');
+ await click('#proxy-add');
+ await fill('#proxy-fields [name=name]','internal');
+ await fill('#proxy-fields [name=value]','10.2.0.0/24');
+ await click('#proxy-form [type=submit]');
+ await p.waitForSelector('#proxy-table tbody tr');
+ if(engine==='nginx'){
+   await click('#proxy-groups [data-tab=frontends]');
+   await click('#proxy-tabs [data-tab=routes]');
+ }else{
+   await click('#proxy-tabs [data-tab=routes]');
+ }
+ await click('#proxy-add');
+ if(engine==='nginx'){
+   await fill('#proxy-fields [name=path]','/private/');
+   await p.selectOption('#proxy-fields [name=action]','deny');
+   assert(await p.isHidden('#proxy-fields [name=pool]'));
+ }else{
+   await p.selectOption('#proxy-fields [name=acl]','internal');
+   await p.check('#proxy-fields [name=invert]');
+   assert(await p.isHidden('#proxy-fields [name=path]'));
+   await p.selectOption('#proxy-fields [name=action]','deny');
+ }
+ await shot(engine+'-rule');
+ await click('#proxy-form [type=submit]');
+ await p.waitForSelector('#proxy-table tbody tr');
+ await click('#proxy-groups [data-tab=preview]');
+ await p.waitForSelector('#proxy-table pre');
+ assert.match(await p.innerText('#proxy-table pre'),/8192/);
+ assert.match(await p.innerText('#proxy-table pre'),engine==='nginx'?/return 403/:/deny unless rule_internal/);
+ await shot(engine+'-preview');
 }
 // A blocked CNAME points at the offending target. Both tabs edit one draft.
 await p.route('**/api/v1/services/dns-blocks',r=>r.fulfill({json:{queries:25,blocked:1,items:[

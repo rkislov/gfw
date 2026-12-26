@@ -1458,11 +1458,11 @@
   <p id="proxy-message" role="status" class="mt-3 text-sm text-slate-600"></p>
  </div>
  <div id="proxy-editor" class="ops-card" hidden>
-  <div id="proxy-tabs" class="ops-tools"></div>
+  <nav id="proxy-groups" aria-label="Разделы службы"></nav><nav id="proxy-tabs" aria-label="Настройки раздела"></nav>
   <div class="ops-tools mt-4"><h3 id="proxy-section"></h3><button type="button" class="control primary" id="proxy-add">+ Добавить</button></div>
   <p class="mt-2 text-sm text-slate-600" id="proxy-hint"></p><div id="proxy-table"></div>
  </div>
- <dialog id="proxy-modal" class="rounded-xl p-6 w-full max-w-xl">
+ <dialog id="proxy-modal" aria-labelledby="proxy-title" class="rounded-xl w-full">
   <form id="proxy-form" class="grid gap-4">
    <h2 class="text-lg font-semibold" id="proxy-title"></h2>
    <div id="proxy-fields" class="grid gap-3"></div>

@@ -11,11 +11,11 @@ cleanup(){
     docker network rm "$net" >/dev/null
 }
 trap cleanup EXIT
-backend=$(docker run --network "$net" --rm -d "$image" sh -ec '
+backend=$(docker run -v "$dir:/lab:ro" --network "$net" --rm -d "$image" sh -ec '
     mkdir -p /tmp/a /tmp/b/img
     echo FIRST >/tmp/a/index.html
     echo SECOND >/tmp/b/img/index.html
-    python3 -m http.server 8000 -d /tmp/a &
+    GFW_QUALIFICATION_LAB=1 python3 /lab/backend.py &
     exec python3 -m http.server 8001 -d /tmp/b')
 ip=$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$backend")
 docker run --network "$net" --rm -e GFW_QUALIFICATION_LAB=1 -e SLOW_TEST -e BACKEND="$ip" \

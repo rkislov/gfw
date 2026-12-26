@@ -1,5 +1,5 @@
-// Package proxy defines the bounded configuration shared by the panel and
-// optional native proxy packages. Raw directives never cross the API.
+// Package proxy defines typed configuration for the two native controllers.
+// Never interpolate a browser-supplied expression or native directive.
 package proxy
 
 import (
@@ -8,28 +8,56 @@ import (
 	"net"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
 
 type Config struct {
 	Enabled   bool       `json:"enabled"`
+	Settings  Settings   `json:"settings"`
 	Pools     []Pool     `json:"pools"`
 	Servers   []Server   `json:"servers"`
 	Frontends []Frontend `json:"frontends"`
 	Routes    []Route    `json:"routes"`
+	Checks    []Check    `json:"checks,omitempty"`
+	ACLs      []ACL      `json:"acls,omitempty"`
+	Headers   []Headers  `json:"headers,omitempty"`
+	Limits    []Limit    `json:"limits,omitempty"`
+}
+type Settings struct {
+	CacheMiB    int  `json:"cache_mib,omitempty"`
+	Workers     int  `json:"workers,omitempty"`
+	Connections int  `json:"connections,omitempty"`
+	Connect     int  `json:"connect,omitempty"`
+	Client      int  `json:"client,omitempty"`
+	Server      int  `json:"server,omitempty"`
+	Keepalive   int  `json:"keepalive,omitempty"`
+	Body        int  `json:"body,omitempty"`
+	Retries     int  `json:"retries,omitempty"`
+	Gzip        bool `json:"gzip,omitempty"`
+	HideVersion bool `json:"hide_version,omitempty"`
+	Logging     bool `json:"logging,omitempty"`
 }
 type Pool struct {
+	Stick     int    `json:"stick,omitempty"`
 	Name      string `json:"name"`
 	Algorithm string `json:"algorithm"`
+	Check     string `json:"check,omitempty"`
+	Keepalive int    `json:"keepalive,omitempty"`
+	TLSName   string `json:"tls_name,omitempty"`
 }
 type Server struct {
-	Name    string `json:"name"`
-	Pool    string `json:"pool"`
-	Address string `json:"address"`
-	Port    int    `json:"port"`
-	Weight  int    `json:"weight"`
-	Backup  bool   `json:"backup"`
+	Name        string `json:"name"`
+	Pool        string `json:"pool"`
+	Address     string `json:"address"`
+	Port        int    `json:"port"`
+	Weight      int    `json:"weight"`
+	Backup      bool   `json:"backup"`
+	Disabled    bool   `json:"disabled,omitempty"`
+	MaxConn     int    `json:"max_conn,omitempty"`
+	Failures    int    `json:"failures,omitempty"`
+	FailTimeout int    `json:"fail_timeout,omitempty"`
 }
 type Frontend struct {
 	Name        string `json:"name"`
@@ -39,17 +67,55 @@ type Frontend struct {
 	Host        string `json:"host"`
 	Certificate string `json:"certificate"`
 	Pool        string `json:"pool"`
+	Headers     string `json:"headers,omitempty"`
+	ACL         string `json:"acl,omitempty"`
+	Limit       string `json:"limit,omitempty"`
+	HTTP2       bool   `json:"http2,omitempty"`
 }
 type Route struct {
-	Frontend string `json:"frontend"`
-	Path     string `json:"path"`
-	Pool     string `json:"pool"`
+	Cache     int    `json:"cache,omitempty"`
+	Rewrite   string `json:"rewrite,omitempty"`
+	Frontend  string `json:"frontend"`
+	Path      string `json:"path"`
+	Pool      string `json:"pool"`
+	ACL       string `json:"acl,omitempty"`
+	Invert    bool   `json:"invert,omitempty"`
+	Action    string `json:"action,omitempty"`
+	Exact     bool   `json:"exact,omitempty"`
+	Websocket bool   `json:"websocket,omitempty"`
+}
+type Check struct {
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	Path     string `json:"path,omitempty"`
+	Status   int    `json:"status,omitempty"`
+	Interval int    `json:"interval"`
+	Rise     int    `json:"rise"`
+	Fall     int    `json:"fall"`
+}
+type ACL struct {
+	Name  string `json:"name"`
+	Type  string `json:"type"`
+	Value string `json:"value"`
+}
+type Headers struct {
+	Name     string `json:"name"`
+	HSTS     int    `json:"hsts,omitempty"`
+	Frame    string `json:"frame,omitempty"`
+	Nosniff  bool   `json:"nosniff,omitempty"`
+	Referrer string `json:"referrer,omitempty"`
+}
+type Limit struct {
+	Name        string `json:"name"`
+	Rate        int    `json:"rate"`
+	Burst       int    `json:"burst"`
+	Connections int    `json:"connections"`
 }
 
 var (
 	id   = regexp.MustCompile("^[A-Za-z][A-Za-z0-9_-]{0,47}$")
 	dns  = regexp.MustCompile("^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$")
-	path = regexp.MustCompile("^/[a-zA-Z0-9_./-]{1,160}$")
+	path = regexp.MustCompile("^/[a-zA-Z0-9_./-]{0,160}$")
 )
 
 func ValidEngine(e string) bool          { return e == "nginx" || e == "haproxy" }
@@ -58,183 +124,168 @@ func validIP(ip string) bool {
 	a, e := netip.ParseAddr(ip)
 	return e == nil && a.IsGlobalUnicast() && !a.Is4In6() && a.Zone() == "" && a.String() == ip
 }
-
+func validHost(h string) bool {
+	if len(h) > 253 {
+		return false
+	}
+	for _, l := range strings.Split(h, ".") {
+		if !dns.MatchString(l) {
+			return false
+		}
+	}
+	return true
+}
+func validPath(p string) bool {
+	return path.MatchString(p) && !strings.Contains(p, "..") && !strings.Contains(p, "//")
+}
+func one(s string, choices ...string) bool { return slices.Contains(choices, s) }
+func between(n, lo, hi int) bool           { return n >= lo && n <= hi }
+func networkList(v string) []string        { return strings.Fields(strings.ReplaceAll(v, ",", " ")) }
+func validNets(v string) bool {
+	nets := networkList(v)
+	if !between(len(nets), 1, 64) || len(v) > 2048 {
+		return false
+	}
+	for _, n := range nets {
+		p, e := netip.ParsePrefix(n)
+		if e != nil || p != p.Masked() || p.Addr().Is4In6() || p.String() != n {
+			return false
+		}
+	}
+	return true
+}
+func claim(m map[string]bool, k string) bool {
+	if !id.MatchString(k) || m[k] {
+		return false
+	}
+	m[k] = true
+	return true
+}
 func (c Config) Validate(engine string) error {
-	if !ValidEngine(engine) || len(c.Pools) > 64 || len(c.Servers) > 256 || len(c.Frontends) > 64 || len(c.Routes) > 256 {
+	ng := engine == "nginx"
+	if !ValidEngine(engine) || len(c.Pools) > 64 || len(c.Servers) > 256 || len(c.Frontends) > 64 || len(c.Routes) > 256 || len(c.Checks) > 64 || len(c.Headers) > 64 || len(c.Limits) > 32 || len(c.ACLs) > 128 {
 		return errors.New("проверьте тип пакета и размер списков")
 	}
 	if c.Enabled && len(c.Frontends) == 0 {
 		return errors.New("добавьте точку входа")
 	}
-	pools := map[string]bool{}
+	s := c.Settings
+	if !between(s.CacheMiB, 0, 1024) || !ng && s.CacheMiB != 0 || !between(s.Connections, 0, 65535) || !between(s.Connect, 0, 300) || !between(s.Client, 0, 86400) || !between(s.Server, 0, 86400) || !between(s.Keepalive, 0, 3600) || !between(s.Body, 0, 4096) || !between(s.Workers, 0, 32) || !between(s.Retries, 0, 10) {
+		return errors.New("проверьте лимиты и тайм-ауты службы")
+	}
+	if ng && (len(c.Checks) > 0 || s.Retries != 0) || !ng && (len(c.Headers)+len(c.Limits) > 0 || s.Workers+s.Keepalive+s.Body != 0 || s.Gzip || s.HideVersion) {
+		return errors.New("настройка относится к другому пакету")
+	}
+	checks, headers, limits, acls := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
+	for _, v := range c.Checks {
+		if !claim(checks, v.Name) || !between(v.Interval, 1, 3600) || !between(v.Rise, 1, 100) || !between(v.Fall, 1, 100) || !one(v.Type, "tcp", "http") || v.Type == "http" && (!validPath(v.Path) || !between(v.Status, 100, 599)) || v.Type == "tcp" && (v.Path != "" || v.Status != 0) {
+			return errors.New("проверьте имя, интервал, путь и код проверки доступности")
+		}
+	}
+	for _, v := range c.Headers {
+		if !claim(headers, v.Name) || !between(v.HSTS, 0, 63072000) || !one(v.Frame, "", "DENY", "SAMEORIGIN") || !one(v.Referrer, "", "no-referrer", "same-origin", "strict-origin-when-cross-origin") {
+			return errors.New("проверьте профиль заголовков защиты")
+		}
+	}
+	for _, v := range c.Limits {
+		if !claim(limits, v.Name) || !between(v.Rate, 1, 10000) || !between(v.Burst, 0, 10000) || !between(v.Connections, 0, 65535) {
+			return errors.New("проверьте зону ограничений и частоту запросов")
+		}
+	}
+	for _, v := range c.ACLs {
+		ok := ng && one(v.Type, "allow", "deny") && validNets(v.Value) || !ng && (v.Type == "src" && validNets(v.Value) || v.Type == "host" && validHost(v.Value) || v.Type == "path" && validPath(v.Value) || v.Type == "method" && one(v.Value, "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"))
+		if !claim(acls, v.Name) || !ok {
+			return errors.New("проверьте имя, тип и значение ACL. Для адресов указывайте сети CIDR")
+		}
+	}
+	pools, primary, names := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	byName := map[string]Pool{}
 	for _, p := range c.Pools {
-		if !id.MatchString(p.Name) || pools[p.Name] || (p.Algorithm != "roundrobin" && p.Algorithm != "leastconn") {
-			return errors.New("проверьте имя и алгоритм пула")
+		if !claim(pools, p.Name) || !one(p.Algorithm, "roundrobin", "leastconn", "source") && (ng || !one(p.Algorithm, "first", "random")) || p.Check != "" && !checks[p.Check] || !between(p.Keepalive, 0, 4096) || !ng && p.Keepalive > 0 || p.TLSName != "" && !validHost(p.TLSName) {
+			return errors.New("проверьте имя пула, балансировку, TLS и проверку доступности")
 		}
-		pools[p.Name] = true
+		if !between(p.Stick, 0, 86400) || ng && p.Stick != 0 {
+			return errors.New("проверьте время привязки клиента к серверу HAProxy")
+		}
+		byName[p.Name] = p
 	}
-	primary, names := map[string]bool{}, map[string]bool{}
-	for _, s := range c.Servers {
-		if !id.MatchString(s.Name) || names[s.Name] || !pools[s.Pool] || !validIP(s.Address) || s.Port < 1 || s.Port > 65535 || s.Weight < 1 || s.Weight > 256 {
-			return errors.New("проверьте уникальность имени, пул, IP, порт и вес сервера")
+	for _, v := range c.Servers {
+		if !claim(names, v.Name) || !pools[v.Pool] || !validIP(v.Address) || !between(v.Port, 1, 65535) || !between(v.Weight, 1, 256) || !between(v.MaxConn, 0, 65535) || !between(v.Failures, 0, 100) || !between(v.FailTimeout, 0, 3600) || !ng && (v.Failures+v.FailTimeout != 0) || ng && v.Backup && byName[v.Pool].Algorithm == "source" {
+			return errors.New("проверьте имя, пул, IP, порт и параметры сервера. Для IP Hash резерв недоступен")
 		}
-		names[s.Name] = true
-		if !s.Backup {
-			primary[s.Pool] = true
+		if !v.Disabled && !v.Backup {
+			primary[v.Pool] = true
 		}
 	}
-	modes := map[string]string{}
-	binds := map[string]bool{}
+	modes, binds, uses := map[string]string{}, map[string]string{}, map[string]string{}
+	hosts := map[string]bool{}
 	for _, f := range c.Frontends {
 		bind := address(f.Address, f.Port)
-		if !id.MatchString(f.Name) || modes[f.Name] != "" || !validIP(f.Address) || f.Port < 1 || f.Port > 65535 || f.Port == 22 || f.Port == 8443 || binds[bind] {
-			return errors.New("проверьте имя и локальный IP с портом. Порты 22 и 8443 зарезервированы")
+		key := bind + "/" + strings.ToLower(f.Host)
+		if !id.MatchString(f.Name) || modes[f.Name] != "" || !validIP(f.Address) || !between(f.Port, 1, 65535) || f.Port == 22 || f.Port == 8443 || hosts[key] || binds[bind] != "" && (!ng || f.Host == "" || binds[bind] != f.Mode) {
+			return errors.New("проверьте уникальность точки входа и локальный IP. Порты 22 и 8443 зарезервированы")
 		}
-		if f.Mode != "http" && f.Mode != "https" && !(engine == "haproxy" && f.Mode == "tcp") {
+		if !one(f.Mode, "http", "https", "tcp") && !(ng && f.Mode == "udp") {
 			return errors.New("неподдерживаемый режим")
 		}
-		if (f.Mode == "https" && !id.MatchString(f.Certificate)) || (f.Mode != "https" && f.Certificate != "") {
-			return errors.New("для HTTPS укажите имя PEM без расширения")
-		}
-		if f.Host != "" {
-			if len(f.Host) > 253 || f.Mode == "tcp" {
-				return errors.New("проверьте имя сайта")
-			}
-			for _, label := range strings.Split(f.Host, ".") {
-				if !dns.MatchString(label) {
-					return errors.New("нужно доменное имя сайта")
-				}
-			}
-		}
-		if !primary[f.Pool] {
-			return errors.New("для точки входа нужен пул с основным сервером")
+		if f.Mode == "https" && !id.MatchString(f.Certificate) || f.Mode != "https" && (f.Certificate != "" || f.HTTP2) {
+			return errors.New("для HTTPS укажите имя PEM без расширения. HTTP/2 доступен с TLS")
 		}
 		mode := "http"
-		if f.Mode == "tcp" {
-			mode = "tcp"
+		if one(f.Mode, "tcp", "udp") {
+			mode = f.Mode
+		}
+		if f.Host != "" && (!validHost(f.Host) || mode != "http") || f.ACL != "" && (!ng || !acls[f.ACL]) || f.Headers != "" && !headers[f.Headers] || f.Limit != "" && !limits[f.Limit] || mode != "http" && (f.Headers+f.ACL+f.Limit != "") {
+			return errors.New("проверьте домен и ссылки на профили HTTP")
+		}
+		if !primary[f.Pool] {
+			return errors.New("для точки входа нужен пул с активным основным сервером")
+		}
+		if uses[f.Pool] != "" && uses[f.Pool] != mode || ng && mode != "http" && (byName[f.Pool].TLSName != "" || byName[f.Pool].Keepalive > 0) {
+			return errors.New("для потока нужен отдельный пул без настроек HTTP")
 		}
 		modes[f.Name] = mode
-		binds[bind] = true
-	}
-	uses := map[string]string{}
-	for _, f := range c.Frontends {
-		if uses[f.Pool] != "" && uses[f.Pool] != modes[f.Name] {
-			return errors.New("для TCP и HTTP нужны разные пулы")
+		uses[f.Pool] = mode
+		hosts[key] = true
+		binds[bind] = f.Mode
+		if f.Host == "" {
+			binds[bind] = "exclusive"
 		}
-		uses[f.Pool] = modes[f.Name]
 	}
-	paths := map[string]bool{}
+	seen := map[string]bool{}
 	for _, r := range c.Routes {
-		if !path.MatchString(r.Path) || strings.Contains(r.Path, "..") || strings.Contains(r.Path, "//") || paths[r.Frontend+r.Path] || modes[r.Frontend] != "http" || !primary[r.Pool] || uses[r.Pool] == "tcp" {
-			return errors.New("проверьте уникальный префикс пути, HTTP-сайт и целевой пул")
+		if modes[r.Frontend] != "http" || !one(r.Action, "", "proxy", "deny", "redirect") {
+			return errors.New("выберите HTTP-сайт и действие")
 		}
-		paths[r.Frontend+r.Path] = true
+		if !between(r.Cache, 0, 86400) || r.Cache != 0 && (!ng || r.Websocket || c.Settings.CacheMiB == 0 || !one(r.Action, "", "proxy")) {
+			return errors.New("для кеша задайте размер в основных настройках и выберите Location без WebSocket")
+		}
+		if r.Rewrite != "" && (!ng || !validPath(r.Rewrite) || !one(r.Action, "", "proxy")) {
+			return errors.New("для замены префикса нужен путь NGINX, начинающийся с /")
+		}
+		if r.Action == "" || r.Action == "proxy" {
+			if !primary[r.Pool] || one(uses[r.Pool], "tcp", "udp") {
+				return errors.New("правилу нужен активный HTTP-пул")
+			}
+		} else if r.Pool != "" || r.Websocket {
+			return errors.New("для отказа или перенаправления пул не нужен")
+		}
+		if ng {
+			key := fmt.Sprintf("%s:%t:%s", r.Frontend, r.Exact, r.Path)
+			if !validPath(r.Path) || seen[key] || r.ACL != "" || r.Invert {
+				return errors.New("проверьте уникальность и префикс Location")
+			}
+			seen[key] = true
+		} else if r.Websocket || r.Exact || r.ACL != "" && (!acls[r.ACL] || r.Path != "") || r.ACL == "" && (!validPath(r.Path) || r.Invert) {
+			return errors.New("выберите условие ACL или укажите префикс пути")
+		}
+		if r.Action == "redirect" {
+			for _, f := range c.Frontends {
+				if f.Name == r.Frontend && (f.Mode != "http" || f.Host == "") {
+					return errors.New("для перенаправления на HTTPS нужен HTTP-сайт с заданным доменом")
+				}
+			}
+		}
 	}
 	return nil
-}
-
-// Validate every string before inserting it into native syntax.
-func (c Config) Render(engine string) (string, error) {
-	if e := c.Validate(engine); e != nil {
-		return "", e
-	}
-	var b strings.Builder
-	line := func(format string, args ...any) { fmt.Fprintf(&b, format+"\n", args...) }
-	if engine == "nginx" {
-		line("worker_processes 1;\npid nginx.pid;\nerror_log stderr warn;\nevents {}\nhttp {\n access_log off;")
-		for _, kind := range []string{"client_body", "proxy", "fastcgi", "uwsgi", "scgi"} {
-			line(" %s_temp_path %s_temp;", kind, kind)
-		}
-		line(" proxy_set_header Host $host;\n proxy_set_header X-Forwarded-For $remote_addr;\n proxy_set_header X-Forwarded-Proto $scheme;\n proxy_connect_timeout 5s;")
-	} else {
-		line("global\n maxconn 4096\ndefaults\n timeout connect 5s\n timeout client 60s\n timeout server 60s")
-	}
-	for _, p := range c.Pools {
-		var servers []Server
-		for _, s := range c.Servers {
-			if s.Pool == p.Name {
-				servers = append(servers, s)
-			}
-		}
-		if len(servers) == 0 {
-			continue
-		}
-		if engine == "nginx" {
-			line(" upstream pool_%s {", p.Name)
-			if p.Algorithm == "leastconn" {
-				line("  least_conn;")
-			}
-		} else {
-			mode := "http"
-			for _, f := range c.Frontends {
-				if f.Pool == p.Name && f.Mode == "tcp" {
-					mode = "tcp"
-				}
-			}
-			line("backend pool_%s\n mode %s\n balance %s", p.Name, mode, p.Algorithm)
-		}
-		for _, s := range servers {
-			backup := ""
-			if s.Backup {
-				backup = " backup"
-			}
-			if engine == "nginx" {
-				line("  server %s weight=%d max_fails=2 fail_timeout=10s%s;", address(s.Address, s.Port), s.Weight, backup)
-			} else {
-				line(" server srv_%s %s weight %d check inter 3s fall 2 rise 2%s", s.Name, address(s.Address, s.Port), s.Weight, backup)
-			}
-		}
-		if engine == "nginx" {
-			line(" }")
-		}
-	}
-	for _, f := range c.Frontends {
-		bind := address(f.Address, f.Port)
-		pem := "/var/lib/gfw-" + engine + "/tls/" + f.Certificate + ".pem"
-		if engine == "nginx" {
-			line(" server {")
-			if f.Mode == "https" {
-				line("  listen %s ssl;\n  ssl_certificate %s;\n  ssl_certificate_key %s;", bind, pem, pem)
-			} else {
-				line("  listen %s;", bind)
-			}
-			if f.Host != "" {
-				line("  server_name %s;\n  if ($host != %s) { return 421; }", f.Host, f.Host)
-			}
-			line("  location / { proxy_pass http://pool_%s; }", f.Pool)
-			for _, r := range c.Routes {
-				if r.Frontend == f.Name {
-					line("  location %s { proxy_pass http://pool_%s; }", r.Path, r.Pool)
-				}
-			}
-			line(" }")
-		} else {
-			mode := "http"
-			if f.Mode == "tcp" {
-				mode = "tcp"
-			}
-			line("frontend site_%s\n mode %s", f.Name, mode)
-			if f.Mode == "https" {
-				line(" bind %s ssl crt %s ssl-min-ver TLSv1.2", bind, pem)
-			} else {
-				line(" bind %s", bind)
-			}
-			if mode == "http" {
-				if f.Host != "" {
-					line(" http-request deny unless { hdr(host),lower,field(1,:) -i %s }", f.Host)
-				}
-				line(" http-request set-header X-Forwarded-For %%[src]\n http-request set-header X-Forwarded-Proto %s", f.Mode)
-				for _, r := range c.Routes {
-					if r.Frontend == f.Name {
-						line(" use_backend pool_%s if { path_beg %s }", r.Pool, r.Path)
-					}
-				}
-			}
-			line(" default_backend pool_%s", f.Pool)
-		}
-	}
-	if engine == "nginx" {
-		line("}")
-	}
-	return b.String(), nil
 }

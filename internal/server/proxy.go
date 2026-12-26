@@ -23,7 +23,7 @@ func (s *Server) proxyService(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "GET" {
 		action = "state"
 	}
-	if !proxy.ValidEngine(engine) || !proxy.ValidAction(action) {
+	if !proxy.ValidEngine(engine) || (!proxy.ValidAction(action) && action != "preview") {
 		fail(w, 404, "неизвестный пакет или действие")
 		return
 	}
@@ -31,6 +31,15 @@ func (s *Server) proxyService(w http.ResponseWriter, r *http.Request) {
 	if action != "state" {
 		if decode(w, r, &input) != nil || len(input.Revision) > 64 {
 			fail(w, 400, "проверьте параметры")
+			return
+		}
+		if action == "preview" {
+			text, err := input.Config.Render(engine)
+			if err != nil {
+				fail(w, 422, err.Error())
+				return
+			}
+			respond(w, 200, map[string]string{"text": text})
 			return
 		}
 		if action == "apply" || action == "check" {
@@ -61,7 +70,7 @@ func (s *Server) proxyService(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer res.Body.Close()
-	dec := json.NewDecoder(http.MaxBytesReader(w, res.Body, 256<<10))
+	dec := json.NewDecoder(http.MaxBytesReader(w, res.Body, 512<<10))
 	if res.StatusCode != 200 {
 		var e struct {
 			Error string `json:"error"`

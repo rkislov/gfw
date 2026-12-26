@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,6 +26,7 @@ type controller struct {
 	sync.Mutex
 	engine, dir string
 	confirmed   proxy.Config
+	access      *accessLog
 	state       proxy.State
 	process     *exec.Cmd
 	done        chan struct{}
@@ -72,6 +74,16 @@ func (c *controller) prepare(cfg proxy.Config) error {
 			return errors.New("адрес точки входа не назначен этому шлюзу")
 		}
 	}
+	stream := c.engine == "nginx" && strings.Contains(text, "stream {")
+	if stream {
+		for _, dir := range []string{"/usr/lib/nginx/modules", "/usr/lib64/nginx/modules", "/usr/share/nginx/modules"} {
+			module := filepath.Join(dir, "ngx_stream_module.so")
+			if _, err := os.Stat(module); err == nil {
+				text = "load_module " + module + ";\n" + text
+				break
+			}
+		}
+	}
 	if err := os.WriteFile(filepath.Join(c.dir, "native.conf"), []byte(text), 0600); err != nil {
 		return err
 	}
@@ -81,6 +93,9 @@ func (c *controller) prepare(cfg proxy.Config) error {
 	output, err := exec.CommandContext(ctx, cmd.Path, cmd.Args[1:]...).CombinedOutput()
 	if err != nil {
 		log.Printf("config check: %.1024s", output)
+		if stream && strings.Contains(string(output), `unknown directive "stream"`) {
+			return errors.New("нужен модуль NGINX Stream. В Ubuntu установите libnginx-mod-stream и повторите проверку")
+		}
 		return errors.New("конфигурация отклонена. Проверьте сертификаты и журнал службы gfw-" + c.engine)
 	}
 	return nil
@@ -97,6 +112,7 @@ func (c *controller) stop() {
 		<-c.done
 	}
 	c.process = nil
+	c.access = nil
 	c.state.Running = false
 }
 func (c *controller) launch(cfg proxy.Config) error {
@@ -106,6 +122,11 @@ func (c *controller) launch(cfg proxy.Config) error {
 	}
 	cmd := c.command(false)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	if cfg.Settings.Logging {
+		c.access = &accessLog{}
+		cmd.Stdout = c.access
+		cmd.WaitDelay = 2 * time.Second
+	}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -120,6 +141,9 @@ func (c *controller) launch(cfg proxy.Config) error {
 		}
 		ok := true
 		for _, f := range cfg.Frontends {
+			if f.Mode == "udp" {
+				continue
+			}
 			conn, e := net.DialTimeout("tcp", net.JoinHostPort(f.Address, fmt.Sprint(f.Port)), 100*time.Millisecond)
 			if e != nil {
 				ok = false
@@ -258,6 +282,13 @@ func (c *controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	out := c.state
+	if c.engine == "haproxy" && out.Running && action == "state" {
+		out.Health = c.health()
+	}
+	if c.access != nil {
+		stats := c.access.snapshot()
+		out.Stats = &stats
+	}
 	if action == "check" {
 		out.Message = "Проверка пройдена"
 		if !input.Config.Enabled {

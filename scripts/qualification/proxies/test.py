@@ -29,18 +29,58 @@ for i, engine in enumerate(('nginx', 'haproxy')):
     port = 19850 + i
     cfg = dict(enabled=True, pools=[dict(name='primary', algorithm='roundrobin'), dict(name='images', algorithm='leastconn')], servers=[dict(name='one', pool='primary', address=os.environ['BACKEND'], port=8000, weight=1), dict(name='two', pool='images', address=os.environ['BACKEND'], port=8001, weight=2)], frontends=[dict(name='shop', address=ip, port=port, mode='http', pool='primary', host='store.test')], routes=[dict(frontend='shop', pool='images', path='/img/')])
 
+    cfg['settings'] = dict(connect=4, client=50, server=45, logging=True, connections=1024)
+    if engine=='nginx':
+        cfg['headers']=[dict(name='safe',nosniff=True,frame='DENY')]
+        cfg['limits']=[dict(name='limit',rate=200,burst=50,connections=20)]
+        cfg['acls']=[dict(name='clients',type='allow',value='0.0.0.0/0')]
+        cfg['frontends'][0].update(headers='safe',acl='clients',limit='limit')
+        cfg['routes'].append(dict(frontend='shop', action='deny', path='/blocked',exact=True))
+        cfg['settings'].update(workers=1,hide_version=True,gzip=True,cache_mib=8)
+        cfg['routes'].append(dict(frontend='shop',pool='primary',path='/static/',rewrite='/cache/',cache=60))
+    else:
+        cfg['checks']=[dict(name='probe',type='http',path='/',status=200,rise=1,fall=2,interval=2)]
+        cfg['pools'][0].update(check='probe',stick=60)
+        cfg['acls']=[dict(name='blocked',type='path',value='/blocked')]
+        cfg['routes'].append(dict(frontend='shop',action='deny',acl='blocked'))
     def check(proto='http', p=port):
         for path, expect in [('/', 'FIRST'), ('/img/', 'SECOND')]:
             with urlopen(Request(proto + '://' + ip + ':' + str(p) + path, headers={'Host': 'store.test'}), timeout=4, context=ssl._create_unverified_context()) as r:
                 assert expect in r.read().decode()
+                if engine=='nginx':
+                    assert r.headers.get('X-Frame-Options')=='DENY'
+        try:
+            urlopen(Request(proto+'://'+ip+':'+str(p)+'/blocked',headers={'Host':'store.test'}),timeout=4,context=ssl._create_unverified_context())
+            raise AssertionError("deny rule ignored")
+        except HTTPError as e:
+            assert e.code==403
+    assert 'pool_primary' in api('preview')['text']
     print(engine, api('check')['message'], flush=True)
     stale = state['revision']
     state = api('apply')
     assert state['running'] and state['deadline']
     check()
+    if engine=='nginx':
+        def load(**headers):
+            req=Request('http://'+ip+':'+str(port)+'/static/test',headers={'Host':'store.test',**headers})
+            with urlopen(req,timeout=4) as r:
+                return r.read()
+        original=load()
+        assert load()==original
+        assert load(Authorization='Bearer example')!=original
+        assert load(Cookie='user=example')!=original
+        assert load()==original
+        print("PASS cache, rewrite, auth and cookie bypass",flush=True)
     api('confirm', True, stale)
     state = api('confirm')
     assert not state['deadline']
+    for attempt in range(20):
+        if api().get('stats',{}).get('failures',0):break
+        time.sleep(.1)
+    else: raise AssertionError('missing access stats '+str(api().get('stats')))
+    if engine=='haproxy':
+        health=api().get('health',[])
+        assert len(health)==2 and any(v['server']=='one' and v['status']=='UP' for v in health),health
     cfg['frontends'][0]['port'] = 8443
     api('apply', True)
     check()
