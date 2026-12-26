@@ -1,0 +1,12 @@
+{
+  "id": "dns-traffic",
+  "api": 1,
+  "version": 1,
+  "name": "Классический DNS",
+  "description": "Соединения с портом назначения 53.",
+  "kind": "traffic",
+  "options": {
+    "kind": "flow",
+    "dport": "53"
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "id": "top-clients",
+  "api": 1,
+  "version": 1,
+  "name": "Активные клиенты",
+  "description": "Источники с наибольшим объёмом трафика за последний час.",
+  "kind": "report",
+  "options": {
+    "mode": "flows",
+    "minutes": "60",
+    "field": "src",
+    "sort": "volume",
+    "limit": "25"
+  }
+}

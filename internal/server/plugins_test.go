@@ -133,3 +133,51 @@ func TestMirrorExpiryAndLastGood(t *testing.T) {
 		t.Fatal("expired catalog")
 	}
 }
+
+func TestPluginDependencyApproval(t *testing.T) {
+	pub, key, _ := ed25519.GenerateKey(nil)
+	cfg, _ := plugins.Load(t.Context(), "", "")
+	a, b := &cfg.Plugins[0], &cfg.Plugins[1]
+	a.Requires = map[string]int{b.ID: b.Version}
+	now := time.Now()
+	cfg.Expires = now.Add(8 * 24 * time.Hour)
+	signed, e := plugins.Sign(cfg, key)
+	if e != nil {
+		t.Fatal(e)
+	}
+	dir := t.TempDir()
+	pin, _ := x509.MarshalPKIXPublicKey(pub)
+	source, file := dir+"/index.json", dir+"/trust.pub"
+	if os.WriteFile(source, signed, 0600) != nil || os.WriteFile(file, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pin}), 0600) != nil {
+		t.Fatal("write")
+	}
+	t.Setenv("GFW_PLUGIN_MIRROR", source)
+	t.Setenv("GFW_PLUGIN_PUBLIC_KEY", file)
+	s, h := setup(t)
+	admin := map[string]string{"Authorization": "Bearer " + testToken}
+	check := func(method string, m *plugins.Manifest, digest string, status, count int) {
+		t.Helper()
+		change := map[string]any{"id": m.ID, "digest": m.Digest()}
+		if method == "DELETE" {
+			change["previous"] = m.Digest()
+		}
+		if digest != "" {
+			change["dependencies"] = map[string]any{b.ID: map[string]string{"digest": digest}}
+		}
+		raw, _ := json.Marshal(change)
+		w := request(h, method, "/api/v1/plugins", string(raw), admin)
+		if w.Code != status {
+			t.Fatal(w.Code, w.Body)
+		}
+		list, err := s.Store.Installed(t.Context())
+		if err != nil || len(list) != count {
+			t.Fatal(len(list), err)
+		}
+	}
+	check("PUT", a, "", 409, 0)
+	check("PUT", a, "bad", 409, 0)
+	check("PUT", a, b.Digest(), 200, 2)
+	check("DELETE", b, "", 409, 2)
+	check("DELETE", a, "", 200, 1)
+	check("DELETE", b, "", 200, 0)
+}

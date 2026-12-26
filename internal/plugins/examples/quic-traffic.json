@@ -1,0 +1,13 @@
+{
+  "id": "quic-traffic",
+  "api": 1,
+  "version": 1,
+  "name": "Возможный QUIC",
+  "description": "Соединения UDP/443. Протокол приложения нужно подтвердить отдельно.",
+  "kind": "traffic",
+  "options": {
+    "kind": "flow",
+    "proto": "17",
+    "dport": "443"
+  }
+}

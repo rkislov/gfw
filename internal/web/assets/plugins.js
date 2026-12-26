@@ -22,11 +22,30 @@ const pluginsView=(()=>{
     for(const [key,value] of Object.entries(m.options))form.elements.namedItem(key).value=value;
     location.hash='analytics';
   }
-  async function change(method,m,previous){
-    if(!confirm((method==='DELETE'?'Удалить':'Установить')+' «'+m.name+'» v'+m.version+'?'))return;
+  function dependencyPlan(m,data){
+    const changes=new Map(),pending=new Set();
+    function visit(item){
+      if(pending.has(item.id))throw Error('Циклическая зависимость');
+      pending.add(item.id);
+      for(const [id,min] of Object.entries(item.requires||{})){
+        const old=data.installed.find(p=>p.id===id);
+        if(old?.version>=min)continue;
+        const dep=data.available.find(p=>p.id===id&&p.version>=min);
+        if(!dep)throw Error('В каталоге нужен '+id+' ≥ '+min);
+        if(!changes.has(id)){
+          visit(dep);
+          changes.set(id,{dep,old});
+        }
+      }
+      pending.delete(item.id);
+    }
+    visit(m);return [...changes.values()];
+  }
+  async function change(method,m,previous,plan=[]){
+    if(!confirm((method==='DELETE'?'Удалить':'Установить')+' «'+m.name+'» v'+m.version+'?'+(plan.length?'\nТакже установить или обновить зависимости\n'+plan.map(({dep})=>dep.name+' · '+dep.id+' v'+dep.version).join('\n'):'')))return;
     const id=seq;
     try{
-      await api('/plugins',{method,body:JSON.stringify({id:m.id,digest:m.digest,previous:previous?.digest||''})});
+      await api('/plugins',{method,body:JSON.stringify({id:m.id,digest:m.digest,previous:previous?.digest||'',dependencies:Object.fromEntries(plan.map(({dep,old})=>[dep.id,{digest:dep.digest,previous:old?.digest||''}]))})});
       if(seq===id)void page('plugins');
     }catch(e){if(id===seq)$('plugin-error').textContent=e.message;}
   }
@@ -84,14 +103,18 @@ const pluginsView=(()=>{
     const data=catalog||{installed:[],available:[]};
     const installed=data.installed.map(m=>{
       const actions=node('div','','ops-tools');
-      actions.append(btn('Открыть',()=>open(m)),btn('Удалить',()=>change('DELETE',m,m)));
+      const users=data.installed.filter(x=>Object.hasOwn(x.requires||{},m.id));
+      actions.append(btn('Открыть',()=>open(m)),users.length?'Используют '+users.map(x=>x.name).join(', '):btn('Удалить',()=>change('DELETE',m,m)));
       return row(m,actions);
     });
     const available=data.available.map(m=>{
       const prev=data.installed.find(p=>p.id===m.id);
-      const missing=Object.entries(m.requires||{}).filter(([dep,min])=>!data.installed.some(p=>p.id===dep&&p.version>=min));
       if(prev&&prev.version>=m.version)return row(m,prev.version===m.version&&prev.digest!==m.digest?'Содержимое версии отличается':'Установлена v'+prev.version);
-      return row(m,missing.length?'Требуется '+missing.map(([dep,min])=>dep+' ≥ '+min).join(', '):btn(prev?'Обновить с v'+prev.version:'Установить',()=>change('PUT',m,prev)));
+      try{
+        const plan=dependencyPlan(m,data);
+        const title=(prev?'Обновить с v'+prev.version:'Установить')+(plan.length?' с зависимостями ('+plan.length+')':'');
+        return row(m,btn(title,()=>change('PUT',m,prev,plan)));
+      }catch(e){return row(m,e.message);}
     });
     // Only the local updater can provide executable plugins.
     for(const entry of native?.entries||[]){
@@ -110,7 +133,10 @@ const pluginsView=(()=>{
       available.push([name,label(),release,description,entry.installed?(entry.conflict|| (entry.upgradeable?'Есть обновление':'Установлен')):busy?'Ожидание':btn('Установить',()=>changeService(entry))]);
     }
     policyTable('plugin-installed',headers,installed,'Выберите плагин в каталоге');
-    policyTable('plugin-list',headers,available,'Нет доступных плагинов');
+    const type=$('plugin-type').value;
+    const visible=available.filter(r=>!type||(typeof r[1]==='string'?r[1]:'Системный')===type);
+    $('plugin-count').textContent='Показано '+visible.length+' из '+available.length+' · Установлено '+installed.length;
+    policyTable('plugin-list',headers,visible,'Нет плагинов этого типа');
   }
   async function page(key,force=false){
     const id=++seq;
@@ -132,6 +158,7 @@ const pluginsView=(()=>{
       catalog=data;draw();
     }catch(e){if(id===seq){$('plugin-error').textContent=e.message;$('plugin-source').textContent='';}}
   }
+  $('plugin-type').onchange=draw;
   $('plugin-refresh').onclick=()=>page('plugins',true);
   return {page};
 })();

@@ -36,12 +36,34 @@ func readInstalled(ctx context.Context, db interface {
 	return list, rows.Err()
 }
 
-func (s *Store) SetPlugin(ctx context.Context, actor, id, previous string, m *plugins.Manifest) error {
+type PluginChange struct {
+	ID, Previous string
+	Manifest     *plugins.Manifest
+}
+
+// Commit all approved plugin versions and their audit records together.
+func (s *Store) SetPlugins(ctx context.Context, actor string, changes []PluginChange) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	for _, change := range changes {
+		if err := changePlugin(ctx, tx, actor, change.ID, change.Previous, change.Manifest); err != nil {
+			return err
+		}
+	}
+	list, err := readInstalled(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if err = plugins.CheckDependencies(list); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+func changePlugin(ctx context.Context, tx *sql.Tx, actor, id, previous string, m *plugins.Manifest) error {
+	var err error
 	var raw []byte
 	var old plugins.Manifest
 	err = tx.QueryRowContext(ctx, "SELECT body FROM installed_plugins WHERE id=?", id).Scan(&raw)
@@ -70,17 +92,10 @@ func (s *Store) SetPlugin(ctx context.Context, actor, id, previous string, m *pl
 	if err != nil {
 		return err
 	}
-	list, err := readInstalled(ctx, tx)
-	if err != nil {
-		return err
-	}
-	if err = plugins.CheckDependencies(list); err != nil {
-		return err
-	}
 	if _, err = tx.ExecContext(ctx, "INSERT INTO audit(at,actor,action,revision) VALUES(?,?,?,?)", time.Now().UTC().Format(time.RFC3339Nano), actor, action+id, version); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return nil
 }
 
 func (s *Store) PluginSource(ctx context.Context) (plugins.Source, error) {

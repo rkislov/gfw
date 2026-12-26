@@ -233,6 +233,9 @@ for(const title of ['Nginx','Prometheus Exporter']){
  await p.locator('#plugin-installed tr').filter({hasText:title}).getByText('Системный').waitFor();
 }
 assert.equal(await p.locator('#plugin-list .system-plugin').count(),3);
+await p.selectOption('#plugin-type','Системный');
+assert.equal(await p.locator('#plugin-list tbody tr').count(),3);
+await p.selectOption('#plugin-type','');
 assert.match(await p.innerText('#plugin-installed'),/127.0.0.1:9797/);
 await p.locator('#plugin-installed').getByText('Обновить до 0.22.7-dev.45').click();
 await p.locator('#plugin-installed').getByText('Обновить до 0.22.7-dev.45').waitFor({state:'hidden'});

@@ -1,0 +1,15 @@
+{
+  "id": "top-drops",
+  "api": 1,
+  "version": 1,
+  "name": "Срабатывания правил блокировки",
+  "description": "Частые правила блокировки за последние сутки.",
+  "kind": "report",
+  "options": {
+    "mode": "blocks",
+    "minutes": "1440",
+    "field": "rule",
+    "sort": "events",
+    "limit": "25"
+  }
+}

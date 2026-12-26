@@ -416,6 +416,7 @@ const [syncOverview, resetOverview] = (() => {
     if (runtimeBusy || !active()) return;
     runtimeBusy = true;
     const requests = {};
+    if(enabled('security')) requests.security='/security/events';
     if (enabled('vpn') || enabled('modules')) Object.assign(requests, {
       wireguard: '/wireguard/state', openvpn: '/openvpn/runtime/state', ipsec: '/ipsec/state'
     });
@@ -430,6 +431,15 @@ const [syncOverview, resetOverview] = (() => {
     })));
     runtimeBusy = false;
     if (signal.aborted || !active()) return;
+    if(enabled('security')){
+      const events=data.security?.https||[], drops=data.security?.xdp||[];
+      renderRows('overview-security',data.security?[
+        ['HTTPS · проверено',String(events.filter(e=>['clean','block','alert'].includes(e.result)).length),'tlsproxy'],
+        ['HTTPS · блокировки',String(events.filter(e=>e.result==='block').length),'security'],
+        ['Файловые IOC в HTTPS',String(events.filter(e=>e.verdict?.ioc).length),'security'],
+        ['XDP · отброшено пакетов',format.format(drops.reduce((sum,d)=>sum+d.manual+d.feed,0)),'xdp']
+      ]:[['Журналы недоступны','Проверить','security']]);
+    }
     if (enabled('modules')) renderServices(data);
     if (enabled('vpn')) renderVPN(data);
     if (enabled('ioc')) renderIOC(data.feed, data.ids, data.xdp, data.services);
@@ -460,7 +470,7 @@ const [syncOverview, resetOverview] = (() => {
       polling = new AbortController();
       if (enabled('system') || enabled('interface') || enabled('xdp')) void collectMetrics(polling.signal);
     }
-    if (active() && (enabled('modules') || enabled('vpn') || enabled('ioc')) && !runtimeBusy && !runtimeTimer) void collectRuntime(polling.signal);
+    if (active() && (enabled('modules') || enabled('vpn') || enabled('ioc') || enabled('security')) && !runtimeBusy && !runtimeTimer) void collectRuntime(polling.signal);
   }
 
   select.addEventListener('change', () => {
@@ -483,6 +493,7 @@ const [syncOverview, resetOverview] = (() => {
     stop();
     account = null;
     clearMetrics('Собираем замеры…');
+    renderRows('overview-security', []);
     renderRows('overview-running', []);
     renderRows('overview-vpn', []);
     renderIOC(null);

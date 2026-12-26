@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"github.com/rkislov/gfw/internal/plugins"
+	"github.com/rkislov/gfw/internal/store"
 	"net/http"
 )
 
@@ -41,10 +42,15 @@ func (s *Server) plugins(w http.ResponseWriter, r *http.Request) {
 		respond(w, 200, map[string]any{"installed": pluginRows(installed), "available": pluginRows(catalog.Plugins), "external": external, "source": m.source, "checked": m.checked, "expires": catalog.Expires, "error": message})
 		return
 	}
-	var in struct {
-		ID       string `json:"id"`
-		Previous string `json:"previous"`
+	type approval struct {
 		Digest   string `json:"digest"`
+		Previous string `json:"previous"`
+	}
+	var in struct {
+		Dependencies map[string]approval `json:"dependencies,omitempty"`
+		ID           string              `json:"id"`
+		Previous     string              `json:"previous"`
+		Digest       string              `json:"digest"`
 	}
 	if decode(w, r, &in) != nil {
 		fail(w, 400, "Некорректный запрос")
@@ -68,7 +74,35 @@ func (s *Server) plugins(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.Store.SetPlugin(ctx, requestIdentity(r).Name, in.ID, in.Previous, selected); err != nil {
+	changes := []store.PluginChange{{ID: in.ID, Previous: in.Previous, Manifest: selected}}
+	if len(in.Dependencies) > 0 {
+		if selected == nil || len(in.Dependencies) > 255 {
+			fail(w, 400, "Некорректный набор зависимостей")
+			return
+		}
+		// Only install explicitly approved, reachable manifests from the same
+		// verified catalog. The store rechecks the final dependency graph.
+		for i := 0; i < len(changes); i++ {
+			for dep, minVersion := range changes[i].Manifest.Requires {
+				consent, ok := in.Dependencies[dep]
+				if !ok || dep == in.ID {
+					continue
+				}
+				for _, candidate := range m.catalog.Plugins {
+					if candidate.ID == dep && candidate.Version >= minVersion && candidate.Digest() == consent.Digest {
+						changes = append(changes, store.PluginChange{ID: dep, Previous: consent.Previous, Manifest: &candidate})
+						delete(in.Dependencies, dep)
+						break
+					}
+				}
+			}
+		}
+		if len(in.Dependencies) > 0 {
+			fail(w, 409, "Состав зависимостей изменился. Обновите каталог")
+			return
+		}
+	}
+	if err := s.Store.SetPlugins(ctx, requestIdentity(r).Name, changes); err != nil {
 		if errors.Is(err, plugins.ErrDependency) {
 			fail(w, 409, err.Error())
 			return
