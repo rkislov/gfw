@@ -1,6 +1,8 @@
 package httpsproxy
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -51,6 +53,15 @@ func TestManagedHTTPS(t *testing.T) {
 			t.Error("proxy header")
 		}
 		switch r.URL.Path {
+		case "/gzip", "/gzip-block":
+			w.Header().Set("Content-Encoding", "gzip")
+			z := gzip.NewWriter(w)
+			if r.URL.Path == "/gzip-block" {
+				io.WriteString(z, "/ioc")
+			} else {
+				io.WriteString(z, r.URL.Path)
+			}
+			z.Close()
 		case "/large":
 			io.WriteString(w, strings.Repeat("x", ids.MaxDownload+1))
 		case "/partial":
@@ -83,7 +94,7 @@ func TestManagedHTTPS(t *testing.T) {
 		result          string
 		bypass, invalid bool
 	}{
-		{"/ok", 200, "clean", false, false}, {"/ioc", 403, "block", false, false}, {"/sid", 200, "alert", false, false},
+		{"/ok", 200, "clean", false, false}, {"/gzip", 200, "clean", false, false}, {"/gzip-block", 403, "block", false, false}, {"/ioc", 403, "block", false, false}, {"/sid", 200, "alert", false, false},
 		{"/err", 503, "unavailable", false, false}, {"/large", 502, "limit", false, false}, {"/partial", 502, "unsupported", false, false},
 		{"/ok", 502, "error", false, true}, {"/ioc", 200, "bypass", true, false},
 	} {
@@ -130,7 +141,8 @@ func TestManagedHTTPS(t *testing.T) {
 				srv := httptest.NewServer(p)
 				defer srv.Close()
 				address, _ := url.Parse(srv.URL)
-				tr := &http.Transport{Proxy: http.ProxyURL(address), TLSClientConfig: &tls.Config{RootCAs: roots}, DisableKeepAlives: true}
+				h2 := strings.HasPrefix(tc.path, "/gzip")
+				tr := &http.Transport{ForceAttemptHTTP2: h2, Proxy: http.ProxyURL(address), TLSClientConfig: &tls.Config{RootCAs: roots}, DisableKeepAlives: true}
 				if transparent {
 					ln, err := net.Listen("tcp4", "127.0.0.1:0")
 					if err != nil {
@@ -163,6 +175,9 @@ func TestManagedHTTPS(t *testing.T) {
 				resp, e := c.Get("https://download.example.org" + tc.path)
 				if e != nil {
 					t.Fatal(e)
+				}
+				if h2 && resp.ProtoMajor != 2 {
+					t.Fatal(resp.Proto)
 				}
 				body, e := io.ReadAll(resp.Body)
 				resp.Body.Close()
@@ -309,5 +324,24 @@ func TestTransparentScope(t *testing.T) {
 				t.Fatal("event")
 			}
 		})
+	}
+}
+
+func TestDownloadBounds(t *testing.T) {
+	for _, size := range []int{ids.MaxDownload, ids.MaxDownload + 1} {
+		var raw bytes.Buffer
+		z := gzip.NewWriter(&raw)
+		z.Write(make([]byte, size))
+		z.Close()
+		res := &http.Response{Header: http.Header{"Content-Encoding": {"gzip"}}, Body: io.NopCloser(bytes.NewReader(raw.Bytes()))}
+		data, result := readDownload(res)
+		if size == ids.MaxDownload && (result != "" || len(data) != size) || size > ids.MaxDownload && (data != nil || result != "limit") {
+			t.Fatal(size, result, len(data))
+		}
+		res.Header.Set("Content-Encoding", "gzip")
+		res.Body = io.NopCloser(bytes.NewReader(raw.Bytes()[:raw.Len()-1]))
+		if d, r := readDownload(res); len(d) != 0 || r == "" {
+			t.Fatal("truncated stream")
+		}
 	}
 }

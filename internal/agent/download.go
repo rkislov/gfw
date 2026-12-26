@@ -24,7 +24,7 @@ func registerDownload(mux *http.ServeMux, m *Manager) {
 		jsonResponse(w, 200, target)
 	})
 	// One active PCAP and up to 15 queued requests. Limit memory before
-	// decoding the (up to 1 MiB) bodies. Pick the current rules at dispatch.
+	// decoding the (up to 8 MiB) bodies. Pick the current rules at dispatch.
 	slot := make(chan struct{}, 16)
 	active := make(chan struct{}, 1)
 	mux.HandleFunc("POST /v1/ids/download", func(w http.ResponseWriter, r *http.Request) {
@@ -45,7 +45,7 @@ func registerDownload(mux *http.ServeMux, m *Manager) {
 			return
 		}
 		var d ids.Download
-		if jsonRequest(w, r, &d) != nil {
+		if jsonRequestLimit(w, r, &d, (ids.MaxDownload*4/3)+(64<<10)) != nil {
 			jsonResponse(w, 400, map[string]string{"error": "неверный запрос"})
 			return
 		}

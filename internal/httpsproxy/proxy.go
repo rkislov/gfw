@@ -4,15 +4,18 @@ package httpsproxy
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"golang.org/x/net/http2"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -34,15 +37,16 @@ type Policy struct {
 	IOC         string   `json:"ioc"`
 }
 type Event struct {
-	Rule    string      `json:"rule,omitempty"`
-	RuleID  string      `json:"rule_id,omitempty"`
-	Engine  string      `json:"engine"`
-	Time    time.Time   `json:"time"`
-	Client  string      `json:"client"`
-	Host    string      `json:"host"`
-	Result  string      `json:"result"`
-	Bytes   int         `json:"bytes"`
-	Verdict ids.Verdict `json:"verdict"`
+	Rule     string      `json:"rule,omitempty"`
+	RuleID   string      `json:"rule_id,omitempty"`
+	Protocol string      `json:"protocol,omitempty"`
+	Engine   string      `json:"engine"`
+	Time     time.Time   `json:"time"`
+	Client   string      `json:"client"`
+	Host     string      `json:"host"`
+	Result   string      `json:"result"`
+	Bytes    int         `json:"bytes"`
+	Verdict  ids.Verdict `json:"verdict"`
 }
 type Scanner func(context.Context, ids.Download) (ids.Verdict, error)
 type Issuer func(string, string) (tls.Certificate, error)
@@ -54,6 +58,7 @@ type Proxy struct {
 	issue    Issuer
 	report   func(Event)
 	slots    chan struct{}
+	bodies   chan struct{}
 	ctx      context.Context
 	cancel   context.CancelFunc
 	resolve  func(context.Context, string) (netip.Addr, error)
@@ -72,7 +77,7 @@ func New(p Policy, issue Issuer, scan Scanner, report func(Event)) (*Proxy, erro
 	if len(p.Clients) == 0 || len(p.Clients) > 64 || len(p.Inspect) == 0 || len(p.Inspect)+len(p.Bypass) > 128 {
 		return nil, errors.New("нужны 1–64 клиентские сети и до 128 доменов, включая проверяемый домен")
 	}
-	x := &Proxy{policy: p, scan: scan, issue: issue, report: report, slots: make(chan struct{}, 32), resolve: resolvePublic, lookupIP: net.DefaultResolver.LookupNetIP, dial: (&net.Dialer{Timeout: 7 * time.Second}).DialContext}
+	x := &Proxy{policy: p, scan: scan, issue: issue, report: report, slots: make(chan struct{}, 32), bodies: make(chan struct{}, 4), resolve: resolvePublic, lookupIP: net.DefaultResolver.LookupNetIP, dial: (&net.Dialer{Timeout: 7 * time.Second}).DialContext}
 	for _, v := range p.Clients {
 		q, err := netip.ParsePrefix(v)
 		if err != nil || q != q.Masked() || !q.Addr().Is4() || !internalNetwork(q) {
@@ -171,7 +176,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ev := Event{Time: time.Now().UTC(), Host: host, Client: client.String(), Result: "error"}
-	defer func() { p.report(ev) }()
+	defer func() {
+		if ev.Result != "" {
+			p.report(ev)
+		}
+	}()
 	ctx, cancel := context.WithTimeout(p.ctx, 90*time.Second)
 	defer cancel()
 	ip, err := p.resolve(ctx, host)
@@ -215,9 +224,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.inspect(ctx, conn, host, ip, client, cert, &ev, p.policy)
 }
 func (p *Proxy) inspect(ctx context.Context, conn net.Conn, host string, ip, client netip.Addr, cert tls.Certificate, ev *Event, policy Policy) {
-	peer := netip.AddrPortFrom(ip, 443).String()
 	var e error
-	down := tls.Server(conn, &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}, GetCertificate: func(hi *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	down := tls.Server(conn, &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}, GetCertificate: func(hi *tls.ClientHelloInfo) (*tls.Certificate, error) {
 		if !strings.EqualFold(hi.ServerName, host) {
 			return nil, errors.New("SNI mismatch")
 		}
@@ -227,17 +235,49 @@ func (p *Proxy) inspect(ctx context.Context, conn net.Conn, host string, ip, cli
 		return
 	}
 	defer down.Close()
-	fail := func(code string) {
-		io.WriteString(down, "HTTP/1.1 "+code+"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+	if down.ConnectionState().NegotiatedProtocol == "h2" {
+		base := *ev
+		ev.Result = "" // HTTP/2 reports each stream independently.
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			item := base
+			item.Time = time.Now().UTC()
+			item.Protocol = "HTTP/2"
+			defer func() { p.report(item) }()
+			p.exchange(r.Context(), r, host, ip, client, &item, policy, func(code int) { w.WriteHeader(code) }, func(res *http.Response) error {
+				for k, v := range res.Header {
+					w.Header()[k] = v
+				}
+				w.WriteHeader(res.StatusCode)
+				_, err := io.Copy(w, res.Body)
+				return err
+			})
+		})
+		srv := http2.Server{MaxConcurrentStreams: 2, IdleTimeout: 30 * time.Second}
+		srv.ServeConn(down, &http2.ServeConnOpts{Context: ctx, Handler: h, BaseConfig: &http.Server{MaxHeaderBytes: 64 << 10}})
+		return
 	}
-	// A single request per tunnel bounds policy lifetime and avoids pipelining.
+	ev.Protocol = "HTTP/1.1"
+	fail := func(code int) {
+		io.WriteString(down, "HTTP/1.1 "+strconv.Itoa(code)+" "+http.StatusText(code)+"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+	}
 	lr := &io.LimitedReader{R: down, N: 64 << 10}
-	req, e := http.ReadRequest(bufio.NewReader(lr))
-	if e != nil || lr.N == 0 || (!strings.EqualFold(req.Host, host) && !strings.EqualFold(req.Host, host+":443")) || req.URL.IsAbs() || !strings.HasPrefix(req.RequestURI, "/") || req.Method == "CONNECT" || req.Header.Get("Upgrade") != "" {
-		fail("400 Bad Request")
+	req, err := http.ReadRequest(bufio.NewReader(lr))
+	if err != nil || lr.N == 0 {
+		fail(400)
 		return
 	}
 	lr.N = 8 << 20
+	p.exchange(ctx, req, host, ip, client, ev, policy, fail, func(res *http.Response) error { return res.Write(down) })
+}
+
+func (p *Proxy) exchange(ctx context.Context, req *http.Request, host string, ip, client netip.Addr, ev *Event, policy Policy, fail func(int), write func(*http.Response) error) {
+	if (!strings.EqualFold(req.Host, host) && !strings.EqualFold(req.Host, host+":443")) || req.URL.IsAbs() || !strings.HasPrefix(req.RequestURI, "/") || req.Method == "CONNECT" || req.Header.Get("Upgrade") != "" || req.ContentLength > 8<<20 {
+		fail(400)
+		return
+	}
+	peer := netip.AddrPortFrom(ip, 443).String()
+	req = req.Clone(ctx)
+	req.Body = http.MaxBytesReader(nil, req.Body, 8<<20)
 	req.Close = true
 	req.RequestURI = ""
 	req.URL.Scheme = "https"
@@ -247,13 +287,14 @@ func (p *Proxy) inspect(ctx context.Context, conn net.Conn, host string, ip, cli
 	req.Header.Set("Accept-Encoding", "identity")
 	check := policy.IOC != "off" || policy.Signatures != "off"
 	if check {
+		req.Header.Set("Accept-Encoding", "gzip, identity")
 		req.Header.Del("Range")
 		req.Header.Del("If-Range")
 	}
 	verified, engine, e := p.upstream(ctx, host, peer)
 	ev.Engine = engine
 	if e != nil {
-		fail("502 TLS verification failed")
+		fail(502)
 		return
 	}
 	defer verified.Close()
@@ -262,7 +303,7 @@ func (p *Proxy) inspect(ctx context.Context, conn net.Conn, host string, ip, cli
 	defer tr.CloseIdleConnections()
 	res, e := tr.RoundTrip(req.WithContext(ctx))
 	if e != nil {
-		fail("502 Bad Gateway")
+		fail(502)
 		return
 	}
 	defer res.Body.Close()
@@ -270,19 +311,22 @@ func (p *Proxy) inspect(ctx context.Context, conn net.Conn, host string, ip, cli
 	res.Header.Del("Alt-Svc")
 	res.Close = true
 	if res.StatusCode == 101 {
-		fail("502 Bad Gateway")
+		fail(502)
 		return
 	}
 	if check && req.Method != "HEAD" && res.StatusCode != 204 && res.StatusCode != 304 {
-		if encoding := res.Header.Get("Content-Encoding"); res.StatusCode == 206 || (encoding != "" && encoding != "identity") {
-			ev.Result = "unsupported"
-			fail("502 Incomplete inspection")
+		select {
+		case p.bodies <- struct{}{}:
+			defer func() { <-p.bodies }()
+		default:
+			ev.Result = "unavailable"
+			fail(503)
 			return
 		}
-		b, e := io.ReadAll(io.LimitReader(res.Body, ids.MaxDownload+1))
-		if e != nil || len(b) > ids.MaxDownload {
-			ev.Result = "limit"
-			fail("502 Inspection limit")
+		b, result := readDownload(res)
+		if result != "" {
+			ev.Result = result
+			fail(502)
 			return
 		}
 		if len(b) > 0 {
@@ -290,13 +334,13 @@ func (p *Proxy) inspect(ctx context.Context, conn net.Conn, host string, ip, cli
 			v, e := p.scan(ctx, ids.Download{Client: client, Server: ip, Host: host, Data: b, IOC: policy.IOC != "off", Signatures: policy.Signatures != "off"})
 			if e != nil {
 				ev.Result = "unavailable"
-				fail("503 Inspection unavailable")
+				fail(503)
 				return
 			}
 			ev.Verdict = v
 			ev.Result = decide(policy, v)
 			if ev.Result == "block" {
-				fail("403 Forbidden")
+				fail(403)
 				return
 			}
 		} else {
@@ -304,12 +348,13 @@ func (p *Proxy) inspect(ctx context.Context, conn net.Conn, host string, ip, cli
 		}
 		res.Body = io.NopCloser(bytes.NewReader(b))
 		res.ContentLength = int64(len(b))
+		res.Header.Set("Content-Length", strconv.Itoa(len(b)))
 		res.TransferEncoding = nil
 		res.Trailer = nil
 	} else {
 		ev.Result = "proxy"
 	}
-	if e = res.Write(down); e != nil {
+	if e = write(res); e != nil {
 		ev.Result = "error"
 	}
 }
@@ -331,4 +376,38 @@ func decide(p Policy, v ids.Verdict) string {
 		return "alert"
 	}
 	return "clean"
+}
+
+// Bound both the compressed stream and the decoded file. Never send a
+// prefix before the scanner has returned a verdict on the complete body.
+func readDownload(res *http.Response) ([]byte, string) {
+	if res.StatusCode == 206 || res.Header.Get("Content-Range") != "" {
+		return nil, "unsupported"
+	}
+	wire := &io.LimitedReader{R: res.Body, N: ids.MaxDownload + (64 << 10) + 1}
+	var src io.Reader = wire
+	switch strings.ToLower(strings.TrimSpace(strings.Join(res.Header.Values("Content-Encoding"), ","))) {
+	case "", "identity":
+	case "gzip":
+		z, err := gzip.NewReader(wire)
+		if err != nil {
+			return nil, "unsupported"
+		}
+		defer z.Close()
+		src = z
+		for _, h := range []string{"Content-Encoding", "Content-MD5", "ETag", "Digest", "Content-Digest", "Repr-Digest", "Accept-Ranges"} {
+			res.Header.Del(h)
+		}
+	default:
+		return nil, "unsupported"
+	}
+	var buf bytes.Buffer
+	n, err := io.CopyN(&buf, src, ids.MaxDownload+1)
+	if n > ids.MaxDownload || wire.N == 0 {
+		return nil, "limit"
+	}
+	if err != io.EOF {
+		return nil, "unsupported"
+	}
+	return buf.Bytes(), ""
 }

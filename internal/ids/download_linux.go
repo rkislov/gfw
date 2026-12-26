@@ -123,7 +123,7 @@ func (r *Runtime) ScanDownload(ctx context.Context, c Config, d Download) (Verdi
 func downloadYAML(c Config, dir string) string {
 	// Stage creates private rules owned by root, readable by the sensor group.
 	yaml, _, _ := strings.Cut(render(c, dir), "\noutputs:\n")
-	yaml = strings.Replace(yaml, "depth: 1mb", "depth: 2mb", 1)
+	yaml = strings.Replace(yaml, "depth: 1mb", "depth: 10mb", 1)
 	yaml += `
 app-layer:
   protocols:
@@ -131,7 +131,7 @@ app-layer:
       enabled: yes
       libhtp:
         default-config:
-          response-body-limit: 2mb
+          response-body-limit: 10mb
 outputs:
   - eve-log:
       enabled: yes

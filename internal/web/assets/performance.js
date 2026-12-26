@@ -145,10 +145,10 @@ const performanceView = (() => {
   }
   function showPolicy(data,logsOnly){
     const labels={client_denied:'Клиент вне списка',no_sni:'Нет доступного SNI',dns_mismatch:'IP исключения не подтверждён',denied:'Домен вне списка',block:'Блокировка',alert:'Срабатывание',clean:'Проверено',proxy:'Без анализа',bypass:'Исключение',empty:'Нет тела',unavailable:'Сканер недоступен',limit:'Лимит или обрыв',unsupported:'Формат не поддержан',error:'Ошибка соединения'};
-    grid($('https-log'),['Время','Правило','Клиент','Домен','Обработка','Байт','Решение','Suricata','В очереди, мс','Проверка, мс','SID'],(data.events||[]).map(v=>{
+    grid($('https-log'),['Время','Правило','Клиент','Домен','HTTP','Обработка','Байт','Решение','Suricata','В очереди, мс','Проверка, мс','SID'],(data.events||[]).map(v=>{
       const checked=['clean','alert','block'].includes(v.result);
       return [
-        new Date(v.time).toLocaleString('ru-RU'),v.rule||'CONNECT',v.client,v.host||'—',v.engine||'—',v.bytes,labels[v.result]||v.result,
+        new Date(v.time).toLocaleString('ru-RU'),v.rule||'CONNECT',v.client,v.host||'—',v.protocol||'—',v.engine||'—',v.bytes,labels[v.result]||v.result,
         checked?(v.verdict.reused?'Повторное использование':'Запуск'):'—',
         checked?v.verdict.wait_ms:'—',checked?(v.verdict.scan_ms||'<1'):'—',v.verdict.sids?.join(', ')||'—'
       ];
@@ -192,6 +192,14 @@ const performanceView = (() => {
     }catch(e){$('https-error').textContent=e.message;}
     finally{loading=false;$('https-save').disabled=$('https-ca').disabled=policy.revision==null;}
   }
+  $('https-quic').onclick=()=>{filterTraffic({proto:17,dport:443});location.hash='traffic';};
+  $('https-match').onclick=()=>{
+    const host=$('https-domain').value.trim().toLowerCase().replace(/\.$/,'');
+    const match=field=>field.value.trim().split(/\s+/).find(x=>x===host||(!f.enabled.checked&&(x==='*'||x.startsWith('*.')&&host.endsWith(x.slice(1)))));
+    const skip=match(f.bypass),inspect=match(f.inspect);
+    $('https-decision').textContent=!host||host.includes('*')?'Введите имя сайта без маски':
+      skip?'Исключение по '+skip:inspect?'Проверка по '+inspect:'Вне списка проверки';
+  };
   $('https-refresh').onclick=()=>void https('GET',true);
   $('https-ca').onclick=()=>{if(!policy.ca||confirm('Заменить CA? Потребуется обновить доверенный сертификат на всех клиентах.'))void https('POST');};
   $('https-cert').onclick=()=>{

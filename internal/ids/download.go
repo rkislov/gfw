@@ -5,7 +5,7 @@ import (
 	"net/netip"
 )
 
-const MaxDownload = 1 << 20
+const MaxDownload = 8 << 20
 
 type Download struct {
 	Client     netip.Addr `json:"client"`

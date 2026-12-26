@@ -81,7 +81,11 @@ func (p *Proxy) transparent(raw net.Conn, lookup Lookup) {
 		return
 	}
 	ev := Event{Rule: target.Rule, RuleID: target.RuleID, Time: time.Now().UTC(), Client: client.Addr().String(), Result: "error"}
-	defer func() { p.report(ev) }()
+	defer func() {
+		if ev.Result != "" {
+			p.report(ev)
+		}
+	}()
 	if !slices.ContainsFunc(p.clients, func(n netip.Prefix) bool { return n.Contains(client.Addr()) }) {
 		ev.Result = "client_denied"
 		return
