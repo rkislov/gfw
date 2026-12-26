@@ -384,9 +384,12 @@ func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, 
 			last += int64(cut - depth)
 		}
 	}
+	// ExecContext consumes the block before returning. Reuse its capacity
+	// within this transaction only, retaining no payload after the write.
+	data := make([]byte, blockHeader, blockHeader+min(len(batch), 512)*320)
 	for len(batch) > 0 {
 		n := min(len(batch), 512)
-		data := make([]byte, blockHeader, blockHeader+n*320)
+		data = data[:blockHeader]
 		for i := range n {
 			if i == n-1 {
 				binary.LittleEndian.PutUint32(data[5:], uint32(len(data)-blockHeader))

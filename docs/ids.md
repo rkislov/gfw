@@ -75,3 +75,7 @@ alert icmp any any -> $HOME_NET any (msg:"GFW IDS test"; itype:8; sid:1000001; r
 Модуль входит в единый RPM GFW. RPM устанавливает Suricata как системную зависимость и создаёт отдельного пользователя `gfw-ids`. Агент запускает выделенный процесс с `CAP_NET_RAW` для IDS или `CAP_NET_ADMIN` для IPS, конфигурацией и рабочим каталогом в `/run/gfw-ids`. События сохраняются в `/var/lib/gfw-agent/ids/alerts.db`. У штатной службы Suricata своя конфигурация.
 
 Изолированная проверка установленных бинарников, AF_PACKET, NFQUEUE и отката запускается командой `make test-ids-linux`. [Документация Suricata 8.0.4 по NFQUEUE](https://docs.suricata.io/en/suricata-8.0.4/ips/setting-up-ipsinline-for-linux.html), [формат EVE](https://docs.suricata.io/en/latest/output/eve/eve-json-output.html).
+
+## dev.57 · Пассивный захват
+
+В настройках IDS можно выбрать от одного до четырёх потоков AF_PACKET на интерфейс. По умолчанию используется один. Режим cluster_flow распределяет соединения между потоками. Сравните потери и загрузку на своём профиле трафика. Изменение не увеличивает число очередей IPS и не меняет резерв CPU для панели.

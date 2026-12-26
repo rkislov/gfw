@@ -18,7 +18,8 @@ import (
 const QueueNumber = 43013
 
 type Config struct {
-	TLSLog bool `json:"tls_log,omitempty"`
+	CaptureThreads int  `json:"capture_threads,omitempty"`
+	TLSLog         bool `json:"tls_log,omitempty"`
 	// Derived from the confirmed firewall at the agent boundary, never from an IDS request.
 	Profiles []inspection.Profile `json:"-"`
 	ET       *Subscription        `json:"et,omitempty"`
@@ -103,6 +104,9 @@ var interfaceName = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,15}$`)
 var forbiddenOption = regexp.MustCompile(`(?i)\b(dataset|datarep|lua|luajit|filestore|filemd5|filesha1|filesha256|tag|bypass)\s*[:;]`)
 
 func Validate(c Config) error {
+	if c.CaptureThreads < 0 || c.CaptureThreads > 4 {
+		return errors.New("Укажите от 1 до 4 потоков захвата на интерфейс IDS")
+	}
 	if err := ValidateProfiles(c, c.Profiles); err != nil {
 		return err
 	}

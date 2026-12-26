@@ -331,8 +331,22 @@ func (c *Collector) fillConntrack(e *Event, a attrSet) bool {
 	orig, reply := attributes(a[nl.CTA_COUNTERS_ORIG]), attributes(a[nl.CTA_COUNTERS_REPLY])
 	e.Packets, e.Bytes, e.ReplyPackets, e.ReplyBytes = counter(orig[1]), counter(orig[2]), counter(reply[1]), counter(reply[2])
 	if id := a[nl.CTA_ID]; len(id) == 4 {
-		value := fmt.Sprintf("%s/%s/%s/%d/%x/%s/%s/%d/%d/%d", c.device, c.boot, c.namespace, e.Zone, id, e.Source, e.Destination, e.SourcePort, e.DestinationPort, e.Protocol)
-		sum := sha256.Sum256([]byte(value))
+		// Preserve the historical flow ID byte for byte without fmt's
+		// interface boxing on every NFLOG and conntrack record.
+		var scratch [256]byte
+		buf := scratch[:0]
+		for _, v := range []string{c.device, c.boot, c.namespace} {
+			buf = append(append(buf, v...), '/')
+		}
+		buf = strconv.AppendUint(buf, uint64(e.Zone), 10)
+		buf = hex.AppendEncode(append(buf, '/'), id)
+		for _, v := range []string{e.Source, e.Destination} {
+			buf = append(append(buf, '/'), v...)
+		}
+		for _, v := range []uint64{uint64(e.SourcePort), uint64(e.DestinationPort), uint64(e.Protocol)} {
+			buf = strconv.AppendUint(append(buf, '/'), v, 10)
+		}
+		sum := sha256.Sum256(buf)
 		e.FlowID = hex.EncodeToString(sum[:16])
 	}
 	return true

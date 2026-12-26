@@ -338,7 +338,7 @@ outputs:
 	}
 	b.WriteString("af-packet:\n")
 	for i, name := range c.Interfaces {
-		fmt.Fprintf(&b, "  - interface: %q\n    threads: 1\n    cluster-id: %d\n    cluster-type: cluster_flow\n    disable-promisc: yes\n    ring-size: 2048\n    tpacket-v3: yes\n    block-size: 262144\n", name, 37910+i)
+		fmt.Fprintf(&b, "  - interface: %q\n    threads: %d\n    cluster-id: %d\n    cluster-type: cluster_flow\n    disable-promisc: yes\n    ring-size: 2048\n    tpacket-v3: yes\n    block-size: 262144\n", name, max(1, c.CaptureThreads), 37910+i)
 	}
 	return b.String()
 }

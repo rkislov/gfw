@@ -1071,6 +1071,8 @@
         <p class="mt-2 text-sm text-slate-600">IDS наблюдает за трафиком. IPS проверяет разрешённый транзит. В правилах МСЭ можно отдельно задать действия для сигнатур и файловых IOC.</p>
       </div>
       <label class="flex w-fit items-center gap-2 text-sm"><input name="enabled" type="checkbox" class="size-4 w-4 shrink-0">Включить Suricata</label>
+      <label>Потоки захвата на интерфейс IDS<select name="capture_threads"><option value="0">По умолчанию · 1</option><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
+      <p class="text-xs text-slate-500">Только пассивный AF_PACKET. Дополнительные потоки требуют больше памяти. Учитывайте резерв CPU для панели.</p>
       <label class="flex items-center gap-2 text-sm"><input name="tls_log" type="checkbox">Журнал метаданных TLS · SNI, JA3 и JA4</label>
       <a class="text-link" href="#tlslog">Открыть журнал TLS</a>
       <div id="ips-options" hidden class="grid gap-2">

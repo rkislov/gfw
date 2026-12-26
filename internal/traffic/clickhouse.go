@@ -114,16 +114,16 @@ func (c *ClickHouse) execute(ctx context.Context, query string, data io.Reader) 
 }
 
 func (c *ClickHouse) Insert(ctx context.Context, batch Batch) error {
-	var body bytes.Buffer
-	// The batch remains bounded. A single initial allocation fits ordinary rows.
-	body.Grow(min(len(batch.Events), BatchSize) * 640)
-	enc := json.NewEncoder(&body)
-	for i := range batch.Events {
-		if err := enc.Encode(&batch.Events[i]); err != nil {
-			return err
-		}
+	// Legacy agents send JSON to the panel. Keep the ClickHouse wire
+	// protocol identical to the native bulk path.
+	if len(batch.Events) == 0 {
+		return nil
 	}
-	return c.execute(ctx, "INSERT INTO "+table+" FORMAT JSONEachRow", &body)
+	body := make([]byte, 0, min(len(batch.Events), BatchSize)*256)
+	for i := range batch.Events {
+		body = appendRow(body, &batch.Events[i])
+	}
+	return c.InsertBulk(ctx, Bulk{Body: body, Count: len(batch.Events)})
 }
 
 func (c *ClickHouse) Search(ctx context.Context, input url.Values) ([]Event, error) {
