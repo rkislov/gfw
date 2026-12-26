@@ -144,11 +144,11 @@ const performanceView = (() => {
     field.add(new Option('Блокировка','block'));
   }
   function showPolicy(data,logsOnly){
-    const labels={block:'Блокировка',alert:'Срабатывание',clean:'Проверено',proxy:'Без анализа',bypass:'Исключение',empty:'Нет тела',unavailable:'Сканер недоступен',limit:'Лимит или обрыв',unsupported:'Формат не поддержан',error:'Ошибка соединения'};
-    grid($('https-log'),['Время','Клиент','Домен','Обработка','Байт','Решение','Suricata','В очереди, мс','Проверка, мс','SID'],(data.events||[]).map(v=>{
+    const labels={client_denied:'Клиент вне списка',no_sni:'Нет доступного SNI',dns_mismatch:'IP исключения не подтверждён',denied:'Домен вне списка',block:'Блокировка',alert:'Срабатывание',clean:'Проверено',proxy:'Без анализа',bypass:'Исключение',empty:'Нет тела',unavailable:'Сканер недоступен',limit:'Лимит или обрыв',unsupported:'Формат не поддержан',error:'Ошибка соединения'};
+    grid($('https-log'),['Время','Правило','Клиент','Домен','Обработка','Байт','Решение','Suricata','В очереди, мс','Проверка, мс','SID'],(data.events||[]).map(v=>{
       const checked=['clean','alert','block'].includes(v.result);
       return [
-        new Date(v.time).toLocaleString('ru-RU'),v.client,v.host,v.engine||'—',v.bytes,labels[v.result]||v.result,
+        new Date(v.time).toLocaleString('ru-RU'),v.rule||'CONNECT',v.client,v.host||'—',v.engine||'—',v.bytes,labels[v.result]||v.result,
         checked?(v.verdict.reused?'Повторное использование':'Запуск'):'—',
         checked?v.verdict.wait_ms:'—',checked?(v.verdict.scan_ms||'<1'):'—',v.verdict.sids?.join(', ')||'—'
       ];
@@ -157,10 +157,11 @@ const performanceView = (() => {
     $('https-state').classList.toggle('healthy',data.running);
     if(logsOnly)return;
     policy=data.policy;pem=data.certificate;
-    $('https-ca').hidden=!!policy.enabled;
+    $('https-ca').hidden=!!(policy.enabled||policy.transparent);
     $('https-ca').textContent=policy.ca?'Заменить CA':'Создать выделенный CA';
     $('https-cert').disabled=!pem;
     f.enabled.checked=policy.enabled;
+    f.transparent.checked=!!policy.transparent;
     f.listen.value=policy.listen;
     f.engine.value=policy.engine||'cpu';
     for(const k of ['clients','inspect','bypass'])f[k].value=(policy[k]||[]).join('\n');
@@ -176,14 +177,16 @@ const performanceView = (() => {
       if(method==='PUT'){
         for(const k of ['listen','engine','ioc','signatures'])body[k]=f[k].value.trim();
         body.enabled=f.enabled.checked;
+        body.transparent=f.transparent.checked;
         for(const k of ['clients','inspect','bypass'])body[k]=f[k].value.split(/\s+/).filter(Boolean);
       }
       const data=await api('/pki/https'+(method==='POST'?'/ca':''),method==='GET'?{}:{method,body:JSON.stringify(body)});
       if(method==='POST'){
-        const edits=new FormData(form),enabled=f.enabled.checked;
+        const edits=new FormData(form),enabled=f.enabled.checked,transparent=f.transparent.checked;
         showPolicy(data,false);
-        for(const [k,v] of edits)if(k!=='enabled')f[k].value=v;
+        for(const [k,v] of edits)if(k!=='enabled'&&k!=='transparent')f[k].value=v;
         f.enabled.checked=enabled;
+        f.transparent.checked=transparent;
       }else showPolicy(data,logsOnly);
       if(method==='PUT')$('https-error').textContent='Политика сохранена';
     }catch(e){$('https-error').textContent=e.message;}

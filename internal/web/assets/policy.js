@@ -69,7 +69,7 @@ let ruleInspectionState;
 function inspectionSummary(profile) {
  if (!profile) return '';
  if (profile.signatures==='off' && profile.files==='off') return 'Без IPS';
- const labels={off:'выкл.',policy:'по сигнатурам',alert:'оповещение',drop:'блокировка'};
+ const labels={off:'выкл.',policy:'по сигнатурам',alert:'оповещение',drop:'блокировка',block:'блокировка'};
  return 'Suricata · '+labels[profile.signatures]+' / IOC · '+labels[profile.files];
 }
 
@@ -78,6 +78,7 @@ function syncInspection(f,transport) {
  const transit=fields.chain.value==='forward' && fields.action.value==='accept';
  $('rule-inspection').hidden=!transit;
  $('inspection-options').hidden=mode!=='custom';
+ $('https-options').hidden=mode!=='https';
  const tcp=['any','tcp','tcp_udp'].includes(transport);
  fields.inspection_files.disabled=!tcp;
  if (!tcp) fields.inspection_files.value='off';
@@ -85,6 +86,11 @@ function syncInspection(f,transport) {
  const state=ruleInspectionState?.runtime;
  let message='';
  if (mode==='off') message='Трафик правила не отправляется в очередь IPS. Пассивное наблюдение IDS на интерфейсе сохраняется.';
+ if (mode==='https') {
+  if (fields.family.value==='any') message='При сохранении это правило будет ограничено IPv4.';
+  else if (state && !state.running) message='Включите Suricata и подтвердите изменения.';
+  else if (state && fields.https_files.value!=='off' && !state.file_ioc_snapshot) message='Подтвердите снимок файловых IOC в разделе «Правила и IOC».';
+ }
  if (mode==='custom') {
   if (!tcp) message='Файловая проверка доступна для TCP.';
   else if (!state) message='Для применения нужен активный IPS. Готовность проверит агент перед применением.';
@@ -115,11 +121,25 @@ function readRuleAddresses(rule,form) {
 
 function readInspection(rule) {
  const {inspection_mode:mode,inspection_signatures:signatures,inspection_files:files}=rule;
+ const https={signatures:rule.https_signatures,files:rule.https_files,bypass:(rule.https_bypass||'').trim().toLowerCase().split(/\s+/).filter(Boolean)};
+ delete rule.https_signatures;
+ delete rule.https_files;
+ delete rule.https_bypass;
  delete rule.inspection_mode;
  delete rule.inspection_signatures;
  delete rule.inspection_files;
  if (rule.chain!=='forward' || rule.action!=='accept' || mode==='inherit') return;
  if (!snapshot.config.stateful) throw new Error('Включите отслеживание соединений для настройки проверки по правилу.');
+ if (mode==='https') {
+  const kind=id=>snapshot.config.zones.find(z=>z.id===id)?.kind;
+  if (!['lan','vpn','dmz'].includes(kind(rule.source_zone)) || kind(rule.destination_zone)!=='wan') throw new Error('Выберите источник LAN, VPN или DMZ и назначение WAN.');
+  if (rule.protocol!=='tcp' || rule.destination_port!==443 || rule.family==='ipv6') throw new Error('Для HTTPS выберите IPv4 и сервис HTTPS · 443.');
+  if (https.signatures==='off' && https.files==='off') throw new Error('Выберите действие для сигнатур или файловых IOC.');
+  if (https.bypass.length>128 || https.bypass.some(h=>! /^(\*\.)?([a-z0-9-]+\.)+[a-z][a-z0-9-]*$/.test(h))) throw new Error('Укажите до 128 исключений вида example.org или *.example.org.');
+  rule.family='ipv4';
+  rule.https=https;
+  return;
+ }
  if (mode==='custom' && signatures==='off' && (!files || files==='off')) throw new Error('Выберите проверку сигнатур или файлов. Для отключения выберите «Без проверки IPS».');
  rule.inspection=mode==='off'?{signatures:'off',files:'off'}:{signatures,files:files||'off'};
 }
@@ -148,7 +168,7 @@ function syncRuleForm(){
  $('log-mode-note').textContent=[note,'Режим влияет только на журнал правила. Проверки Suricata, счётчики и общий журнал conntrack работают отдельно.'].filter(Boolean).join(' ');
  syncRuleVisual();
 }
-for(const name of ['service','source_group','destination_group','chain','protocol','action','flow_policy','log_mode','inspection_mode','inspection_signatures','inspection_files'])$('rule-form').elements[name].addEventListener('change',syncRuleForm);
+for(const name of ['service','source_group','destination_group','chain','protocol','action','flow_policy','log_mode','inspection_mode','family','https_files','inspection_signatures','inspection_files'])$('rule-form').elements[name].addEventListener('change',syncRuleForm);
 for (const button of document.querySelectorAll('[data-rule-chain]')) {
   const kind = button.dataset.ruleChain;
   button.title = directions[kind];

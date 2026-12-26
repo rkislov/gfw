@@ -131,6 +131,52 @@ func protocols(g ServiceGroup) []string {
 	}
 	return []string{g.Protocol}
 }
+func ruleMatch(c Config, r Rule, proto string) []string {
+	f, _ := groupFamily(c, r)
+	p := []string{}
+	if r.Schedule != nil {
+		p = append(p, scheduleGuard(r))
+	}
+	ip := "ip"
+	if f == "ipv6" {
+		ip = "ip6"
+	}
+	if f != "any" {
+		p = append(p, "meta nfproto "+f)
+	}
+	add(&p, zoneMatch("iifname", r.SourceZone))
+	add(&p, zoneMatch("oifname", r.DestinationZone))
+	address := func(field, value, group string, invert bool) {
+		if group != "" {
+			value = "@" + symbol("addr", group)
+		}
+		if value == "" {
+			return
+		}
+		if invert {
+			value = "!= " + value
+		}
+		p = append(p, ip+" "+field+" "+value)
+	}
+	address("saddr", r.Source, r.SourceGroup, r.SourceInvert)
+	address("daddr", r.Destination, r.DestinationGroup, r.DestinationInvert)
+	if proto != "any" {
+		v := proto
+		if v == "vrrp" {
+			v = "112"
+		}
+		if v == "icmpv6" {
+			v = "ipv6-icmp"
+		}
+		p = append(p, "meta l4proto "+v)
+	}
+	if r.Service != "" {
+		p = append(p, proto+" dport @"+symbol("svc", r.Service))
+	} else if r.DestinationPort != 0 {
+		p = append(p, proto+" dport "+strconv.Itoa(r.DestinationPort))
+	}
+	return p
+}
 func ruleLines(c Config, r Rule, tag string, revision *int64) []string {
 	f, _ := groupFamily(c, r)
 	ps := []string{r.Protocol}
@@ -143,47 +189,11 @@ func ruleLines(c Config, r Rule, tag string, revision *int64) []string {
 	}
 	out := []string{}
 	for _, proto := range ps {
-		p := []string{}
-		if r.Schedule != nil {
-			p = append(p, scheduleGuard(r))
-		}
-		ip := "ip"
-		if f == "ipv6" {
-			ip = "ip6"
-		}
-		if f != "any" {
-			p = append(p, "meta nfproto "+f)
-		}
-		add(&p, zoneMatch("iifname", r.SourceZone))
-		add(&p, zoneMatch("oifname", r.DestinationZone))
-		address := func(field, value, group string, invert bool) {
-			if group != "" {
-				value = "@" + symbol("addr", group)
-			}
-			if value == "" {
-				return
-			}
-			if invert {
-				value = "!= " + value
-			}
-			p = append(p, ip+" "+field+" "+value)
-		}
-		address("saddr", r.Source, r.SourceGroup, r.SourceInvert)
-		address("daddr", r.Destination, r.DestinationGroup, r.DestinationInvert)
-		if proto != "any" {
-			v := proto
-			if v == "vrrp" {
-				v = "112"
-			}
-			if v == "icmpv6" {
-				v = "ipv6-icmp"
-			}
-			p = append(p, "meta l4proto "+v)
-		}
-		if r.Service != "" {
-			p = append(p, proto+" dport @"+symbol("svc", r.Service))
-		} else if r.DestinationPort != 0 {
-			p = append(p, proto+" dport "+strconv.Itoa(r.DestinationPort))
+		p := ruleMatch(c, r, proto)
+		// Never fall through to uninspected IPv4 forwarding on a missed redirect.
+		if r.HTTPS != nil {
+			out = append(out, strings.Join(p, " ")+" counter drop comment "+strconv.Quote("gfw:https-missed:"+r.ID))
+			continue
 		}
 		if r.Limits != nil {
 			families := []string{"4", "6"}
@@ -317,7 +327,7 @@ func emitNAT(b *strings.Builder, c Config, s *Safety, revision *int64) {
 		}
 		return append(parts, logRule("", *revision, "nat", action, "@nat-"+id))
 	}
-	enabled := false
+	enabled := c.HasHTTPS()
 	for _, n := range c.NAT {
 		enabled = enabled || n.Enabled
 	}
@@ -342,6 +352,9 @@ func emitNAT(b *strings.Builder, c Config, s *Safety, revision *int64) {
 			p = append(logMatch(p, "dnat", n.ID), "counter dnat ip to "+n.TranslatedAddress+":"+strconv.Itoa(n.TranslatedPort), "comment "+strconv.Quote("gfw:hairpin-dnat:"+n.ID))
 			fmt.Fprintf(b, "    %s\n", strings.Join(p, " "))
 		}
+	}
+	if c.HasHTTPS() {
+		b.WriteString("    meta nfproto ipv4 tcp dport 443 fib daddr type unicast jump https_select\n")
 	}
 	b.WriteString("  }\n  chain nat_out {\n    type nat hook postrouting priority 100; policy accept;\n")
 	// Hairpin SNAT is restricted by the original DNAT tuple and internal target.
@@ -413,6 +426,9 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 				fmt.Fprintln(&b, "   ", logRule("ct state invalid", *revision, chain, "drop", "@invalid"))
 			}
 			b.WriteString("    ct state invalid counter drop comment \"gfw:state-invalid\"\n")
+			if c.HasHTTPS() {
+				httpsFilter(&b, chain)
+			}
 			fmt.Fprintf(&b, "    ct direction reply ct state { established, related } ct label & %s == %s counter accept comment \"gfw:state-reply\"\n", labelMask(0, 63), labelValue(tag))
 			if chain == "forward" {
 				for _, profile := range c.InspectionProfiles() {
@@ -461,6 +477,7 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 		}
 		b.WriteString("  }\n")
 	}
+	emitHTTPS(&b, c, tag, feedSets, revision)
 	emitNAT(&b, c, safety, revision)
 	b.WriteString("}\n")
 	return b.String(), nil

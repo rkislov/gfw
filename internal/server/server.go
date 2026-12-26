@@ -400,7 +400,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, map[string]bool{"ok": true})
 }
 
-var version = "0.22.7-dev.53.2"
+var version = "0.22.7-dev.54"
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.Store.Read(r.Context())
@@ -539,6 +539,10 @@ func (s *Server) plan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if state.Enabled {
+		if c.HasHTTPS() && !s.https.ready() {
+			fail(w, 422, "Сначала включите прозрачную инспекцию в настройках HTTPS")
+			return
+		}
 		var plan agent.Plan
 		err = agentclient.Call(r.Context(), s.AgentSocket, "POST", "/v1/firewall/plan", c, &plan)
 		if err != nil {

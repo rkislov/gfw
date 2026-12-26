@@ -154,7 +154,7 @@ const panelNav = (() => {
     ['vpn','VPN',{IPsec:modules.ipsec,OpenVPN:modules.openvpn,WireGuard:modules.wireguard}],
     ['services','Службы',{
       'DHCP · GoDHCP':modules.dhcp,relay:modules.netservices.relay, 'NTP':{ntp:modules.netservices.ntp,ntplog:'Журнал запросов NTP'},ra:modules.netservices.ra, 'DNS · GoDNS':{dns:modules.dns.dns,dnsblocks:modules.dns.dnsblocks,zones:modules.dns.zones},
-      'Suricata · IDS / IPS':modules.ids,'TLS':{tlslog:'Метаданные TLS',tlsproxy:'HTTPS-прокси'}, feed:'Security Feed',fess:'Reverse proxy и WAF', nginx:'Nginx', haproxy:'HAProxy'
+      'Suricata · IDS / IPS':modules.ids,'TLS':{tlslog:'Метаданные TLS',tlsproxy:'HTTPS-инспекция'}, feed:'Security Feed',fess:'Reverse proxy и WAF', nginx:'Nginx', haproxy:'HAProxy'
     }]
   ];
   const related = [

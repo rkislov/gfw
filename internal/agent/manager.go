@@ -17,6 +17,7 @@ import (
 	"github.com/rkislov/gfw/internal/capture"
 	"github.com/rkislov/gfw/internal/feed"
 	"github.com/rkislov/gfw/internal/ids"
+	"github.com/rkislov/gfw/internal/inspection"
 	"github.com/rkislov/gfw/internal/ipsec"
 	"github.com/rkislov/gfw/internal/monitor"
 	"github.com/rkislov/gfw/internal/netconfig"
@@ -92,6 +93,7 @@ type journal struct {
 	History            []Record               `json:"history"`
 }
 type State struct {
+	HTTPSRequired     bool                `json:"https_required,omitempty"`
 	Schedules         []ScheduleStatus    `json:"schedules,omitempty"`
 	SecurityFeed      *feed.FilterSummary `json:"security_feed,omitempty"`
 	Enabled           bool                `json:"enabled"`
@@ -109,6 +111,8 @@ type Plan struct {
 	Warnings        []string      `json:"warnings"`
 }
 type Manager struct {
+	httpsConfig  *policy.Config
+	httpsRules   map[uint64]inspection.Target
 	adapters     *tuning.Controller
 	adapterIP    string
 	bans         quarantineState
@@ -193,7 +197,7 @@ func (m *Manager) Close() error { return m.disk.close() }
 func (m *Manager) State() State {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s := State{Enabled: true, ConfirmedRevision: m.j.ConfirmedRevision, Safety: m.safety, History: append([]Record{}, m.j.History...)}
+	s := State{Enabled: true, HTTPSRequired: m.j.FirewallConfig.HasHTTPS() || (m.j.Pending != nil && m.j.Pending.FirewallConfig.HasHTTPS()), ConfirmedRevision: m.j.ConfirmedRevision, Safety: m.safety, History: append([]Record{}, m.j.History...)}
 	if m.j.FirewallConfig != nil {
 		s.SecurityFeed = m.j.FirewallConfig.SecurityFeed.Summary()
 		s.Schedules = scheduleStatuses(*m.j.FirewallConfig, m.now())
@@ -239,6 +243,9 @@ func (m *Manager) plan(c policy.Config, revision int64) (Plan, error) {
 		return Plan{}, err
 	}
 	warnings := []string{"Доступ к панели через LAN защищён системным правилом перед пользовательскими правилами.", "Другие таблицы nftables и сетевые настройки могут ограничить доступ независимо от GFW.", "После применения подтвердите доступ до окончания таймера, иначе агент восстановит предыдущие правила."}
+	if c.HasHTTPS() {
+		warnings = append(warnings, "Прозрачная HTTPS-инспекция действует для новых соединений IPv4 TCP/443. Убедитесь, что клиенты доверяют CA и входят в список разрешённых сетей. При ошибке проверки загрузка блокируется.")
+	}
 	if len(c.InspectionProfiles()) > 0 {
 		warnings = append(warnings, "Suricata проверяет оба направления соединения. Каждая комбинация действий запускает отдельный сенсор. Проверьте запас памяти и политику отказа IPS.")
 	}

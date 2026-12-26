@@ -62,7 +62,7 @@ function inRuleScope(r) {
   const c = snapshot.config;
   const service = r.service && c.service_groups.find(x => x.id === r.service);
   const values = [r.name,r.groups,r.separator,r.id,r.family,ruleVerdicts[r.action],directions[r.chain],policyRuleAddresses(r),
-    policyRuleService(r),service?.protocol,service?.ports,inspectionSummary(r.inspection)];
+    policyRuleService(r),service?.protocol,service?.ports,inspectionSummary(r.inspection),r.https && 'HTTPS '+inspectionSummary(r.https),r.https?.bypass];
   for (const id of [r.source_group,r.destination_group]) {
     if (id) values.push(c.address_groups.find(x => x.id === id)?.networks);
   }
@@ -125,6 +125,12 @@ function openRule(rule, copy = false) {
   fields.separator.value = copy ? '' : rule?.separator || '';
   fields.source_invert.checked=!!rule?.source_invert;
   fields.destination_invert.checked=!!rule?.destination_invert;
+  if (rule?.https) {
+    fields.inspection_mode.value='https';
+    fields.https_signatures.value=rule.https.signatures;
+    fields.https_files.value=rule.https.files;
+    fields.https_bypass.value=(rule.https.bypass||[]).join('\n');
+  }
   if (rule?.inspection) {
     const {signatures,files}=rule.inspection;
     fields.inspection_mode.value=signatures==='off' && files==='off'?'off':'custom';
@@ -280,6 +286,7 @@ function ruleRow(r,i,filtered,pos) {
   }
   const flags = [r.limits && 'Лимиты',r.fast_path && 'Ускорение',r.log_required && 'Журнал',({start:'Журнал · начало',session:'Журнал · начало и завершение',off:'Без журнала правил'})[r.log_mode]].filter(Boolean);
   if (flags.length) description.append(node('small',flags.join(' · ')));
+  if (r.https) description.append(node('small','HTTPS · '+inspectionSummary(r.https),'inspection-label'));
   if (r.inspection) description.append(node('small',inspectionSummary(r.inspection),'inspection-label'));
   const hit = row.insertCell();
   hit.className = 'rule-hit';

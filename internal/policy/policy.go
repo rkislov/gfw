@@ -18,6 +18,7 @@ import (
 type Rule struct {
 	SourceInvert      bool                `json:"source_invert,omitempty"`
 	DestinationInvert bool                `json:"destination_invert,omitempty"`
+	HTTPS             *inspection.HTTPS   `json:"https,omitempty"`
 	Inspection        *inspection.Profile `json:"inspection,omitempty"`
 	Groups            []string            `json:"groups,omitempty"`
 	Separator         string              `json:"separator,omitempty"`

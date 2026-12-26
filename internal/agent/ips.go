@@ -52,6 +52,9 @@ func ipsSnapshot(c ids.Config) Snapshot {
 }
 
 func (m *Manager) checkIPS(target, prior ids.Config) error {
+	if err := m.checkHTTPS(m.j.FirewallConfig, target); err != nil {
+		return err
+	}
 	if err := ids.ValidateProfiles(target, m.j.FirewallConfig.InspectionProfiles()); err != nil {
 		return err
 	}

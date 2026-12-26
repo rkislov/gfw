@@ -6,9 +6,23 @@ import (
 	"time"
 
 	"github.com/rkislov/gfw/internal/ids"
+	"github.com/rkislov/gfw/internal/inspection"
 )
 
 func registerDownload(mux *http.ServeMux, m *Manager) {
+	mux.HandleFunc("POST /v1/firewall/https", func(w http.ResponseWriter, r *http.Request) {
+		var t inspection.Tuple
+		if m == nil || jsonRequest(w, r, &t) != nil {
+			jsonResponse(w, 400, map[string]string{"error": "неверный запрос HTTPS"})
+			return
+		}
+		target, err := m.httpsTarget(t)
+		if err != nil {
+			jsonResponse(w, 403, map[string]string{"error": "нет активного перенаправления HTTPS"})
+			return
+		}
+		jsonResponse(w, 200, target)
+	})
 	// One active PCAP and up to 15 queued requests. Limit memory before
 	// decoding the (up to 1 MiB) bodies. Pick the current rules at dispatch.
 	slot := make(chan struct{}, 16)

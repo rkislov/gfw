@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/rkislov/gfw/internal/ids"
+	"github.com/rkislov/gfw/internal/inspection"
 	"github.com/rkislov/gfw/internal/pki"
 )
 
@@ -86,64 +87,98 @@ func TestManagedHTTPS(t *testing.T) {
 		{"/err", 503, "unavailable", false, false}, {"/large", 502, "limit", false, false}, {"/partial", 502, "unsupported", false, false},
 		{"/ok", 502, "error", false, true}, {"/ioc", 200, "bypass", true, false},
 	} {
-		t.Run(tc.result, func(t *testing.T) {
-			events := make(chan Event, 1)
-			cfg := policy
-			if tc.bypass {
-				cfg.Bypass = cfg.Inspect
-			}
-			p, e := New(cfg, v.InspectionCertificate, func(ctx context.Context, d ids.Download) (ids.Verdict, error) {
-				if string(d.Data) == "/err" {
-					return ids.Verdict{}, errors.New("scanner")
+		for _, transparent := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/transparent=%t", tc.result, transparent), func(t *testing.T) {
+				events := make(chan Event, 1)
+				cfg := policy
+				if transparent {
+					cfg.Transparent = true
+					cfg.Listen = ""
+					cfg.Inspect = []string{"*.example.org"}
+					cfg.Signatures, cfg.IOC = "off", "off"
+				} else if tc.bypass {
+					cfg.Bypass = cfg.Inspect
 				}
-				if sensor != nil {
-					cfg := ids.Config{Enabled: true, Mode: "ips", FailurePolicy: "closed", Interfaces: []string{"eth0"}, HomeNet: []string{"127.0.0.0/8"}, Rules: `alert http any any -> any any (msg:"GFW download test"; file.data; content:"/sid"; sid:1000101; rev:1;)`, FileIOC: &ids.FileIOC{Snapshot: strings.Repeat("a", 64), Lists: map[string]string{"sha256": fmt.Sprintf("%x\n", sha256.Sum256([]byte("/ioc")))}}}
-					result, err := sensor.ScanDownload(ctx, cfg, d)
-					if err != nil {
-						t.Log(err)
+				p, e := New(cfg, v.InspectionCertificate, func(ctx context.Context, d ids.Download) (ids.Verdict, error) {
+					if string(d.Data) == "/err" {
+						return ids.Verdict{}, errors.New("scanner")
 					}
-					return result, err
+					if sensor != nil {
+						cfg := ids.Config{Enabled: true, Mode: "ips", FailurePolicy: "closed", Interfaces: []string{"eth0"}, HomeNet: []string{"127.0.0.0/8"}, Rules: `alert http any any -> any any (msg:"GFW download test"; file.data; content:"/sid"; sid:1000101; rev:1;)`, FileIOC: &ids.FileIOC{Snapshot: strings.Repeat("a", 64), Lists: map[string]string{"sha256": fmt.Sprintf("%x\n", sha256.Sum256([]byte("/ioc")))}}}
+						result, err := sensor.ScanDownload(ctx, cfg, d)
+						if err != nil {
+							t.Log(err)
+						}
+						return result, err
+					}
+					return ids.Verdict{IOC: string(d.Data) == "/ioc", Signature: string(d.Data) == "/sid"}, nil
+				}, func(ev Event) { events <- ev })
+				if e != nil {
+					t.Fatal(e)
 				}
-				return ids.Verdict{IOC: string(d.Data) == "/ioc", Signature: string(d.Data) == "/sid"}, nil
-			}, func(ev Event) { events <- ev })
-			if e != nil {
-				t.Fatal(e)
-			}
-			defer p.Close()
-			p.resolve = func(context.Context, string) (netip.Addr, error) { return netip.MustParseAddr("203.0.113.1"), nil }
-			p.dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				if addr != "203.0.113.1:443" {
-					t.Error(addr)
+				defer p.Close()
+				p.resolve = func(context.Context, string) (netip.Addr, error) { return netip.MustParseAddr("203.0.113.1"), nil }
+				p.dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+					if addr != "203.0.113.1:443" {
+						t.Error(addr)
+					}
+					return net.Dial("tcp", origin.Listener.Addr().String())
 				}
-				return net.Dial("tcp", origin.Listener.Addr().String())
-			}
-			if !tc.invalid {
-				p.roots = roots
-			}
-			srv := httptest.NewServer(p)
-			defer srv.Close()
-			address, _ := url.Parse(srv.URL)
-			tr := &http.Transport{Proxy: http.ProxyURL(address), TLSClientConfig: &tls.Config{RootCAs: roots}, DisableKeepAlives: true}
-			defer tr.CloseIdleConnections()
-			c := &http.Client{Transport: tr, Timeout: 5 * time.Second}
-			resp, e := c.Get("https://download.example.org" + tc.path)
-			if e != nil {
-				t.Fatal(e)
-			}
-			body, e := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			if e != nil || resp.StatusCode != tc.want || tc.want == 200 && string(body) != tc.path || tc.want != 200 && len(body) > 0 {
-				t.Fatal(resp.StatusCode, e, len(body))
-			}
-			select {
-			case ev := <-events:
-				if ev.Result != tc.result {
-					t.Fatal(ev)
+				if !tc.invalid {
+					p.roots = roots
 				}
-			case <-time.After(time.Second):
-				t.Fatal("event")
-			}
-		})
+				srv := httptest.NewServer(p)
+				defer srv.Close()
+				address, _ := url.Parse(srv.URL)
+				tr := &http.Transport{Proxy: http.ProxyURL(address), TLSClientConfig: &tls.Config{RootCAs: roots}, DisableKeepAlives: true}
+				if transparent {
+					ln, err := net.Listen("tcp4", "127.0.0.1:0")
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer ln.Close()
+					profile := inspection.HTTPS{Signatures: "alert", Files: "block"}
+					if tc.bypass {
+						profile.Bypass = []string{"*.example.org"}
+					}
+					dst := netip.MustParseAddr("203.0.113.1")
+					p.lookupIP = func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{dst}, nil }
+					go func() {
+						conn, err := ln.Accept()
+						if err != nil {
+							return
+						}
+						p.AcceptTransparent(conn, func(ctx context.Context, tuple inspection.Tuple) (inspection.Target, error) {
+							if tuple.Local.String() != ln.Addr().String() {
+								t.Error(tuple)
+							}
+							return inspection.Target{RuleID: "web", Rule: "HTTPS", Profile: profile, Destination: dst}, nil
+						})
+					}()
+					tr.Proxy = nil
+					tr.DialContext = func(context.Context, string, string) (net.Conn, error) { return net.Dial("tcp", ln.Addr().String()) }
+				}
+				defer tr.CloseIdleConnections()
+				c := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+				resp, e := c.Get("https://download.example.org" + tc.path)
+				if e != nil {
+					t.Fatal(e)
+				}
+				body, e := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if e != nil || resp.StatusCode != tc.want || tc.want == 200 && string(body) != tc.path || tc.want != 200 && len(body) > 0 {
+					t.Fatal(resp.StatusCode, e, len(body))
+				}
+				select {
+				case ev := <-events:
+					if ev.Result != tc.result || transparent && (ev.RuleID != "web" || ev.Rule != "HTTPS") {
+						t.Fatal(ev)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("event")
+				}
+			})
+		}
 	}
 	for _, cfg := range []Policy{{Listen: "0.0.0.0:3128"}, {Listen: "10.0.0.1:3128", Clients: []string{"0.0.0.0/0"}, Inspect: policy.Inspect, IOC: "off", Signatures: "off"}} {
 		if _, e := New(cfg, nil, nil, nil); e == nil {
@@ -211,5 +246,68 @@ func TestOpenSSL(t *testing.T) {
 		if e != nil || !strings.HasSuffix(string(b), "ok") {
 			t.Fatal(string(b), e)
 		}
+	}
+}
+
+func TestTransparentScope(t *testing.T) {
+	if !matches([]string{"*.example.org"}, "www.example.org") || matches([]string{"*.example.org"}, "example.org") || matches([]string{"*.example.org"}, "notexample.org") {
+		t.Fatal("wildcard boundary")
+	}
+	for _, ip := range []string{"127.0.0.1", "169.254.169.254", "10.2.0.4", "100.64.0.1", "::1"} {
+		if _, err := publicIPv4([]netip.Addr{netip.MustParseAddr(ip)}); err == nil {
+			t.Fatal(ip)
+		}
+	}
+	for _, tc := range []struct{ host, want string }{
+		{"", "no_sni"}, {"outside.example.org", "denied"}, {"login.example.org", "dns_mismatch"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			events := make(chan Event, 1)
+			cfg := Policy{Transparent: true, Clients: []string{"127.0.0.1/32"}, Inspect: []string{"download.example.org"}, Bypass: []string{"login.example.org"}}
+			p, err := New(cfg, func(string, string) (tls.Certificate, error) { return tls.Certificate{}, nil }, nil, func(e Event) { events <- e })
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			p.lookupIP = func(context.Context, string, string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("203.0.113.99")}, nil
+			}
+			p.dial = func(context.Context, string, string) (net.Conn, error) {
+				t.Error("unexpected upstream connection")
+				return nil, errors.New("unexpected")
+			}
+			ln, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			c, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			conn, err := ln.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.AcceptTransparent(conn, func(context.Context, inspection.Tuple) (inspection.Target, error) {
+				return inspection.Target{RuleID: "web", Destination: netip.MustParseAddr("203.0.113.1"), Profile: inspection.HTTPS{Signatures: "block", Files: "off"}}, nil
+			})
+			if tc.host == "" {
+				tc.host = "203.0.113.1"
+			}
+			c.SetDeadline(time.Now().Add(2 * time.Second))
+			if err = tls.Client(c, &tls.Config{ServerName: tc.host}).Handshake(); err == nil {
+				t.Fatal("unexpected success")
+			}
+			select {
+			case ev := <-events:
+				if ev.Result != tc.want {
+					t.Fatal(ev)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("event")
+			}
+		})
 	}
 }

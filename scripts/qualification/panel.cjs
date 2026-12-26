@@ -107,10 +107,27 @@ for(const side of ['source','destination']){
  await fill('#rule-form [name='+side+']','');
 }
 await fill('#rule-form [name=destination_port]','443');
+await p.selectOption('#rule-form [name=inspection_mode]','https');
+await p.selectOption('#rule-form [name=source_zone]','lan');
+await p.selectOption('#rule-form [name=destination_zone]','wan');
+await p.selectOption('#rule-form [name=https_files]','block');
+await fill('#rule-form [name=https_bypass]','*.example.org\nLogin.example.net');
+await p.evaluate(()=>document.querySelector('#rule-inspection').scrollIntoView({block:'center'}));
+await shot('rule-https');
+await click('#rule-form [type=submit]');
+assert.deepEqual(await p.evaluate(()=>snapshot.config.rules[0].https),{signatures:'alert',files:'block',bypass:['*.example.org','login.example.net']});
+assert.equal(await p.evaluate(()=>snapshot.config.rules[0].inspection),undefined);
+await p.evaluate(()=>openRule(snapshot.config.rules[0]));
+assert.equal(await p.inputValue('#rule-form [name=inspection_mode]'),'https');
+assert.equal(await p.inputValue('#rule-form [name=https_files]'),'block');
+assert.equal(await p.inputValue('#rule-form [name=https_bypass]'),'*.example.org\nlogin.example.net');
+await p.selectOption('#rule-form [name=source_zone]','');
+await p.selectOption('#rule-form [name=destination_zone]','');
 await p.selectOption('#rule-form [name=inspection_mode]','inherit');
 await p.selectOption('#rule-form [name=log_mode]','');
 await click('#rule-form [type=submit]');
 assert.equal(await p.evaluate(()=>snapshot.config.rules[0].inspection),undefined);
+assert.equal(await p.evaluate(()=>snapshot.config.rules[0].https),undefined);
 await p.unroute('**/api/v1/ids/state',previewIPS);
 await p.route('**/api/v1/policy/quarantine',r=>r.fulfill({json:{enabled:true,active:[{ip:'203.0.113.1',sid:101,until:new Date().toISOString()}]}}));
 await go('quarantine');

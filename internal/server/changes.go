@@ -63,6 +63,10 @@ func (s *Server) apply(w http.ResponseWriter, r *http.Request) {
 		fail(w, 412, "ревизия черновика изменилась; обновите данные")
 		return
 	}
+	if snap.Config.HasHTTPS() && !s.https.ready() {
+		fail(w, 422, "Сначала включите прозрачную инспекцию в настройках HTTPS")
+		return
+	}
 	// Audit intent is durable before any privileged action is dispatched. The
 	// agent journal is authoritative for outcomes, including autonomous rollback.
 	if err = s.Store.LogAudit(r.Context(), "firewall.apply.request:"+in.ID, snap.Revision); err != nil {

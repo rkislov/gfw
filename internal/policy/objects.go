@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/rkislov/gfw/internal/inspection"
 )
 
 type Zone struct {
@@ -363,6 +365,9 @@ func Canonical(c Config) Config {
 }
 
 func SafetyCheck(c Config, s Safety) error {
+	if c.HasHTTPS() && (s.ManagementPort == inspection.HTTPSPort || s.ManagementPort == 443) {
+		return errors.New("порт управления пересекается с перенаправлением HTTPS")
+	}
 	for _, z := range c.Zones {
 		for _, n := range z.Interfaces {
 			if n == s.LANInterface && z.Kind != "lan" && z.Kind != "management" {

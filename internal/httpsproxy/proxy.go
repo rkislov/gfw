@@ -1,4 +1,4 @@
-// Package httpsproxy implements an explicit, allowlisted managed-client proxy.
+// Package httpsproxy implements explicit and transparent inspection for managed clients.
 package httpsproxy
 
 import (
@@ -12,27 +12,30 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/rkislov/gfw/internal/ids"
+	"github.com/rkislov/gfw/internal/inspection"
 )
 
 type Policy struct {
-	Engine     string   `json:"engine"`
-	Revision   int      `json:"revision"`
-	Enabled    bool     `json:"enabled"`
-	Listen     string   `json:"listen"`
-	CA         string   `json:"ca"`
-	Clients    []string `json:"clients"`
-	Inspect    []string `json:"inspect"`
-	Bypass     []string `json:"bypass"`
-	Signatures string   `json:"signatures"`
-	IOC        string   `json:"ioc"`
+	Transparent bool     `json:"transparent,omitempty"`
+	Engine      string   `json:"engine"`
+	Revision    int      `json:"revision"`
+	Enabled     bool     `json:"enabled"`
+	Listen      string   `json:"listen"`
+	CA          string   `json:"ca"`
+	Clients     []string `json:"clients"`
+	Inspect     []string `json:"inspect"`
+	Bypass      []string `json:"bypass"`
+	Signatures  string   `json:"signatures"`
+	IOC         string   `json:"ioc"`
 }
 type Event struct {
+	Rule    string      `json:"rule,omitempty"`
+	RuleID  string      `json:"rule_id,omitempty"`
 	Engine  string      `json:"engine"`
 	Time    time.Time   `json:"time"`
 	Client  string      `json:"client"`
@@ -44,33 +47,32 @@ type Event struct {
 type Scanner func(context.Context, ids.Download) (ids.Verdict, error)
 type Issuer func(string, string) (tls.Certificate, error)
 type Proxy struct {
-	roots   *x509.CertPool
-	policy  Policy
-	clients []netip.Prefix
-	scan    Scanner
-	issue   Issuer
-	report  func(Event)
-	slots   chan struct{}
-	ctx     context.Context
-	cancel  context.CancelFunc
-	resolve func(context.Context, string) (netip.Addr, error)
-	dial    func(context.Context, string, string) (net.Conn, error)
+	roots    *x509.CertPool
+	policy   Policy
+	clients  []netip.Prefix
+	scan     Scanner
+	issue    Issuer
+	report   func(Event)
+	slots    chan struct{}
+	ctx      context.Context
+	cancel   context.CancelFunc
+	resolve  func(context.Context, string) (netip.Addr, error)
+	lookupIP func(context.Context, string, string) ([]netip.Addr, error)
+	dial     func(context.Context, string, string) (net.Conn, error)
 }
-
-var domain = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
 func New(p Policy, issue Issuer, scan Scanner, report func(Event)) (*Proxy, error) {
 	if p.Engine != "" && p.Engine != "cpu" && p.Engine != "ktls" && p.Engine != "qat" {
 		return nil, errors.New("недопустимый режим TLS")
 	}
 	addr, e := netip.ParseAddrPort(p.Listen)
-	if e != nil || addr.Port() < 1024 || addr.Addr().Zone() != "" || !addr.Addr().Is4() || !(addr.Addr().IsPrivate() || addr.Addr().IsLoopback()) {
+	if (p.Enabled || !p.Transparent) && (e != nil || addr.Port() < 1024 || addr.Addr().Zone() != "" || !addr.Addr().Is4() || !(addr.Addr().IsPrivate() || addr.Addr().IsLoopback())) {
 		return nil, errors.New("укажите внутренний IP и порт 1024–65535")
 	}
 	if len(p.Clients) == 0 || len(p.Clients) > 64 || len(p.Inspect) == 0 || len(p.Inspect)+len(p.Bypass) > 128 {
 		return nil, errors.New("нужны 1–64 клиентские сети и до 128 доменов, включая проверяемый домен")
 	}
-	x := &Proxy{policy: p, scan: scan, issue: issue, report: report, slots: make(chan struct{}, 32), resolve: resolvePublic, dial: (&net.Dialer{Timeout: 7 * time.Second}).DialContext}
+	x := &Proxy{policy: p, scan: scan, issue: issue, report: report, slots: make(chan struct{}, 32), resolve: resolvePublic, lookupIP: net.DefaultResolver.LookupNetIP, dial: (&net.Dialer{Timeout: 7 * time.Second}).DialContext}
 	for _, v := range p.Clients {
 		q, err := netip.ParsePrefix(v)
 		if err != nil || q != q.Masked() || !q.Addr().Is4() || !internalNetwork(q) {
@@ -79,16 +81,29 @@ func New(p Policy, issue Issuer, scan Scanner, report func(Event)) (*Proxy, erro
 		x.clients = append(x.clients, q)
 	}
 	for _, v := range []string{p.Signatures, p.IOC} {
+		if v == "" && !p.Enabled && p.Transparent {
+			continue
+		}
 		if v != "off" && v != "alert" && v != "block" {
 			return nil, errors.New("выберите действие проверки")
 		}
 	}
-	for _, h := range append(slices.Clone(p.Inspect), p.Bypass...) {
-		if len(h) > 253 || !domain.MatchString(h) || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") {
-			return nil, errors.New("укажите точные доменные имена в нижнем регистре")
+	for i, h := range append(slices.Clone(p.Inspect), p.Bypass...) {
+		if p.Transparent && !p.Enabled {
+			if i < len(p.Inspect) && h == "*" {
+				continue
+			}
+			h = strings.TrimPrefix(h, "*.")
+		}
+		if !inspection.Domain(h) {
+			return nil, errors.New("укажите домены в нижнем регистре. Маски доступны только при выключенном явном прокси")
 		}
 	}
-	if _, err := issue(p.CA, p.Inspect[0]); err != nil {
+	probe := p.Inspect[0]
+	if strings.Contains(probe, "*") {
+		probe = "check.example.org"
+	}
+	if _, err := issue(p.CA, probe); err != nil {
 		return nil, err
 	}
 	x.ctx, x.cancel = context.WithCancel(context.Background())
@@ -111,6 +126,9 @@ func resolvePublic(ctx context.Context, h string) (netip.Addr, error) {
 	if e != nil {
 		return netip.Addr{}, e
 	}
+	return publicIPv4(rr)
+}
+func publicIPv4(rr []netip.Addr) (netip.Addr, error) {
 	local, e := net.InterfaceAddrs()
 	if e != nil {
 		return netip.Addr{}, e
@@ -194,6 +212,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if _, e = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); e != nil {
 		return
 	}
+	p.inspect(ctx, conn, host, ip, client, cert, &ev, p.policy)
+}
+func (p *Proxy) inspect(ctx context.Context, conn net.Conn, host string, ip, client netip.Addr, cert tls.Certificate, ev *Event, policy Policy) {
+	peer := netip.AddrPortFrom(ip, 443).String()
+	var e error
 	down := tls.Server(conn, &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}, GetCertificate: func(hi *tls.ClientHelloInfo) (*tls.Certificate, error) {
 		if !strings.EqualFold(hi.ServerName, host) {
 			return nil, errors.New("SNI mismatch")
@@ -222,7 +245,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	req.Host = host
 	strip(req.Header)
 	req.Header.Set("Accept-Encoding", "identity")
-	check := p.policy.IOC != "off" || p.policy.Signatures != "off"
+	check := policy.IOC != "off" || policy.Signatures != "off"
 	if check {
 		req.Header.Del("Range")
 		req.Header.Del("If-Range")
@@ -264,14 +287,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(b) > 0 {
 			ev.Bytes = len(b)
-			v, e := p.scan(ctx, ids.Download{Client: client, Server: ip, Host: host, Data: b, IOC: p.policy.IOC != "off", Signatures: p.policy.Signatures != "off"})
+			v, e := p.scan(ctx, ids.Download{Client: client, Server: ip, Host: host, Data: b, IOC: policy.IOC != "off", Signatures: policy.Signatures != "off"})
 			if e != nil {
 				ev.Result = "unavailable"
 				fail("503 Inspection unavailable")
 				return
 			}
 			ev.Verdict = v
-			ev.Result = decide(p.policy, v)
+			ev.Result = decide(policy, v)
 			if ev.Result == "block" {
 				fail("403 Forbidden")
 				return

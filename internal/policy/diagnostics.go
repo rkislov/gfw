@@ -209,6 +209,9 @@ func Diagnose(c Config, safety *Safety, p Probe) (Diagnosis, error) {
 				return finish("unknown", "Подходит правило «"+r.Name+"», результат зависит от текущих счётчиков лимитов на узле", r.ID)
 			}
 			reason := "Первое подходящее правило «" + r.Name + "»"
+			if r.HTTPS != nil {
+				reason += " · HTTPS TCP/443 IPv4, итог зависит от проверки загрузки"
+			}
 			if r.Inspection != nil {
 				if r.Inspection.Inspect() {
 					reason += fmt.Sprintf(" · Suricata NFQUEUE %d, итог зависит от проверки трафика", r.Inspection.Queue())

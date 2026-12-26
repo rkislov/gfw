@@ -7,11 +7,14 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"net/netip"
+	"os"
+
+	"github.com/rkislov/gfw/internal/inspection"
 	"github.com/rkislov/gfw/internal/policy"
 	"github.com/rkislov/gfw/internal/traffic"
 	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
-	"os"
 )
 
 type entry struct {
@@ -182,4 +185,42 @@ func DeleteLabel(label uint64, safety policy.Safety) (Result, error) {
 		return Result{}, nil
 	}
 	return Delete(selection, safety)
+}
+
+// HTTPSDestination looks up only the accepted socket's reverse tuple. Read
+// original destination and policy label together to avoid cross-flow races.
+func HTTPSDestination(t inspection.Tuple) (netip.Addr, uint64, error) {
+	bad := errors.New("нет перенаправления HTTPS")
+	if !t.Client.Addr().Is4() || !t.Local.Addr().Is4() || t.Local.Port() != inspection.HTTPSPort || t.Client.Port() == 0 {
+		return netip.Addr{}, 0, bad
+	}
+	tuple := nl.NewRtAttr(nl.CTA_TUPLE_REPLY|unix.NLA_F_NESTED, nil)
+	ip := nl.NewRtAttrChild(tuple, nl.CTA_TUPLE_IP|unix.NLA_F_NESTED, nil)
+	nl.NewRtAttrChild(ip, nl.CTA_IP_V4_SRC, t.Local.Addr().AsSlice())
+	nl.NewRtAttrChild(ip, nl.CTA_IP_V4_DST, t.Client.Addr().AsSlice())
+	proto := nl.NewRtAttrChild(tuple, nl.CTA_TUPLE_PROTO|unix.NLA_F_NESTED, nil)
+	nl.NewRtAttrChild(proto, nl.CTA_PROTO_NUM, []byte{unix.IPPROTO_TCP})
+	nl.NewRtAttrChild(proto, nl.CTA_PROTO_SRC_PORT, binary.BigEndian.AppendUint16(nil, t.Local.Port()))
+	nl.NewRtAttrChild(proto, nl.CTA_PROTO_DST_PORT, binary.BigEndian.AppendUint16(nil, t.Client.Port()))
+	req := request(unix.AF_INET, nl.IPCTNL_MSG_CT_GET, unix.NLM_F_ACK)
+	req.AddData(tuple)
+	rows, err := req.Execute(unix.NETLINK_NETFILTER, 0)
+	if err != nil {
+		return netip.Addr{}, 0, err
+	}
+	if len(rows) != 1 || len(rows[0]) < 4 {
+		return netip.Addr{}, 0, bad
+	}
+	attrs, err := attributes(rows[0][4:])
+	labels, status := attrs[nl.CTA_LABELS], attrs[nl.CTA_STATUS]
+	const dstNAT = 1 << 5
+	if err != nil || len(labels) < 8 || len(status) != 4 || binary.BigEndian.Uint32(status)&dstNAT == 0 {
+		return netip.Addr{}, 0, bad
+	}
+	e, ok := traffic.DecodeConnection(rows[0])
+	if !ok || e.Protocol != 6 || e.Source != t.Client.Addr().String() || e.SourcePort != t.Client.Port() || e.DestinationPort != 443 || e.ReplySource != t.Local.Addr().String() || e.ReplySourcePort != t.Local.Port() || e.ReplyDestination != e.Source || e.ReplyDestinationPort != e.SourcePort {
+		return netip.Addr{}, 0, bad
+	}
+	addr, err := netip.ParseAddr(e.Destination)
+	return addr, binary.NativeEndian.Uint64(labels), err
 }

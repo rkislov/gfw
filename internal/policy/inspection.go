@@ -9,6 +9,9 @@ import (
 )
 
 func validateInspection(c Config, r Rule) error {
+	if r.HTTPS != nil {
+		return validateHTTPS(c, r)
+	}
 	p := r.Inspection
 	if p == nil {
 		return nil

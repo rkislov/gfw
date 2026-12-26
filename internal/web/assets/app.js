@@ -26,7 +26,7 @@ const titles = {
   adapters:['Сетевые адаптеры','Проверьте расчёт, примените на 90 секунд и подтвердите доступ. Профиль действует до перезагрузки.'],
   accelerators:['Ускорители','Возможности узла и результаты локальных тестов.'],
   tlslog:['Метаданные TLS','Последние сеансы Suricata. Для сбора включите журнал TLS в настройках IDS / IPS.'],
-  tlsproxy:['HTTPS-прокси','Явный прокси для управляемых клиентов с доверенным центром сертификации.'],
+  tlsproxy:['HTTPS-инспекция','Прозрачная проверка по правилам МСЭ и явный прокси для управляемых клиентов.'],
   sysctl: ['Ядро Linux', 'Параметры очередей и conntrack по ресурсам Linux-узла.'],
   portal: ['Личный кабинет', 'Второй фактор и персональные профили VPN.'],
   overview: ['Обзор системы', 'Состояние устройства и последние изменения конфигурации.'],
@@ -432,6 +432,7 @@ $('rule-form').addEventListener('submit', e => {
     rule.separator = rule.separator.trim();
     rule.schedule = readRuleSchedule(e.target);
     checkRuleSchedule(rule,rule.schedule);
+    if (rule.https && (rule.schedule || readRuleLimits(e.target))) throw new Error('Для HTTPS отключите расписание и лимиты этого правила.');
   } catch (error) {
     $('rule-error').textContent = error.message;
     $('rule-error').scrollIntoView({block:'center'});
