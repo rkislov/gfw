@@ -2,7 +2,7 @@
 
 const trafficConfigForm = $('traffic-config');
 const trafficSearchForm = $('traffic-search');
-const trafficKinds = {new: 'Открытие', update: 'Обновление', destroy: 'Закрытие', rule: 'Срабатывание правила', snapshot: 'Активное соединение'};
+const trafficKinds = {l7:'Приложение L7',new: 'Открытие', update: 'Обновление', destroy: 'Закрытие', rule: 'Срабатывание правила', snapshot: 'Активное соединение'};
 const trafficActions = {accept: 'Разрешено', drop: 'Отброшено', reject: 'Отклонено'};
 const natActions = {snat:'SNAT',dnat:'DNAT',masquerade:'Masquerade'};
 const trafficProtocols = {1: 'ICMP', 6: 'TCP', 17: 'UDP', 50: 'ESP', 58: 'ICMPv6', 132: 'SCTP'};
@@ -241,10 +241,11 @@ const trafficFields = {
   ip:'Адрес (оба направления)',src:'Адрес источника',dst:'Адрес назначения',
   port:'Порт (оба направления)',sport:'Порт источника',dport:'Порт назначения',
   rule:'Правило',proto:'Протокол',action:'Действие',direction:'Направление',
+  application:'Приложение nDPI',category:'Категория nDPI',group:'Группа L7',master:'Базовый протокол L7',
   nat:'NAT',kind:'Событие',flow_id:'ID соединения',device:'Устройство'
 };
 const trafficChoices = {
-  kind:{flow:'Все соединения',...trafficKinds},action:{...trafficActions,...natActions},proto:trafficProtocols,
+  kind:{flow:'Все соединения',...trafficKinds},action:{allow:'Разрешено L7',log:'Наблюдение',limit:'Ограничение скорости',...trafficActions,...natActions},proto:trafficProtocols,
   nat:{nat:'Любой NAT',snat:'SNAT · источник',dnat:'DNAT · назначение',masquerade:'Masquerade'},
   direction:{input:'Входящий',output:'Исходящий',forward:'Транзит',nat:'Срабатывания NAT'}
 };
@@ -382,6 +383,7 @@ function trafficDetails(event) {
     ['Пакеты / объём',packetVolume(event.packets,event.bytes)],
     ['Ответ, пакеты / объём',packetVolume(event.reply_packets,event.reply_bytes)],
     ...(event.rule?.startsWith('@nat-') ? [['Правило NAT',trafficNATName(event)]] : []),
+    ...(event.kind==='l7' ? [['Приложение',event.application],['Базовый протокол',event.master],['Категория',event.category],['Группа',event.group]] : []),
     ['ID правила',event.rule],['Ревизия',event.revision],['ID соединения',event.flow_id],['ID события',event.event_id]
   ];
   for (const [label,value] of values) {
@@ -417,7 +419,9 @@ function trafficRow(event) {
   row.append(node('td',new Date(event.at_ms).toLocaleString('ru-RU')));
   const kind = node('span',event.kind==='destroy' ? trafficKinds.destroy : trafficActions[event.action] || trafficKinds[event.kind] || event.kind,'verdict');
   const translation = event.direction === 'nat' && Object.hasOwn(natActions,event.action);
-  if (translation) {
+  if (event.kind==='l7') {
+    kind.replaceChildren(filter('application',event.application,'L7 · '+event.application),node('small',[trafficChoices.action[event.action],event.category,event.group].filter(Boolean).join(' · ')));
+  } else if (translation) {
     const button = filter('action',event.action,natActions[event.action]);
     button.classList.add('traffic-nat',event.action);
     kind.replaceChildren(button);

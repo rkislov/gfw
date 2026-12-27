@@ -49,12 +49,30 @@ func (c *ClickHouse) ReportGeo(ctx context.Context, args url.Values, slot string
 	minutes, err := strconv.Atoi(args.Get("minutes"))
 	limit, e := strconv.Atoi(args.Get("limit"))
 	mode, order := args.Get("mode"), args.Get("sort")
-	if expr == "" || err != nil || minutes != 15 && minutes != 60 && minutes != 1440 && minutes != 10080 || e != nil || limit != 10 && limit != 25 && limit != 50 || mode != "blocks" && mode != "flows" || (field == "rule" || field == "in" || field == "out") && mode != "blocks" || order != "events" && order != "volume" {
+	if mode == "l7" {
+		switch field {
+		case "application", "category", "group", "master":
+			expr = trafficFields[field][0]
+		case "verdict":
+			expr = "toString(action)"
+		case "app":
+			expr = ""
+		}
+		if order != "events" {
+			return out, errors.New("Для L7 доступен подсчёт решений")
+		}
+	}
+	if expr == "" || err != nil || minutes != 15 && minutes != 60 && minutes != 1440 && minutes != 10080 || e != nil || limit != 10 && limit != 25 && limit != 50 || mode != "l7" && mode != "blocks" && mode != "flows" || (field == "rule" || field == "in" || field == "out") && mode == "flows" || order != "events" && order != "volume" {
 		return out, errors.New("Проверьте параметры отчёта")
 	}
 	filter := "kind='destroy'"
 	volume := "ifNull(bytes,0)+ifNull(reply_bytes,0)"
 	missing := "isNull(bytes) OR isNull(reply_bytes)"
+	if mode == "l7" {
+		filter = "kind='l7'"
+		volume = "toUInt64(0)"
+		missing = "toUInt8(0)"
+	}
 	if mode == "blocks" {
 		filter = "kind='rule' AND action IN ('drop','reject')"
 		volume = "ifNull(bytes,0)"

@@ -15,6 +15,10 @@ type Event struct {
 	Namespace            string  `json:"namespace"`
 	At                   int64   `json:"at_ms"`
 	Kind                 string  `json:"kind"`
+	Master               string  `json:"master,omitempty"`
+	Application          string  `json:"application,omitempty"`
+	Category             string  `json:"category,omitempty"`
+	Group                string  `json:"group,omitempty"`
 	FlowID               string  `json:"flow_id"`
 	Zone                 uint16  `json:"zone"`
 	SourceCountry        string  `json:"src_country,omitempty"`

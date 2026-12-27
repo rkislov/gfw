@@ -16,8 +16,10 @@ var trafficFields = map[string][]string{
 	"port":  {"sport", "dport", "reply_sport", "reply_dport"},
 	"sport": {"sport"}, "dport": {"dport"},
 	"proto": {"proto"}, "rule": {"rule"}, "action": {"action"}, "kind": {"kind"},
-	"direction": {"direction"}, "flow_id": {"flow_id"}, "device": {"device"},
-	"nat": {"nat"},
+	"direction": {"direction"}, "flow_id": {"splitByChar('|',flow_id)[1]"}, "device": {"device"},
+	"nat":         {"nat"},
+	"application": {"splitByChar('|',flow_id)[3]"}, "category": {"splitByChar('|',flow_id)[4]"},
+	"group": {"splitByChar('|',flow_id)[5]"}, "master": {"splitByChar('|',flow_id)[2]"},
 }
 
 // Conntrack's reply tuple runs in reverse. Both sides can change in one flow.
@@ -81,7 +83,7 @@ func searchCondition(field, op, value, key string, params url.Values) (string, e
 		}
 		parts = []string{"proto={" + key + ":UInt8}"}
 	case field == "kind" && value == "flow":
-		parts = []string{"kind != 'rule'"}
+		parts = []string{"kind != 'rule' AND kind != 'l7'"}
 	default:
 		parts = []string{columns[0] + "=" + param}
 	}
@@ -104,9 +106,9 @@ func searchFilters(input, params url.Values) ([]string, error) {
 		return nil, errors.New("Неизвестный способ объединения условий")
 	}
 	// Preserve links from the rule editor and existing API clients.
-	for _, field := range []string{"kind", "ip", "port", "proto", "action", "flow_id", "device", "nat"} {
+	for _, field := range []string{"kind", "application", "category", "group", "ip", "port", "proto", "action", "flow_id", "device", "nat"} {
 		if value := input.Get(field); value != "" {
-			if field == "kind" && value != "flow" && value != "rule" {
+			if field == "kind" && value != "l7" && value != "flow" && value != "rule" {
 				return nil, errors.New("Неизвестный вид события")
 			}
 			clause, err := searchCondition(field, "eq", value, field, params)

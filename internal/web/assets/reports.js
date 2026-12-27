@@ -82,14 +82,19 @@ const trafficReports=(()=>{
     series++;$('report-trend').replaceChildren();$('report-map').replaceChildren();
     request++; csv=''; save.disabled=true;
     $('report-data').replaceChildren();status.textContent='';
-    const blocks=fields.mode.value==='blocks';
+    const l7=fields.mode.value==='l7', blocks=fields.mode.value==='blocks'||l7;
+    for(const opt of fields.field.querySelectorAll('[data-l7]'))opt.disabled=!l7;
+    fields.field.querySelector('[value=app]').disabled=l7;
+    fields.sort.querySelector('[value=volume]').disabled=l7;
+    if(l7)fields.sort.value='events';
+    if(fields.field.selectedOptions[0].disabled)fields.field.value=l7?'application':'src';
     for(const key of ['rule','in','out']){
       fields.field.querySelector('option[value="'+key+'"]').disabled=!blocks;
       if(!blocks&&fields.field.value===key)fields.field.value='src';
     }
     const note=fields.field.value==='app'?' Приложения определены предположительно по порту и протоколу.':
       fields.field.value.endsWith('_country')?' «—» означает частный адрес или неизвестную страну.':'';
-    $('report-context').textContent=(blocks?'Учитываются только зарегистрированные пакеты drop и reject.':'Байты в обе стороны за всё время соединений, завершённых в выбранном периоде.')+note;
+    $('report-context').textContent=(l7?'Одно событие на решение nDPI. Короткие неопознанные потоки могут завершиться до решения.':blocks?'Учитываются только зарегистрированные пакеты drop и reject.':'Байты в обе стороны за всё время соединений, завершённых в выбранном периоде.')+note;
   }
   async function load(){
     reset();
@@ -100,9 +105,11 @@ const trafficReports=(()=>{
       if(request!==id)return;
       const t=data.totals,metric=fields.sort.value;
       const heading=fields.field.selectedOptions[0].textContent;
-      const count=fields.mode.value==='blocks'?'Блокировки':'Соединения';
-      const headers=[heading,count,'Байты','Без полных данных, событий'];
-      status.replaceChildren(count+' · '+number(t.events)+'   /   Всего · ',dataUnits.bytes(t.volume),t.missing!=='0'?'   /   Неполные счётчики · '+number(t.missing):'');
+      const l7=fields.mode.value==='l7';
+      const count=l7?'Решения L7':fields.mode.value==='blocks'?'Блокировки':'Соединения';
+      const headers=l7?[heading,count]:[heading,count,'Байты','Без полных данных, событий'];
+      if(l7) status.textContent=count+' · '+number(t.events);
+      else status.replaceChildren(count+' · '+number(t.events)+'   /   Всего · ',dataUnits.bytes(t.volume),t.missing!=='0'?'   /   Неполные счётчики · '+number(t.missing):'');
       const rows=data.data.map(r=>{
         const fraction=Number(t[metric])?Number(r[metric])/Number(t[metric]):0;
         const share=node('div','','flex items-center gap-2');
@@ -110,13 +117,13 @@ const trafficReports=(()=>{
         bar.max=1;bar.value=fraction;bar.setAttribute('aria-label','Доля');
         share.append(bar,node('span',(100*fraction).toFixed(1)+' %'));
         const link=node('button',r.label||'—','ops-action');link.type='button';link.onclick=()=>trend(r.label);
-        return [link,number(r.events),dataUnits.bytes(r.volume),number(r.missing),share];
+        return l7?[link,number(r.events),share]:[link,number(r.events),dataUnits.bytes(r.volume),number(r.missing),share];
       });
-      policyTable('report-data',[heading,count,'Объём',headers[3],metric==='volume'?'Доля трафика':'Доля событий'],rows,'За выбранный период событий нет.');
+      policyTable('report-data',l7?[...headers,'Доля решений']:[heading,count,'Объём',headers[3],metric==='volume'?'Доля трафика':'Доля событий'],rows,'За выбранный период событий нет.');
       if(rows.length)void trend(data.data[0].label);
       if(fields.field.value.endsWith('_country'))void map(data.data,id,metric);
       const quote=x=>'"'+String(x).replace(/^[\s]*[=+@-]/,"'$&").replaceAll('"','""')+'"';
-      csv=[headers,...data.data.map(r=>[r.label,r.events,r.volume,r.missing])].map(row=>row.map(quote).join(';')).join('\r\n');
+      csv=[headers,...data.data.map(r=>l7?[r.label,r.events]:[r.label,r.events,r.volume,r.missing])].map(row=>row.map(quote).join(';')).join('\r\n');
       save.disabled=!rows.length;
     }catch(error){if(request===id)status.textContent=error.message;}
   }
@@ -127,7 +134,7 @@ const trafficReports=(()=>{
     link.download='gfw-'+fields.mode.value+'-'+fields.field.value+'-'+fields.minutes.value+'min.csv';
     link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000);
   };
-  form.onchange=reset;
+  form.onchange=e=>{reset();if(e.target===fields.mode&&fields.mode.value==='l7')fields.field.value='application';};
   form.onsubmit=e=>{e.preventDefault();void load();};
   const geo=$('geo-form'),interval=geo.elements.interval_hours,install=$('geo-install'),apply=$('geo-save');
   let timer,sequence=0,previous=0;

@@ -411,6 +411,7 @@ const [syncOverview, resetOverview] = (() => {
     if (runtimeBusy || !active()) return;
     runtimeBusy = true;
     const requests = {};
+    if(enabled('l7')) requests.firewall='/changes/state';
     if(enabled('security')) requests.security='/security/events';
     if (enabled('vpn') || enabled('modules')) Object.assign(requests, {
       wireguard: '/wireguard/state', openvpn: '/openvpn/runtime/state', ipsec: '/ipsec/state'
@@ -426,6 +427,16 @@ const [syncOverview, resetOverview] = (() => {
     })));
     runtimeBusy = false;
     if (signal.aborted || !active()) return;
+    if(enabled('l7')){
+      const s=data.firewall?.l7;
+      renderRows('overview-l7',s?[
+        ['nDPI',s.running?'Работает · '+s.workers+' обр.':'Остановлен','firewall'],
+        ['Решения / неизвестные',format.format(s.classified)+' / '+format.format(s.unknown),'analytics'],
+        ['Пакеты / из кеша',format.format(s.packets)+' / '+format.format(s.hits),'traffic'],
+        ['Отброшено / из них сверх лимита',format.format(s.denied)+' / '+format.format(s.limited),'traffic'],
+        ['Ошибки',format.format(s.errors),'firewall']
+      ]:[['Анализ L7',data.firewall?'Выключен':'Нет данных','firewall']]);
+    }
     if(enabled('security')){
       const events=data.security?.https||[], drops=data.security?.xdp||[];
       renderRows('overview-security',data.security?[
@@ -465,7 +476,7 @@ const [syncOverview, resetOverview] = (() => {
       polling = new AbortController();
       if (enabled('system') || enabled('interface') || enabled('xdp')) void collectMetrics(polling.signal);
     }
-    if (active() && (enabled('modules') || enabled('vpn') || enabled('ioc') || enabled('security')) && !runtimeBusy && !runtimeTimer) void collectRuntime(polling.signal);
+    if (active() && (enabled('modules') || enabled('vpn') || enabled('ioc') || enabled('security') || enabled('l7')) && !runtimeBusy && !runtimeTimer) void collectRuntime(polling.signal);
   }
 
   select.addEventListener('change', () => {
@@ -488,6 +499,7 @@ const [syncOverview, resetOverview] = (() => {
     stop();
     account = null;
     clearMetrics('Собираем замеры…');
+    renderRows('overview-l7', []);
     renderRows('overview-security', []);
     renderRows('overview-running', []);
     renderRows('overview-vpn', []);
