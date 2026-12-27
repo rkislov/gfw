@@ -15,6 +15,7 @@ type Network struct {
 	Name string `json:"name"`
 }
 type Profile struct {
+	HostSuffixes []string `json:"host_suffixes,omitempty"`
 	Network
 	Apps       []string `json:"apps"`
 	Categories []string `json:"categories"`
@@ -58,16 +59,20 @@ func (c *Client) Profiles(ctx context.Context, key string) ([]Profile, error) {
 	if err != nil {
 		return nil, err
 	}
+	return ParseProfiles(e.Raw)
+}
+
+func ParseProfiles(raw []byte) ([]Profile, error) {
 	var v struct {
 		Profiles []Profile `json:"profiles"`
 	}
 	invalid := errors.New("Некорректный каталог профилей nDPI")
-	if json.Unmarshal(e.Raw, &v) != nil || len(v.Profiles) == 0 || len(v.Profiles) > 256 {
+	if json.Unmarshal(raw, &v) != nil || len(v.Profiles) == 0 || len(v.Profiles) > 256 {
 		return nil, invalid
 	}
 	seen := map[string]bool{}
 	for _, p := range v.Profiles {
-		if !p.valid(seen) || len(p.Apps)+len(p.Categories) == 0 || !l7.ValidNames(p.Apps) || !l7.ValidNames(p.Categories) {
+		if !p.valid(seen) || len(p.Apps)+len(p.Categories) == 0 || !l7.ValidNames(p.Apps) || !l7.ValidNames(p.Categories) || !l7.ValidHosts(p.HostSuffixes, p.Apps, p.Categories) {
 			return nil, invalid
 		}
 	}

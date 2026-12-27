@@ -1,0 +1,148 @@
+{
+  "profiles": [
+    {
+      "id": "media",
+      "name": "Медиа",
+      "apps": [
+        "YouTube"
+      ],
+      "categories": [
+        "Media"
+      ]
+    },
+    {
+      "id": "chat",
+      "name": "Мессенджеры",
+      "apps": [
+        "Telegram",
+        "WhatsApp"
+      ],
+      "categories": [
+        "Chat"
+      ]
+    },
+    {
+      "id": "telegram",
+      "name": "Telegram",
+      "apps": [
+        "Telegram"
+      ],
+      "categories": []
+    },
+    {
+      "id": "google",
+      "name": "Google",
+      "apps": [
+        "Google",
+        "GoogleServices",
+        "GMail",
+        "GoogleMaps",
+        "GoogleDocs",
+        "GoogleDrive",
+        "GoogleClassroom",
+        "GoogleHangoutDuo"
+      ],
+      "categories": []
+    },
+    {
+      "id": "youtube",
+      "name": "YouTube",
+      "apps": [
+        "YouTube",
+        "YouTubeUpload"
+      ],
+      "categories": []
+    },
+    {
+      "id": "whatsapp",
+      "name": "WhatsApp",
+      "apps": [
+        "WhatsApp",
+        "WhatsAppCall",
+        "WhatsAppFiles"
+      ],
+      "categories": []
+    },
+    {
+      "id": "discord",
+      "name": "Discord",
+      "apps": [
+        "Discord"
+      ],
+      "categories": []
+    },
+    {
+      "id": "github",
+      "name": "GitHub",
+      "apps": [
+        "Github"
+      ],
+      "categories": []
+    },
+    {
+      "host_suffixes": [
+        "max.ru"
+      ],
+      "id": "max",
+      "name": "MAX (требуются правила доменов)",
+      "apps": [
+        "GFWMAX"
+      ],
+      "categories": []
+    },
+    {
+      "host_suffixes": [
+        "rutube.ru"
+      ],
+      "id": "rutube",
+      "name": "RUTUBE (требуются правила доменов)",
+      "apps": [
+        "GFWRutube"
+      ],
+      "categories": []
+    },
+    {
+      "host_suffixes": [
+        "yandex.ru",
+        "yandex.com",
+        "ya.ru",
+        "yastatic.net",
+        "yandex.net"
+      ],
+      "id": "yandex",
+      "name": "Яндекс (требуются правила доменов)",
+      "apps": [
+        "GFWYandex"
+      ],
+      "categories": []
+    },
+    {
+      "host_suffixes": [
+        "mail.ru",
+        "imgsmail.ru"
+      ],
+      "id": "mailru",
+      "name": "Mail.ru (требуются правила доменов)",
+      "apps": [
+        "GFWMailRu"
+      ],
+      "categories": []
+    },
+    {
+      "host_suffixes": [
+        "vk.com",
+        "vk.ru",
+        "vk.me",
+        "vkvideo.ru",
+        "userapi.com",
+        "vkuseraudio.net"
+      ],
+      "id": "vk",
+      "name": "ВКонтакте (требуются правила доменов)",
+      "apps": [
+        "GFWVK"
+      ],
+      "categories": []
+    }
+  ]
+}

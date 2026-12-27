@@ -74,3 +74,18 @@ func (c *Config) HasL7() bool {
 	}
 	return false
 }
+
+func (c *Config) HasL7Hosts() bool {
+	if c != nil {
+		for _, r := range c.Rules {
+			if r.L7 != nil {
+				for _, g := range r.L7.Groups {
+					if len(g.HostSuffixes) > 0 {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}

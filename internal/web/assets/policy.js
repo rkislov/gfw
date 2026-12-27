@@ -413,6 +413,7 @@ const layer7=(()=>{
     action.value=g.action||'log';
     field('Приложения через запятую','apps',(g.apps||[]).join(', '),'YouTube, Telegram');
     field('Категории через запятую','categories',(g.categories||[]).join(', '),'Media, Chat');
+    field('Домены и поддомены через запятую','hosts',(g.host_suffixes||[]).join(', '),'max.ru, example.org');
     const rate=field('Скорость, Мбит/с','rate',g.mbps||10);
     rate.type='number';rate.min=1;rate.max=100000;
     action.onchange=()=>{rate.parentElement.hidden=rate.disabled=action.value!=='limit';};
@@ -435,7 +436,7 @@ const layer7=(()=>{
       profiles.replaceChildren(new Option('Добавить профиль…',''),...data.map((g,i)=>new Option(g.name,String(i))));
       profiles.onchange=()=>{if(profiles.value!=='')add(data[+profiles.value]);profiles.value='';};
       profiles.hidden=false;
-      message.textContent='Профиль копируется в правило. Проверьте состав и выберите действие.';
+      message.textContent='Профиль копируется в правило. Для доменов проверяются видимые TLS SNI и HTTP Host. Выберите действие.';
     }catch(e){if(id===generation)message.textContent=e.message;}
     finally{if(id===generation)load.disabled=false;}
   };
@@ -460,7 +461,9 @@ const layer7=(()=>{
         const get=k=>row.querySelector('[data-key="'+k+'"]').value.trim();
         const name=get('name'),apps=list(get('apps')),categories=list(get('categories')),action=get('action');
         if(!name||!apps.length&&!categories.length)throw new Error('Укажите название группы L7 и хотя бы одно приложение или категорию.');
-        return {name,apps,categories,action,...(action==='limit'?{mbps:Number(get('rate'))}:{})};
+        const hosts=list(get('hosts')).map(v=>v.toLowerCase().replace(/\.$/,''));
+        if(hosts.length && (apps.length!==1 || categories.length || hosts.length>64 || new Set(hosts).size!==hosts.length || hosts.some(h=>h.length>253 || !h.includes('.') || /^[0-9.]+$/.test(h) || h.split('.').some(s=>!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(s))))) throw new Error('Для доменов нужны одна метка приложения, пустые категории и до 64 уникальных имён без масок.');
+        return {name,apps,categories,action,...(hosts.length?{host_suffixes:hosts}:{}),...(action==='limit'?{mbps:Number(get('rate'))}:{})};
       });
       return {groups,unknown:$('l7-unknown').value,except:splitValues($('l7-except').value)};
     }

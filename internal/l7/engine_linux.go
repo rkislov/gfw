@@ -38,6 +38,7 @@ type flowKey struct {
 	flow  string
 }
 type entry struct {
+	probe   hostProbe
 	key     flowKey
 	id      uint64
 	last    time.Time
@@ -57,6 +58,7 @@ type Engine struct {
 	packets, hits, denied, limited, faults, unknown, classified atomic.Uint64
 }
 type shard struct {
+	buffered int
 	*Engine
 	input  chan frame
 	worker *worker
@@ -199,6 +201,7 @@ func (s *shard) handle(f frame, d *dispatch, now time.Time) bool {
 	k := flowKey{f.label, f.event.FlowID}
 	el := s.cache[k]
 	if el != nil && now.Sub(el.Value.(*entry).last) > 2*time.Minute {
+		s.clearProbe(el.Value.(*entry))
 		s.recent.Remove(el)
 		delete(s.cache, k)
 		el = nil
@@ -206,6 +209,7 @@ func (s *shard) handle(f frame, d *dispatch, now time.Time) bool {
 	if el == nil {
 		if len(s.cache) >= 16384 {
 			old := s.recent.Back()
+			s.clearProbe(old.Value.(*entry))
 			delete(s.cache, s.recent.Remove(old).(*entry).key)
 		}
 		s.next++
@@ -246,13 +250,19 @@ func (s *shard) handle(f frame, d *dispatch, now time.Time) bool {
 				return false
 			}
 			v.samples++
-			if c.App == "Unknown" && v.samples < budget {
+			var host string
+			var more bool
+			if d.hosts {
+				host, more = s.probeHost(v, f)
+			}
+			if v.samples < budget && (more || (host == "" && c.App == "Unknown")) {
 				return true
 			}
+			s.clearProbe(v)
+			v.result = d.decideHost(&c, host)
 			if c.App == "Unknown" {
 				s.unknown.Add(1)
 			}
-			v.result = d.decide(c)
 		}
 		v.done = true
 		s.classified.Add(1)

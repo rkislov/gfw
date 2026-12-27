@@ -16,11 +16,12 @@ type Policy struct {
 	Unknown string   `json:"unknown"`
 }
 type Group struct {
-	Name       string   `json:"name"`
-	Apps       []string `json:"apps,omitempty"`
-	Categories []string `json:"categories,omitempty"`
-	Action     string   `json:"action"`
-	Mbps       int      `json:"mbps,omitempty"`
+	HostSuffixes []string `json:"host_suffixes,omitempty"`
+	Name         string   `json:"name"`
+	Apps         []string `json:"apps,omitempty"`
+	Categories   []string `json:"categories,omitempty"`
+	Action       string   `json:"action"`
+	Mbps         int      `json:"mbps,omitempty"`
 }
 
 var token = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_ .+()/&:-]{0,62}$`)
@@ -55,6 +56,9 @@ func (p Policy) Validate() error {
 		if len(g.Apps)+len(g.Categories) == 0 || !ValidNames(g.Apps) || !ValidNames(g.Categories) {
 			return errors.New("L7: проверьте названия приложений и категорий nDPI")
 		}
+		if !ValidHosts(g.HostSuffixes, g.Apps, g.Categories) {
+			return errors.New("L7: для доменов укажите одну метку приложения без категорий и до 64 уникальных доменных имён")
+		}
 		if g.Action == "limit" {
 			if g.Mbps < 1 || g.Mbps > 100000 {
 				return errors.New("L7: лимит от 1 до 100000 Мбит/с")
@@ -73,6 +77,7 @@ type Binding struct {
 }
 type dispatch struct {
 	Binding
+	hosts  bool
 	except []netip.Prefix
 	limits []bucket
 }
@@ -83,6 +88,7 @@ func prepare(b Binding) *dispatch {
 		d.except = append(d.except, netip.MustParsePrefix(v))
 	}
 	for i, g := range b.Policy.Groups {
+		d.hosts = d.hosts || len(g.HostSuffixes) > 0
 		d.limits[i].rate = float64(g.Mbps) * 125000
 	}
 	return d
@@ -115,13 +121,33 @@ type decision struct {
 }
 
 func (d *dispatch) decide(c Class) decision {
-	if c.App == "Unknown" {
-		return decision{action: d.Policy.Unknown}
-	}
+	return d.decideHost(&c, "")
+}
+
+func (d *dispatch) decideHost(c *Class, host string) decision {
 	for i, g := range d.Policy.Groups {
+		if len(g.HostSuffixes) > 0 {
+			for _, suffix := range g.HostSuffixes {
+				suffix = strings.ToLower(strings.TrimSuffix(suffix, "."))
+				if host != "" && (host == suffix || strings.HasSuffix(host, "."+suffix)) {
+					if c.Master == "" && c.App != "Unknown" {
+						c.Master = c.App
+					}
+					c.App = g.Apps[0]
+					return decision{g.Action, g.Name, &d.limits[i]}
+				}
+			}
+			continue
+		}
+		if c.App == "Unknown" {
+			continue
+		}
 		if matches(g.Apps, c.App) || matches(g.Apps, c.Master) || matches(g.Categories, c.Category) {
 			return decision{g.Action, g.Name, &d.limits[i]}
 		}
+	}
+	if c.App == "Unknown" {
+		return decision{action: d.Policy.Unknown}
 	}
 	return decision{action: "log"}
 }

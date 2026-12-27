@@ -102,7 +102,8 @@ await click('#rule-form [type=submit]');
 assert.match(await p.innerText('#rule-error'),/Куда/);
 await fill('#rule-form [name=destination]','198.51.100.0/24');
 await fill('#rule-form [name=destination_port]','80');
-await p.route('**/api/v1/policy/ndpi-profiles',r=>r.fulfill({json:[{id:'media',name:'Медиа',apps:['YouTube'],categories:['Media']}]}));
+const profiles=JSON.parse(fs.readFileSync(path.join(__dirname,'../../internal/feed/testdata/ndpi-profiles.json'),'utf8')).profiles;
+await p.route('**/api/v1/policy/ndpi-profiles',r=>r.fulfill({json:profiles}));
 await p.check('#l7-on');
 await click('#l7-load');
 await p.selectOption('#l7-profiles','0');
@@ -112,6 +113,13 @@ await fill('#l7-except','192.0.2.0/24');
 assert.deepEqual(await p.evaluate(()=>layer7.read()),{unknown:'log',except:['192.0.2.0/24'],groups:[{name:'Медиа',apps:['YouTube'],categories:['Media'],action:'limit',mbps:8}]});
 await p.evaluate(()=>document.querySelector('#layer7').scrollIntoView({block:'center'}));
 await shot('rule-ndpi');
+for(let i=1;i<profiles.length;i++)await p.selectOption('#l7-profiles',String(i));
+const savedGroups=await p.evaluate(()=>layer7.read().groups);
+assert.equal(savedGroups.length,13);
+for(const [i,profile] of profiles.entries()){
+  const {name,apps,categories,host_suffixes}=profile;
+  assert.deepEqual(savedGroups[i],{name,apps,categories,...(host_suffixes?{host_suffixes}:{}),...(i?{action:'log'}:{action:'limit',mbps:8})});
+}
 
 await p.selectOption('#rule-form [name=inspection_mode]','custom');
 await p.selectOption('#rule-form [name=inspection_signatures]','alert');
@@ -134,6 +142,7 @@ await p.evaluate(()=>openRule(snapshot.config.rules[0],true));
 assert.equal(await p.inputValue('#rule-form [name=log_mode]'),'session');
 assert.equal(await p.inputValue('#rule-form [name=inspection_files]'),'drop');
 assert.equal(await p.inputValue('#l7-groups [data-key=rate]'),'8');
+assert.deepEqual(await p.evaluate(()=>layer7.read().groups),savedGroups);
 for(const side of ['source','destination'])assert(await p.isChecked('#rule-form [name='+side+'_invert]'));
 await click('#rule-form [data-rule-action=drop]');
 assert(!await p.isVisible('#rule-inspection'));

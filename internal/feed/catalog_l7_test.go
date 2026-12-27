@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 )
 
@@ -20,7 +21,11 @@ func TestCatalogCredentials(t *testing.T) {
 				w.WriteHeader(403)
 				return
 			}
-			io.WriteString(w, `{"profiles":[{"id":"media","name":"Медиа","apps":["YouTube"],"categories":["Media"],"action":"drop"}]}`)
+			raw, err := os.ReadFile("testdata/ndpi-profiles.json")
+			if err != nil {
+				t.Error(err)
+			}
+			w.Write(raw)
 		default:
 			t.Error("wrong endpoint")
 		}
@@ -35,7 +40,7 @@ func TestCatalogCredentials(t *testing.T) {
 			t.Error("missing access check")
 		}
 	}
-	if profiles, e := c.Profiles(t.Context(), "fixture"); e != nil || len(profiles) != 1 || profiles[0].Apps[0] != "YouTube" {
+	if profiles, e := c.Profiles(t.Context(), "fixture"); e != nil || len(profiles) != 13 || profiles[0].Apps[0] != "YouTube" || profiles[8].HostSuffixes[0] != "max.ru" {
 		t.Fatal(e, profiles)
 	}
 }

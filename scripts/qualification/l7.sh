@@ -16,4 +16,7 @@ for side in left right; do
   ip -n "$side" link set eth0 up
   ip -n "$side" route add default via "$net.1"
 done
+if test -n "${GFW_L7_PROFILES:-}"; then
+  exec "$1" -test.run '^TestL7Profiles$' -test.v
+fi
 exec "$1" -test.run '^TestL7Forward$' -test.v

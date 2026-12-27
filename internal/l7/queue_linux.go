@@ -109,6 +109,7 @@ func attributes(data []byte) (a [24][]byte) {
 }
 
 type frame struct {
+	reply  bool
 	id     uint32
 	label  uint64
 	buf    *[2048]byte
@@ -126,6 +127,7 @@ func decode(c *traffic.Collector, b []byte) (f frame, ok bool) {
 	}
 	f.id = network.Uint32(a[1])
 	f.packet = a[10]
+	f.reply = len(a[12]) == 4 && network.Uint32(a[12]) >= 3 // NFQA_CT_INFO, IP_CT_IS_REPLY
 	ct := attributes(a[11])
 	if len(ct[22]) < 8 || len(ct[12]) != 4 || len(f.packet) == 0 || len(a[13]) != 0 {
 		return
