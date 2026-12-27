@@ -20,6 +20,33 @@ import (
 
 const maxSourceFile = 8 << 20
 
+func sourceLimit(kind, name string) int {
+	if kind == "https" && name == policy.RegistryURL {
+		return 32 << 20
+	}
+	return maxSourceFile
+}
+
+// The HTTP publication time may change even if the upstream dump is frozen.
+func registryCheck(now time.Time, stamp string, previous ...string) error {
+	t, err := time.Parse(time.RFC3339, stamp)
+	if err != nil {
+		return errors.New("Источник не сообщил дату реестра РКН")
+	}
+	if t.After(now.Add(5 * time.Minute)) {
+		return errors.New("Дата реестра РКН в будущем")
+	}
+	if now.Sub(t) > 7*24*time.Hour {
+		return fmt.Errorf("Реестр РКН от %s старше 7 дней", t.UTC().Format("02.01.2006"))
+	}
+	for _, v := range previous {
+		if old, e := time.Parse(time.RFC3339, v); e == nil && t.Before(old) {
+			return errors.New("Реестр РКН старше ранее полученного снимка")
+		}
+	}
+	return nil
+}
+
 var reservedRanges = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"),
 	netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("192.0.2.0/24"),
@@ -55,7 +82,11 @@ func downloadAddressURL(ctx context.Context, raw string, registry *string) ([]by
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || (u.Port() != "" && u.Port() != "443") {
 		return nil, errors.New("Укажите ссылку HTTPS на открытый список без логина, параметров или нестандартного порта")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	timeout := 12 * time.Second
+	if raw == policy.RegistryURL {
+		timeout = 40 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", u.Hostname())
 	if err != nil || len(ips) == 0 {
@@ -96,10 +127,11 @@ func downloadAddressURL(ctx context.Context, raw string, registry *string) ([]by
 			*registry = t.UTC().Format(time.RFC3339)
 		}
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, maxSourceFile+1))
+	return io.ReadAll(io.LimitReader(resp.Body, int64(sourceLimit("https", raw))+1))
 }
 
 type sourcePreview struct {
+	Warning    string               `json:"warning,omitempty"`
 	Source     policy.AddressSource `json:"source"`
 	Other      int                  `json:"other"`
 	Duplicates int                  `json:"duplicates"`
@@ -108,8 +140,8 @@ type sourcePreview struct {
 
 func parseAddressSource(raw []byte, kind, name, family string) (sourcePreview, error) {
 	out := sourcePreview{Source: policy.AddressSource{Kind: kind, Name: name}}
-	if len(raw) > maxSourceFile {
-		return out, errors.New("Ограничение размера списка составляет 8 МиБ")
+	if limit := sourceLimit(kind, name); len(raw) > limit {
+		return out, fmt.Errorf("Ограничение размера списка составляет %d МиБ", limit>>20)
 	}
 	width := 5
 	if family == "ipv6" {
@@ -146,7 +178,7 @@ func parseAddressSource(raw []byte, kind, name, family string) (sourcePreview, e
 			out.Duplicates++
 			continue
 		}
-		if (len(seen)+1)*width > policy.MaxSourceBytes && (family != "ipv4" || len(seen) >= policy.MaxPackedCount) {
+		if len(seen) >= policy.MaxPackedCount {
 			return out, errors.New("Список превышает лимит снимка. Разделите или сократите источник.")
 		}
 		seen[p] = true
@@ -160,7 +192,8 @@ func parseAddressSource(raw []byte, kind, name, family string) (sourcePreview, e
 	}
 	slices.SortFunc(values, func(a, b netip.Prefix) int { return a.Compare(b) })
 	out.Source.Count = len(values)
-	if width == 5 && (len(values)*width > policy.MaxSourceBytes || (name == policy.RegistryURL && len(values) > 50000)) {
+	pack := len(values)*width > policy.MaxSourceBytes || (kind == "https" && name == policy.RegistryURL && len(values) > 50000)
+	if width == 5 && pack {
 		data, err := policy.PackIPv4(values)
 		if err != nil {
 			return out, err
@@ -178,6 +211,13 @@ func parseAddressSource(raw []byte, kind, name, family string) (sourcePreview, e
 		}
 		out.Source.Data = append(out.Source.Data, byte(p.Bits()))
 		out.Source.Data = append(out.Source.Data, p.Addr().AsSlice()...)
+	}
+	if pack {
+		data, err := policy.PackIPv6(out.Source.Data)
+		if err != nil {
+			return out, err
+		}
+		out.Source.Data = data
 	}
 	return out, nil
 }
@@ -249,5 +289,10 @@ func (s *Server) addressSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result.Source.Registry = registry
+	if kind == "https" && name == policy.RegistryURL {
+		if e := registryCheck(time.Now(), registry); e != nil {
+			result.Warning = e.Error()
+		}
+	}
 	respond(w, 200, result)
 }

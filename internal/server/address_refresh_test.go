@@ -170,3 +170,51 @@ func TestSourceScheduleOnlyConfirmedRevisions(t *testing.T) {
 		t.Fatal(err, calls, applied.Load())
 	}
 }
+
+func TestRegistryFreshness(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := New(db, testToken, "")
+	c := sourceConfig()
+	src := c.AddressGroups[0].Sources[:1]
+	c.AddressGroups[0].Sources = src
+	src[0].Name = policy.RegistryURL
+	now := time.Now().UTC().Truncate(time.Second)
+	stamp := func(d time.Duration) string { return now.Add(d).Format(time.RFC3339) }
+	src[0].Registry = stamp(-2 * time.Hour)
+	if _, err = db.Save(ctx, 1, c); err != nil {
+		t.Fatal(err)
+	}
+	for i, tc := range []struct {
+		date, ip string
+		rev      int64
+		failed   bool
+	}{
+		{stamp(-time.Hour), "192.0.2.1", 2, false},
+		{stamp(-90 * time.Minute), "192.0.2.2", 2, true},
+		{"", "192.0.2.2", 2, true},
+		{stamp(-8 * 24 * time.Hour), "192.0.2.2", 2, true},
+		{stamp(24 * time.Hour), "192.0.2.2", 2, true},
+		{stamp(0), "192.0.2.2", 3, false},
+	} {
+		err = s.refreshDocuments(ctx, now.Add(time.Duration(i)*5*time.Minute), func(_ context.Context, _, _ string, registry *string) ([]byte, error) {
+			*registry = tc.date
+			return []byte(tc.ip), nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, err := db.Read(ctx)
+		if err != nil || snap.Revision != tc.rev || snap.Config.AddressGroups[0].Sources[0].Data[4] != byte(tc.rev-1) {
+			t.Fatal(i, snap, err)
+		}
+		states, err := db.SourceStatuses(ctx)
+		if err != nil || len(states) != 1 || (states[0].Error != "") != tc.failed || tc.failed && states[0].Registry != stamp(-time.Hour) {
+			t.Fatal(i, states, err)
+		}
+	}
+}

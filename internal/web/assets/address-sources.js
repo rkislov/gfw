@@ -18,7 +18,7 @@ const addressSources = (() => {
     if (!entry) return 'Ожидает первой проверки';
     const due = Date.parse(entry.attempt) + interval * 60000;
     const next = due > Date.now() ? 'Следующая проверка ' + fmt(due) : 'Ожидает проверки';
-    const last = entry.success ? 'Успешно ' + fmt(entry.success) : '';
+    const last = entry.success ? 'Успешно ' + fmt(entry.success) + (entry.registry_updated_at ? ' · Проверен реестр от ' + new Date(entry.registry_updated_at).toLocaleDateString('ru-RU',{timeZone:'UTC'}) : '') : '';
     return [last,entry.error && ('Ошибка ' + fmt(entry.attempt) + ' · ' + entry.error),next].filter(Boolean).join(' · ');
   }
   function showStatus() {
@@ -116,7 +116,9 @@ const addressSources = (() => {
   }
   function registry(src){
     if(src.name!==base+'rkn.txt')return '';
-    return src.registry_updated_at?' · Реестр от '+new Date(src.registry_updated_at).toLocaleDateString('ru-RU',{timeZone:'UTC'}):' · Дата реестра неизвестна';
+    if(!src.registry_updated_at)return ' · Дата реестра неизвестна';
+    const date=new Date(src.registry_updated_at);
+    return ' · Снимок от '+date.toLocaleDateString('ru-RU',{timeZone:'UTC'})+(Date.now()-date>7*86400000?' · Старше 7 дней':'');
   }
   const catalogStatus=$('source-catalog-status');
   let loading=false,loaded=false;
@@ -147,7 +149,7 @@ const addressSources = (() => {
     file.hidden = file.disabled = picker.value !== 'file';
     url.hidden = url.disabled = picker.value !== 'https';
     $('source-hint').textContent = picker.value==='public'?
-      'Отдельный запрос на feed.kislovs.ru без ключа. '+(networks.value==='rkn'?'Снимок IP и CIDR из зеркала реестра. Полнота и актуальность не гарантированы.':
+      'Отдельный запрос на feed.kislovs.ru без ключа. '+(networks.value==='rkn'?'До 32 МиБ. Создайте отдельные группы для IPv4 и IPv6. Снимки старше 7 дней не подключаются.':
       networks.value==='local'?'Частные, loopback и link-local сети без CGNAT.':'Сети сервисов могут пересекаться. DNS-снимки и общие CDN не дают точного соответствия приложению.'):
       picker.value==='geoip'?'Две буквы кода страны. Сети из ClickHouse попадут в эту группу. Выберите группу в правиле как источник или назначение.':picker.value === 'feed' ?
       'Первый импорт использует загруженный список feed.kislovs.ru. По расписанию группа получает свежий ips.txt напрямую.' :
@@ -214,7 +216,14 @@ const addressSources = (() => {
       const existing = sources.find(s => s.kind === source.kind && s.name === source.name);
       if (target && existing && target !== existing) return status('Такой файл уже добавлен. Выберите другое имя.',true);
       const previous = target || existing;
-      if (source.data === previous?.data) return status('Список уже подключён. Изменений нет.');
+      if (result.warning) return status(result.warning + ' · Загружено записей ' + source.count.toLocaleString('ru-RU') + '. Снимок не подключён.',true);
+      if (previous && source.registry_updated_at) {
+        const checked = lastCheck(previous,groupID,family.value)?.registry_updated_at;
+        if ([previous.registry_updated_at,checked].some(stamp => Date.parse(source.registry_updated_at) < Date.parse(stamp))) {
+          return status('Реестр РКН старше ранее полученного снимка.',true);
+        }
+      }
+      if (source.data === previous?.data && source.registry_updated_at === previous.registry_updated_at) return status('Список уже подключён. Изменений нет.');
       if (!previous && sources.length === 16) return status('В группе уже 16 источников.',true);
       preview = source;
       replacing = previous;

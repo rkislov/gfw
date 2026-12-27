@@ -35,3 +35,41 @@ func TestRegistrySize(t *testing.T) {
 		t.Fatal("truncated")
 	}
 }
+
+func TestPackedIPv6(t *testing.T) {
+	var raw []byte
+	prefixes := []netip.Prefix{netip.MustParsePrefix("2001:db8::/64"), netip.MustParsePrefix("2001:db8:0:1::1/128")}
+	for _, p := range prefixes {
+		raw = append(raw, byte(p.Bits()))
+		raw = append(raw, p.Addr().AsSlice()...)
+	}
+	packed, err := PackIPv6(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, data := range [][]byte{raw, packed} {
+		i := 0
+		src := AddressSource{Data: data, Count: 2}
+		if e := src.visit("ipv6", func(p netip.Prefix) bool {
+			if p != prefixes[i] {
+				t.Fatal(p)
+			}
+			i++
+			return true
+		}); e != nil || i != 2 {
+			t.Fatal(e, i)
+		}
+	}
+	damaged := append([]byte(nil), packed...)
+	damaged[len(damaged)-1] ^= 1
+	raw[0] = 0
+	bad, _ := PackIPv6(raw)
+	for _, src := range []AddressSource{
+		{Data: packed, Count: 1}, {Data: packed, Count: 3}, {Data: packed, Count: MaxPackedCount + 1},
+		{Data: damaged, Count: 2}, {Data: packed[:len(packed)-1], Count: 2}, {Data: append(packed, 0), Count: 2}, {Data: bad, Count: 2},
+	} {
+		if src.visit("ipv6", nil) == nil {
+			t.Fatal("invalid snapshot accepted")
+		}
+	}
+}

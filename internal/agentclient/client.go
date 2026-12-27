@@ -40,7 +40,11 @@ func Call(ctx context.Context, socket, method, path string, in, out any) error {
 		return err
 	}
 	defer resp.Body.Close()
-	reader := io.LimitReader(resp.Body, 8<<20)
+	limit := int64(8 << 20)
+	if path == "/v1/firewall/plan" {
+		limit = 32 << 20
+	}
+	reader := io.LimitReader(resp.Body, limit)
 	if resp.StatusCode != 200 {
 		var e struct {
 			Error string `json:"error"`

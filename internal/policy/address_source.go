@@ -1,8 +1,11 @@
 package policy
 
 import (
+	"bytes"
+	"compress/zlib"
 	"encoding/binary"
 	"errors"
+	"io"
 	"net/netip"
 	"slices"
 	"strings"
@@ -29,17 +32,27 @@ func (src AddressSource) visit(family string, fn func(netip.Prefix) bool) error 
 			return errors.New("проверьте дату реестра РКН")
 		}
 	}
-	if family == "ipv4" && len(src.Data) > 0 && src.Data[0] == 0 {
-		return src.visitPacked(fn)
+	data := src.Data
+	if len(data) == 0 || len(data) > MaxSourceBytes {
+		return errSnapshot
 	}
 	width := 5
 	if family == "ipv6" {
 		width = 17
+		if data[0] == 0 {
+			var err error
+			data, err = src.unpackIPv6()
+			if err != nil {
+				return err
+			}
+		}
+	} else if data[0] == 0 {
+		return src.visitPacked(fn)
 	}
-	if len(src.Data) == 0 || len(src.Data) > MaxSourceBytes || len(src.Data)%width != 0 || len(src.Data)/width != src.Count {
-		return errors.New("повреждён или слишком велик снимок списка адресов")
+	if len(data)%width != 0 || len(data)/width != src.Count {
+		return errSnapshot
 	}
-	for data := src.Data; len(data) > 0; data = data[width:] {
+	for ; len(data) > 0; data = data[width:] {
 		addr, _ := netip.AddrFromSlice(data[1:width])
 		p := netip.PrefixFrom(addr, int(data[0]))
 		if !p.IsValid() || p.Bits() == 0 || addr.Is4In6() || p != p.Masked() {
@@ -173,6 +186,65 @@ func (src AddressSource) visitPacked(fn func(netip.Prefix) bool) error {
 	}
 	return nil
 }
+
+var errSnapshot = errors.New("повреждён или слишком велик снимок списка адресов")
+
+// IPv6 marker 0 precedes one zlib stream of sorted 17-byte records.
+// Bound both the compressed size and the decompressed record count.
+func PackIPv6(raw []byte) ([]byte, error) {
+	if len(raw) == 0 || len(raw)%17 != 0 || len(raw) > MaxPackedCount*17 {
+		return nil, errSnapshot
+	}
+	var buf bytes.Buffer
+	buf.WriteByte(0)
+	zw := zlib.NewWriter(&buf)
+	if _, err := zw.Write(raw); err != nil {
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	if buf.Len() > MaxSourceBytes {
+		return nil, errSnapshot
+	}
+	return buf.Bytes(), nil
+}
+
+func (src AddressSource) unpackIPv6() ([]byte, error) {
+	if src.Count < 1 || src.Count > MaxPackedCount {
+		return nil, errSnapshot
+	}
+	r := bytes.NewReader(src.Data[1:])
+	zr, err := zlib.NewReader(r)
+	if err != nil {
+		return nil, errSnapshot
+	}
+	defer zr.Close()
+	want := src.Count * 17
+	data, err := io.ReadAll(io.LimitReader(zr, int64(want)+1))
+	if err != nil || len(data) != want || r.Len() != 0 {
+		return nil, errSnapshot
+	}
+	return data, nil
+}
+
+func (c *Config) HasPackedIPv6() bool {
+	if c == nil {
+		return false
+	}
+	for _, g := range c.AddressGroups {
+		if g.Family != "ipv6" {
+			continue
+		}
+		for _, src := range g.Sources {
+			if len(src.Data) > 0 && src.Data[0] == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (c *Config) HasPacked() bool {
 	if c == nil {
 		return false

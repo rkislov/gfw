@@ -10,13 +10,14 @@ import (
 
 // Operational timestamps do not belong in the policy or its generation hash.
 type SourceStatus struct {
-	Group   string    `json:"group"`
-	Family  string    `json:"family"`
-	Kind    string    `json:"kind"`
-	Name    string    `json:"name"`
-	Attempt time.Time `json:"attempt"`
-	Success time.Time `json:"success,omitzero"`
-	Error   string    `json:"error,omitempty"`
+	Registry string    `json:"registry_updated_at,omitempty"`
+	Group    string    `json:"group"`
+	Family   string    `json:"family"`
+	Kind     string    `json:"kind"`
+	Name     string    `json:"name"`
+	Attempt  time.Time `json:"attempt"`
+	Success  time.Time `json:"success,omitzero"`
+	Error    string    `json:"error,omitempty"`
 }
 
 func (s *Store) SourceStatuses(ctx context.Context) ([]SourceStatus, error) {

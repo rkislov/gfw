@@ -61,7 +61,7 @@ func (d *diskJournal) load() (journal, error) {
 	if err = json.Unmarshal(raw, &j); err != nil {
 		return j, err
 	}
-	if j.Version < 1 || j.Version > 23 {
+	if j.Version < 1 || j.Version > 24 {
 		return j, fmt.Errorf("unsupported journal version %d", j.Version)
 	}
 	if j.Pending != nil && ((j.Pending.Record.Kind == "network") != (j.Pending.Network != nil)) {
@@ -89,6 +89,9 @@ func (d *diskJournal) load() (journal, error) {
 	return j, nil
 }
 func (d *diskJournal) save(j journal) error {
+	if j.FirewallConfig.HasPackedIPv6() || (j.Pending != nil && j.Pending.FirewallConfig.HasPackedIPv6()) {
+		j.Version = max(j.Version, 24)
+	}
 	if j.FirewallConfig.HasPacked() || (j.Pending != nil && j.Pending.FirewallConfig.HasPacked()) || j.FirewallConfig.HasL7() || (j.Pending != nil && j.Pending.FirewallConfig.HasL7()) {
 		j.Version = max(j.Version, 23)
 	}

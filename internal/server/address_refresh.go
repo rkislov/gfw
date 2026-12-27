@@ -99,9 +99,10 @@ func (s *Server) sourcesReady(ctx context.Context, revision int64) (bool, error)
 }
 
 type refreshItem struct {
-	status  store.SourceStatus
-	src     *policy.AddressSource
-	changed bool
+	status   store.SourceStatus
+	src      *policy.AddressSource
+	changed  bool
+	registry string
 }
 
 func (s *Server) refreshSources(ctx context.Context, now time.Time, fetch func(context.Context, string, string) ([]byte, error)) error {
@@ -189,6 +190,13 @@ func (s *Server) refreshDocuments(ctx context.Context, now time.Time, fetch func
 				st.Error = fetchErr.Error()
 				continue
 			}
+			if k.kind == "https" && k.name == policy.RegistryURL {
+				if e := registryCheck(now, registry, src.Registry, st.Registry); e != nil {
+					st.Error = e.Error()
+					continue
+				}
+				it.registry = registry
+			}
 			result, ok := cache[st.Family]
 			if !ok {
 				preview, e := parseAddressSource(raw, k.kind, k.name, st.Family)
@@ -254,6 +262,7 @@ func (s *Server) refreshDocuments(ctx context.Context, now time.Time, fetch func
 		}
 		if it.status.Error == "" {
 			it.status.Success = now
+			it.status.Registry = it.registry
 		} else {
 			failed = true
 		}

@@ -77,12 +77,17 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 	return b.Buffer.Write(p)
 }
 func (n NFT) run(input string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// A dual-stack registry can exceed 10 MiB even before nft formats it.
+	timeout := 5 * time.Second
+	if len(input) > 8<<20 || (len(args) > 0 && args[len(args)-1] == "gfw") {
+		timeout = 20 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, n.Path, args...)
 	cmd.Stdin = strings.NewReader(input)
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
-	out := &limitedBuffer{limit: 8 << 20}
+	out := &limitedBuffer{limit: 32 << 20}
 	stderr := &limitedBuffer{limit: 64 << 10}
 	cmd.Stdout = out
 	cmd.Stderr = stderr
