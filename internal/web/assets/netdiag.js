@@ -114,10 +114,10 @@ const netDiagnostics = (() => {
     } else if(vpn) {
       const state={up:'Поднят',down:'Остановлен',blocked:'Заблокирован',waiting:'Ожидание',unknown:'Нет данных',ready:'Готов',established:'Подключён'};
       const pages={WireGuard:'peers',OpenVPN:'sessions',IPsec:'ikesessions'};
-      table(['VPN','Туннель','Интерфейс','Состояние','Активны','Последнее рукопожатие','Байты ↓ / ↑'],slice.map(v=>[
+      table(['VPN','Туннель','Интерфейс','Состояние','Активны','Последнее рукопожатие','Трафик ↓ / ↑'],slice.map(v=>[
         link(v.protocol,pages[v.protocol]),v.name,v.interface||'—',badge(state[v.state],['up','ready','established'].includes(v.state)),
         v.state==='unknown'?'—':v.protocol==='WireGuard'?v.sessions+' / '+(v.peers||0):v.sessions,
-        v.handshake?time(v.handshake):'—',v.protocol==='IPsec'||v.state==='unknown'?'—':v.rx_bytes.toLocaleString('ru-RU')+' / '+v.tx_bytes.toLocaleString('ru-RU')
+        v.handshake?time(v.handshake):'—',v.protocol==='IPsec'||v.state==='unknown'?'—':dataUnits.bytes(v.rx_bytes, v.tx_bytes)
       ]),rows.length?empty:'Нет включённых туннелей');
     }
   }

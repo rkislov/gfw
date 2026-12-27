@@ -32,7 +32,7 @@ $('qos-class-form').addEventListener('submit',e=>{
     min_rate_bps:Math.round(Number(f.get('min_rate_mbit'))*1e6),max_rate_bps:Math.round(Number(f.get('max_rate_mbit'))*1e6)};
   const reserved=iface.classes.reduce((sum,c)=>sum+(c.id===id?0:c.min_rate_bps),0);
   if(cl.min_rate_bps>cl.max_rate_bps || cl.max_rate_bps>iface.rate_bps || reserved+cl.min_rate_bps>iface.rate_bps)
-    return message('Проверьте минимум, максимум и сумму гарантий. Свободно '+((iface.rate_bps-reserved)/1e6).toLocaleString('ru')+' Мбит/с.');
+    return message('Проверьте минимум, максимум и сумму гарантий. Свободно '+dataUnits.rate(iface.rate_bps-reserved)+'.');
   if(id)iface.classes[index]=cl;else iface.classes.push(cl);
   finishEditor(form);form.reset();networkMarkDirty();networkRender();
 });
@@ -66,12 +66,12 @@ const queueMonitor=(()=>{
         const rate=prev && at>prev.at && bytes>=prev.bytes ? Number(bytes-prev.bytes)*8000/(at-prev.at) : null;
         const points=rate===null?[]:[...prev.points,rate].slice(-30);
         next.set(key,{bytes,at,points});
-        rows.push([q.interface,q.name,graph(points,q.limit_bps),rate===null?'…':(rate/1e6).toFixed(3),
-          String(q.limit_bps/1e6),q.packets,String(q.backlog),q.drops]);
+        rows.push([q.interface,q.name,graph(points,q.limit_bps),rate===null?'…':dataUnits.rate(rate),
+          dataUnits.rate(q.limit_bps),q.packets,dataUnits.bytes(q.backlog),q.drops,dataUnits.bytes(q.bytes)]);
       }
       samples=next;
       info.textContent='Подтверждённая сеть №'+data.revision+' · замер каждые 3 с · скорость появится после второго замера. Весь канал включает все классы.';
-      policyTable('queue-table',['Выход','Класс','Нагрузка','Мбит/с','Предел','Пакеты','В очереди, Б','Потери'],rows,'Нет активных очередей. Настройте и подтвердите QoS.');
+      policyTable('queue-table',['Выход','Класс','Нагрузка','Скорость','Предел','Пакеты','В очереди','Потери','Передано'],rows,'Нет активных очередей. Настройте и подтвердите QoS.');
     }catch(error){
       if(token!==epoch)return;
       samples.clear();$('queue-table').replaceChildren();info.textContent=error.message;
@@ -91,7 +91,6 @@ function renderQueues(interfaces){
   select.replaceChildren(...interfaces.map(q=>new Option(q.name,q.name)));
   const channels=[],classes=[];
   const dirty=()=>{networkMarkDirty();networkRender();};
-  const mbits=n=>(n/1e6).toLocaleString('ru',{maximumFractionDigits:6});
   for(const q of interfaces){
     const edit=()=>{
       const f=$('qos-interface-form');
@@ -106,19 +105,19 @@ function renderQueues(interfaces){
       dirty();
     };
     const reserved=q.classes.reduce((sum,c)=>sum+c.min_rate_bps,0);
-    channels.push([q.name,mbits(q.rate_bps),mbits(reserved),mbits(q.rate_bps-reserved),q.classes.length,
+    channels.push([q.name,dataUnits.rate(q.rate_bps),dataUnits.rate(reserved),dataUnits.rate(q.rate_bps-reserved),q.classes.length,
       editActions(q.name+' вместе с классами ('+q.classes.length+')',edit,remove)]);
     for(const c of q.classes){
       const service=c.protocol==='any'?'Любой':c.protocol.toUpperCase()+(c.destination_port?' / '+c.destination_port:'');
       classes.push([q.name,c.name,c.source||'Любой',c.destination||'Любое',service,c.priority,
-        mbits(c.min_rate_bps)+' / '+mbits(c.max_rate_bps),editActions(c.name,()=>editQueue(q,c),()=>{
+        dataUnits.rate(c.min_rate_bps)+' / '+dataUnits.rate(c.max_rate_bps),editActions(c.name,()=>editQueue(q,c),()=>{
           q.classes=q.classes.filter(other=>other.id!==c.id);
           dirty();
         })]);
     }
   }
-  policyTable('qos-interface-list',['Выход','Канал, Мбит/с','Зарезервировано','Свободно','Классы','Действия'],channels,'Добавьте канал для управления скоростью.');
-  policyTable('qos-class-list',['Выход','Класс','Источник','Назначение','Протокол','Приоритет','Мин. / макс., Мбит/с','Действия'],classes,'Отдельные классы не настроены.');
+  policyTable('qos-interface-list',['Выход','Канал','Зарезервировано','Свободно','Классы','Действия'],channels,'Добавьте канал для управления скоростью.');
+  policyTable('qos-class-list',['Выход','Класс','Источник','Назначение','Протокол','Приоритет','Мин. / макс.','Действия'],classes,'Отдельные классы не настроены.');
 }
 
 $('qos-interface-form').addEventListener('submit',e=>{

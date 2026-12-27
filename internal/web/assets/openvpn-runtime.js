@@ -97,10 +97,10 @@ function ovpnRuntimeRender(){
      const control = Number.isInteger(client.client_id) && user && !runtime.sessions_error ?
        vpnDisconnectButton('openvpn',instance.id,client.client_id,user,ovpnRuntimePoll) : '—';
      sessions.push([user || '—',instance.name,client.address,client.remote,
-       (client.rx_bytes ?? '—') + ' / ' + (client.tx_bytes ?? '—'),control]);
+       dataUnits.bytes(client.rx_bytes, client.tx_bytes),control]);
    }
  }
- policyTable('ovpn-runtime-sessions',['Пользователь','Сервер','Адрес VPN','Удалённый узел','Байты ↓ / ↑','Действия'],sessions,
+ policyTable('ovpn-runtime-sessions',['Пользователь','Сервер','Адрес VPN','Удалённый узел','Трафик ↓ / ↑','Действия'],sessions,
    'Нет активных клиентских подключений.');
 }
 async function ovpnRuntimePoll(){

@@ -51,9 +51,9 @@ const updates = (() => {
       const d=data.progress;
       if (d) {
         const part=d.name===p.next.name?'Новая версия':'Пакет для отката';
-        const mb=n=>(n/1048576).toLocaleString('ru-RU',{maximumFractionDigits:1});
-        const amount=mb(d.bytes)+(d.total>0?' из '+mb(d.total):'')+' МиБ';
-        $('update-progress').textContent=part+' · '+amount+(d.retry?' · повтор № '+d.retry:'');
+        $('update-progress').replaceChildren(part+' · ',dataUnits.bytes(d.bytes));
+        if(d.total>0)$('update-progress').append(' из ',dataUnits.bytes(d.total));
+        if(d.retry)$('update-progress').append(' · повтор № '+d.retry);
       }
     }
     $('update-actions').hidden=!pending;

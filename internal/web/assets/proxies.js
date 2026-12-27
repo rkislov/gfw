@@ -236,13 +236,13 @@ const proxyView=(()=>{
     if(tab==='health'){
       policyTable(host.id,['Пул','Сервер','Состояние','Проверка','Соединений','Всего'],(state.health||[]).map(r=>[r.pool,r.server,r.status,r.check,r.active,r.total]),state.running?'Нет данных из сокета HAProxy':'HAProxy не запущен');
     }else if(tab==='logs'){
-      policyTable(host.id,['Время','Клиент',ng()?'Метод / протокол':'Точка входа','Код','Байты'],[...rows].reverse().map(v=>[
-        new Date(v.at*1000).toLocaleString('ru'),v.client,v.service,String(v.status||'—'),String(v.bytes)
+      policyTable(host.id,['Время','Клиент',ng()?'Метод / протокол':'Точка входа','Код','Объём'],[...rows].reverse().map(v=>[
+        new Date(v.at*1000).toLocaleString('ru'),v.client,v.service,String(v.status||'—'),dataUnits.bytes(v.bytes)
       ]),stats?'Обращений пока нет':'Для сбора событий включите журнал и запустите службу');
     }else{
       const data=[['Служба',state.running?'Работает':'Не запущена'],['Точки входа',state.config.frontends?.length||0],['Серверы в конфигурации',state.config.servers?.length||0],
-        ['Обращения',stats?.requests],['Ответы 4xx и 5xx',stats?.failures],['Передано, байт',stats?.bytes]];
-      policyTable(host.id,['Показатель','Значение'],data.map(([name,v])=>[name,v==null?'Нет данных':v.toLocaleString('ru')]),'Нет данных');
+        ['Обращения',stats?.requests],['Ответы 4xx и 5xx',stats?.failures],['Передано',stats?.bytes==null?null:dataUnits.bytes(stats.bytes)]];
+      policyTable(host.id,['Показатель','Значение'],data.map(([name,v])=>[name,v==null?'Нет данных':v instanceof Node?v:v.toLocaleString('ru')]),'Нет данных');
     }
     host.append(button('Обновить показатели',async()=>{
       const id=seq,at=tab;

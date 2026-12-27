@@ -10,7 +10,6 @@ const trafficSystemRules = {'@default': 'Блокировка по умолча�
 let trafficConfigLoaded = false, trafficSession = 0, trafficRequest = 0, trafficPage = 1, trafficHasNext = false;
 
 const trafficNumber = n => Number(n).toLocaleString('ru-RU');
-const trafficGB = n => (n / 2**30).toLocaleString('ru-RU',{maximumFractionDigits:1})+' ГиБ';
 let previousTraffic, trafficPoll=0, activityBusy=false;
 
 function trafficWarning(state) {
@@ -96,12 +95,12 @@ async function renderDelivery(state,session,seq) {
   $('delivery-load').max=capacity || 1;
   $('delivery-load').value=capacity ? a.queued : 0;
   const metrics=capacity && a.disk_mib;
-  const mib=bytes=>trafficNumber(Math.ceil(bytes/2**20*10)/10);
   const rate=n=>trafficNumber(Math.round(n*100)/100)+' соб./с';
-  $('queue-disk').textContent=metrics ? mib(a.disk_used_bytes)+' / '+trafficNumber(a.disk_mib)+' МиБ' : 'Нет данных';
+  $('queue-disk').replaceChildren(metrics ? dataUnits.bytes(a.disk_used_bytes,a.disk_mib*2**20) : 'Нет данных');
   $('queue-disk-load').max=metrics ? a.disk_mib*2**20 : 1;
   $('queue-disk-load').value=metrics ? a.disk_used_bytes : 0;
-  $('queue-allocated').textContent=metrics ? 'Файл базы · '+mib(a.disk_allocated_bytes)+' МиБ' : '';
+  $('queue-allocated').replaceChildren();
+  if(metrics)$('queue-allocated').append('Файл базы · ',dataUnits.bytes(a.disk_allocated_bytes));
   $('queue-rate').textContent=metrics ? rate(a.write_rate) : 'Нет данных';
   $('queue-ack').textContent=metrics ? 'Подтверждено ClickHouse · '+rate(a.ack_rate) : '';
   $('queue-eta').textContent=!metrics ? 'Нет данных' : a.fill_seconds==null ? 'Очередь не растёт' : queueDuration(a.fill_seconds);
@@ -121,8 +120,10 @@ async function renderDelivery(state,session,seq) {
   }
   if (session!==trafficSession || seq!==trafficPoll) return;
   const disk=storage?.disk;
-  $('delivery-space').textContent=disk ? 'Свободно '+trafficGB(disk.free_space)+' из '+trafficGB(disk.total_space) : 'Нет данных';
-  $('delivery-volume').textContent=storage ? 'Журнал · '+trafficNumber(storage.total_rows)+' строк · '+trafficNumber(Math.ceil(storage.total_bytes/1048576))+' МиБ' : '';
+  if(disk)$('delivery-space').replaceChildren('Свободно ',dataUnits.bytes(disk.free_space),' из ',dataUnits.bytes(disk.total_space));
+  else $('delivery-space').textContent='Нет данных';
+  $('delivery-volume').replaceChildren();
+  if(storage)$('delivery-volume').append('Журнал · '+trafficNumber(storage.total_rows)+' строк · ',dataUnits.bytes(storage.total_bytes));
   const low=disk && disk.free_space<=Math.max(disk.total_space*.15,disk.keep_free_space+1073741824);
   $('delivery-warning').textContent=[warning,low && 'Мало места на диске ClickHouse'].filter(Boolean).join(' · ');
   if (!retention.dataset.editing && storage?.retention) {
@@ -355,6 +356,11 @@ function trafficNATName(event) {
     return snapshot.config.nat?.find(r => '@nat-' + r.id === event.rule)?.name;
   }
 }
+function packetVolume(packets,bytes) {
+  const value=node('span',(packets ?? '—')+' / ');
+  value.append(dataUnits.bytes(bytes));
+  return value;
+}
 function trafficDetails(event) {
   const fields = $('traffic-fields');
   const endpoint = trafficEndpoint;
@@ -373,8 +379,8 @@ function trafficDetails(event) {
     ...(event.nat && reply ? [['После NAT',endpoint(event.reply_dst,event.reply_dport)+' → '+endpoint(event.reply_src,event.reply_sport)]] : []),
     ['Ответ',reply ? endpoint(event.reply_src,event.reply_sport)+' → '+endpoint(event.reply_dst,event.reply_dport) : '—'],
     ['Вход / выход (индексы)',(event.in_ifindex || '—') + ' / ' + (event.out_ifindex || '—')],
-    ['Пакеты / байты',(event.packets ?? '—') + ' / ' + (event.bytes ?? '—')],
-    ['Ответ, пакеты / байты',(event.reply_packets ?? '—') + ' / ' + (event.reply_bytes ?? '—')],
+    ['Пакеты / объём',packetVolume(event.packets,event.bytes)],
+    ['Ответ, пакеты / объём',packetVolume(event.reply_packets,event.reply_bytes)],
     ...(event.rule?.startsWith('@nat-') ? [['Правило NAT',trafficNATName(event)]] : []),
     ['ID правила',event.rule],['Ревизия',event.revision],['ID соединения',event.flow_id],['ID события',event.event_id]
   ];
@@ -666,7 +672,8 @@ async function loadConnections(event) {
     node('td',trafficEndpoint(e.reply_src,e.reply_sport)+' → '+trafficEndpoint(e.reply_dst,e.reply_dport),'p-2 font-mono text-xs'),
     node('td',(trafficProtocols[e.proto]||e.proto)+' / '+e.zone+' · '+flow.state,'p-2'),
     node('td',String(flow.timeout),'p-2'),
-    node('td',(e.bytes??'—')+' / '+(e.reply_bytes??'—'),'p-2'));
+    node('td','','p-2'));
+   row.lastElementChild.append(dataUnits.bytes(e.bytes,e.reply_bytes));
    $('connections-rows').append(row);
   }
   $('connections-note').textContent = 'Найдено '+result.total+'. '+(result.truncated?'Показана первая 1000, уточните фильтр. ':'')+'Состояния с портом управления защищены от сброса.';

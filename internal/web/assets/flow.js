@@ -56,7 +56,7 @@ async function refreshFlow() {
     $('flow-counters').hidden = !state.active || !state.counters;
     if (state.counters) {
       for (const [id, value] of Object.entries({tcp: state.counters.tcp, udp: state.counters.udp, packets: state.counters.ingress_packets, bytes: state.counters.ingress_bytes})) {
-        $('flow-' + id).textContent = flowNumber.format(value);
+        $('flow-' + id).replaceChildren(id === 'bytes' ? dataUnits.bytes(value) : flowNumber.format(value));
       }
     }
   } catch (err) {

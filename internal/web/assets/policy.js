@@ -360,7 +360,9 @@ $('limits-refresh').addEventListener('click',async event=>{
   const labels={n:'Новые соединения',c:'Одновременные состояния',s:'TCP SYN'};
   for(const counter of result.counters){
    const row=node('div','','flex flex-wrap justify-between gap-3 border-t border-slate-100 py-2');
-   row.append(node('span',counter.name+' · '+labels[counter.kind]),node('span',counter.packets+' пакетов · '+counter.bytes+' байт'));
+   const totals=node('span',counter.packets+' пакетов · ');
+   totals.append(dataUnits.bytes(counter.bytes));
+   row.append(node('span',counter.name+' · '+labels[counter.kind]),totals);
    const journal=node('button','Журнал','text-teal-800 underline');
    journal.addEventListener('click',()=>{location.hash='traffic';filterTraffic({rule:'lim-'+counter.kind+'-'+counter.rule_id});});
    row.append(journal);$('limits-counters').append(row);

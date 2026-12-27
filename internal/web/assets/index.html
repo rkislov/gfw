@@ -6,6 +6,7 @@
   <title>GFW · Управление шлюзом</title>
   <link rel="icon" href="/assets/mark.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/assets/app.css">
+  <script src="/assets/units.js" defer></script>
   <script src="/assets/app.js" defer></script>
   <script src="/assets/navigation.js" defer></script>
   <script src="/assets/backups.js" defer></script>
@@ -641,7 +642,7 @@
             <div class="table-wrap">
               <table class="grid-table" aria-label="Правила в порядке обработки">
                 <thead><tr><th><input type="checkbox" id="rules-all" aria-label="Выбрать текущую страницу"></th>
-                <th>№</th><th>Действие</th><th title="Направление">Напр.</th><th>Протокол</th><th>Источник</th><th>Назначение</th><th>Порт</th><th>Описание</th><th class="rule-hit" title="С загрузки таблицы nftables. Ноль может означать, что расписание ещё не действовало.">Пакеты / байты</th><th>Управление</th></tr></thead>
+                <th>№</th><th>Действие</th><th title="Направление">Напр.</th><th>Протокол</th><th>Источник</th><th>Назначение</th><th>Порт</th><th>Описание</th><th class="rule-hit" title="С загрузки таблицы nftables. Ноль может означать, что расписание ещё не действовало.">Пакеты / объём</th><th>Управление</th></tr></thead>
                 <tbody id="rules-before"></tbody>
                 <tbody id="rules"></tbody>
                 <tbody id="rules-after"></tbody>
@@ -930,7 +931,7 @@
       <div><dt class="text-xs text-slate-500">Добавлено соединений TCP</dt><dd id="flow-tcp" class="mt-1 font-semibold"></dd></div>
       <div><dt class="text-xs text-slate-500">Добавлено соединений UDP</dt><dd id="flow-udp" class="mt-1 font-semibold"></dd></div>
       <div><dt class="text-xs text-slate-500">Пакеты через flowtable</dt><dd id="flow-packets" class="mt-1 font-semibold"></dd></div>
-      <div><dt class="text-xs text-slate-500">Байты через flowtable</dt><dd id="flow-bytes" class="mt-1 font-semibold"></dd></div>
+      <div><dt class="text-xs text-slate-500">Трафик через flowtable</dt><dd id="flow-bytes" class="mt-1 font-semibold"></dd></div>
     </dl>
   </div>
 </details>
@@ -1367,7 +1368,7 @@
             </form>
             <p id="connections-note" role="status" class="mt-4 text-sm text-slate-600">Задайте фильтр и обновите список.</p>
             <button id="connections-delete" type="button" disabled class="mt-3 rounded-lg border border-red-300 px-4 py-2 text-sm text-red-700">Сбросить выбранные состояния</button>
-            <div class="mt-4 overflow-x-auto"><table class="w-full text-left text-sm"><thead><tr><th class="p-2"><input id="connections-all" type="checkbox" aria-label="Выбрать все доступные соединения на странице" style="width:auto"></th><th class="p-2">Исходное направление</th><th class="p-2">Ответ / NAT</th><th class="p-2">Протокол / зона</th><th class="p-2">Остаток, с</th><th class="p-2">Байты → / ←</th></tr></thead><tbody id="connections-rows"></tbody></table></div>
+            <div class="mt-4 overflow-x-auto"><table class="w-full text-left text-sm"><thead><tr><th class="p-2"><input id="connections-all" type="checkbox" aria-label="Выбрать все доступные соединения на странице" style="width:auto"></th><th class="p-2">Исходное направление</th><th class="p-2">Ответ / NAT</th><th class="p-2">Протокол / зона</th><th class="p-2">Остаток, с</th><th class="p-2">Трафик → / ←</th></tr></thead><tbody id="connections-rows"></tbody></table></div>
           </details>
 </section>
 <section id="page-logsettings" class="page" hidden>
@@ -1529,7 +1530,7 @@
         <option value="src_country">GeoIP источника</option><option value="dst_country">GeoIP назначения</option>
         <option value="in" disabled>Входной интерфейс</option><option value="out" disabled>Выходной интерфейс</option><option value="rule" disabled>Ревизия и правило</option>
       </select></label>
-      <label>Сначала<select name="sort"><option value="volume">Больше байтов</option><option value="events">Больше событий</option></select></label>
+      <label>Сначала<select name="sort"><option value="volume">Больше трафика</option><option value="events">Больше событий</option></select></label>
       <label>Строк<select name="limit"><option>10</option><option>25</option><option>50</option></select></label>
       <button class="rounded-lg bg-teal-700 px-4 py-2 text-sm text-white">Построить</button>
       <button id="report-export" class="control" type="button" disabled>Скачать CSV</button>

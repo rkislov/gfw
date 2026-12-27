@@ -324,7 +324,7 @@ func (s *Server) serviceChecks(ctx context.Context, c monitor.Config, siem store
 			detail := fmt.Sprintf("%d из %d · порог %d%%", t.Queued, t.Capacity, c.QueuePercent)
 			if t.DiskMiB > 0 {
 				queueOK = queueOK && t.DiskUsedBytes*100 < (int64(t.DiskMiB)<<20)*int64(c.QueuePercent)
-				detail += fmt.Sprintf(" · диск %.1f из %d МиБ · ClickHouse %.1f соб./с", float64(t.DiskUsedBytes)/1048576, t.DiskMiB, t.AckRate)
+				detail += fmt.Sprintf(" · диск %s из %s · ClickHouse %.1f соб./с", volumeLabel(uint64(t.DiskUsedBytes)), volumeLabel(uint64(t.DiskMiB)<<20), t.AckRate)
 			}
 			add(monitor.Probe("collector", "Коллектор трафика", true, t.Error == "", "Сбор событий"),
 				monitor.Probe("conntrack", "Conntrack", true, t.Conntrack, "Журнал соединений"),

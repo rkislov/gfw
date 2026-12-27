@@ -207,7 +207,7 @@ function paintHit(cell,rule) {
   const packets = BigInt(hit.packets).toLocaleString('ru-RU');
   const bytes = BigInt(hit.bytes).toLocaleString('ru-RU');
   cell.textContent = packets;
-  cell.append(node('small',bytes+' Б'));
+  cell.append(node('small',dataUnits.size(hit.bytes)));
   cell.title = 'С загрузки таблицы nftables. Пакеты — '+packets+', байты — '+bytes+'. Ускоренный трафик может обходить правило.';
 }
 function updateHitsToolbar() {

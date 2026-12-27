@@ -19,17 +19,18 @@ const trafficReports=(()=>{
       if(id!==series)return;
       const metric=fields.sort.value,minutes=+fields.minutes.value,step=({15:1,60:5,1440:60,10080:360})[minutes];
       const values=new Map(data.data.map(r=>[+r.label,r[metric]]));
+      const display=metric==='volume'?dataUnits.size:number;
       const max=Math.max(1,...values.values());
       const end=Math.floor((data.until_ms||Date.now())/(step*60000))*step*60000;
       const chart=node('div','','trend-bars');
       for(let i=minutes/step;i>=0;i--){
         const time=end-i*step*60000,v=values.get(time)||'0';
         const bar=node('meter','');bar.min=0;bar.max=max;bar.value=Number(v);
-        bar.title=new Date(time).toLocaleString('ru')+' · '+number(v);
+        bar.title=new Date(time).toLocaleString('ru')+' · '+display(v)+(metric==='volume'?' ('+dataUnits.exact(v)+')':'');
         bar.setAttribute('aria-label',bar.title);chart.append(bar);
       }
-      target.replaceChildren(node('strong',(label||'—')+' · '+(metric==='volume'?'Байты':'События')+' · шаг '+step+' мин'),chart,
-        node('small','−'+minutes+' мин · максимум '+number(Math.max(0,...values.values()))+' · справа текущий интервал'));
+      target.replaceChildren(node('strong',(label||'—')+' · '+(metric==='volume'?'Объём':'События')+' · шаг '+step+' мин'),chart,
+        node('small','−'+minutes+' мин · максимум '+display(Math.max(0,...values.values()))+' · справа текущий интервал'));
     }catch(e){if(id===series)target.textContent=e.message;}
   }
   async function map(rows,id,metric){
@@ -44,7 +45,7 @@ const trafficReports=(()=>{
         const row=rows.find(r=>r.label===code);
         const path=svg('path',{d,'fill-rule':'evenodd',stroke:'white','stroke-width':0.18,fill:row?'hsl(175 75% '+(80-55*Math.sqrt(Number(row[metric])/max))+'%)':'#dfe7ef'});
         if(row){
-          const text=names.of(code)+' · '+number(row[metric])+(metric==='volume'?' байт':' событий');
+          const text=names.of(code)+' · '+(metric==='volume'?dataUnits.size(row.volume):number(row.events)+' событий');
           const title=svg('title',{});title.textContent=text;path.append(title);
           path.setAttribute('tabindex','0');path.setAttribute('role','button');path.setAttribute('aria-label',text);
           path.onfocus=path.onmouseenter=()=>hint.textContent=text;
@@ -70,9 +71,10 @@ const trafficReports=(()=>{
       }
       note.textContent=data.missing.length?'Нет данных от '+data.missing.join(', '):'';
       const rows=[...users.values()].sort((a,b)=>Number(b.rx+b.tx-a.rx-a.tx));
-      policyTable('volume-users',['VPN · пользователь или пир','Принято, байт','Передано, байт','Объём'],rows.map(r=>{
+      policyTable('volume-users',['VPN · пользователь или пир','Принято','Передано','Объём'],rows.map(r=>{
         const bar=node('progress','');bar.max=Number(rows[0].rx+rows[0].tx)||1;bar.value=Number(r.rx+r.tx);
-        return [r.key,number(r.rx),number(r.tx),bar];
+        bar.title=dataUnits.size(r.rx+r.tx)+' ('+dataUnits.exact(r.rx+r.tx)+')';
+        return [r.key,dataUnits.bytes(r.rx),dataUnits.bytes(r.tx),bar];
       }),'Счётчиков нет');
     }catch(e){if(id===volumeID)note.textContent=e.message;}
   }
@@ -100,8 +102,7 @@ const trafficReports=(()=>{
       const heading=fields.field.selectedOptions[0].textContent;
       const count=fields.mode.value==='blocks'?'Блокировки':'Соединения';
       const headers=[heading,count,'Байты','Без полных данных, событий'];
-      const bytes=n=>BigInt(n).toLocaleString('ru');
-      status.textContent=count+' · '+bytes(t.events)+'   /   Всего байтов · '+bytes(t.volume)+(t.missing!=='0'?'   /   Неполные счётчики · '+bytes(t.missing):'');
+      status.replaceChildren(count+' · '+number(t.events)+'   /   Всего · ',dataUnits.bytes(t.volume),t.missing!=='0'?'   /   Неполные счётчики · '+number(t.missing):'');
       const rows=data.data.map(r=>{
         const fraction=Number(t[metric])?Number(r[metric])/Number(t[metric]):0;
         const share=node('div','','flex items-center gap-2');
@@ -109,9 +110,9 @@ const trafficReports=(()=>{
         bar.max=1;bar.value=fraction;bar.setAttribute('aria-label','Доля');
         share.append(bar,node('span',(100*fraction).toFixed(1)+' %'));
         const link=node('button',r.label||'—','ops-action');link.type='button';link.onclick=()=>trend(r.label);
-        return [link,bytes(r.events),bytes(r.volume),bytes(r.missing),share];
+        return [link,number(r.events),dataUnits.bytes(r.volume),number(r.missing),share];
       });
-      policyTable('report-data',[...headers,metric==='volume'?'Доля байтов':'Доля событий'],rows,'За выбранный период событий нет.');
+      policyTable('report-data',[heading,count,'Объём',headers[3],metric==='volume'?'Доля трафика':'Доля событий'],rows,'За выбранный период событий нет.');
       if(rows.length)void trend(data.data[0].label);
       if(fields.field.value.endsWith('_country'))void map(data.data,id,metric);
       const quote=x=>'"'+String(x).replace(/^[\s]*[=+@-]/,"'$&").replaceAll('"','""')+'"';

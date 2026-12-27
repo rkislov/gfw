@@ -24,7 +24,7 @@ func spaceCheck(dir string) monitor.Check {
 		return monitor.Probe("panel-disk", "Раздел данных GFW", true, false, "Не удалось измерить свободное место")
 	}
 	free := uint64(fs.Bavail) * uint64(fs.Bsize)
-	return monitor.Probe("panel-disk", "Раздел данных GFW", true, free >= 1<<30, fmt.Sprintf("Свободно %.2f ГиБ (%.1f %%) · порог 1 ГиБ", float64(free)/(1<<30), 100*float64(fs.Bavail)/float64(fs.Blocks)))
+	return monitor.Probe("panel-disk", "Раздел данных GFW", true, free >= 1<<30, fmt.Sprintf("Свободно %s (%.1f %%) · порог 1 ГиБ", volumeLabel(free), 100*float64(fs.Bavail)/float64(fs.Blocks)))
 }
 func (s *Server) archiveCheck(ctx context.Context) monitor.Check {
 	c := monitor.Probe("archives", "Резервные копии", true, false, "Служба резервирования недоступна")

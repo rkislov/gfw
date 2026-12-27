@@ -76,12 +76,7 @@ const [syncOverview, resetOverview] = (() => {
     }
   }
 
-  function rateLabel(bits) {
-    if (bits == null) return '—';
-    for (const [scale, unit] of [[1e9, 'Гбит/с'], [1e6, 'Мбит/с'], [1e3, 'кбит/с'], [1, 'бит/с']]) {
-      if (bits >= scale || scale === 1) return format.format(bits / scale) + ' ' + unit;
-    }
-  }
+  const rateLabel = dataUnits.rate;
 
   function percent(value) {
     return value == null ? '—' : format.format(value) + '%';
@@ -267,7 +262,7 @@ const [syncOverview, resetOverview] = (() => {
       point.passed == null ? 'Собираем замеры…' : 'Последние 2 минуты · шаг 2 с' +
       (points.some(p => p.averaged) ? ' · Пунктир показывает среднюю скорость за интервал между замерами.' : '');
     $('overview-cpu').textContent = percent(point.cpu);
-    $('overview-memory').textContent = percent(point.memory) + ' · ' + format.format((sample.memory_total - sample.memory_available) / 2**30) + ' ГиБ';
+    $('overview-memory').replaceChildren(percent(point.memory) + ' · ', dataUnits.bytes(sample.memory_total - sample.memory_available));
     $('overview-rx').textContent = rateLabel(point.rx);
     $('overview-tx').textContent = rateLabel(point.tx);
     $('overview-uptime').textContent = 'Время работы ' + Math.floor(now / 3600000) + ' ч ' + Math.floor(now / 60000) % 60 + ' мин';

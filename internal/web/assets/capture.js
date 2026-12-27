@@ -7,10 +7,6 @@ const captureStates = {running: 'Идёт захват', complete: 'Заверш
 const captureReasons = {manual: 'Остановлен вручную', duration: 'Лимит времени', packets: 'Лимит пакетов', size: 'Лимит размера', shutdown: 'Остановка агента', restart: 'Перезапуск агента'};
 let captureGeneration = 0, captureLoading = false, captureRunning = false;
 
-function captureMiB(bytes) {
-  return (bytes / 1048576).toLocaleString('ru-RU', {maximumFractionDigits: 2}) + ' МиБ';
-}
-
 function captureNotice(text) {
   $('capture-note').textContent = text;
 }
@@ -43,13 +39,15 @@ function captureRow(session, expanded) {
   }
   headline.append(summary, actions);
   row.append(headline);
-  const details = [new Date(session.start).toLocaleString('ru-RU'), `Пакеты ${session.packets}`, captureMiB(session.bytes)];
+  const details = [new Date(session.start).toLocaleString('ru-RU'), `Пакеты ${session.packets}`, dataUnits.size(session.bytes)];
   if (session.rotated_out) details.push(`Удалено ротацией ${session.rotated_out}`);
   if (session.truncated) details.push(`Усечено ${session.truncated}`);
   if (session.reason) details.push(captureReasons[session.reason] || session.reason);
   if (session.dropped != null) details.push(`Потери ${session.dropped}`);
   else if (session.state !== 'running') details.push('Потери неизвестны');
-  row.append(node('p', details.join(' · '), 'mt-2 text-xs text-slate-600'));
+  const info = node('p', details.join(' · '), 'mt-2 text-xs text-slate-600');
+  info.title = dataUnits.exact(session.bytes);
+  row.append(info);
   if (session.filter) row.append(node('p', session.filter, 'mt-2 break-all font-mono text-xs'));
   if (session.fallback) row.append(node('p', 'Переход на AF_PACKET · ' + session.fallback, 'mt-2 break-all text-xs text-slate-500'));
   if (session.error) row.append(node('p', session.error, 'mt-2 break-all text-xs text-red-700'));
@@ -70,7 +68,7 @@ function captureRow(session, expanded) {
       const item = node('li', '', 'flex flex-wrap items-center gap-x-4 gap-y-1 py-2');
       const link = node('a', `Скачать файл ${segment.number}`, 'font-medium text-teal-800 hover:underline');
       link.href = '/api/v1/captures/' + encodeURIComponent(session.id) + '/files/' + segment.number;
-      item.append(link, node('span', `${captureMiB(segment.bytes)} · ${segment.packets} пакетов`),
+      item.append(link, dataUnits.bytes(segment.bytes), node('span', `${segment.packets} пакетов`),
         node('code', segment.sha256, 'break-all text-slate-500'));
       files.append(item);
     }
@@ -94,7 +92,8 @@ async function refreshCapture(loadInterfaces = false) {
     $('capture-health').textContent = !state.enabled ? 'Для захвата подключите Linux-агент.' :
       captureRunning ? 'Активен один захват. Его можно остановить в списке.' :
         'XDP доступен для входящего трафика. AF_PACKET поддерживает оба направления.';
-    $('capture-storage').textContent = state.enabled ? `На диске ${captureMiB(state.used)} из ${captureMiB(state.quota)}` : '';
+    $('capture-storage').replaceChildren();
+    if (state.enabled) $('capture-storage').append('На диске ', dataUnits.bytes(state.used), ' из ', dataUnits.bytes(state.quota));
     if (links) {
       const control = captureForm.elements.interface;
       const previous = control.value;

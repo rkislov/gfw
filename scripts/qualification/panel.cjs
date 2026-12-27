@@ -45,6 +45,31 @@ const go=async key=>{
 const shot=async n=>{
  if(process.env.GFW_TEST_SHOTS)await p.screenshot({path:path.join(process.env.GFW_TEST_SHOTS,n+'.png')});
 };
+const units=await p.evaluate(()=>({
+ sizes:[null,undefined,'',0,1023,1024,2**20-1,2**20,2**30,2**40,2**50,2**60].map(dataUnits.size),
+ exact:dataUnits.bytes('18446744073709551615').title.replace(/\s/g,''),
+ rates:[0,1000,1e6,1e9,1e12].map(dataUnits.rate)
+}));
+assert.deepEqual(units.sizes.map(v=>v.replace(/\s/g,' ')),['—','—','—','0 Б','1023 Б','1 КиБ','1 МиБ','1 МиБ','1 ГиБ','1 ТиБ','1 ПиБ','1 ЭиБ']);
+assert.equal(units.exact,'18446744073709551615Б');
+assert.deepEqual(units.rates.map(v=>v.replace(/\s/g,' ')),['0 бит/с','1 кбит/с','1 Мбит/с','1 Гбит/с','1 Тбит/с']);
+await p.route('**/api/v1/wireguard/config',r=>r.fulfill({json:{revision:1,config:{tunnels:[
+ {name:'wg0',id:'wg0',enabled:true,addresses:['10.50.0.1/24'],listen_port:51820,peers:[{id:'p1',name:'Ноутбук',enabled:true,public_key:'peer',allowed_ips:['10.50.0.2/32']}]}
+]}}}));
+await p.route('**/api/v1/wireguard/state',r=>r.fulfill({json:{enabled:true,confirmed_revision:1,runtime:[
+ {name:'wg0',peers:[{public_key:'peer',endpoint:'192.0.2.10:34596',gateway_keepalive:0,rx_bytes:671308424,tx_bytes:717468740}]}
+]}}));
+await go('peers');
+await p.evaluate(()=>refreshWireGuard());
+const pair=p.locator('#wg-peers tbody td:nth-child(8) span');
+await pair.waitFor();
+assert.equal((await pair.textContent()).replace(/\s/g,' '),'640,21 МиБ / 684,23 МиБ');
+assert.equal((await pair.getAttribute('title')).replace(/\s/g,''),'671308424Б/717468740Б');
+await shot('wireguard-volume');
+await p.unroute('**/api/v1/wireguard/config');
+await p.unroute('**/api/v1/wireguard/state');
+await p.evaluate(()=>refreshWireGuard());
+await go('firewall');
 await p.evaluate(()=>{
  const c=snapshot.config;
  const base={chain:'forward',enabled:true,id:'web',name:'Сайт компании',family:'ipv4',protocol:'tcp',destination_port:443,source:'',destination:'',action:'accept'};
@@ -275,7 +300,7 @@ await click('#plugin-installed tbody button');await p.waitForSelector('#traffic-
 assert.match(await p.getAttribute('#traffic-rows .source-flag','title'),/DE/);
 assert.match(await p.innerText('#traffic-chips'),/22/);await shot('flags');
 await p.uncheck('#traffic-live');
-const flow={at_ms:Date.now(),kind:'update',proto:6,nat:true,src:'10.50.0.2',sport:50314,dst:'192.0.2.10',dport:443,
+const flow={at_ms:Date.now(),kind:'update',proto:6,packets:512,bytes:1073741824,reply_packets:1,reply_bytes:0,nat:true,src:'10.50.0.2',sport:50314,dst:'192.0.2.10',dport:443,
  reply_src:'192.0.2.10',reply_sport:443,reply_dst:'10.50.0.2',reply_dport:50314};
 const natRows=[
  {...flow,flow_id:'a104f9b110d58900',reply_dst:'198.51.100.4'},
@@ -309,6 +334,8 @@ await shot('traffic-nat');
 await rows.nth(4).locator('.icon-btn').click();
 assert.match(await p.innerText('#traffic-fields'),/198.51.100.4:61230 → 192.0.2.10:443/);
 assert.match(await p.innerText('#traffic-fields'),/Выход в интернет/);
+assert.match(await p.innerText('#traffic-fields'),/512 \/ 1\sГиБ/);
+assert.match(await p.innerText('#traffic-fields'),/1 \/ 0\sБ/);
 await click('#traffic-detail [data-close]');
 await rows.nth(2).locator('.icon-btn').click();
 assert.match(await p.innerText('#traffic-fields'),/10.50.0.2:56000 → 10.2.0.11:443/);
@@ -364,10 +391,14 @@ await p.route('**/api/v1/traffic/report?*',r=>{
 });
 await click('#plugin-installed tbody tr:nth-child(2) button');
 await p.waitForSelector('#report-map path[role=button]');await p.focus('#report-map path[role=button]');await p.keyboard.press('Enter');
-await p.waitForSelector('#report-trend meter');await shot('countries');
+await p.waitForSelector('#report-trend meter');assert.match(await p.innerText('#report-data'),/32,42\sКиБ/);await shot('countries');
+const csvDownload=p.waitForEvent('download');
+await click('#report-export');
+const rawReport=fs.readFileSync(await (await csvDownload).path(),'utf8');
+assert.ok(rawReport.includes('"33200"')&&rawReport.includes('"Байты"')&&!rawReport.includes('КиБ'));
 let n=0;
 await p.route('**/api/v1/network/queues',r=>r.fulfill({json:{revision:1,sampled_ms:++n*3000,queues:[{interface:'eth0',name:'Весь канал',handle:'1:1',limit_bps:10000000,bytes:String(n*1000000),packets:'1724',backlog:0,drops:'0'}]}}));
-await go('qos');await p.waitForSelector('#queue-table table');await click('#queue-refresh');await p.waitForFunction(()=>document.querySelector('#queue-table').innerText.includes('2.667'));
+await go('qos');await p.waitForSelector('#queue-table table');await click('#queue-refresh');await p.waitForFunction(()=>document.querySelector('#queue-table').innerText.includes('2,67\u00a0Мбит/с'));
 await click('[aria-label="Добавить · Канал QoS"]');await fill('#qos-interface-form [name=name]','eth0');await fill('#qos-interface-form [name=rate_mbit]','10');await click('#qos-interface-form button');
 await click('[aria-label="Добавить · Класс QoS"]');for (const [k,v] of Object.entries({name:'Видео',min_rate_mbit:'1',max_rate_mbit:'4'}))await fill('#qos-class-form [name='+k+']',v);
 await click('#qos-class-form button');await p.waitForSelector('#qos-class-list tbody button');await click('#qos-class-list tbody button');await fill('#qos-class-form [name=max_rate_mbit]','6');await click('#qos-class-form button');

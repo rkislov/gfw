@@ -15,7 +15,7 @@ function renderSysctl() {
     return;
   }
   const p = sysctlPlan;
-  $('sysctl-status').textContent = `${p.cpus} логических ЦП · ${p.memory_mib} МиБ RAM · ${p.managed ? 'профиль сохранён' : 'предпросмотр'}`;
+  $('sysctl-status').textContent = `${p.cpus} логических ЦП · ${dataUnits.size(p.memory_mib*2**20)} RAM · ${p.managed ? 'профиль сохранён' : 'предпросмотр'}`;
   for (const v of p.settings) {
     const row = node('div', '', 'flex flex-wrap justify-between gap-2 py-3 text-sm');
     row.append(node('dt', v.key, 'font-mono'), node('dd', `${v.current} → ${v.target}`));

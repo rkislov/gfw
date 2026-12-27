@@ -128,7 +128,7 @@ const performanceView = (() => {
         grid($('hw-rates'),['Тест','Скорость'],[
           ['Поиск IOC · CPU',rate(a.cpu_rate)],
           ['Поиск IOC · '+(a.gpu.device||'OpenCL'),a.gpu.rate?rate(a.gpu.rate):'Нет результата'],
-          ['AES-128-GCM · CPU · 16 КиБ',(a.aes_rate/1048576).toFixed(1)+' МиБ/с']
+          ['AES-128-GCM · CPU · 16 КиБ',dataUnits.size(a.aes_rate)+'/с']
         ]);
       }
     }catch(e){$('hw-status').textContent=e.message;}
@@ -145,10 +145,10 @@ const performanceView = (() => {
   }
   function showPolicy(data,logsOnly){
     const labels={client_denied:'Клиент вне списка',no_sni:'Нет доступного SNI',dns_mismatch:'IP исключения не подтверждён',denied:'Домен вне списка',block:'Блокировка',alert:'Срабатывание',clean:'Проверено',proxy:'Без анализа',bypass:'Исключение',empty:'Нет тела',unavailable:'Сканер недоступен',limit:'Лимит или обрыв',unsupported:'Формат не поддержан',error:'Ошибка соединения'};
-    grid($('https-log'),['Время','Правило','Клиент','Домен','HTTP','Обработка','Байт','Решение','Suricata','В очереди, мс','Проверка, мс','SID'],(data.events||[]).map(v=>{
+    grid($('https-log'),['Время','Правило','Клиент','Домен','HTTP','Обработка','Объём','Решение','Suricata','В очереди, мс','Проверка, мс','SID'],(data.events||[]).map(v=>{
       const checked=['clean','alert','block'].includes(v.result);
       return [
-        new Date(v.time).toLocaleString('ru-RU'),v.rule||'CONNECT',v.client,v.host||'—',v.protocol||'—',v.engine||'—',v.bytes,labels[v.result]||v.result,
+        new Date(v.time).toLocaleString('ru-RU'),v.rule||'CONNECT',v.client,v.host||'—',v.protocol||'—',v.engine||'—',dataUnits.bytes(v.bytes),labels[v.result]||v.result,
         checked?(v.verdict.reused?'Повторное использование':'Запуск'):'—',
         checked?v.verdict.wait_ms:'—',checked?(v.verdict.scan_ms||'<1'):'—',v.verdict.sids?.join(', ')||'—'
       ];

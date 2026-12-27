@@ -23,7 +23,7 @@ const backups = (() => {
       const row=body.insertRow(), rev=node('details','');
       row.insertCell().append(node('b',when(e.created)),node('span',e.id.slice(0,8),'block text-xs text-slate-500 font-mono'));
       row.insertCell().textContent=kinds[e.kind];
-      row.insertCell().textContent=(e.bytes/1048576).toLocaleString('ru-RU',{maximumFractionDigits:2})+' МиБ';
+      row.insertCell().append(dataUnits.bytes(e.bytes));
       if (e.revisions) {
         rev.append(node('summary','Показать','text-teal-700 cursor-pointer'));
         for (const [label,v] of Object.entries(e.revisions)) rev.append(node('p',label+' · '+v));

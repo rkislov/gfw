@@ -64,7 +64,9 @@ function renderXDPCounters(state) {
     row.append(node('td', port.name, 'p-3 font-medium'));
     for (const [packets, bytes] of [[port.passed, port.passed_bytes], [port.manual_drops, port.manual_bytes], [port.feed_drops, port.feed_bytes]]) {
       const cell = node('td', number.format(packets) + ' пак.', 'p-3 whitespace-nowrap');
-      cell.append(node('div', number.format(bytes) + ' байт', 'text-xs text-slate-500'));
+      const volume = node('div', '', 'text-xs text-slate-500');
+      volume.append(dataUnits.bytes(bytes));
+      cell.append(volume);
       row.append(cell);
     }
     return row;
