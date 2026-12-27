@@ -22,8 +22,13 @@ type Config struct {
 // ServiceRequestLimit includes the JSON expansion of a 12 MiB domain list.
 const ServiceRequestLimit = 22 << 20
 
+type ForwardZone struct {
+	Domain  string   `json:"domain"`
+	Servers []string `json:"servers"`
+}
 type DNS struct {
-	FeedAuto bool `json:"feed_auto,omitempty"`
+	ForwardZones []ForwardZone `json:"forward_zones,omitempty"`
+	FeedAuto     bool          `json:"feed_auto,omitempty"`
 	// Keep exceptions while the subscription is disabled. Active filters own their exceptions.
 	FeedExceptions []string     `json:"feed_exceptions,omitempty"`
 	SecurityFeed   *feed.Filter `json:"security_feed,omitempty"`
@@ -103,6 +108,9 @@ func DNSConfig(c DNS) dnsengine.Config {
 	for _, z := range c.Zones {
 		out.Zones = append(out.Zones, dnsengine.Zone{Name: z.Name, Kind: "primary", Records: z.Records, Clients: []string{}, Servers: []string{}})
 	}
+	for _, z := range c.ForwardZones {
+		out.Zones = append(out.Zones, dnsengine.Zone{Name: z.Domain, Kind: "forward", Servers: z.Servers})
+	}
 	if f := c.SecurityFeed; f != nil {
 		out.Feeds = []dnsengine.Feed{{Name: "Security Feed", Enabled: true, Domains: f.Values}}
 		out.FeedExceptions = f.Exceptions
@@ -140,7 +148,44 @@ func DHCPConfig(c DHCP, p Pool, db string) *dhcpconfig.Config {
 func usable(n netip.Prefix, a netip.Addr) bool {
 	return a.Is4() && n.Contains(a) && a != n.Addr() && n.Contains(a.Next())
 }
+
+var dnsLabel = regexp.MustCompile(`^[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?$`)
+
+func validateForwards(d DNS) error {
+	if len(d.ForwardZones) > 128 {
+		return errors.New("DNS: максимум 128 зон пересылки")
+	}
+	normalize := func(n string) string { return strings.ToLower(strings.TrimSuffix(n, ".")) }
+	seen := map[string]bool{}
+	for _, z := range d.Zones {
+		seen[normalize(z.Name)] = true
+	}
+	for _, z := range d.ForwardZones {
+		name := normalize(z.Domain)
+		if seen[name] || len(name) > 253 || len(z.Servers) == 0 || len(z.Servers) > 16 {
+			return fmt.Errorf("DNS: проверьте уникальность зоны %s и укажите 1–16 серверов", name)
+		}
+		for _, l := range strings.Split(name, ".") {
+			if !dnsLabel.MatchString(l) {
+				return errors.New("DNS: укажите домен без маски. Поддомены включаются автоматически")
+			}
+		}
+		seen[name] = true
+		servers := map[netip.AddrPort]bool{}
+		for _, s := range z.Servers {
+			a, e := netip.ParseAddrPort(s)
+			if e != nil || a.Port() == 0 || a.Addr().Zone() != "" || a.Addr().Is4In6() || !a.Addr().IsGlobalUnicast() || servers[a] || a.Addr().String() == d.Address && int(a.Port()) == d.Port {
+				return fmt.Errorf("DNS: некорректный, повторный или собственный сервер %s", s)
+			}
+			servers[a] = true
+		}
+	}
+	return nil
+}
 func Validate(c Config) error {
+	if err := validateForwards(c.DNS); err != nil {
+		return err
+	}
 	if c.DNS.SecurityFeed == nil && c.DNS.FeedAuto {
 		return errors.New("DNS: для автообновления нужен снимок Security Feed")
 	}
@@ -279,6 +324,9 @@ func Preview(c Config) Plan {
 		actions = append(actions, "DNS UDP/TCP: "+net.JoinHostPort(c.DNS.Address, strconv.Itoa(c.DNS.Port))+" на "+c.DNS.Interface)
 	} else {
 		actions = append(actions, "DNS выключен")
+	}
+	for _, z := range c.DNS.ForwardZones {
+		actions = append(actions, "Пересылка DNS · "+z.Domain+" → "+strings.Join(z.Servers, ", "))
 	}
 	if f := c.DNS.SecurityFeed; f != nil {
 		actions = append(actions, fmt.Sprintf("Security Feed DNS: %d доменов, %d исключений; SHA-256 %s", len(f.Values), len(f.Exceptions), f.SHA256))

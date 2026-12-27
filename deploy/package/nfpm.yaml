@@ -17,6 +17,8 @@ contents:
     dst: /usr/share/gfw/plugins/gfw-qemu-guest-agent.__GFW_FORMAT__
   - src: __GFW_BIN_DIR__/gfw-open-vm-tools.__GFW_FORMAT__
     dst: /usr/share/gfw/plugins/gfw-open-vm-tools.__GFW_FORMAT__
+  - src: __GFW_BIN_DIR__/gfw-frr.__GFW_FORMAT__
+    dst: /usr/share/gfw/plugins/gfw-frr.__GFW_FORMAT__
   - src: __GFW_BIN_DIR__/gfw-ndpi.__GFW_FORMAT__
     dst: /usr/share/gfw/plugins/gfw-ndpi.__GFW_FORMAT__
   - src: __GFW_BIN_DIR__/gfw-nut.__GFW_FORMAT__
@@ -53,6 +55,10 @@ contents:
       mode: 0755
   - src: ./deploy/package/gfw-setup
     dst: /usr/sbin/gfw-setup
+    file_info:
+      mode: 0755
+  - src: ./deploy/gfw-frr
+    dst: /usr/libexec/gfw-frr
     file_info:
       mode: 0755
   - src: ./deploy/systemd/gfw-update.service

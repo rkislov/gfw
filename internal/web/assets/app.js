@@ -106,6 +106,7 @@ function page(name) {
   if (view === "backups") void backups.refresh();
   for (const el of document.querySelectorAll('.page')) el.hidden = el.id !== 'page-' + view;
   ndpiView.page(name);
+  routingUI.page(name);
   if (name === 'wgdevice') wgDeviceInit();
   if (name === 'dns' || name === 'dnsblocks') { dnsBlocks.options(name === 'dns'); void refreshFeed(); }
   if (name === 'dnsblocks') { void dnsBlocks.refresh(); }
@@ -424,6 +425,7 @@ $('logout').addEventListener('click', async () => { try { await api('/auth/logou
 $('rule-form').addEventListener('submit', async e => {
   e.preventDefault(); const f = new FormData(e.target);
   const rule = Object.fromEntries(f); rule.id = rule.id || crypto.randomUUID(); rule.source = rule.source || ''; rule.destination = rule.destination || ''; rule.protocol = rule.service ? 'any' : (rule.protocol || 'any'); rule.destination_port = rule.service ? 0 : Number(rule.destination_port || 0);
+  if (!rule.gateway) delete rule.gateway;
   rule.fast_path = rule.flow_policy === 'fast';
   rule.log_required = rule.flow_policy === 'required';
   delete rule.flow_policy;

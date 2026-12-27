@@ -11,6 +11,7 @@ import (
 	"slices"
 
 	"github.com/rkislov/gfw/internal/netconfig"
+	"github.com/rkislov/gfw/internal/policy"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -112,9 +113,21 @@ func buildWANPlan(c netconfig.Config, h []wanHealth) (wanPlan, error) {
 		main := wanRule(f, 0, unix.RT_TABLE_MAIN)
 		main.SuppressPrefixlen = 0
 		p.rules = append(p.rules, main)
-		sourcePref := 20
+		marked := func(pos, table int, key string) {
+			rule := wanRule(f, 10+pos, table)
+			mask := uint32(0xffffffff)
+			rule.Mark = policy.GatewayMark(key)
+			rule.Mask = &mask
+			p.rules = append(p.rules, rule)
+		}
+		sourcePref := 40
 		for i, w := range m.WANs {
-			if w.Family() != f || indexes[i] == 0 {
+			if w.Family() != f {
+				continue
+			}
+			marked(i, wanTable+i, "wan:"+w.Interface)
+			if indexes[i] == 0 {
+				addRoute(f, wanTable+i, nil)
 				continue
 			}
 			table := wanTable + i
@@ -149,6 +162,7 @@ func buildWANPlan(c netconfig.Config, h []wanHealth) (wanPlan, error) {
 				h[j].Groups = append(h[j].Groups, g.Name)
 			}
 			tables[g.Name] = wanTable + 8 + i
+			marked(8+i, tables[g.Name], "group:"+g.Name)
 			addRoute(f, tables[g.Name], selected)
 		}
 		for i, policy := range m.Policies {

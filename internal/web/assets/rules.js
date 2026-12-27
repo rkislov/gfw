@@ -96,6 +96,7 @@ function revealRule(id) {
 function openRule(rule, copy = false) {
   const form = $('rule-form'), fields = form.elements;
   form.reset();
+  routingUI.gateways(rule?.gateway);
   layer7.edit(rule?.l7);
   ruleInspectionState=null;
   fields.id.value = '';
@@ -259,6 +260,7 @@ function ruleRow(r,i,filtered,pos) {
   verdict.prepend(uiIcon(r.action));
   const result = row.insertCell();
   result.append(verdict);
+  if(r.gateway)result.append(node('small',r.gateway.replace(/^wan:/,'Шлюз · ').replace(/^group:/,'Группа · ')));
   if (!r.enabled) result.append(node('small','Выключено'));
   row.insertCell().append(directionIcon(r.chain));
   const service = snapshot.config.service_groups.find(x => x.id === r.service);

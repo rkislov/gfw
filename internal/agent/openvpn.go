@@ -244,6 +244,9 @@ func (m *Manager) openVPNSafety(c openvpn.RuntimeConfig) error {
 			return errors.New("порт VPN занят панелью или DNS/DHCP")
 		}
 	}
+	if err := keepRoutingLinks(m.networkConfig(), old, active); err != nil {
+		return err
+	}
 	if m.j.FirewallConfig != nil {
 		for _, z := range m.j.FirewallConfig.Zones {
 			for _, name := range z.Interfaces {

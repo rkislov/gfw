@@ -1,6 +1,7 @@
 package netconfig
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -8,11 +9,14 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/rkislov/gfw/internal/routing"
 )
 
 // These settings travel with the network revision. PPP credentials stay in
 // pppd's root-owned secrets files and are never included in the HTTP model.
 type Advanced struct {
+	FRR    *routing.Config `json:"frr,omitempty"`
 	VRRP   *VRRP           `json:"vrrp,omitempty"`
 	Uplink *Uplink         `json:"uplink,omitempty"`
 	Relay  *Relay          `json:"relay,omitempty"`
@@ -67,7 +71,7 @@ func (c Config) DHCP(name string) bool {
 	return c.Uplink != nil && c.Uplink.Mode == "dhcp" && c.Uplink.Interface == name
 }
 func (c Config) Extended() bool {
-	if c.VRRP != nil || c.Uplink != nil || c.Relay != nil || c.NTP != nil || len(c.RA)+len(c.ARP)+len(c.Cards) > 0 {
+	if c.FRR != nil || c.VRRP != nil || c.Uplink != nil || c.Relay != nil || c.NTP != nil || len(c.RA)+len(c.ARP)+len(c.Cards) > 0 {
 		return true
 	}
 	for _, l := range c.Interfaces {
@@ -78,6 +82,12 @@ func (c Config) Extended() bool {
 	return false
 }
 func (a Advanced) clone() Advanced {
+	if a.FRR != nil {
+		data, _ := json.Marshal(a.FRR)
+		a.FRR = new(routing.Config)
+		_ = json.Unmarshal(data, a.FRR)
+	}
+
 	if a.VRRP != nil {
 		v := *a.VRRP
 		a.VRRP = &v
@@ -124,6 +134,13 @@ func validIP4(s string) bool {
 	return e == nil && a.Is4() && a.IsGlobalUnicast()
 }
 func (c Config) validateAdvanced(members map[string]string) error {
+	if _, err := routing.Compile(c.FRR); err != nil {
+		return err
+	}
+	if c.FRR != nil && c.FRR.Enabled && c.FRR.MasterOnly && c.VRRP == nil {
+		return errors.New("FRR: для режима активного узла нужен VRRP")
+	}
+
 	links := c.Map()
 	valid := func(name string) bool {
 		return Name.MatchString(name) && name != "lo" && name != "default" && name != "all" && members[name] == ""

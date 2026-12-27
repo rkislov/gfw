@@ -142,6 +142,17 @@ func (s *Server) networkApply(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, result)
 }
 
+func (s *Server) networkFRR(w http.ResponseWriter, r *http.Request) {
+	var report netconfig.RoutingStatus
+	if s.AgentSocket != "" {
+		if err := agentclient.Call(r.Context(), s.AgentSocket, "GET", "/v1/network/frr?"+r.URL.Query().Encode(), nil, &report); err != nil {
+			s.agentError(w, err)
+			return
+		}
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	respond(w, 200, report)
+}
 func (s *Server) networkNTP(w http.ResponseWriter, r *http.Request) {
 	v := netconfig.ClockStatus{State: "unavailable"}
 	if s.AgentSocket != "" {

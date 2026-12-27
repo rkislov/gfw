@@ -13,7 +13,7 @@ import (
 
 func TestNativePluginLifecycle(t *testing.T) {
 	for _, ubuntu := range []bool{false, true} {
-		for _, id := range []string{"nginx", "haproxy"} {
+		for _, id := range []string{"nginx", "haproxy", "frr"} {
 			for _, prior := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/ubuntu=%t/existing=%t", id, ubuntu, prior), func(t *testing.T) {
 					plugin := "gfw-" + id

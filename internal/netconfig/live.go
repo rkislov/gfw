@@ -221,11 +221,6 @@ func (l Linux) live() (map[string]RuntimeLink, []RuntimeRoute, error) {
 			if textValue(r.Protocol) == "kernel" {
 				continue
 			}
-			// Protocol 186 is reserved for GFW-managed WAN routes. Its ECMP
-			// route has no single device, so it is reconciled by Multi-WAN.
-			if textValue(r.Protocol) == "bgp" && len(r.Multipath) > 0 {
-				continue
-			}
 			dst := r.Dst
 			if dst == "default" {
 				dst = "0.0.0.0/0"
@@ -247,7 +242,9 @@ func (l Linux) live() (map[string]RuntimeLink, []RuntimeRoute, error) {
 				}
 			}
 			if r.Dev == "" || len(r.Multipath) > 0 || (r.Type != "" && r.Type != "unicast") {
-				route.Protocol = "unsupported"
+				if !routingProtocol(route.Protocol) {
+					route.Protocol = "unsupported"
+				}
 			}
 			routes = append(routes, route)
 		}
@@ -262,4 +259,14 @@ func (l Linux) ProtectedLinks() ([]string, error) {
 		return nil, err
 	}
 	return protected(live, l.LAN)
+}
+
+// Dynamic routes belong to the routing daemon, including ECMP and blackholes.
+// Never claim a legacy proto 186 route just because it matches a static prefix.
+func routingProtocol(s string) bool {
+	switch s {
+	case "bgp", "186", "isis", "187", "ospf", "188", "rip", "189", "zebra", "11", "ospf6", "ripng", "ospfv3":
+		return true
+	}
+	return false
 }

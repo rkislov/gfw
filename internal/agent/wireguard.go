@@ -188,6 +188,9 @@ func (m *Manager) wireGuardSafety(c wireguard.Config) error {
 			}
 		}
 	}
+	if err := keepRoutingLinks(m.networkConfig(), wireguard.Active(m.wireGuardConfig()), active); err != nil {
+		return err
+	}
 	if m.j.FirewallConfig != nil {
 		for _, z := range m.j.FirewallConfig.Zones {
 			for _, name := range z.Interfaces {

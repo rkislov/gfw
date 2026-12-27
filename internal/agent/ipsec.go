@@ -248,6 +248,9 @@ func (m *Manager) ipsecSafety(c ipsec.Config) error {
 			return errors.New("UDP-порт IKE занят DNS/DHCP")
 		}
 	}
+	if err := keepRoutingLinks(m.networkConfig(), ipsec.Active(m.ipsecConfig()), active); err != nil {
+		return err
+	}
 	if m.j.FirewallConfig != nil {
 		old := ipsec.Active(m.ipsecConfig())
 		for _, z := range m.j.FirewallConfig.Zones {

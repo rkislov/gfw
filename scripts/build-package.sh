@@ -2,7 +2,7 @@
 set -eu
 cd "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 gfw_arch=${GFW_PACKAGE_ARCH:-$(go env GOARCH)}
-gfw_version=${GFW_PACKAGE_VERSION:-0.22.7-dev.67.2}
+gfw_version=${GFW_PACKAGE_VERSION:-0.22.7-dev.74}
 gfw_build=${GFW_PACKAGE_RELEASE:-1}
 case "$gfw_build" in ''|0*|*[!0-9]*) echo 'Invalid package release' >&2; exit 1;; esac
 gfw_target=${1:-altp10}
@@ -74,11 +74,12 @@ for engine in nginx haproxy; do
     plugin_flags="$plugin_flags -X github.com/rkislov/gfw/internal/update.${engine}SHA=${hash%% *}"
 done
 # Separate opt-in packages depend on vendor-maintained tools, never on a mirror executable.
-for integration in qemu-guest-agent open-vm-tools nut ndpi; do
+for integration in qemu-guest-agent open-vm-tools nut ndpi frr; do
     dependency=$integration
     case "$integration" in
         qemu-guest-agent) key=qemu ;;
         open-vm-tools) key=vmware ;;
+        frr) key=frr ;;
         ndpi) key=ndpi; dependency="libndpi.so.4.2()(64bit), python3"; if [ "$gfw_format" = deb ]; then dependency="libndpi4.2t64, python3"; fi ;;
         nut) key=nut; if [ "$gfw_format" = deb ]; then dependency=nut-client; fi ;;
     esac

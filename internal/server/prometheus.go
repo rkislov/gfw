@@ -233,6 +233,14 @@ func (s *Server) writePrometheus(sample metrics.Sample, readErr error) {
 
 func (e exposition) infrastructure(s *monitorMetrics) {
 	a := s.agent
+	if f := a.Routing; f != nil {
+		e.set("frr_up", f.Running)
+		e.set("frr_standby", f.Standby)
+		e.set("bgp_peers", f.Peers)
+		e.set("bgp_established", f.Up)
+		e.set("bgp_prefixes_received", f.Received)
+		e.set("bgp_prefixes_sent", f.Sent)
+	}
 	if a.Master != nil {
 		e.set("ha_vip_local", *a.Master)
 	}

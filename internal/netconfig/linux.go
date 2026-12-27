@@ -272,6 +272,14 @@ func (l Linux) prepareRuntime(c, old Config, s *Snapshot) error {
 		}
 	}
 	for _, r := range routes {
+		if routingProtocol(r.Protocol) {
+			for _, w := range c.Routes {
+				if w.Destination == r.Route.Destination && w.Metric == r.Route.Metric {
+					return errors.New("статический маршрут конфликтует с динамическим")
+				}
+			}
+			continue
+		}
 		if r.Protocol == "unsupported" {
 			return errors.New("расширенные маршруты main (multipath/blackhole/nexthop) требуют отдельного управления")
 		}
@@ -297,14 +305,18 @@ func (l Linux) prepareRuntime(c, old Config, s *Snapshot) error {
 			return err
 		}
 		var rows []struct {
-			Dev   string `json:"dev"`
-			Table any    `json:"table"`
+			Dev      string `json:"dev"`
+			Table    any    `json:"table"`
+			Protocol any    `json:"protocol"`
 		}
 		if err = json.Unmarshal(raw, &rows); err != nil {
 			return err
 		}
 		for _, r := range rows {
 			table := textValue(r.Table)
+			if id, err := strconv.Atoi(table); err == nil && id >= 42200 && id <= 42224 && textValue(r.Protocol) == "242" {
+				continue
+			}
 			if affected[r.Dev] && table != "" && table != "main" && table != "254" && table != "local" && table != "255" {
 				return errors.New("на интерфейсе есть маршруты дополнительных таблиц; изменение запрещено")
 			}
@@ -380,6 +392,9 @@ func (l Linux) reconcile(names []string, target []RuntimeLink, routes []RuntimeR
 	}
 	affected, protectedSet := set(names), set(protect)
 	for _, r := range currentRoutes {
+		if routingProtocol(r.Protocol) {
+			continue
+		}
 		if affected[r.Route.Interface] {
 			if err = l.cmd(routeArgs(r, "del")...); err != nil {
 				return err
@@ -522,7 +537,7 @@ func (l Linux) Activate(c, old Config) error {
 	}
 	routes := []RuntimeRoute{}
 	for _, r := range c.Routes {
-		routes = append(routes, RuntimeRoute{Route: r, Protocol: "186"})
+		routes = append(routes, RuntimeRoute{Route: r, Protocol: "245"})
 	}
 	if err = l.reconcile(before.Scope, target, routes, before.Protected); err != nil {
 		return err
@@ -660,7 +675,7 @@ func (l Linux) verifyRuntime(c Config) (bool, error) {
 	for _, want := range c.Routes {
 		found := false
 		for _, r := range routes {
-			if r.Route == want {
+			if !routingProtocol(r.Protocol) && r.Route == want {
 				found = true
 			}
 		}
@@ -670,6 +685,9 @@ func (l Linux) verifyRuntime(c Config) (bool, error) {
 	}
 	wantedLinks := c.Map()
 	for _, r := range routes {
+		if routingProtocol(r.Protocol) {
+			continue
+		}
 		if c.DHCP(r.Route.Interface) && (r.Protocol == "dhcp" || r.Protocol == "16") && family(r.Route.Destination) == "-4" {
 			continue
 		}

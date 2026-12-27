@@ -534,7 +534,7 @@ func Render(c Config) map[string]map[string]string {
 			if r.Gateway != "" {
 				line += " via " + r.Gateway
 			}
-			files[key] += fmt.Sprintf("%s dev %s metric %d proto 186\n", line, r.Interface, r.Metric)
+			files[key] += fmt.Sprintf("%s dev %s metric %d proto 245\n", line, r.Interface, r.Metric)
 		}
 		out[l.Name] = files
 	}

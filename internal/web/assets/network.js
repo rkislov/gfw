@@ -39,6 +39,7 @@ function networkRender() {
   const mw=networkSnapshot.config.multi_wan||{enabled:false,mode:'failover',interval_seconds:10,timeout_millis:1500,failure_count:3,recovery_count:2,wans:[]};
   $('multiwan-enabled').checked=!!mw.enabled;$('multiwan-mode').value=mw.mode||'failover';$('multiwan-interval').value=mw.interval_seconds||10;$('multiwan-timeout').value=mw.timeout_millis||1500;$('multiwan-failures').value=mw.failure_count||3;$('multiwan-recoveries').value=mw.recovery_count||2;
   renderWANConfig(mw);
+  routingUI.network();
   renderQueues(networkSnapshot.config.qos?.interfaces||[]);
   const config = networkSnapshot.config;
   renderAdvanced(config);

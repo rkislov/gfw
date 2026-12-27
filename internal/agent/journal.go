@@ -61,7 +61,7 @@ func (d *diskJournal) load() (journal, error) {
 	if err = json.Unmarshal(raw, &j); err != nil {
 		return j, err
 	}
-	if j.Version < 1 || j.Version > 26 {
+	if j.Version < 1 || j.Version > 27 {
 		return j, fmt.Errorf("unsupported journal version %d", j.Version)
 	}
 	if j.Pending != nil && ((j.Pending.Record.Kind == "network") != (j.Pending.Network != nil)) {
@@ -89,6 +89,15 @@ func (d *diskJournal) load() (journal, error) {
 	return j, nil
 }
 func (d *diskJournal) save(j journal) error {
+	if j.ServicesConfirmed != nil && len(j.ServicesConfirmed.DNS.ForwardZones) > 0 || j.Pending != nil && j.Pending.Services != nil && len(j.Pending.Services.Target.DNS.ForwardZones) > 0 {
+		j.Version = max(j.Version, 27)
+	}
+	if j.FirewallConfig.HasRoutingRules() || j.Pending != nil && j.Pending.FirewallConfig.HasRoutingRules() {
+		j.Version = max(j.Version, 27)
+	}
+	if j.NetworkConfirmed != nil && j.NetworkConfirmed.FRR != nil || j.Pending != nil && j.Pending.Network != nil && j.Pending.Network.Target.FRR != nil {
+		j.Version = max(j.Version, 27)
+	}
 	if j.OpenVPNConfirmed.HasSites() || j.Pending != nil && j.Pending.OpenVPN != nil && (j.Pending.OpenVPN.Target.HasSites() || j.Pending.OpenVPN.Previous.HasSites()) {
 		j.Version = max(j.Version, 26)
 	}

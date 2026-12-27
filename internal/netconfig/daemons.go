@@ -28,6 +28,9 @@ func (d daemon) unit() string {
 }
 func (a Advanced) daemons(netplan bool) []daemon {
 	var jobs []daemon
+	if a.FRR != nil && a.FRR.Enabled {
+		jobs = append(jobs, a.routingDaemon())
+	}
 	if a.VRRP != nil {
 		jobs = append(jobs, a.VRRP.daemon())
 	}
@@ -95,6 +98,9 @@ func (d daemon) preflight(ctx context.Context) error {
 	if _, err := tool(ctx, "systemctl", "show", "--property=Version", "--value"); err != nil {
 		return fmt.Errorf("служба systemd недоступна: %w", err)
 	}
+	if d.id == "frr" {
+		return d.frrPrepare(ctx, false)
+	}
 	if d.id == "pppoe" {
 		if info, err := os.Stat("/dev/ppp"); err != nil || info.Mode()&os.ModeCharDevice == 0 {
 			return errors.New("PPPoE: нужен /dev/ppp и поддержка PPP в ядре")
@@ -130,6 +136,9 @@ func (d daemon) stop(ctx context.Context) error {
 	return e
 }
 func (d daemon) start(ctx context.Context) error {
+	if d.id == "frr" {
+		return d.frrPrepare(ctx, true)
+	}
 	if d.id == "chrony" {
 		return d.applyClock(ctx, false)
 	}

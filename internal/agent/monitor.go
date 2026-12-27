@@ -10,14 +10,16 @@ import (
 
 	"github.com/rkislov/gfw/internal/metrics"
 	"github.com/rkislov/gfw/internal/monitor"
+	"github.com/rkislov/gfw/internal/netconfig"
 	"github.com/rkislov/gfw/internal/xdpguard"
 )
 
 type MonitorState struct {
-	VIP                string      `json:"vip,omitempty"`
-	VRID               int         `json:"vrid,omitempty"`
-	WAN                []WANStatus `json:"wan,omitempty"`
-	Master             *bool       `json:"master,omitempty"`
+	Routing            *netconfig.RoutingStatus `json:"routing,omitempty"`
+	VIP                string                   `json:"vip,omitempty"`
+	VRID               int                      `json:"vrid,omitempty"`
+	WAN                []WANStatus              `json:"wan,omitempty"`
+	Master             *bool                    `json:"master,omitempty"`
 	EVEDrops, NFQDrops *uint64
 
 	ETSource string `json:"et_source,omitempty"`
@@ -45,6 +47,17 @@ func registerMonitor(mux *http.ServeMux, m *Manager) {
 	}
 	mux.HandleFunc("GET /v1/monitor", func(w http.ResponseWriter, r *http.Request) {
 		s := m.monitorState()
+		if !s.Pending {
+			n := m.NetworkState()
+			if c := n.Confirmed.FRR; c != nil && c.Enabled && n.Pending == nil {
+				status := netconfig.RoutingReport(r.Context(), n.Confirmed.Advanced, "", "")
+				s.Routing = &status
+				s.Checks = append(s.Checks, monitor.Probe("frr", "FRRouting", true, status.Running, status.Error))
+				if len(c.Peers) > 0 && !status.Standby {
+					s.Checks = append(s.Checks, monitor.Probe("bgp", "Соседи BGP", true, status.Up == len(c.Peers) && status.Error == "", fmt.Sprintf("Установлено %d из %d", status.Up, len(c.Peers))))
+				}
+			}
+		}
 		jsonResponse(w, 200, s)
 	})
 	mux.HandleFunc("POST /v1/monitor/restart", func(w http.ResponseWriter, r *http.Request) {

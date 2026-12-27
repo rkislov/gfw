@@ -487,10 +487,10 @@ func (m *Manager) rollback(reason string) (Record, error) {
 			err = errors.New("network recovery backend is disabled")
 		} else {
 			err = m.network.Restore(p.Network.Previous)
-			if err == nil && !p.Network.clockOnly() {
+			if err == nil && !p.Network.unchangedLinks() {
 				err = m.activateWAN(m.networkConfig(), p.Network.Target)
 			}
-			if err == nil && !p.Network.clockOnly() {
+			if err == nil && !p.Network.unchangedLinks() {
 				err = m.restartNetworkConsumers()
 			}
 		}

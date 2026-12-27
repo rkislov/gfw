@@ -20,12 +20,12 @@ import (
 // binaries can be installed. Declarative mirrors cannot supply these IDs.
 var exporterSHA string // digest of the package bundled with gfw-agent
 
-var nginxSHA, haproxySHA, qemuSHA, vmwareSHA, nutSHA, ndpiSHA string
+var nginxSHA, haproxySHA, qemuSHA, vmwareSHA, nutSHA, ndpiSHA, frrSHA string
 
 // Only these packages may be requested through the privileged updater.
 var bundled = map[string]*string{
 	"nginx": &nginxSHA, "haproxy": &haproxySHA, "prometheus": &exporterSHA,
-	"qemu-guest-agent": &qemuSHA, "open-vm-tools": &vmwareSHA, "nut": &nutSHA, "ndpi": &ndpiSHA,
+	"qemu-guest-agent": &qemuSHA, "open-vm-tools": &vmwareSHA, "nut": &nutSHA, "ndpi": &ndpiSHA, "frr": &frrSHA,
 }
 
 func (pm packageManager) engine(id string) string {
@@ -169,7 +169,7 @@ func (m *manager) serviceInfo() (serviceView, error) {
 	if err != nil {
 		return view, err
 	}
-	for _, id := range []string{"nginx", "haproxy", "prometheus", "qemu-guest-agent", "open-vm-tools", "nut", "ndpi"} {
+	for _, id := range []string{"nginx", "haproxy", "prometheus", "qemu-guest-agent", "open-vm-tools", "nut", "ndpi", "frr"} {
 		entry := serviceEntry{ID: id, Installed: pkgs["gfw-"+id], Engine: pkgs[pm.engine(id)], Release: m.Current.Version}
 		entry.Upgradeable, entry.Conflict = pluginUpdate(m.Current, entry.Installed)
 		if pm.guestUnit(id) != "" {
@@ -215,7 +215,9 @@ func (m *manager) startServiceTask(id string, action string, actor string) error
 		var msg string
 		var err error
 		if action == "/plugins/remove" {
-			if id == "ndpi" {
+			if id == "frr" {
+				msg, err = removeFRR(pm)
+			} else if id == "ndpi" {
 				msg, err = removeNDPI(pm)
 			} else {
 				msg, err = pm.remove(id)
@@ -349,7 +351,7 @@ func (pm packageManager) applyPackage(id, path string, p Platform, upgrade bool)
 	}
 	unit := id + ".service"
 	masked := false
-	if proxy.ValidEngine(id) && before[id] == "" {
+	if (proxy.ValidEngine(id) || id == "frr") && before[id] == "" {
 		state, err := pm.run(systemctl, "show", "--property=LoadState", "--value", unit)
 		if err != nil || state != "not-found" && state != "masked" {
 			return "", errors.New("проверьте существующую службу " + unit)
@@ -459,7 +461,7 @@ func (pm packageManager) remove(id string) (string, error) {
 		}
 		automatic := strings.Fields(auto)
 		stockInUse := false
-		if _, ok := owned[id]; ok && proxy.ValidEngine(id) {
+		if _, ok := owned[id]; ok && (proxy.ValidEngine(id) || id == "frr") {
 			active, err := pm.run(systemctl, "show", "--property=ActiveState", "--value", id+".service")
 			if err != nil {
 				return "", err

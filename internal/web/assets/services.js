@@ -25,6 +25,7 @@ function serviceCapture(){if(!servicesSnapshot)return;const c=servicesSnapshot.c
 }
 function servicesRender(){dnsBlocks.load(servicesSnapshot);if(typeof renderFeedConsumers==="function")renderFeedConsumers();if(!servicesSnapshot)return;const c=servicesSnapshot.config;
  for(const[id,o]of [['dns-form',c.dns],['dhcp-form',c.dhcp]]){const f=$(id);for(const[k,v]of Object.entries(o)){const input=f.elements[k];if(!input)continue;if(input.type==='checkbox')input.checked=!!v;else input.value=Array.isArray(v)?v.join('\n'):v;}}
+ routingUI.dns();
  const zones = (c.dns.zones || []).map(zone => {
    const edit = () => {
      const f = $('dns-zone-form');

@@ -215,7 +215,12 @@ func (b ExtendedBackend) Prepare(c, old Config) (Snapshot, Plan, error) {
 			p.Actions = append(p.Actions, "Системная "+d.unit()+" · применить источники и подсети GFW, сохранить файлы ОС")
 			p.Warnings = append(p.Warnings, "При удалении профиля NTP вернутся источники и настройки chrony из ОС.")
 		} else {
-			p.Actions = append(p.Actions, "Запустить "+d.unit())
+			if d.id == "frr" {
+				p.Actions = append(p.Actions, fmt.Sprintf("FRRouting · Router ID %s · соседей BGP %d · интерфейсов протоколов %d", c.FRR.RouterID, len(c.FRR.Peers), len(c.FRR.Links)))
+				p.Warnings = append(p.Warnings, "При перезапуске FRR соседства устанавливаются заново. Доступ для протоколов задаётся правилами МСЭ.")
+			} else {
+				p.Actions = append(p.Actions, "Запустить "+d.unit())
+			}
 		}
 	}
 	for _, d := range b.jobs(old.Advanced) {
@@ -450,6 +455,9 @@ func (b ExtendedBackend) Verify(c Config) error {
 }
 func (b ExtendedBackend) verifyExtras(ctx context.Context, a Advanced) error {
 	for _, d := range b.jobs(a) {
+		if d.id == "frr" && !d.frrReady(ctx) {
+			return errors.New("FRR: нет связи с выбранными демонами")
+		}
 		if d.id == "chrony" {
 			profile, err := currentClockFile()
 			if err != nil || profile == nil || !strings.HasSuffix(profile.Body, strings.Join(d.args, "\n")+"\n") {

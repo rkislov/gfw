@@ -162,6 +162,9 @@ func ruleMatch(c Config, r Rule, proto string) []string {
 	address("daddr", r.Destination, r.DestinationGroup, r.DestinationInvert)
 	if proto != "any" {
 		v := proto
+		if v == "ospf" {
+			v = "89"
+		}
 		if v == "vrrp" {
 			v = "112"
 		}
@@ -409,6 +412,7 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 	}
 	emitLimits(&b, c, tag, revision)
 	emitScheduleSets(&b, c, time.Now())
+	emitGateways(&b, c)
 	feedSets := emitFeedSets(&b, c.SecurityFeed)
 	for _, chain := range []string{"input", "forward", "output"} {
 		verdict := "drop"

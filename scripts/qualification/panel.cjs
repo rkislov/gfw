@@ -45,6 +45,45 @@ const go=async key=>{
 const shot=async n=>{
  if(process.env.GFW_TEST_SHOTS)await p.screenshot({path:path.join(process.env.GFW_TEST_SHOTS,n+'.png')});
 };
+await go('frr');
+await p.waitForFunction(()=>!!networkSnapshot);
+await fill('#frr-settings [name=router_id]','10.0.0.1');
+await p.check('#frr-settings [name=enabled]');
+await go('bgp');
+await fill('#frr-bgp [name=asn]','65001');
+await click('[aria-label="Добавить · Соседи BGP"]');
+await fill('#routing-peers-form [name=address]','198.51.100.1');
+await fill('#routing-peers-form [name=asn]','65002');
+await click('#routing-peers-form button');
+await p.waitForSelector('#routing-peers td');
+assert.equal(await p.evaluate(()=>networkSnapshot.config.frr.peers[0].asn),65002);
+await p.evaluate(()=>api('/network/plan',{method:'POST',body:JSON.stringify(networkSnapshot.config)}));
+await shot('routing-bgp');
+for(const k of ['ospf','ospf6','rip','isis','bfd','routeMaps','routeDiag'])await go(k);
+await p.evaluate(async()=>{networkDirty=false;await refreshNetwork()});
+await go('dnsForward');
+await p.waitForFunction(()=>!!servicesSnapshot);
+await click('[aria-label="Добавить · Зона пересылки"]');
+await fill('#routing-forward_zones-form [name=domain]','HQ.Example.');
+await fill('#routing-forward_zones-form [name=servers]','10.1.1.1');
+await click('#routing-forward_zones-form button');
+assert.deepEqual(await p.evaluate(()=>dnsBlocks.payload().dns.forward_zones),[{domain:'hq.example',servers:['10.1.1.1:53']}]);
+await p.evaluate(()=>api('/services/plan',{method:'POST',body:JSON.stringify(dnsBlocks.payload())}));
+await shot('dns-forwarding');
+await p.evaluate(async()=>{servicesDirty=false;await refreshServices()});
+await go('firewall');
+assert.deepEqual(await p.evaluate(()=>{
+ const old=networkState;
+ networkState={confirmed:{multi_wan:{enabled:true,wans:[{interface:'eth0',name:'ISP'}],groups:[{name:'backup',family:4}]}}};
+ openRule();
+ const form=$('rule-form'), fields=form.elements;
+ fields.chain.value='forward';fields.action.value='accept';syncRuleForm();
+ fields.gateway.value='group:backup';
+ fields.gateway.dispatchEvent(new Event('change'));
+ const ret=[new FormData(form).get('gateway'),fields.destination_zone.disabled,...Array.from(fields.gateway.options,o=>o.value)];
+ $('rule-editor').close();
+ networkState=old;routingUI.gateways();return ret;
+}),['group:backup',true,'','wan:eth0','group:backup']);
 const units=await p.evaluate(()=>({
  sizes:[null,undefined,'',0,1023,1024,2**20-1,2**20,2**30,2**40,2**50,2**60].map(dataUnits.size),
  exact:dataUnits.bytes('18446744073709551615').title.replace(/\s/g,''),
@@ -247,7 +286,11 @@ await fill('#source-country','RU');
 assert.ok(!await p.isVisible('#source-url'));
 await p.keyboard.press('Escape');
 await go('ports');
-assert.equal(await p.locator('#system-services tbody tr').count(),22);
+assert.equal(await p.locator('#system-services tbody tr').count(),25);
+assert.match(await p.innerText('#system-services'),/BGP/);
+await click('#system-services .list-pages button:last-child');
+assert.equal(await p.locator('#system-services tbody tr').count(),1);
+await click('#system-services .list-pages button:first-of-type');
 assert.match(await p.innerText('#system-services'),/DHCPv6/);
 await shot('system-services');
 await click('#system-services [aria-label="Создать копию · DNS"]');

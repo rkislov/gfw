@@ -607,6 +607,13 @@ func Handler(m *Manager) http.Handler {
 		}
 		jsonResponse(w, 200, clients)
 	})
+	mux.HandleFunc("GET /v1/network/frr", func(w http.ResponseWriter, r *http.Request) {
+		var a netconfig.Advanced
+		if m != nil {
+			a = m.runningRouting()
+		}
+		jsonResponse(w, 200, netconfig.RoutingReport(r.Context(), a, r.URL.Query().Get("view"), r.URL.Query().Get("peer")))
+	})
 	mux.HandleFunc("GET /v1/network/ntp", func(w http.ResponseWriter, r *http.Request) {
 		if m == nil {
 			jsonResponse(w, 200, netconfig.ClockStatus{State: "unavailable"})

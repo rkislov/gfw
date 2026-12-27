@@ -3,6 +3,7 @@
 package agent
 
 import (
+	"github.com/rkislov/gfw/internal/policy"
 	"net"
 	"os"
 	"runtime"
@@ -120,6 +121,20 @@ func TestWANIsolated(t *testing.T) {
 	route(netlink.RouteGetOptions{}, "192.0.2.1")
 	route(netlink.RouteGetOptions{Iif: "lan0", SrcAddr: net.ParseIP("10.0.0.3")}, "198.51.100.1")
 	t.Log("LAN policy selects group B")
+	route(netlink.RouteGetOptions{Iif: "lan0", SrcAddr: net.ParseIP("10.0.0.3"), Mark: policy.GatewayMark("wan:wan0")}, "192.0.2.1")
+	route(netlink.RouteGetOptions{Iif: "lan0", SrcAddr: net.ParseIP("10.0.0.3"), Mark: policy.GatewayMark("group:B")}, "198.51.100.1")
+	t.Log("firewall marks select WAN or group ahead of policy")
+	_, prefix, _ := net.ParseCIDR("203.0.113.0/24")
+	bgp := netlink.Route{Dst: prefix, Gw: net.ParseIP("198.51.100.1"), Protocol: 186, Priority: 20}
+	must(netlink.RouteAdd(&bgp))
+	sync()
+	route(netlink.RouteGetOptions{Mark: policy.GatewayMark("wan:wan0")}, "198.51.100.1")
+	must(installWAN(wanPlan{}))
+	route(netlink.RouteGetOptions{}, "198.51.100.1")
+	must(netlink.RouteDel(&bgp))
+	sync()
+	t.Log("BGP retained during Multi-WAN reconciliation and cleanup")
+
 	route(netlink.RouteGetOptions{SrcAddr: net.ParseIP("198.51.100.2")}, "198.51.100.1")
 	for _, w := range mw.WANs {
 		must(probeWAN(w, time.Second).err)

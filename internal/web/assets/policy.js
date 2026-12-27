@@ -150,12 +150,14 @@ function syncRuleForm(){
  for(const [group,direct]of [['source_group','source'],['destination_group','destination']]){f.elements[direct].disabled=!!f.elements[group].value;if(f.elements[group].value)f.elements[direct].value='';}
  const service=!!f.elements.service.value;f.elements.protocol.disabled=service;f.elements.destination_port.disabled=service || !['tcp','udp'].includes(f.elements.protocol.value);
  if(f.elements.destination_port.disabled)f.elements.destination_port.value='';if(service){f.elements.protocol.value='any';f.elements.destination_port.value='';}
- f.elements.destination_zone.disabled=f.elements.chain.value==='input';if(f.elements.destination_zone.disabled)f.elements.destination_zone.value='';
+ $('gateway-choice').hidden=f.elements.chain.value!=='forward'||f.elements.action.value!=='accept';
+ f.elements.gateway.disabled=$('gateway-choice').hidden;
+ f.elements.destination_zone.disabled=f.elements.chain.value==='input'||(!f.elements.gateway.disabled&&!!f.elements.gateway.value);if(f.elements.destination_zone.disabled)f.elements.destination_zone.value='';
  f.elements.source_zone.disabled=f.elements.chain.value==='output';if(f.elements.source_zone.disabled)f.elements.source_zone.value='';
  const transport = service ? systemObjects.protocol(f.elements.service.value) : f.elements.protocol.value;
  const inspected=syncInspection(f,transport);
  layer7.sync(transport);
- const allowed = !$('l7-on').checked && !inspected && f.elements.chain.value === 'forward' && f.elements.action.value === 'accept' && ['tcp','udp','tcp_udp'].includes(transport);
+ const allowed = (f.elements.gateway.disabled||!f.elements.gateway.value) && !$('l7-on').checked && !inspected && f.elements.chain.value === 'forward' && f.elements.action.value === 'accept' && ['tcp','udp','tcp_udp'].includes(transport);
  const fast = f.elements.flow_policy.querySelector('option[value="fast"]');
  fast.disabled = !allowed;
  if (!allowed && f.elements.flow_policy.value === 'fast') f.elements.flow_policy.value = 'normal';
@@ -170,7 +172,7 @@ function syncRuleForm(){
  $('log-mode-note').textContent=[note,'Режим влияет только на журнал правила. Проверки Suricata, счётчики и общий журнал conntrack работают отдельно.'].filter(Boolean).join(' ');
  syncRuleVisual();
 }
-for(const name of ['service','source_group','destination_group','chain','protocol','action','flow_policy','log_mode','inspection_mode','family','https_files','inspection_signatures','inspection_files'])$('rule-form').elements[name].addEventListener('change',syncRuleForm);
+for(const name of ['gateway','service','source_group','destination_group','chain','protocol','action','flow_policy','log_mode','inspection_mode','family','https_files','inspection_signatures','inspection_files'])$('rule-form').elements[name].addEventListener('change',syncRuleForm);
 for (const button of document.querySelectorAll('[data-rule-chain]')) {
   const kind = button.dataset.ruleChain;
   button.title = directions[kind];

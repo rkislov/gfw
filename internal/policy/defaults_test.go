@@ -5,7 +5,7 @@ import "testing"
 func TestLockedGroups(t *testing.T) {
 	c := Default()
 	c.ServiceGroups = append([]ServiceGroup(nil), SystemServices...)
-	if len(c.ServiceGroups) != 22 || len(SystemLists) != 13 {
+	if len(c.ServiceGroups) != 26 || len(SystemLists) != 13 {
 		t.Fatal("missing builtins")
 	}
 	for _, l := range SystemLists {

@@ -86,8 +86,9 @@ const panelNav = (() => {
     netdiag:{ping:'Ping',traceroute:'Traceroute',dnslookup:'DNS Lookup',neighbors:'ARP / NDP',liveroutes:'Таблица маршрутов',vpncheck:'Диагностика VPN'},
     network:{assignments:'Назначения и адреса',uplink:'Подключение WAN',vip:'Виртуальные IP',vrrp:'Отказоустойчивость HA',arp:'Статический ARP',cards:'Сетевые карты',network:'Обзор интерфейсов'},
     netservices:{relay:'DHCP Relay',ntp:'Служба времени NTP',ra:'IPv6 RA'},
+    dynamic:{frr:'FRRouting',bgp:'BGP',ospf:'OSPFv2',ospf6:'OSPFv3',rip:'RIP / RIPng',isis:'IS-IS',bfd:'BFD',routeMaps:'Фильтры и политики',routeDiag:'Диагностика FRR'},
     routing:{multiwan:'Шлюзы',wanGroups:'Группы шлюзов',wanRules:'Правила маршрутизации',routes:'Статические маршруты'},
-    dns:{dns:'Настройки DNS',dnsblocks:'Блокировки DNS',zones:'Локальные зоны',queries:'Запросы DNS'},
+    dns:{dns:'Настройки DNS',dnsForward:'Условная пересылка DNS',dnsblocks:'Блокировки DNS',zones:'Локальные зоны',queries:'Запросы DNS'},
     dhcp:{dhcp:'Настройки DHCP',pools:'Пулы и резервации',leases:'Аренды DHCP'},
     wireguard:{wireguard:'Туннели WireGuard',peers:'Пиры и трафик',wgdevice:'Подключить устройство'},
     openvpn:{openvpn:'Экземпляры OpenVPN',profiles:'Профили клиентов',sessions:'Сеансы OpenVPN',ovpnlog:'Журнал OpenVPN'},
@@ -99,7 +100,7 @@ const panelNav = (() => {
   for (const [key,label] of Object.entries({health:'Загрузка системы',bandwidth:'Трафик и XDP',running:'Состояние служб',incidents:'История событий',notifications:'Уведомления и восстановление'})) titles[key]=[label,''];
   for (const [module,items] of Object.entries(modules)) {
     for (const [key,label] of Object.entries(items)) {
-      views[key] = ['dns','dhcp'].includes(module) ? 'services' : ['routing','netservices'].includes(module) ? 'network' : module;
+      views[key] = ['dns','dhcp'].includes(module) ? 'services' : ['routing','netservices','dynamic'].includes(module) ? 'network' : module;
       if (!titles[key]) titles[key] = [label,''];
     }
   }
@@ -141,7 +142,7 @@ const panelNav = (() => {
     ['chart','Отчёты',{security:'Центр безопасности',health:'Система',bandwidth:'Трафик и XDP',analytics:'Аналитика трафика',queries:'Запросы DNS'}],
     ['system','Система',{
       updates:'Обновления', plugins:'Плагины', 'Доступ':{access:'Роли и сеансы',users:'Пользователи и вход'}, 'Конфигурация':{setup:'Мастер подключения',backups:'Резервные копии',backupSchedule:'Расписание копий',backupHistory:'История изменений'},
-      'Маршрутизация':modules.routing, 'Производительность':{adapters:'Сетевые адаптеры',sysctl:'Ядро Linux',accelerators:'Ускорители'},'Настройки':{logsettings:'Сбор и ClickHouse'},
+      'Маршрутизация':modules.routing,'Динамическая маршрутизация':modules.dynamic, 'Производительность':{adapters:'Сетевые адаптеры',sysctl:'Ядро Linux',accelerators:'Ускорители'},'Настройки':{logsettings:'Сбор и ClickHouse'},
       'Доверие':{pki:'Сертификаты и ACME'}, 'Журналы':{journal:'Журнал действий',audit:'Аудит и SIEM'},
       'Диагностика':{readiness:'Готовность системы',running:'Состояние служб',incidents:'История событий',notifications:'Уведомления и восстановление'}
     }],
@@ -155,7 +156,7 @@ const panelNav = (() => {
     }],
     ['vpn','VPN',{IPsec:modules.ipsec,OpenVPN:modules.openvpn,WireGuard:modules.wireguard}],
     ['services','Службы',{
-      'DHCP · GoDHCP':modules.dhcp,relay:modules.netservices.relay, 'NTP':{ntp:modules.netservices.ntp,ntplog:'Журнал запросов NTP'},ra:modules.netservices.ra, 'DNS · GoDNS':{dns:modules.dns.dns,dnsblocks:modules.dns.dnsblocks,zones:modules.dns.zones},
+      'DHCP · GoDHCP':modules.dhcp,relay:modules.netservices.relay, 'NTP':{ntp:modules.netservices.ntp,ntplog:'Журнал запросов NTP'},ra:modules.netservices.ra, 'DNS · GoDNS':{dns:modules.dns.dns,dnsForward:modules.dns.dnsForward,dnsblocks:modules.dns.dnsblocks,zones:modules.dns.zones},
       'Suricata · IDS / IPS':modules.ids,'TLS':{tlslog:'Метаданные TLS',tlsproxy:'HTTPS-инспекция'}, feed:'Security Feed',fess:'Reverse proxy и WAF', nginx:'Nginx', haproxy:'HAProxy'
     }]
   ];

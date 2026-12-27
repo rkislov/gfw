@@ -7,6 +7,7 @@ import (
 
 	"github.com/rkislov/gfw/internal/netconfig"
 	"github.com/rkislov/gfw/internal/policy"
+	"github.com/rkislov/gfw/internal/routing"
 )
 
 type fakeNetwork struct {
@@ -268,6 +269,27 @@ func TestClockChangeKeepsPacketPath(t *testing.T) {
 	}
 	n.Target.Cards = []netconfig.Card{{Interface: "eth0"}}
 	if n.clockOnly() || !affectsFlow(&pending{Network: n}) {
+		t.Fatal("NIC change missed")
+	}
+}
+
+func TestRoutingTrial(t *testing.T) {
+	n := &networkPending{Previous: netconfig.Snapshot{Extra: &netconfig.ExtraSnapshot{KeepBase: true}}, Target: netconfig.Empty()}
+	n.Target.FRR = &routing.Config{Enabled: true, Links: []routing.Link{{Interface: "wg0", Protocol: "ospf"}}}
+	m := Manager{}
+	m.j.Pending = &pending{Network: n, Record: Record{Status: "pending"}}
+	if !n.unchangedLinks() || n.clockOnly() || m.runningRouting().FRR == nil {
+		t.Fatal("trial must preserve interfaces and be visible")
+	}
+	if keepRoutingLinks(n.Target, map[string]int{"wg0": 1}, nil) == nil {
+		t.Fatal("cannot remove active routing link")
+	}
+	m.j.Pending = nil
+	if m.runningRouting().FRR != nil {
+		t.Fatal("trial remained after rollback")
+	}
+	n.Target.Cards = []netconfig.Card{{Interface: "eth0"}}
+	if n.unchangedLinks() {
 		t.Fatal("NIC change missed")
 	}
 }

@@ -52,6 +52,7 @@
   <script src="/assets/multiwan.js" defer></script>
   <script src="/assets/ntp.js" defer></script>
   <script src="/assets/advanced.js" defer></script>
+  <script src="/assets/routing.js" defer></script>
 </head>
 <body class="bg-slate-50 text-slate-900 antialiased">
   <section id="login" class="min-h-screen grid place-items-center p-6">
@@ -402,6 +403,7 @@
               <canvas id="overview-link-chart" class="block h-36 w-full" role="img" aria-label="Входящий и исходящий трафик за две минуты"></canvas>
               <p id="overview-link-note" class="mt-2 text-xs text-slate-500">Собираем замеры…</p>
             </section>
+            <section data-widget="routing" data-title="Динамическая маршрутизация" class="min-w-0 rounded-xl border border-slate-200 bg-white p-5"><div class="module-title"><h2>Динамическая маршрутизация</h2><a href="#routeDiag" class="ops-action">Диагностика</a></div><div id="overview-routing" class="mt-3 text-sm text-slate-600">Загрузка…</div></section>
             <section data-widget="wan" data-title="Шлюзы и Multi-WAN" class="min-w-0 rounded-xl border border-slate-200 bg-white p-5 xl:col-span-2">
  <div class="module-title"><h2>Шлюзы и Multi-WAN</h2><a class="text-link" href="#multiwan">Настроить ↗</a></div>
  <div id="overview-wan" class="table-wrap"></div>
@@ -491,6 +493,26 @@
 <section data-view="arp" id="advanced-arp" class="module-panel"></section>
 <section data-view="cards" id="advanced-cards" class="module-panel"></section>
 <section data-view="relay" id="advanced-relay" class="module-panel"></section>
+<section data-view="frr bgp ospf ospf6 rip isis bfd routeMaps routeDiag" id="routing-panel" class="grid gap-4">
+<div class="module-panel"><div class="module-title"><h2>FRRouting</h2><a href="#plugins" class="ops-action">Системные плагины</a></div>
+<p id="frr-status" class="mt-2 text-sm" role="status">Запрашиваем состояние…</p>
+<p class="mt-2 text-sm text-slate-600">Состояние относится к работающей конфигурации. Изменения входят в общую ревизию сети. До подтверждения проверьте доступ через VPN и WAN.</p></div>
+<div data-view="frr" class="module-panel"><h2>Основные параметры</h2>
+<div id="frr-settings" class="mt-4 grid gap-4 sm:grid-cols-2">
+<label><input name="enabled" type="checkbox"> Включить FRR</label><label><input name="master_only" type="checkbox"> Только на активном узле VRRP</label>
+<label>Router ID<input name="router_id" placeholder="10.0.0.1"></label></div>
+<p class="mt-3 text-sm text-slate-600">Настройте протоколы на отдельных вкладках. Разрешите обмен только с нужными соседями в правилах МСЭ. Установка плагина сама по себе не включает обмен маршрутами.</p></div>
+<div data-view="bgp" class="module-panel"><h2>Локальная автономная система</h2><div class="mt-4 grid gap-4 sm:grid-cols-2" id="frr-bgp">
+<label>Локальная AS<input type="number" min="1" max="4294967295" name="asn" placeholder="65001"></label>
+<label>Максимум путей ECMP<input type="number" min="1" max="64" name="paths" placeholder="По умолчанию FRR"></label>
+<label>Анонсируемые сети, по одной на строку<textarea name="networks" placeholder="192.0.2.0/24"></textarea></label>
+<p class="text-sm text-slate-600">Без Route Map приём и передача префиксов запрещены. Сначала настройте фильтры. Для iBGP укажите AS этого шлюза, для eBGP — AS соседа.</p></div></div>
+<div data-view="isis" class="module-panel"><label id="frr-isis">NET для IS-IS · Level 2<input name="net" placeholder="49.0001.0000.0000.0001.00"></label></div>
+<div data-view="routeDiag" class="module-panel">
+<div class="module-title"><h2>Диагностика FRR</h2><button class="control" id="frr-refresh">Обновить</button></div>
+<div class="grid gap-3 sm:grid-cols-2"><label>Отчёт<select id="frr-view"></select></label><label id="frr-neighbor-label" hidden>Сосед BGP<select id="frr-neighbor"></select></label></div>
+<pre id="frr-output" class="mt-4 overflow-auto text-sm" aria-live="polite"></pre></div>
+</section>
 <section data-view="ntp" id="advanced-ntp">
   <section class="module-panel">
     <div class="module-title"><h2 id="ntp-provider">Служба времени</h2><span id="ntp-health" class="wan-badge" role="status">Получаем данные…</span></div>
@@ -693,8 +715,12 @@
 <div class="grid place-items-center text-3xl text-teal-700" aria-hidden="true">→</div>
 <section class="rounded-xl border border-slate-200 bg-slate-50 p-4"><div class="inspection-heading"><h3 class="font-semibold">Куда</h3><label class="rule-invert" title="Исключить адрес или группу назначения"><input type="checkbox" name="destination_invert" aria-label="Инверсия адреса назначения"> НЕ</label></div><p class="mt-1 text-xs text-slate-500">Сеть, адрес или сам межсетевой экран</p><div class="mt-3 space-y-3"><label>Сетевая зона<select name="destination_zone" data-policy-zone aria-label="Зона назначения"></select></label><label>Группа адресов<select name="destination_group" data-policy-address aria-label="Группа адресов назначения"></select></label><label>Или IP/CIDR<input name="destination" placeholder="Пусто — любой адрес" spellcheck="false"></label></div></section>
 </div></div>
-<div class="grid gap-4 lg:grid-cols-[1fr_auto]"><section class="rounded-xl border border-slate-200 p-4"><h3 class="font-semibold">Сервис</h3><div class="mt-3 flex flex-wrap gap-2"><button type="button" data-service-preset="any" class="rounded-full border px-3 py-1.5 text-sm hover:bg-slate-50">Любой сервис</button><button type="button" data-service-preset="https" class="rounded-full border px-3 py-1.5 text-sm hover:bg-slate-50">HTTPS · 443</button><button type="button" data-service-preset="http" class="rounded-full border px-3 py-1.5 text-sm hover:bg-slate-50">HTTP · 80</button><button type="button" data-service-preset="dns" class="rounded-full border px-3 py-1.5 text-sm hover:bg-slate-50">DNS · 53</button><button type="button" data-service-preset="ssh" class="rounded-full border px-3 py-1.5 text-sm hover:bg-slate-50">SSH · 22</button></div><div class="mt-4 grid gap-3 sm:grid-cols-3"><label>Готовая группа сервисов<select name="service" data-policy-service aria-label="Группа сервисов"></select></label><label>Протокол<select name="protocol"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="any">Любой</option><option value="icmp">ICMP (IPv4)</option><option value="vrrp">VRRP (112)</option><option value="icmpv6">ICMPv6</option></select></label><label>Порт назначения<input name="destination_port" type="number" min="1" max="65535" placeholder="Любой порт"></label></div></section>
+<div class="grid gap-4 lg:grid-cols-[1fr_auto]"><section class="rounded-xl border border-slate-200 p-4"><h3 class="font-semibold">Сервис</h3><div class="mt-3 flex flex-wrap gap-2"><button type="button" data-service-preset="any" class="rounded-full border px-3 py-1.5 text-sm hover:bg-slate-50">Любой сервис</button><button type="button" data-service-preset="https" class="rounded-full border px-3 py-1.5 text-sm hover:bg-slate-50">HTTPS · 443</button><button type="button" data-service-preset="http" class="rounded-full border px-3 py-1.5 text-sm hover:bg-slate-50">HTTP · 80</button><button type="button" data-service-preset="dns" class="rounded-full border px-3 py-1.5 text-sm hover:bg-slate-50">DNS · 53</button><button type="button" data-service-preset="ssh" class="rounded-full border px-3 py-1.5 text-sm hover:bg-slate-50">SSH · 22</button></div><div class="mt-4 grid gap-3 sm:grid-cols-3"><label>Готовая группа сервисов<select name="service" data-policy-service aria-label="Группа сервисов"></select></label><label>Протокол<select name="protocol"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="any">Любой</option><option value="icmp">ICMP (IPv4)</option><option value="vrrp">VRRP (112)</option><option value="ospf">OSPF (89)</option><option value="icmpv6">ICMPv6</option></select></label><label>Порт назначения<input name="destination_port" type="number" min="1" max="65535" placeholder="Любой порт"></label></div></section>
 <div><p class="mb-2 text-sm font-medium">Действие</p><input name="action" type="hidden" value="accept"><div class="grid gap-2"><button type="button" data-rule-action="accept" class="min-w-36 rounded-lg border px-4 py-2 text-sm">✓ Разрешить</button><button type="button" data-rule-action="drop" class="min-w-36 rounded-lg border px-4 py-2 text-sm">× Блокировать</button><button type="button" data-rule-action="reject" class="min-w-36 rounded-lg border px-4 py-2 text-sm">↩ Отклонить</button></div></div></div>
+<section id="gateway-choice" class="rounded-xl border border-slate-200 p-4">
+<label>Условная маршрутизация · шлюз или группа Multi-WAN<select name="gateway"><option value="">По таблице маршрутизации</option></select></label>
+<p class="mt-2 text-xs text-slate-600" id="gateway-hint">Для разрешённого транзита из LAN, VPN или DMZ. Выберите IPv4 или IPv6, оставьте зону назначения пустой. Более точные маршруты к LAN и VPN сохраняются.</p>
+<a class="ops-action" href="#dnsForward" target="_blank" rel="noopener">Условная пересылка DNS ↗</a></section>
 <fieldset id="layer7" class="rounded-xl border border-slate-200 p-4" hidden>
   <div class="inspection-heading">
     <h3 class="font-semibold">Приложения · nDPI</h3>
@@ -1013,7 +1039,9 @@
         <section id="page-services" class="page" hidden>
  <div class="rounded-xl border border-slate-200 bg-white p-5" data-settings="services"><h2 class="text-lg font-semibold">Настройки DNS и DHCP</h2><p class="mt-2 text-sm leading-6 text-slate-500">DNS и DHCP сохраняются и применяются вместе. Доступ клиентов задаётся в правилах межсетевого экрана.</p><p id="services-state" class="mt-3 text-sm"></p><p id="services-runtime" class="mt-2 text-sm text-slate-500"></p><div class="mt-4 flex flex-wrap items-center gap-3"><label>До отката, с<input id="services-timeout" type="number" min="30" max="600" value="120"></label><button id="services-save" class="rounded-lg border border-teal-700 px-4 py-2 text-sm text-teal-800">Сохранить</button><button id="services-plan" class="rounded-lg border border-slate-300 px-4 py-2 text-sm">Проверить</button><button id="services-apply" class="rounded-lg bg-teal-700 px-4 py-2 text-sm text-white disabled:opacity-40">Применить</button></div><p id="services-dirty" class="mt-3 text-xs text-slate-500">Нет несохранённых изменений</p><div id="services-pending" hidden class="mt-4 rounded-lg border border-amber-300 bg-amber-50 p-4"><p id="services-pending-text" class="text-sm"></p><p id="services-countdown" class="mt-2 text-sm"></p><div class="mt-3 flex gap-4"><button id="services-confirm" class="text-sm text-teal-800">Подтвердить сервисы</button><button id="services-rollback" class="text-sm text-red-700">Откатить сервисы</button></div></div><pre id="services-preview" hidden class="mt-4 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-950 p-4 text-xs text-slate-100"></pre></div>
  <div data-view="dns" class="mt-6 rounded-xl border border-slate-200 bg-white p-5"><h2 class="text-lg font-semibold">DNS · разрешение имён</h2><form id="dns-form" class="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-3"><label class="flex items-center gap-3"><input name="enabled" type="checkbox" class="size-4 w-4">Включить DNS</label><label>Интерфейс DNS<input name="interface" maxlength="15" placeholder="br-lan"></label><label>IP DNS на интерфейсе<input name="address" placeholder="192.168.10.1"></label><label>Порт DNS<input name="port" type="number" min="1" max="65535" required></label><label>Режим DNS<select name="mode"><option value="forward">Пересылка на upstream</option><option value="recursive">Собственная рекурсия</option></select></label><label>Размер DNS-кеша<input name="cache_size" type="number" min="0" max="1000000" required></label><label>Upstream IP:порт<textarea name="upstreams" rows="3" placeholder="1.1.1.1:53"></textarea></label><label>Разрешённые сети DNS<textarea name="allowed_clients" rows="3" placeholder="192.168.10.0/24"></textarea></label><label class="flex items-center gap-3"><input name="dnssec" type="checkbox" class="size-4 w-4">Проверять DNSSEC</label></form></div>
- <section data-view="dns dnsblocks" class="module-panel" id="dns-security">
+ <section data-view="dnsForward" class="module-panel" id="dns-forwarding"><h2>Условная пересылка DNS</h2>
+<p class="my-3 text-sm text-slate-600">Домен включает поддомены. При пересечении выбирается самая точная зона. При отказе её серверов запрос не уходит на общий DNS. Работает для запросов к DNS самого шлюза.</p></section>
+<section data-view="dns dnsblocks" class="module-panel" id="dns-security">
    <div class="module-title">
      <h2>Блокировка доменов · Security Feed</h2>
      <a class="ops-action" href="#dnsblocks" data-view="dns">Журнал блокировок →</a>

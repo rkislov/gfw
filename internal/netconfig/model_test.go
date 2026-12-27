@@ -26,7 +26,7 @@ func TestTopologyAndEtcnetRendering(t *testing.T) {
 		t.Fatal("wrong dependency order", order, err)
 	}
 	files := Render(c)
-	if !strings.Contains(files["v100"]["options"], "HOST='bond0'\nVID=100") || !strings.Contains(files["bond0"]["options"], "BONDMODE=1") || !strings.Contains(files["br100"]["ipv4route"], "metric 100 proto 186") {
+	if !strings.Contains(files["v100"]["options"], "HOST='bond0'\nVID=100") || !strings.Contains(files["bond0"]["options"], "BONDMODE=1") || !strings.Contains(files["br100"]["ipv4route"], "metric 100 proto 245") {
 		t.Fatal(files)
 	}
 	if !strings.Contains(files["br100"]["sysctl.conf"], "accept_ra=0") {

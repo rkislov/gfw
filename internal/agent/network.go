@@ -36,6 +36,16 @@ type networkPending struct {
 	Target   netconfig.Config   `json:"target"`
 }
 
+func (n *networkPending) unchangedLinks() bool {
+	if n == nil || n.Previous.Extra == nil || !n.Previous.Extra.KeepBase {
+		return false
+	}
+	a, b := n.Previous.Extra.Before, n.Target.Advanced
+	a.NTP, b.NTP = nil, nil
+	a.FRR, b.FRR = nil, nil
+	return reflect.DeepEqual(a, b)
+}
+
 func (n *networkPending) clockOnly() bool {
 	if n == nil || n.Previous.Extra == nil || !n.Previous.Extra.KeepBase {
 		return false
@@ -77,6 +87,17 @@ func (m *Manager) SetNetworkBackend(b netconfig.Backend) {
 	}
 	m.network = netconfig.ExtendedBackend{Backend: b, Host: host, Defaults: func() []netconfig.Card { return m.j.CardDefaults }}
 }
+
+// Diagnostics must describe the trial revision until it is confirmed or rolled back.
+func (m *Manager) runningRouting() netconfig.Advanced {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if p := m.j.Pending; p != nil && p.Network != nil && p.Record.Status == "pending" {
+		return p.Network.Target.Advanced
+	}
+	return m.networkConfig().Advanced
+}
+
 func (m *Manager) networkConfig() netconfig.Config {
 	if m.j.NetworkConfirmed != nil {
 		return *m.j.NetworkConfirmed
@@ -202,7 +223,7 @@ func (m *Manager) NetworkApply(req NetworkRequest) (Record, error) {
 			return Record{}, errors.Join(err, rb)
 		}
 	}
-	if !p.Network.clockOnly() && m.xdp != nil && len(m.xdpConfig().Interfaces) > 0 {
+	if !p.Network.unchangedLinks() && m.xdp != nil && len(m.xdpConfig().Interfaces) > 0 {
 		if err = m.xdp.Deactivate(); err != nil {
 			_, rb := m.rollback("suspending XDP failed: " + err.Error())
 			return Record{}, errors.Join(err, rb)
@@ -213,7 +234,7 @@ func (m *Manager) NetworkApply(req NetworkRequest) (Record, error) {
 		_, rb := m.rollback("network apply failed: " + err.Error())
 		return Record{}, errors.Join(err, rb)
 	}
-	if !p.Network.clockOnly() {
+	if !p.Network.unchangedLinks() {
 		if err = m.activateWAN(req.Config, m.networkConfig()); err != nil {
 			_, rb := m.rollback("Multi-WAN: " + err.Error())
 			return Record{}, errors.Join(err, rb)
@@ -235,7 +256,37 @@ func (m *Manager) NetworkApply(req NetworkRequest) (Record, error) {
 	return p.Record, nil
 }
 
+// Only enforce dependencies for interfaces managed in the changed module.
+// An FRR interface can also be supplied by the operating system.
+func keepRoutingLinks[T any](c netconfig.Config, before, after map[string]T) error {
+	if c.FRR == nil || !c.FRR.Enabled {
+		return nil
+	}
+	check := func(name string) error {
+		if _, used := before[name]; used {
+			if _, kept := after[name]; !kept {
+				return fmt.Errorf("интерфейс %s используется FRR", name)
+			}
+		}
+		return nil
+	}
+	for _, l := range c.FRR.Links {
+		if err := check(l.Interface); err != nil {
+			return err
+		}
+	}
+	for _, s := range c.FRR.BFD {
+		if err := check(s.Interface); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (m *Manager) checkZoneDependencies(c netconfig.Config) error {
+	if err := keepRoutingLinks(c, m.networkConfig().Map(), c.Map()); err != nil {
+		return err
+	}
 	if c.Relay != nil && m.servicesConfig().DHCP.Enabled {
 		return errors.New("сначала отключите локальный DHCP-сервер для использования DHCP Relay")
 	}
@@ -321,6 +372,46 @@ func (m *Manager) checkZoneDependencies(c netconfig.Config) error {
 }
 
 func validateNetworkZones(c netconfig.Config, zones *policy.Config) error {
+	m := c.MultiWAN
+	if m == nil || !m.Enabled {
+		if zones != nil {
+			for _, r := range zones.Rules {
+				if r.Gateway != "" {
+					return errors.New("правила МСЭ используют Multi-WAN")
+				}
+			}
+		}
+	} else {
+		targets := map[string]bool{}
+		marks := map[uint32]string{}
+		add := func(key string, f int) error {
+			tag := policy.GatewayMark(key)
+			if old, ok := marks[tag]; ok && old != key {
+				return errors.New("конфликт меток Multi-WAN, измените имя группы")
+			}
+			marks[tag] = key
+			targets[fmt.Sprintf("ipv%d/%s", f, key)] = true
+			return nil
+		}
+		for _, w := range m.WANs {
+			if err := add("wan:"+w.Interface, w.Family()); err != nil {
+				return err
+			}
+		}
+		for _, g := range m.Groups {
+			if err := add("group:"+g.Name, g.Family); err != nil {
+				return err
+			}
+		}
+		if zones != nil {
+			for _, r := range zones.Rules {
+				if r.Gateway != "" && !targets[r.Family+"/"+r.Gateway] {
+					return fmt.Errorf("правило %s: выберите действующий шлюз или группу %s", r.Name, r.Family)
+				}
+			}
+		}
+	}
+
 	if zones != nil {
 		for _, zone := range zones.Zones {
 			for _, name := range zone.Interfaces {

@@ -17,6 +17,7 @@ import (
 )
 
 type Rule struct {
+	Gateway           string              `json:"gateway,omitempty"`
 	L7                *l7.Policy          `json:"l7,omitempty"`
 	SourceInvert      bool                `json:"source_invert,omitempty"`
 	DestinationInvert bool                `json:"destination_invert,omitempty"`
@@ -88,6 +89,9 @@ func Validate(c Config) error {
 	}
 	ids := map[string]bool{}
 	for i, r := range c.Rules {
+		if err := validateGateway(c, r); err != nil {
+			return fmt.Errorf("правило %d: %w", i+1, err)
+		}
 		if err := validateLogging(c, r); err != nil {
 			return fmt.Errorf("правило %d: %w", i+1, err)
 		}
@@ -143,7 +147,7 @@ func Validate(c Config) error {
 		if r.Family != "any" && r.Family != "ipv4" && r.Family != "ipv6" {
 			return fail("неизвестное семейство")
 		}
-		if r.Protocol != "any" && r.Protocol != "tcp" && r.Protocol != "udp" && r.Protocol != "icmp" && r.Protocol != "icmpv6" && r.Protocol != "vrrp" {
+		if r.Protocol != "any" && r.Protocol != "tcp" && r.Protocol != "udp" && r.Protocol != "icmp" && r.Protocol != "icmpv6" && r.Protocol != "vrrp" && r.Protocol != "ospf" {
 			return fail("неизвестный протокол")
 		}
 		if ((r.Protocol == "icmp" || r.Protocol == "vrrp") && r.Family != "ipv4") || (r.Protocol == "icmpv6" && r.Family != "ipv6") {

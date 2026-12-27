@@ -1,0 +1,24 @@
+#!/bin/sh
+# Invoked in a transient systemd unit with GFW's private FRR pathspace.
+set -eu
+init=/usr/lib/frr/frrinit.sh
+running=0
+stop() {
+    if [ "$running" = 1 ]; then
+        "$init" stop gfw
+        running=0
+    fi
+}
+trap 'stop; exit 0' TERM INT
+while :; do
+    if [ -z "$1" ] || ip -4 -o addr show dev "$1" | awk -v vip="$2" 'split($4,a,"/") && a[1]==vip {found=1} END{exit !found}'; then
+        if [ "$running" = 0 ]; then
+            "$init" start gfw
+            running=1
+        fi
+        test -s /run/frr/gfw/watchfrr.pid && kill -0 "$(cat /run/frr/gfw/watchfrr.pid)" || exit 1
+    else
+        stop
+    fi
+    sleep 2
+done
