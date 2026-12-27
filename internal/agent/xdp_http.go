@@ -8,6 +8,14 @@ import (
 )
 
 func registerXDP(mux *http.ServeMux, m *Manager) {
+	mux.HandleFunc("POST /v1/packet-path", func(w http.ResponseWriter, r *http.Request) {
+		var q PathProbe
+		if m == nil || jsonRequest(w, r, &q) != nil {
+			jsonResponse(w, 400, map[string]string{"error": "Недоступна модель узла"})
+			return
+		}
+		jsonResponse(w, 200, m.packetPath(q))
+	})
 	mux.HandleFunc("GET /v1/xdp", func(w http.ResponseWriter, r *http.Request) {
 		state := XDPState{WAN: []string{}, Runtime: []xdpguard.Port{}, History: []Record{}}
 		if m != nil {

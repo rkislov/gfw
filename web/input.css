@@ -734,3 +734,10 @@ body:has(dialog[open]) { overflow: hidden; }
 #connect input {display:block;width:100%;margin-top:.25rem;padding:.55rem;border:1px solid #94a3b8;border-radius:.375rem}
 #connect button {padding:.55rem .85rem;border:1px solid #08786d;border-radius:.375rem}
 #connect button.primary {background:#08786d;color:white}
+
+.packet-path { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr)); gap:.65rem; counter-reset:stage; }
+.packet-path li { counter-increment:stage; display:flex; flex-direction:column; gap:.3rem; padding:.7rem; border:1px solid var(--line); border-top:3px solid var(--accent); background:#f6fafb; border-radius:.45rem; overflow-wrap:anywhere; }
+.packet-path small { color:#465a70 }
+.packet-path small::before { content:counter(stage) " · "; font-weight:700 }
+.packet-path :is([data-state=drop],[data-state=reject]) { border-top-color:#bd3141; background:#fff5f5 }
+.packet-path :is([data-state=unknown],[data-state=runtime]) { border-top-color:#d58c09; background:#fffbef }

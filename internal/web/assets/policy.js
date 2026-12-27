@@ -264,13 +264,17 @@ $('policy-diagnose').addEventListener('submit', async event => {
   const scenario={application:$('probe-app').value.trim(),category:$('probe-category').value.trim(),host:$('probe-host').value.trim(),access_group:$('probe-group').value.trim()};
   const result = await api('/policy/diagnose', {method:'POST',body:JSON.stringify({config:snapshot.config,packet,scenario})});
   const actions = {accept:'Разрешено',drop:'Заблокировано',reject:'Отклонено',unknown:'Нужны дополнительные данные'};
-  const stages=node('ol','','flex flex-wrap items-center gap-2');
-  const steps=[...result.steps];
-  steps.splice(result.filter_step,0,result.reason);
+  const stages=node('ol','','packet-path');
+  for(const step of result.path||[]){
+    const item=node('li','');
+    item.dataset.state=step.state;
+    const caption={runtime:'По трафику',model:'Модель',unknown:'Уточнить',drop:'Блокировка',reject:'Отказ',accept:'Разрешено',pass:'Далее'};
+    item.append(node('small',caption[step.state]||''),node('strong',step.name),node('span',step.detail));
+    stages.append(item);
+  }
+  output.append(node('strong',actions[result.action]+' · '+result.reason),
+    node('p',packet.source+' → '+packet.destination+' · '+packet.protocol.toUpperCase()),stages);
   const notes=result.notes || [];
-  stages.append(node('li',packet.source+' → '+packet.destination+' · '+packet.protocol.toUpperCase()));
-  for (const step of steps) stages.append(node('li','→ '+step,'rounded border p-2'));
-  output.append(node('strong',actions[result.action]),stages);
   for (const note of notes) output.append(node('p',note,'text-slate-600'));
  } catch(error) { output.append(node('p',error.message,'text-red-700')); }
  finally { button.disabled=false; }

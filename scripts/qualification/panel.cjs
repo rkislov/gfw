@@ -338,7 +338,7 @@ assert.match(await p.innerText('#review-table tbody'),/Дубликат/);
 for (const [k,v] of Object.entries({source:'192.0.2.1',destination:'198.51.100.1',incoming:'lan0',outgoing:'wan0'}))await fill('#policy-diagnose [name='+k+']',v);
 await click('#policy-diagnose button');
 await p.waitForSelector('#policy-diagnosis li');
-assert.match(await p.innerText('#policy-diagnosis'),/Разрешено/);await shot('diagnose');
+assert.match(await p.innerText('#policy-diagnosis'),/Разрешено/);assert.match(await p.innerText('.packet-path'),/XDP[\s\S]*Маршрут[\s\S]*Межсетевой экран/);await shot('diagnose');
 await p.evaluate(()=>{
  const c=snapshot.config;
  c.nat=Array.from({length:3},(_,i)=>({id:'n'+i,enabled:true,name:'Интернет '+i,type:'masquerade',protocol:'any',source_zone:'lan',destination_zone:'wan'}));

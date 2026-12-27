@@ -18,7 +18,14 @@ type Probe struct {
 	Outgoing        string `json:"outgoing"`
 }
 
+type Stage struct {
+	Name   string `json:"name"`
+	Detail string `json:"detail"`
+	State  string `json:"state"`
+}
 type Diagnosis struct {
+	Path       []Stage  `json:"path,omitempty"`
+	Tag        uint16   `json:"tag,omitempty"`
 	Notes      []string `json:"notes,omitempty"`
 	FilterStep int      `json:"filter_step"`
 	Action     string   `json:"action"`
@@ -135,9 +142,44 @@ func DiagnoseWith(c Config, safety *Safety, p Probe, sc Scenario) (Diagnosis, er
 		}
 	}
 	var translated *NAT
+	var app *Stage
+	var matched *Rule
+	stage := func(name, detail, state string) { result.Path = append(result.Path, Stage{name, detail, state}) }
 	finish := func(action, reason, id string) (Diagnosis, error) {
 		result.Action, result.Reason, result.RuleID = action, reason, id
 		result.FilterStep = len(result.Steps)
+		if p.Direction != "output" {
+			text := "Назначение без изменений"
+			if translated != nil {
+				text = result.Steps[0]
+			}
+			stage("DNAT", text, "pass")
+		}
+		route := "Локальная доставка"
+		if p.Direction != "input" {
+			route = "Задан выход " + p.Outgoing
+		}
+		if matched != nil && matched.Gateway != "" {
+			route += " · политика шлюза " + matched.Gateway
+		}
+		stage("Маршрут", route, "model")
+		detail, decision := reason, action
+		if app != nil {
+			detail = "Правило «" + matched.Name + "»"
+			decision = "accept"
+		}
+		stage("Межсетевой экран", detail, decision)
+		if app != nil {
+			result.Path = append(result.Path, *app)
+		}
+		if action == "accept" && matched != nil {
+			if matched.Inspection != nil && matched.Inspection.Inspect() {
+				stage("Suricata", fmt.Sprintf("NFQUEUE %d · вердикт зависит от трафика", matched.Inspection.Queue()), "runtime")
+			}
+			if matched.HTTPS != nil {
+				stage("HTTPS", "Итог зависит от содержимого и исключений", "runtime")
+			}
+		}
 		if action == "accept" && p.Direction == "forward" && source.Is4() {
 			if translated != nil && translated.Hairpin && zoneContains(c, translated.DestinationZone, p.Incoming) && zoneContains(c, translated.DestinationZone, p.Outgoing) {
 				result.Steps = append(result.Steps, "Hairpin NAT · подмена источника адресом "+p.Outgoing)
@@ -157,6 +199,13 @@ func DiagnoseWith(c Config, safety *Safety, p Probe, sc Scenario) (Diagnosis, er
 					break
 				}
 			}
+		}
+		if action == "accept" && p.Direction == "forward" {
+			text := "Источник без изменений"
+			if len(result.Steps) > result.FilterStep {
+				text = result.Steps[result.FilterStep]
+			}
+			stage("SNAT", text, "pass")
 		}
 		return result, nil
 	}
@@ -224,6 +273,7 @@ func DiagnoseWith(c Config, safety *Safety, p Probe, sc Scenario) (Diagnosis, er
 					continue
 				}
 			}
+			matched = &r
 			if r.Limits != nil && !inNetworks(r.Limits.Exemptions, source) {
 				return finish("unknown", "Подходит правило «"+r.Name+"», результат зависит от текущих счётчиков лимитов на узле", r.ID)
 			}
@@ -246,6 +296,14 @@ func DiagnoseWith(c Config, safety *Safety, p Probe, sc Scenario) (Diagnosis, er
 				reason += " · nDPI " + group + " (" + action + ")"
 				if tag != 0 {
 					reason += fmt.Sprintf(" · метка QoS %d", tag)
+				}
+				result.Tag = tag
+				app = &Stage{"nDPI", group + " · " + action, "pass"}
+				if action == "drop" {
+					app.State = "drop"
+				}
+				if action == "unknown" || action == "limit" {
+					app.State = "unknown"
 				}
 				switch action {
 				case "unknown":
