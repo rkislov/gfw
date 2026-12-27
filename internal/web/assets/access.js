@@ -48,7 +48,7 @@ const accessView=(()=>{
     }
     $('role-new').disabled=true;
     $('access-error').textContent='';
-    for(const k of ['role-list','session-list'])$(k).replaceChildren();
+    for(const k of ['role-list','session-list','effective-list'])$(k).replaceChildren();
     try{
       const data=await Promise.all([api('/users'),api('/access/roles'),api('/access/sessions')]);
       if(id!==seq)return;
@@ -59,6 +59,15 @@ const accessView=(()=>{
         actions.append(btn('Изменить',()=>edit(r)),btn('Удалить',()=>confirm('Удалить роль «'+r.name+'» и отозвать её права?')&&send('roles','DELETE',r)));
         return [r.name,r.rights.map(k=>rights[k]).join(', '),r.members.join(', ')||'—',actions];
       }),'Ролей пока нет. Администратор сохраняет полный доступ.');
+      const membership=new Map();
+      for(const role of roles)for(const user of role.members)membership.set(user,role);
+      policyTable('effective-list',['Пользователь','Роль','Права в панели','Личные профили','Второй фактор'],users.map(u=>{
+        const role=membership.get(u.name),admin=u.role==='admin';
+        const assigned=admin?'Администратор':role?.name||'Без роли';
+        const allowed=admin?'Полный доступ':role?.rights.map(k=>rights[k]||k).join(', ')||'Личный кабинет';
+        return [u.name,assigned,u.disabled?'Учётная запись отключена':allowed,
+          u.disabled?'—':(u.grants||[]).join(', ')||'—',u.totp?'TOTP':'Не настроен'];
+      }),'Учётных записей нет');
       policyTable('session-list',['Пользователь','Вход','Последняя активность','Действие'],data[2].sort((a,b)=>b.seen.localeCompare(a.seen)).map(s=>[
         s.user,date(s.started),date(s.seen),s.current?'Этот сеанс':btn('Завершить',()=>confirm('Завершить сеанс '+s.user+' от '+date(s.started)+'?')&&send('sessions/revoke','POST',{ref:s.ref}))
       ]),'Нет сеансов');

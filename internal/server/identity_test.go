@@ -108,6 +108,11 @@ func TestOperatorRoleAndRevoke(t *testing.T) {
 			t.Fatal(path, w.Code)
 		}
 	}
+	for _, path := range []string{"/policy/diagnose", "/ha/preview", "/backups/restore", "/traffic/geoip", "/updates/apply"} {
+		if w := request(h, "POST", "/api/v1"+path, "{}", user); w.Code != 403 {
+			t.Fatal(path, w.Code)
+		}
+	}
 	list := request(h, "GET", "/api/v1/access/sessions", "", admin)
 	var rows []struct{ Ref string }
 	if json.Unmarshal(list.Body.Bytes(), &rows) != nil || len(rows) != 1 || rows[0].Ref == cookie.Value || rows[0].Ref == auth["csrf"] {

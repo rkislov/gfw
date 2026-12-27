@@ -9,12 +9,13 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"github.com/rkislov/gfw/internal/journalformat"
 	"github.com/rkislov/gfw/internal/netconfig"
 	"github.com/rkislov/gfw/internal/policy"
 )
 
 // During IDS rollback the journal includes confirmed, previous and target snapshots.
-const journalLimit = 96 << 20
+const journalLimit = journalformat.MaxBytes
 
 type diskJournal struct {
 	path string
@@ -64,7 +65,7 @@ func (d *diskJournal) load() (journal, error) {
 	if err = json.Unmarshal(raw, &j); err != nil {
 		return j, err
 	}
-	if j.Version < 1 || j.Version > 28 {
+	if !journalformat.Supported(j.Version) {
 		return j, fmt.Errorf("unsupported journal version %d", j.Version)
 	}
 	if j.Pending != nil && ((j.Pending.Record.Kind == "network") != (j.Pending.Network != nil)) {

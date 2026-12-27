@@ -8,6 +8,7 @@ import (
 	"reflect"
 
 	"github.com/rkislov/gfw/internal/ids"
+	"github.com/rkislov/gfw/internal/journalformat"
 	"github.com/rkislov/gfw/internal/netconfig"
 	"github.com/rkislov/gfw/internal/wireguard"
 )
@@ -26,6 +27,10 @@ func (m *Manager) restoreTransition() error {
 	var old journal
 	if len(raw) > journalLimit || json.Unmarshal(raw, &old) != nil || old.Pending != nil || m.j.Pending != nil {
 		return errors.New("invalid backup handoff")
+	}
+	// Only a brand new node has the exact empty handoff written by backup.layout.apply.
+	if string(raw) != "{}" && !journalformat.Supported(old.Version) {
+		return errors.New("unsupported backup handoff version")
 	}
 	if old.Safety.LANInterface != "" && old.Safety != m.safety {
 		return errors.New("backup LAN binding mismatch")

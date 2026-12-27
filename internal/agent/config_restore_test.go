@@ -44,3 +44,49 @@ func TestBackupTransitionUsesPreviousManagedScope(t *testing.T) {
 		t.Fatal("accepted different LAN")
 	}
 }
+
+func TestBackupTransitionRejectsUnknownVersion(t *testing.T) {
+	m, _, dir := testManager(t)
+	path := filepath.Join(dir, "restore-from.json")
+	for _, body := range []string{`{"version":29}`, `{"confirmed":{}}`, `{"version":28,"pending":{}}`} {
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.restoreTransition(); err == nil {
+			t.Fatal("accepted", body)
+		}
+	}
+	if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.restoreTransition(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestJournalFeatureUpgrade(t *testing.T) {
+	d, err := openJournal(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.close()
+	cfg := netconfig.Empty()
+	j := journal{Version: 20, NetworkConfirmed: &cfg}
+	for _, want := range []int{20, 28, 28} {
+		if err := d.save(j); err != nil {
+			t.Fatal(err)
+		}
+		j, err = d.load()
+		if err != nil || j.Version != want || j.NetworkConfirmed == nil {
+			t.Fatalf("version %d, want %d: %v", j.Version, want, err)
+		}
+		if j.NetworkConfirmed.VRRP == nil {
+			j.NetworkConfirmed.VRRP = &netconfig.VRRP{Witness: true}
+		} else {
+			if !j.NetworkConfirmed.VRRP.Witness {
+				t.Fatal("lost witness")
+			}
+			j.NetworkConfirmed.VRRP = nil
+		}
+	}
+}

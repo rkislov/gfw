@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/rkislov/gfw/internal/journalformat"
 	"github.com/rkislov/gfw/internal/traffic"
 	_ "modernc.org/sqlite"
 )
@@ -256,8 +257,17 @@ func parseJournal(data []byte) (journal, error) {
 	if len(data) == 0 {
 		return j, nil
 	}
-	if json.Unmarshal(data, &j) != nil || j.Version < 1 || j.Version > 21 {
+	if len(data) > journalformat.MaxBytes || json.Unmarshal(data, &j) != nil || !journalformat.Supported(j.Version) {
 		return j, invalid
+	}
+	// The agent switches from indented to compact JSON for large DNS feeds.
+	// Only compare the binding itself, independent of the surrounding format.
+	if len(j.Safety) > 0 {
+		var compact bytes.Buffer
+		if json.Compact(&compact, j.Safety) != nil {
+			return j, invalid
+		}
+		j.Safety = compact.Bytes()
 	}
 	if len(j.Pending) > 0 && string(j.Pending) != "null" {
 		return j, errors.New("сначала подтвердите или отмените изменения агента")
@@ -316,7 +326,7 @@ func (l layout) capture() (image, error) {
 	if err = l.check(im.Files); err != nil {
 		return image{}, err
 	}
-	live, err := readFile(filepath.Join(l.dirs["agent"], "journal.json"), 96<<20)
+	live, err := readFile(filepath.Join(l.dirs["agent"], "journal.json"), journalformat.MaxBytes)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return image{}, err
 	}
@@ -345,7 +355,7 @@ func (l layout) check(f files) error {
 	if err != nil {
 		return err
 	}
-	live, err := readFile(filepath.Join(l.dirs["agent"], "journal.json"), 96<<20)
+	live, err := readFile(filepath.Join(l.dirs["agent"], "journal.json"), journalformat.MaxBytes)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}

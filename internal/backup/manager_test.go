@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -308,5 +309,37 @@ func TestUpdateCheckpoint(t *testing.T) {
 	must(t, os.Remove(filepath.Join(dir, "undo.key")))
 	if _, e = m.readCheckpoint(dir, id); e == nil {
 		t.Fatal("undo still works without key")
+	}
+}
+
+func TestJournalRestoreVersions(t *testing.T) {
+	for version := 20; version <= 28; version++ {
+		t.Run(strconv.Itoa(version), func(t *testing.T) {
+			m := fixture(t)
+			path := filepath.Join(m.layout.dirs["agent"], "journal.json")
+			original := []byte(`{"version":` + strconv.Itoa(version) + `,"confirmed_revision":8,"safety":{ "lan_interface": "eth1", "management_port": 8443 },"confirmed":{"exists":true},"network_confirmed":{"interfaces":[]}}`)
+			must(t, os.WriteFile(path, original, 0600))
+			k, err := derive(password, nil)
+			must(t, err)
+			must(t, m.create("manual", "admin", k))
+			must(t, os.WriteFile(path, []byte(`{"version":28,"confirmed_revision":9,"safety":{"lan_interface":"eth1","management_port":8443},"confirmed":{"exists":true}}`), 0600))
+			fn, err := m.restore(m.Entries[0].ID, "admin", password, 60)
+			must(t, err)
+			fn()
+			if m.Pending == nil {
+				t.Fatal("no pending restore")
+			}
+			must(t, m.confirm(m.Pending.ID, "admin"))
+			got, err := os.ReadFile(path)
+			must(t, err)
+			if !bytes.Equal(got, original) {
+				t.Fatal("journal changed during restore")
+			}
+		})
+	}
+	for _, raw := range []string{`{"version":29}`, `{"version":0}`, `{"version":28,"pending":{}}`} {
+		if _, err := parseJournal([]byte(raw)); err == nil {
+			t.Fatal("accepted", raw)
+		}
 	}
 }
