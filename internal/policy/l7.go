@@ -3,9 +3,10 @@ package policy
 import (
 	"errors"
 	"fmt"
-	"github.com/rkislov/gfw/internal/l7"
 	"strconv"
 	"strings"
+
+	"github.com/rkislov/gfw/internal/l7"
 )
 
 func validateL7(c Config, r Rule) error {

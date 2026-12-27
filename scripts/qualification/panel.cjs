@@ -112,7 +112,7 @@ await fill('#l7-except','192.0.2.0/24');
 assert.deepEqual(await p.evaluate(()=>layer7.read()),{unknown:'log',except:['192.0.2.0/24'],groups:[{name:'Медиа',apps:['YouTube'],categories:['Media'],action:'limit',mbps:8}]});
 await p.evaluate(()=>document.querySelector('#layer7').scrollIntoView({block:'center'}));
 await shot('rule-ndpi');
-await p.uncheck('#l7-on');
+
 await p.selectOption('#rule-form [name=inspection_mode]','custom');
 await p.selectOption('#rule-form [name=inspection_signatures]','alert');
 await p.selectOption('#rule-form [name=inspection_files]','drop');
@@ -133,6 +133,7 @@ assert.match(await p.innerText('#rules'),/НЕ/);
 await p.evaluate(()=>openRule(snapshot.config.rules[0],true));
 assert.equal(await p.inputValue('#rule-form [name=log_mode]'),'session');
 assert.equal(await p.inputValue('#rule-form [name=inspection_files]'),'drop');
+assert.equal(await p.inputValue('#l7-groups [data-key=rate]'),'8');
 for(const side of ['source','destination'])assert(await p.isChecked('#rule-form [name='+side+'_invert]'));
 await click('#rule-form [data-rule-action=drop]');
 assert(!await p.isVisible('#rule-inspection'));
@@ -142,6 +143,7 @@ for(const side of ['source','destination']){
  await p.uncheck('#rule-form [name='+side+'_invert]');
  await fill('#rule-form [name='+side+']','');
 }
+await p.uncheck('#l7-on');
 await fill('#rule-form [name=destination_port]','443');
 await p.selectOption('#rule-form [name=inspection_mode]','https');
 await p.selectOption('#rule-form [name=source_zone]','lan');

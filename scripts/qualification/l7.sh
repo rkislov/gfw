@@ -1,6 +1,7 @@
 #!/bin/sh
 # Run only in a disposable, offline Linux container with CAP_NET_ADMIN,
-# SYS_ADMIN (netns), Python 3, nDPI 4.2 and a Linux policy.test binary.
+# SYS_ADMIN (netns), NET_BIND_SERVICE (443), SETUID / SETGID, Python 3,
+# nDPI 4.2 and a Linux policy.test binary. Enable IPv4 forwarding.
 set -eu
 test "${GFW_L7_FORWARD:-}" = isolated
 ip link set lo up

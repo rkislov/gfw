@@ -86,7 +86,7 @@ const addressSources = (() => {
   }
   function summary(group) {
     const manual = group.networks.slice(0,4).join(', ');
-    const labels = (group.sources || []).map(s => s.name + ' (' + s.count.toLocaleString('ru-RU') + (s.interval_minutes ? ', каждые ' + s.interval_minutes + ' мин' : '') + ')');
+    const labels = (group.sources || []).map(s => name(s) + registry(s) + ' (' + s.count.toLocaleString('ru-RU') + (s.interval_minutes ? ', каждые ' + s.interval_minutes + ' мин' : '') + ')');
     if (manual) labels.push(manual + (group.networks.length > 4 ? ' …' : ''));
     return [group.family === 'ipv4' ? 'IPv4' : 'IPv6',...labels].join(' · ');
   }
@@ -118,10 +118,12 @@ const addressSources = (() => {
     if(src.name!==base+'rkn.txt')return '';
     return src.registry_updated_at?' · Реестр от '+new Date(src.registry_updated_at).toLocaleDateString('ru-RU',{timeZone:'UTC'}):' · Дата реестра неизвестна';
   }
+  const catalogStatus=$('source-catalog-status');
   let loading=false,loaded=false;
   async function catalog(){
     if(loading||loaded)return;
     loading=true;
+    catalogStatus.hidden=true;
     try{
       for(const item of await api('/policy/public-networks')){
         if(names.has(item.id))continue;
@@ -129,7 +131,10 @@ const addressSources = (() => {
         networks.add(new Option(item.name,item.id));
       }
       loaded=true;
-    }catch{ /* The bundled catalogue remains available. */ }
+     }catch{
+      catalogStatus.textContent='Каталог feed.kislovs.ru недоступен. Показаны встроенные названия. Перед добавлением проверьте загрузку адресов.';
+      catalogStatus.hidden=networks.hidden;
+    }
     finally{loading=false;}
   }
   for(const [key,value] of names)networks.add(new Option(value,key));
@@ -137,7 +142,7 @@ const addressSources = (() => {
   function changeKind() {
     cancel();
     networks.hidden=networks.disabled=picker.value!=='public';
-    if(!networks.hidden) void catalog();
+    if(!networks.hidden) void catalog(); else catalogStatus.hidden=true;
     country.hidden=country.disabled=picker.value!=='geoip';
     file.hidden = file.disabled = picker.value !== 'file';
     url.hidden = url.disabled = picker.value !== 'https';

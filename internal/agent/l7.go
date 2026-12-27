@@ -2,9 +2,11 @@ package agent
 
 import (
 	"errors"
+	"maps"
+	"time"
+
 	"github.com/rkislov/gfw/internal/l7"
 	"github.com/rkislov/gfw/internal/policy"
-	"maps"
 )
 
 // Stage both generations before the atomic nft replacement. Rollback and
@@ -17,8 +19,10 @@ func (m *Manager) syncL7(next *policy.Config, revision int64, keep bool) error {
 	if len(set) == 0 {
 		m.dpi.Close()
 		m.dpi = nil
+		m.dpiRetry = time.Time{}
 		return nil
 	}
+	m.dpiRetry = m.now().Add(30 * time.Second)
 	if m.traffic == nil {
 		return errors.New("L7 требует включённый сбор трафика")
 	}
@@ -31,5 +35,30 @@ func (m *Manager) syncL7(next *policy.Config, revision int64, keep bool) error {
 		m.dpi = e
 	}
 	m.dpi.Sync(set)
+	m.dpiRetry = time.Time{}
 	return nil
+}
+
+func (m *Manager) StopL7() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.dpi.Close()
+}
+func (m *Manager) l7Status() *l7.Status {
+	if m.dpi == nil && !m.dpiRetry.IsZero() {
+		return &l7.Status{Running: false}
+	}
+	return m.dpi.Status()
+}
+func (m *Manager) maintainL7() error {
+	if m.dpi != nil && m.dpi.Status().Running {
+		return nil
+	}
+	if m.dpi == nil && m.dpiRetry.IsZero() || m.now().Before(m.dpiRetry) {
+		return nil
+	}
+	if p := m.j.Pending; p != nil && p.FirewallConfig != nil {
+		return m.syncL7(p.FirewallConfig, p.Record.Revision, true)
+	}
+	return m.syncL7(nil, 0, false)
 }

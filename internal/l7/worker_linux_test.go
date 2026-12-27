@@ -1,13 +1,16 @@
 package l7
 
 import (
+	"container/list"
 	"encoding/binary"
 	"fmt"
-	"golang.org/x/sys/unix"
 	"net"
 	"os"
+	"strconv"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestOffline(t *testing.T) {
@@ -66,11 +69,39 @@ func TestQueue(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	f, ok := decode(buf[:n])
+	f, ok := decode(nil, buf[:n])
 	if !ok || f.label != 5 {
 		t.Fatalf("frame %+v raw %x", f, buf[:n])
 	}
 	if e = verdict(fd, f.id, true); e != nil {
 		t.Fatal(e)
+	}
+}
+
+func TestCacheExpiryAndQuota(t *testing.T) {
+	e := &Engine{}
+	s := shard{Engine: e, cache: map[flowKey]*list.Element{}}
+	f := frame{label: 7, packet: make([]byte, 1500)}
+	f.event.FlowID = "flow"
+	f.event.Source = "192.0.2.1"
+	d := prepare(Binding{Policy: &Policy{Unknown: "drop", Except: []string{"192.0.2.0/24"}}})
+	at := time.Now()
+	for i := range 20000 {
+		if !s.handle(f, d, at.Add(time.Duration(i)*time.Millisecond)) {
+			t.Fatal(i)
+		}
+	}
+	if e.hits.Load() != 19999 || e.classified.Load() != 1 {
+		t.Fatal(e.Status())
+	}
+	if !s.handle(f, d, at.Add(3*time.Minute)) || e.classified.Load() != 2 {
+		t.Fatal("stale")
+	}
+	for i := range 20000 {
+		f.event.FlowID = strconv.Itoa(i)
+		s.handle(f, d, at)
+	}
+	if len(s.cache) != 16384 || s.recent.Len() != 16384 {
+		t.Fatal("unbounded cache")
 	}
 }

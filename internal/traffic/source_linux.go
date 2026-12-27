@@ -450,7 +450,15 @@ func DecodeConnection(data []byte) (Event, bool) {
 	if len(data) < 4 {
 		return e, false
 	}
-	c := &Collector{}
-	ok := c.fillConntrack(&e, attributes(data[4:]))
+	return (*Collector)(nil).ConnectionAttributes(data[4:])
+}
+
+// ConnectionAttributes keeps NFQUEUE, NFLOG and conntrack flow IDs identical.
+func (c *Collector) ConnectionAttributes(data []byte) (Event, bool) {
+	var e Event
+	if c == nil {
+		c = &Collector{}
+	}
+	ok := c.fillConntrack(&e, attributes(data))
 	return e, ok
 }

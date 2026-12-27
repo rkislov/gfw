@@ -430,7 +430,7 @@ const [syncOverview, resetOverview] = (() => {
     if(enabled('l7')){
       const s=data.firewall?.l7;
       renderRows('overview-l7',s?[
-        ['nDPI',s.running?'Работает · '+s.workers+' обр.':'Остановлен','firewall'],
+        ['nDPI',s.running?'Работает · '+s.workers+' потоков':'Остановлен','firewall'],
         ['Решения / неизвестные',format.format(s.classified)+' / '+format.format(s.unknown),'analytics'],
         ['Пакеты / из кеша',format.format(s.packets)+' / '+format.format(s.hits),'traffic'],
         ['Отброшено / из них сверх лимита',format.format(s.denied)+' / '+format.format(s.limited),'traffic'],

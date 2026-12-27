@@ -1,8 +1,9 @@
 package server
 
 import (
-	"github.com/rkislov/gfw/internal/feed"
 	"net/http"
+
+	"github.com/rkislov/gfw/internal/feed"
 )
 
 func (s *Server) publicNetworks(w http.ResponseWriter, r *http.Request) {

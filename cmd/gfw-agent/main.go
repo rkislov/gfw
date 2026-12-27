@@ -269,6 +269,8 @@ func run() error {
 			} else {
 				manager.SetTraffic(collector)
 				defer func() {
+					// Also stop NFQUEUE on startup failures before closing its event sink.
+					manager.StopL7()
 					if err := collector.Close(); err != nil {
 						slog.Error("traffic collector shutdown", "error", err)
 					}

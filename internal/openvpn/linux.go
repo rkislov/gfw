@@ -312,7 +312,7 @@ func (l *Linux) Stage(all []Material, active RuntimeConfig) error {
 		if e := l.Vault.put(Ref(b.Instance)+".bundle", b); e != nil {
 			return e
 		}
-		updates = append(updates, CRLUpdate{b.CAID, b.CA, b.CRL})
+		updates = append(updates, CRLUpdate{CAID: b.CAID, CA: b.CA, CRL: b.CRL})
 	}
 	return l.Refresh(updates, active)
 }

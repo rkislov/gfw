@@ -114,6 +114,7 @@ type Plan struct {
 }
 type Manager struct {
 	dpi          *l7.Engine
+	dpiRetry     time.Time
 	httpsConfig  *policy.Config
 	httpsRules   map[uint64]inspection.Target
 	adapters     *tuning.Controller
@@ -200,7 +201,7 @@ func (m *Manager) Close() error { m.dpi.Close(); return m.disk.close() }
 func (m *Manager) State() State {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s := State{L7: m.dpi.Status(), Enabled: true, HTTPSRequired: m.j.FirewallConfig.HasHTTPS() || (m.j.Pending != nil && m.j.Pending.FirewallConfig.HasHTTPS()), ConfirmedRevision: m.j.ConfirmedRevision, Safety: m.safety, History: append([]Record{}, m.j.History...)}
+	s := State{L7: m.l7Status(), Enabled: true, HTTPSRequired: m.j.FirewallConfig.HasHTTPS() || (m.j.Pending != nil && m.j.Pending.FirewallConfig.HasHTTPS()), ConfirmedRevision: m.j.ConfirmedRevision, Safety: m.safety, History: append([]Record{}, m.j.History...)}
 	if m.j.FirewallConfig != nil {
 		s.SecurityFeed = m.j.FirewallConfig.SecurityFeed.Summary()
 		s.Schedules = scheduleStatuses(*m.j.FirewallConfig, m.now())
@@ -232,7 +233,7 @@ func (m *Manager) plan(c policy.Config, revision int64) (Plan, error) {
 		if m.traffic == nil {
 			return Plan{}, errors.New("L7 требует включённый сбор трафика")
 		}
-		if m.dpi == nil {
+		if m.dpi == nil || !m.dpi.Status().Running {
 			if err = l7.Probe(); err != nil {
 				return Plan{}, err
 			}
@@ -364,7 +365,11 @@ func (m *Manager) apply(req ApplyRequest) (Record, error) {
 	}
 	// Once the durable intent exists, client cancellation cannot interrupt the
 	// transaction. Ambiguous nft timeouts always trigger compensating rollback.
-	if err = m.syncL7(p.FirewallConfig, req.Revision, true); err == nil {
+	if err = m.syncL7(p.FirewallConfig, req.Revision, true); err != nil && len(p.FirewallConfig.L7Bindings(m.safety, req.Revision)) == 0 {
+		// Permit disabling L7 while the engine is unavailable.
+		err = nil
+	}
+	if err == nil {
 		err = m.syncInspections(p.FirewallConfig, m.j.FirewallConfig, true)
 	}
 	if err == nil {
@@ -484,7 +489,7 @@ func (m *Manager) rollback(reason string) (Record, error) {
 	} else {
 		err = m.replaceFirewall(p.Previous, m.j.FirewallConfig)
 		if err == nil {
-			err = m.syncL7(nil, 0, false)
+			_ = m.syncL7(nil, 0, false)
 		}
 		if err == nil && m.ipsConfirmed != nil {
 			err = m.syncInspections(m.j.FirewallConfig, p.FirewallConfig, false)
@@ -763,9 +768,9 @@ func (m *Manager) Recover() error {
 	if err := m.pauseFlow(); err != nil {
 		return err
 	}
-	if err := m.syncL7(nil, 0, false); err != nil {
-		return err
-	}
+	// A missing optional classifier must never prevent restoring the firewall.
+	// Queues are fail-closed. Tick retries after the dependencies are restored.
+	_ = m.syncL7(nil, 0, false)
 	// Restore the confirmed filter before opening any VPN/service listeners.
 	// nft iifname/oifname rules are safe even before network interfaces return.
 	if m.j.Confirmed != nil {
@@ -880,7 +885,7 @@ func (m *Manager) Tick() error {
 		_, err := m.rollback("confirmation timeout or recovery retry")
 		return err
 	}
-	result := errors.Join(m.adapters.Expire(m.now(), false), m.maintainQuarantine(), m.maintainSchedules(), m.maintainXDP(), m.maintainFlow(), m.maintainMultiWAN())
+	result := errors.Join(m.maintainL7(), m.adapters.Expire(m.now(), false), m.maintainQuarantine(), m.maintainSchedules(), m.maintainXDP(), m.maintainFlow(), m.maintainMultiWAN())
 	if m.openvpn != nil {
 		result = errors.Join(result, m.openvpn.Maintain(m.openVPNActive()))
 	}

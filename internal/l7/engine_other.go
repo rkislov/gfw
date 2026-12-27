@@ -4,6 +4,7 @@ package l7
 
 import (
 	"errors"
+
 	"github.com/rkislov/gfw/internal/traffic"
 )
 

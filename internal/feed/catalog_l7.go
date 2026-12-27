@@ -4,9 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/rkislov/gfw/internal/l7"
 	"regexp"
 	"strings"
+
+	"github.com/rkislov/gfw/internal/l7"
 )
 
 type Network struct {

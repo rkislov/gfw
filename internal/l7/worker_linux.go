@@ -40,14 +40,14 @@ func start() (*worker, error) {
 	cmd.Env = []string{"LANG=C.UTF-8"}
 	cmd.Dir = "/"
 	cmd.Stdin, cmd.Stdout = child, child
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65534, Gid: 65534}, Pdeathsig: syscall.SIGKILL}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65534, Gid: 65534}}
 	if err = cmd.Start(); err != nil {
 		conn.Close()
 		return nil, err
 	}
 	w := &worker{cmd, conn, bufio.NewReaderSize(conn, 512)}
 	conn.SetDeadline(time.Now().Add(4 * time.Second))
-	if line, err := w.read.ReadString('\n'); err != nil || line != "ready\n" {
+	if line, err := w.read.ReadSlice('\n'); err != nil || string(line) != "ready\n" {
 		w.close()
 		return nil, errors.New("L7 требует Python 3 и libndpi.so.4.2 (API 9811)")
 	}

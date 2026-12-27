@@ -96,6 +96,7 @@ func attributes(data []byte) (a [24][]byte) {
 		n := int(native.Uint16(data))
 		k := int(native.Uint16(data[2:]) & 0x3fff)
 		step := (n + 3) &^ 3
+		// NFQA_PAYLOAD can end at nlmsg_len without the alignment padding.
 		if n < 4 || n > len(data) {
 			break
 		}
@@ -110,11 +111,12 @@ func attributes(data []byte) (a [24][]byte) {
 type frame struct {
 	id     uint32
 	label  uint64
+	buf    *[2048]byte
 	packet []byte
 	event  traffic.Event
 }
 
-func decode(b []byte) (f frame, ok bool) {
+func decode(c *traffic.Collector, b []byte) (f frame, ok bool) {
 	if len(b) < 20 || native.Uint16(b[4:]) != packetMsg {
 		return
 	}
@@ -129,7 +131,7 @@ func decode(b []byte) (f frame, ok bool) {
 		return
 	}
 	f.label = native.Uint64(ct[22])
-	f.event, ok = traffic.DecodeConnection(append([]byte{0, 0, 0, 0}, a[11]...))
+	f.event, ok = c.ConnectionAttributes(a[11])
 	if len(a[5]) == 4 {
 		f.event.In = network.Uint32(a[5])
 	}
