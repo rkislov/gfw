@@ -175,7 +175,7 @@ func newTrie(values []string) (*ebpf.Map, error) {
 	// Populate only the new, unattached trie. Replaying a partial update is
 	// safe: identical keys get the same value with BPF_ANY.
 	batch := len(values) >= 64
-	keys := make([]prefixKey, 0, min(len(values), 512))
+	keys := make([]prefixKey, 0, min(len(values), 2048))
 	flags := make([]uint32, cap(keys))
 	for i := range flags {
 		flags[i] = 1
@@ -323,8 +323,8 @@ func (b *Linux) load(c Config, lan string, attach bool) error {
 
 func (b *Linux) Ports() ([]Port, error) {
 	out := make([]Port, 0, len(b.active))
+	var entries []Counters
 	for name, a := range b.active {
-		var entries []Counters
 		if err := b.counters.Lookup(uint32(a.index), &entries); err != nil {
 			return nil, err
 		}

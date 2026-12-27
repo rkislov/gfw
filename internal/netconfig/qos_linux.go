@@ -193,8 +193,13 @@ func (l Linux) configureQoS(q QoSInterface) error {
 		minor := qosClassID(q.Name, cl.ID)
 		commands = append(commands, []string{"qdisc", "replace", "dev", q.Name, "parent", classid, "handle", fmt.Sprintf("%x:", minor), "fq_codel"})
 	}
-	filterPrio := 100
+	filterPrio, l7Prio := 100, 1
 	for _, cl := range classes {
+		if cl.L7Tag != 0 {
+			commands = append(commands, []string{"filter", "replace", "dev", q.Name, "protocol", "all", "parent", "1:", "prio", fmt.Sprint(l7Prio), "handle", fmt.Sprintf("0x4c37%04x", cl.L7Tag), "fw", "classid", qosClassName(q.Name, cl.ID)})
+			l7Prio++
+			continue
+		}
 		for _, family := range filterFamilies(cl) {
 			args := []string{"filter", "replace", "dev", q.Name, "protocol", family, "parent", "1:", "prio", fmt.Sprint(filterPrio), "flower"}
 			args = appendFlower(args, cl)

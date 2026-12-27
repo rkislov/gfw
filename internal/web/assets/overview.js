@@ -5,7 +5,8 @@ const [syncOverview, resetOverview] = (() => {
   const keys = widgets.map(widget => widget.dataset.widget);
   const select = $('overview-interface');
   const format = new Intl.NumberFormat('ru-RU', {maximumFractionDigits: 1});
-  const windowMS = 120_000;
+  let windowMS = 120_000;
+  const periodLabel = () => 'Период ' + windowMS / 60000 + ' мин · шаг 2 с';
   const sampleMS = 2_000;
   const colors = ['#0f766e', '#1d4ed8'];
   let preferences, account, polling, metricsTimer, runtimeTimer, runtimeBusy = false;
@@ -22,8 +23,31 @@ const [syncOverview, resetOverview] = (() => {
     try { Object.assign(stored, JSON.parse(localStorage.getItem(account))); } catch {}
     const order = Array.isArray(stored.order) ? stored.order.filter(key => keys.includes(key)) : [];
     const hidden = Array.isArray(stored.hidden) ? stored.hidden.filter(key => keys.includes(key)) : [];
-    preferences = {order: [...new Set([...order, ...keys])], hidden, xdp: stored.xdp || '', interface: stored.interface || ''};
+    const minutes=[2,5,15].includes(stored.minutes) ? stored.minutes : 2;
+    windowMS=minutes*60000;
+    $('overview-period').value=String(minutes);
+    preferences = {minutes,order: [...new Set([...order, ...keys])], hidden, xdp: stored.xdp || '', interface: stored.interface || ''};
     layout();
+  }
+
+  $('overview-period').onchange = e => {
+    preferences.minutes=Number(e.target.value);
+    windowMS=preferences.minutes*60000;
+    saveLayout();
+    updateMetrics();
+  };
+  for (const [mode,order] of Object.entries({
+    network:['interface','wan','routing','vpn','xdp','system'],
+    security:['security','l7','ioc','feed','xdp','audit'],default:keys
+  })) {
+    $('layout-'+mode).onclick = () => {
+      preferences.hidden=keys.filter(k=>!order.includes(k));
+      preferences.order=[...order,...preferences.hidden];
+      saveLayout();
+      layout();
+      stop();
+      sync();
+    };
   }
 
   function saveLayout() {
@@ -105,7 +129,7 @@ const [syncOverview, resetOverview] = (() => {
       ctx.stroke();
       ctx.fillText(label(max * fraction), 0, y, x0 - 8);
     }
-    ctx.fillText('−2 мин', x0, height - 7);
+    ctx.fillText('−'+windowMS/60000+' мин', x0, height - 7);
     ctx.textAlign = 'right';
     ctx.fillText('сейчас', x1, height - 7);
 
@@ -259,16 +283,16 @@ const [syncOverview, resetOverview] = (() => {
     $('overview-xdp-feed').textContent = packets(point.feed_drops);
     $('overview-xdp-manual').textContent = packets(point.manual_drops);
     $('overview-xdp-note').textContent = waiting ? 'Агент занят. Ждём новые показания счётчиков.' :
-      point.passed == null ? 'Собираем замеры…' : 'Последние 2 минуты · шаг 2 с' +
+      point.passed == null ? 'Собираем замеры…' : periodLabel() +
       (points.some(p => p.averaged) ? ' · Пунктир показывает среднюю скорость за интервал между замерами.' : '');
     $('overview-cpu').textContent = percent(point.cpu);
     $('overview-memory').replaceChildren(percent(point.memory) + ' · ', dataUnits.bytes(sample.memory_total - sample.memory_available));
     $('overview-rx').textContent = rateLabel(point.rx);
     $('overview-tx').textContent = rateLabel(point.tx);
     $('overview-uptime').textContent = 'Время работы ' + Math.floor(now / 3600000) + ' ч ' + Math.floor(now / 60000) % 60 + ' мин';
-    $('overview-system-note').textContent = point.cpu == null ? 'Собираем замеры…' : 'Последние 2 минуты · шаг 2 с';
+    $('overview-system-note').textContent = point.cpu == null ? 'Собираем замеры…' : periodLabel();
     $('overview-link-note').textContent = !name ? 'Интерфейсы недоступны' :
-      point.rx == null || point.tx == null ? 'Собираем замеры…' : 'Последние 2 минуты · шаг 2 с';
+      point.rx == null || point.tx == null ? 'Собираем замеры…' : periodLabel();
     drawCharts();
   }
 
@@ -470,7 +494,7 @@ const [syncOverview, resetOverview] = (() => {
       const path = '/metrics/history' + (cursor == null ? '' : '?after=' + cursor);
       const data = await api(path, {signal: AbortSignal.any([signal, AbortSignal.timeout(4000)])});
       if (signal.aborted || !active()) return;
-      samples = (data.reset ? data.samples : samples.concat(data.samples)).slice(-62);
+      samples = (data.reset ? data.samples : samples.concat(data.samples)).slice(-452);
       updateMetrics();
     } catch (err) {
       if (!signal.aborted && visibleSession()) clearMetrics(err.message);

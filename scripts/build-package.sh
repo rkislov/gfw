@@ -2,7 +2,7 @@
 set -eu
 cd "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 gfw_arch=${GFW_PACKAGE_ARCH:-$(go env GOARCH)}
-gfw_version=${GFW_PACKAGE_VERSION:-0.22.7-dev.74}
+gfw_version=${GFW_PACKAGE_VERSION:-0.22.7-dev.80}
 gfw_build=${GFW_PACKAGE_RELEASE:-1}
 case "$gfw_build" in ''|0*|*[!0-9]*) echo 'Invalid package release' >&2; exit 1;; esac
 gfw_target=${1:-altp10}
@@ -85,6 +85,9 @@ for integration in qemu-guest-agent open-vm-tools nut ndpi frr; do
     esac
     sed -e "s/__GFW_ARCH__/$gfw_arch/g" -e "s/__GFW_VERSION__/$gfw_version/g" -e "s/__GFW_RELEASE__/$gfw_release/g" \
         -e "s/__ID__/$integration/g" -e "s/__DEPENDENCY__/$dependency/g" deploy/integrations/nfpm.yaml > "$gfw_stage/$integration.yaml"
+    if [ "$integration" = frr ] && [ "$gfw_format" = deb ]; then
+        printf "\nscripts:\n  postinstall: deploy/integrations/frr-apparmor\n  preremove: deploy/integrations/frr-apparmor\n" >> "$gfw_stage/$integration.yaml"
+    fi
     file="$gfw_stage/gfw-$integration.$gfw_format"
     "$gfw_nfpm" package -p "$gfw_format" -f "$gfw_stage/$integration.yaml" -t "$file"
     if command -v sha256sum >/dev/null; then hash=$(sha256sum "$file"); else hash=$(shasum -a 256 "$file"); fi

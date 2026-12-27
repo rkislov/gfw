@@ -58,6 +58,7 @@ type Engine struct {
 	packets, hits, denied, limited, faults, unknown, classified atomic.Uint64
 }
 type shard struct {
+	qos      uint16
 	buffered int
 	*Engine
 	input  chan frame
@@ -81,13 +82,13 @@ func Open(c *traffic.Collector) (*Engine, error) {
 		return nil, err
 	}
 	e := &Engine{fd: fd, collector: c, stop: make(chan struct{})}
-	for range max(1, min(4, runtime.GOMAXPROCS(0)-1)) {
+	for range max(1, min(8, runtime.GOMAXPROCS(0)-1)) {
 		w, err := start()
 		if err != nil {
 			e.Close()
 			return nil, err
 		}
-		s := &shard{Engine: e, input: make(chan frame, 256), worker: w, cache: map[flowKey]*list.Element{}}
+		s := &shard{Engine: e, input: make(chan frame, 512), worker: w, cache: map[flowKey]*list.Element{}}
 		e.workers = append(e.workers, s)
 		e.wg.Go(s.run)
 	}
@@ -119,11 +120,11 @@ func (e *Engine) Status() *Status {
 	}
 	return &Status{Running: !e.dead.Load() && !e.closed.Load(), Workers: len(e.workers), Packets: e.packets.Load(), Hits: e.hits.Load(), Denied: e.denied.Load(), Limited: e.limited.Load(), Errors: e.faults.Load(), Unknown: e.unknown.Load(), Classified: e.classified.Load()}
 }
-func (e *Engine) answer(id uint32, pass bool) {
+func (e *Engine) answer(id uint32, pass bool, qos ...uint16) {
 	if !pass {
 		e.denied.Add(1)
 	}
-	if err := verdict(e.fd, id, pass); err != nil {
+	if err := verdict(e.fd, id, pass, qos...); err != nil {
 		e.faults.Add(1)
 	}
 }
@@ -193,11 +194,12 @@ func (s *shard) run() {
 			}
 			ok := s.handle(f, (*table)[f.label], time.Now())
 			f.release()
-			s.answer(f.id, ok)
+			s.answer(f.id, ok, s.qos)
 		}
 	}
 }
 func (s *shard) handle(f frame, d *dispatch, now time.Time) bool {
+	s.qos = 0
 	k := flowKey{f.label, f.event.FlowID}
 	el := s.cache[k]
 	if el != nil && now.Sub(el.Value.(*entry).last) > 2*time.Minute {
@@ -274,6 +276,9 @@ func (s *shard) handle(f frame, d *dispatch, now time.Time) bool {
 		if s.collector != nil {
 			s.collector.LogApplication(a, c.Master, c.App, c.Category, v.result.name)
 		}
+	}
+	if !f.marked {
+		s.qos = v.result.qos
 	}
 	switch v.result.action {
 	case "drop":

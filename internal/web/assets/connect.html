@@ -1,0 +1,8 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GFW · Доступ в сеть</title><link rel="stylesheet" href="/assets/app.css"><link rel="icon" href="/assets/mark.svg"></head>
+<body class="bg-slate-50"><main class="mx-auto max-w-md p-6"><form id="connect" class="mt-8 space-y-4 rounded-xl border bg-white p-6"><h1 class="text-xl font-semibold">Доступ в сеть</h1>
+<p>Войдите на 30 минут. Доступ привязан к IP-адресу устройства.</p>
+<label>Пользователь<input name="username" autocomplete="username" required></label>
+<label>Пароль<input type="password" name="password" autocomplete="current-password" required></label>
+<label>Код второго фактора, если включён<input name="code" autocomplete="one-time-code" inputmode="numeric"></label>
+<button class="control primary">Подключиться</button> <button class="control" id="exit" type="button">Завершить доступ</button>
+<p role="status" id="result"></p></form></main><script src="/assets/connect.js"></script></body></html>

@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -63,7 +63,7 @@ func stamp(tag string) string {
 }
 
 func prefixes(g AddressGroup) []string {
-	xs := []netip.Prefix{}
+	xs := make([]netip.Prefix, 0, len(g.Networks))
 	for _, n := range g.Networks {
 		p, _ := netip.ParsePrefix(n)
 		xs = append(xs, p)
@@ -73,11 +73,11 @@ func prefixes(g AddressGroup) []string {
 	}
 	// Sorting by start address, widest prefix first, makes all subnets of
 	// the last retained prefix contiguous, even for large subscription lists.
-	sort.Slice(xs, func(i, j int) bool {
-		if xs[i].Addr() == xs[j].Addr() {
-			return xs[i].Bits() < xs[j].Bits()
+	slices.SortFunc(xs, func(a, b netip.Prefix) int {
+		if v := a.Addr().Compare(b.Addr()); v != 0 {
+			return v
 		}
-		return xs[i].Addr().Less(xs[j].Addr())
+		return a.Bits() - b.Bits()
 	})
 	kept := xs[:0]
 	for _, p := range xs {
@@ -85,7 +85,7 @@ func prefixes(g AddressGroup) []string {
 			kept = append(kept, p)
 		}
 	}
-	out := []string{}
+	out := make([]string, 0, len(kept))
 	for _, p := range kept {
 		out = append(out, p.String())
 	}
@@ -157,6 +157,9 @@ func ruleMatch(c Config, r Rule, proto string) []string {
 			value = "!= " + value
 		}
 		p = append(p, ip+" "+field+" "+value)
+	}
+	if r.AccessGroup != "" {
+		p = append(p, ip+" saddr @"+AccessSet(r))
 	}
 	address("saddr", r.Source, r.SourceGroup, r.SourceInvert)
 	address("daddr", r.Destination, r.DestinationGroup, r.DestinationInvert)
@@ -410,6 +413,13 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 	if c.Quarantine != nil {
 		b.WriteString("  set gfw_tmp4 { type ipv4_addr; flags timeout; size 1024; }\n  set gfw_tmp6 { type ipv6_addr; flags timeout; size 1024; }\n")
 	}
+	seenAccess := map[string]bool{}
+	for _, r := range c.Rules {
+		if r.Enabled && r.AccessGroup != "" && !seenAccess[AccessSet(r)] {
+			seenAccess[AccessSet(r)] = true
+			fmt.Fprintf(&b, "  set %s { type %s_addr; flags timeout; size 1024; }\n", AccessSet(r), r.Family)
+		}
+	}
 	emitLimits(&b, c, tag, revision)
 	emitScheduleSets(&b, c, time.Now())
 	emitGateways(&b, c)
@@ -445,7 +455,17 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 		}
 		if c.Stateful {
 			for _, r := range c.Rules {
-				if chain == "forward" && r.Enabled && r.L7 != nil && r.Schedule == nil {
+				if chain == "forward" && r.Enabled && r.AccessGroup != "" {
+					ip := "ip"
+					if r.Family == "ipv6" {
+						ip = "ip6"
+					}
+					label := fmt.Sprintf("ct label & %s == %s", labelMask(0, 63), labelValue(scheduleTag(tag, r)))
+					fmt.Fprintf(&b, "    %s ct direction reply %s daddr != @%s counter drop comment %q\n", label, ip, AccessSet(r), "gfw:portal-expired:"+r.ID)
+					if r.Schedule == nil {
+						fmt.Fprintf(&b, "    %s ct direction reply ct state { established, related } %s daddr @%s counter accept comment %q\n", label, ip, AccessSet(r), "gfw:portal-reply:"+r.ID)
+					}
+				} else if chain == "forward" && r.Enabled && r.L7 != nil && r.Schedule == nil {
 					fmt.Fprintf(&b, "    ct direction reply ct state { established, related } ct label & %s == %s counter accept comment %q\n", labelMask(0, 63), labelValue(scheduleTag(tag, r)), "gfw:l7-reply:"+r.ID)
 				}
 				if !r.Enabled || r.Schedule == nil || r.Action != "accept" {

@@ -51,7 +51,7 @@ func (s *RoutingStatus) bgp(data []byte) error {
 }
 
 var routingCommands = map[string]string{
-	"bgp": "show bgp summary", "ospf": "show ip ospf neighbor", "ospf6": "show ipv6 ospf6 neighbor", "isis": "show isis neighbor", "rip": "show ip rip", "ripng": "show ipv6 ripng", "bfd": "show bfd peers", "ipv4": "show ip route", "ipv6": "show ipv6 route", "summary": "show ip route summary", "policy": "show route-map",
+	"bgp-detail": "show bgp neighbors", "ospf-detail": "show ip ospf interface", "ospf6-detail": "show ipv6 ospf6 interface", "bfd-counters": "show bfd peers counters", "bgp": "show bgp summary", "ospf": "show ip ospf neighbor", "ospf6": "show ipv6 ospf6 neighbor", "isis": "show isis neighbor", "rip": "show ip rip", "ripng": "show ipv6 ripng", "bfd": "show bfd peers", "ipv4": "show ip route", "ipv6": "show ipv6 route", "summary": "show ip route summary", "policy": "show route-map",
 }
 
 func RoutingReport(parent context.Context, a Advanced, view, peer string) RoutingStatus {

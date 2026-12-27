@@ -17,6 +17,7 @@ import (
 )
 
 type Rule struct {
+	AccessGroup       string              `json:"access_group,omitempty"`
 	Gateway           string              `json:"gateway,omitempty"`
 	L7                *l7.Policy          `json:"l7,omitempty"`
 	SourceInvert      bool                `json:"source_invert,omitempty"`
@@ -89,6 +90,17 @@ func Validate(c Config) error {
 	}
 	ids := map[string]bool{}
 	for i, r := range c.Rules {
+		if r.AccessGroup != "" {
+			validZone := false
+			for _, z := range c.Zones {
+				if z.ID == r.SourceZone && (z.Kind == "lan" || z.Kind == "vpn" || z.Kind == "dmz") {
+					validZone = true
+				}
+			}
+			if !c.Stateful || !accessName.MatchString(r.AccessGroup) || !validZone || r.Chain != "forward" || r.Action != "accept" || r.FastPath || r.HTTPS != nil || r.Gateway != "" || r.Family != "ipv4" && r.Family != "ipv6" || c.DefaultForward != "drop" {
+				return fmt.Errorf("правило %d: группе нужен контроль состояния и разрешённый транзит IPv4 или IPv6 из LAN, VPN или DMZ без Fast Path, HTTPS-прокси и выбора WAN, с запретом транзита по умолчанию", i+1)
+			}
+		}
 		if err := validateGateway(c, r); err != nil {
 			return fmt.Errorf("правило %d: %w", i+1, err)
 		}
@@ -224,3 +236,7 @@ func CompileLogged(c Config, safety Safety, revision int64) (string, error) {
 	}
 	return compile(c, &safety, &revision)
 }
+
+var accessName = regexp.MustCompile("^[a-zA-Z0-9_-]{1,64}$")
+
+func AccessSet(r Rule) string { return symbol("portal", r.Family+"/"+r.AccessGroup) }

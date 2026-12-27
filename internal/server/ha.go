@@ -7,8 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/rkislov/gfw/internal/agent"
-	"github.com/rkislov/gfw/internal/agentclient"
 	"io"
 	"net/http"
 	"net/url"
@@ -18,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rkislov/gfw/internal/agent"
+	"github.com/rkislov/gfw/internal/agentclient"
 	"github.com/rkislov/gfw/internal/policy"
 )
 
@@ -144,37 +144,39 @@ func (s *Server) exportHA(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, exportTransit(c.Config, c.Revision))
 }
 func fetchHA(w http.ResponseWriter, r *http.Request, path string, out any) bool {
+	if err := readHA(r, path, out); err != nil {
+		fail(w, 422, err.Error())
+		return false
+	}
+	return true
+}
+func readHA(r *http.Request, path string, out any) error {
 	u, e := url.Parse(os.Getenv("GFW_HA_PEER"))
 	token := os.Getenv("GFW_HA_PEER_TOKEN")
 	if e != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "" && u.Path != "/" || len(token) < 32 {
-		fail(w, 422, "Настройте HTTPS-адрес соседа GFW_HA_PEER и отдельный ключ GFW_HA_PEER_TOKEN в службе gfwd")
-		return false
+		return errors.New("Настройте HTTPS-адрес соседа GFW_HA_PEER и отдельный ключ GFW_HA_PEER_TOKEN в службе gfwd")
 	}
 	u.Path = path
 	req, e := http.NewRequestWithContext(r.Context(), "GET", u.String(), nil)
 	if e != nil {
-		fail(w, 422, "Проверьте адрес соседа")
-		return false
+		return errors.New("Проверьте адрес соседа")
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	client := http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	res, e := client.Do(req)
 	if e != nil {
-		fail(w, 502, "Проверьте доступность и доверие к сертификату соседа")
-		return false
+		return errors.New("Проверьте доступность и доверие к сертификату соседа")
 	}
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
-		fail(w, 502, "Проверьте ключ пары и подтверждение политики на соседе")
-		return false
+		return errors.New("Проверьте ключ пары и подтверждение политики на соседе")
 	}
 
 	raw, e := io.ReadAll(io.LimitReader(res.Body, (2<<20)+1))
 	if e != nil || len(raw) > 2<<20 || json.Unmarshal(raw, out) != nil {
-		fail(w, 422, "Некорректный ответ соседа")
-		return false
+		return errors.New("Некорректный ответ соседа")
 	}
-	return true
+	return nil
 }
 func (s *Server) previewHA(w http.ResponseWriter, r *http.Request) {
 	var p transitPolicy
@@ -264,11 +266,117 @@ func pairState(local, peer haHealth) string {
 	}
 	return "Транзит и NAT совпадают"
 }
+func haMode() string {
+	switch v := os.Getenv("GFW_HA_SYNC"); v {
+	case "draft", "apply":
+		return v
+	}
+	return ""
+}
+
 func (s *Server) checkPair(w http.ResponseWriter, r *http.Request) {
 	var peer haHealth
 	if !fetchHA(w, r, "/ha/v1/health", &peer) {
 		return
 	}
 	local := s.haLocal(r)
-	respond(w, 200, map[string]any{"local": local, "peer": peer, "status": pairState(local, peer)})
+	respond(w, 200, map[string]any{"local": local, "peer": peer, "status": pairState(local, peer), "sync": haMode()})
+}
+
+// A missing role or a pending local change must inhibit unattended imports.
+func canSyncHA(a, b haHealth) bool {
+	return a.Master != nil && !*a.Master && b.Master != nil && *b.Master &&
+		a.VIP != "" && a.VIP == b.VIP && a.VRID > 0 && a.VRID == b.VRID && a.Revision > 0 && b.Revision > 0 &&
+		a.Digest != "" && b.Digest != "" && a.Digest != b.Digest
+}
+
+func (s *Server) RunHA(ctx context.Context) {
+	mode := haMode()
+	if mode == "" {
+		return
+	}
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			c, cancel := context.WithTimeout(ctx, 45*time.Second)
+			if err := s.syncHA(c, mode == "apply"); err != nil {
+				s.Store.LogAuditActor(ctx, "ha", "ha.sync.failed", 0)
+			}
+			cancel()
+		}
+	}
+}
+func (s *Server) syncHA(ctx context.Context, apply bool) error {
+	return s.syncFromPeer(ctx, apply, readHA)
+}
+
+func (s *Server) syncFromPeer(ctx context.Context, apply bool, fetch func(*http.Request, string, any) error) error {
+	req, _ := http.NewRequestWithContext(ctx, "GET", "https://localhost/", nil)
+	local := s.haLocal(req)
+	if local.Master == nil || *local.Master || local.Digest == "" {
+		return nil
+	}
+	var peer haHealth
+	if err := fetch(req, "/ha/v1/health", &peer); err != nil {
+		return err
+	}
+	if !canSyncHA(local, peer) {
+		return nil
+	}
+	var tr transitPolicy
+	if err := fetch(req, "/ha/v1/transit", &tr); err != nil {
+		return err
+	}
+	if tr.Revision != peer.Revision || transitDigest(tr) != peer.Digest {
+		return errors.New("статус соседа изменился")
+	}
+	s.changeMu.Lock()
+	defer s.changeMu.Unlock()
+	snap, err := s.Store.Read(ctx)
+	if err != nil {
+		return err
+	}
+	if snap.Revision != local.Revision || !canSyncHA(s.haLocal(req), peer) {
+		return nil
+	}
+	cfg, err := mergeTransit(snap.Config, tr)
+	if err != nil {
+		return err
+	}
+	body, err := json.Marshal(cfg)
+	if err != nil || len(body) > 2<<20 || transitDigest(exportTransit(cfg, 0)) != peer.Digest {
+		return errors.New("несовместимая политика HA")
+	}
+	if cfg.HasHTTPS() && !s.https.ready() {
+		return errors.New("HTTPS не подготовлен")
+	}
+	saved, err := s.Store.SaveHADraft(ctx, snap.Revision, cfg)
+	if err != nil || !apply {
+		return err
+	}
+	a := agent.ApplyRequest{ID: random(), Revision: saved.Revision, TimeoutSeconds: 120, Config: saved.Config}
+	var rec agent.Record
+	if err = agentclient.Call(ctx, s.AgentSocket, "POST", "/v1/firewall/apply", a, &rec); err != nil {
+		return err
+	}
+	var after haHealth
+	if err = fetch(req, "/ha/v1/health", &after); err != nil {
+		return err
+	}
+	here := s.haLocal(req)
+	if rec.ID != a.ID || rec.Revision != a.Revision || here.Master == nil || *here.Master || here.VIP != local.VIP || here.VRID != local.VRID || !canSyncHA(local, after) || after.Revision != peer.Revision || after.Digest != peer.Digest {
+		return errors.New("роль или политика HA изменилась")
+	}
+	now, err := s.Store.Read(ctx)
+	if err != nil || now.Revision != saved.Revision {
+		return errors.New("локальная политика изменилась")
+	}
+	if err = s.Store.LogAuditActor(ctx, "ha", "ha.confirm.request", saved.Revision); err != nil {
+		return err
+	}
+	return agentclient.Call(ctx, s.AgentSocket, "POST", "/v1/firewall/"+a.ID+"/confirm", nil, &rec)
 }

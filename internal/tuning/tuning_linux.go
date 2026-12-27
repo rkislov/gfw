@@ -87,6 +87,8 @@ func (s system) plan(baseline []Setting, profile string) (Plan, error) {
 		targets[1] = 1000
 		targets[3] = 300
 		targets[4] = 2000
+	case "1g", "10g", "25g":
+		targets = linkTargets(targets, profile, p.MemoryMiB)
 	case "throughput":
 		targets[1] = min(32768, targets[1]*2)
 		targets[3] = min(1600, targets[3]*2)

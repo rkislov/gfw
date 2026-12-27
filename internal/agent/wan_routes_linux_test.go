@@ -134,6 +134,26 @@ func TestWANIsolated(t *testing.T) {
 	must(netlink.RouteDel(&bgp))
 	sync()
 	t.Log("BGP retained during Multi-WAN reconciliation and cleanup")
+	dhcp := netlink.Route{Gw: net.ParseIP("192.0.2.1"), Protocol: 16, Priority: 100}
+	must(netlink.RouteAdd(&dhcp))
+	mw.WANs[0].Gateway = "auto"
+	c.Interfaces[0].Addresses = nil
+	sync()
+	if h[0].Gateway != "192.0.2.1" {
+		t.Fatal(h[0])
+	}
+	route(netlink.RouteGetOptions{}, "192.0.2.1")
+	must(netlink.RouteDel(&dhcp))
+	sync()
+	route(netlink.RouteGetOptions{}, "198.51.100.1")
+	if h[0].State != "down" {
+		t.Fatal(h[0])
+	}
+	mw.WANs[0].Gateway = "192.0.2.1"
+	c.Interfaces[0].Addresses = []string{"192.0.2.2/24"}
+	h[0].State = "healthy"
+	sync()
+	t.Log("DHCP next hop and withdrawal OK")
 
 	route(netlink.RouteGetOptions{SrcAddr: net.ParseIP("198.51.100.2")}, "198.51.100.1")
 	for _, w := range mw.WANs {
@@ -274,4 +294,20 @@ func TestWANIsolated(t *testing.T) {
 	must(installWAN(wanPlan{}))
 	must(netlink.RuleDel(foreign))
 	t.Log("foreign rule preserved")
+}
+
+func TestDynamicNextHop(t *testing.T) {
+	bgp := netlink.Route{Protocol: 186, Type: 1, Gw: net.ParseIP("192.0.2.8")}
+	for _, ppp := range []bool{false, true} {
+		if _, ok := dynamicNextHop([]netlink.Route{bgp}, ppp); ok {
+			t.Fatal("BGP default accepted")
+		}
+	}
+	dhcp := netlink.Route{Protocol: 16, Type: 1, Gw: net.ParseIP("192.0.2.1"), Priority: 100}
+	if gw, ok := dynamicNextHop([]netlink.Route{bgp, dhcp}, false); !ok || gw != "192.0.2.1" {
+		t.Fatal(gw, ok)
+	}
+	if gw, ok := dynamicNextHop([]netlink.Route{{Protocol: 3, Type: 1}}, true); !ok || gw != "" {
+		t.Fatal(gw, ok)
+	}
 }

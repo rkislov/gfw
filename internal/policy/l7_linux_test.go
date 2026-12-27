@@ -15,7 +15,7 @@ func TestL7Forward(t *testing.T) {
 		t.Skip("requires disposable Linux container with two namespaces")
 	}
 	c := Default()
-	c.Rules = []Rule{{Enabled: true, ID: "client", Name: "client", Chain: "forward", Family: "ipv4", Protocol: "tcp", Action: "accept", L7: &l7.Policy{Unknown: "log", Groups: []l7.Group{{Name: "shell", Apps: []string{"SSH"}, Action: "drop"}}}}}
+	c.Rules = []Rule{{Enabled: true, ID: "client", Name: "client", Chain: "forward", Family: "ipv4", Protocol: "tcp", Action: "accept", L7: &l7.Policy{Unknown: "log", Groups: []l7.Group{{Name: "shell", Apps: []string{"SSH"}, Action: "drop"}, {Name: "web", Apps: []string{"HTTP"}, Action: "log", QoS: 42}}}}}
 	safe := Safety{LANInterface: "left", ManagementPort: 8443}
 	cfg, err := CompileManaged(c, safe)
 	if err != nil {
@@ -28,7 +28,7 @@ func TestL7Forward(t *testing.T) {
 	defer e.Close()
 	e.Sync(c.L7Bindings(safe, 4))
 	nft := exec.Command("nft", "-f", "-")
-	nft.Stdin = strings.NewReader(cfg)
+	nft.Stdin = strings.NewReader(cfg + "\nadd table inet verify\nadd chain inet verify post { type filter hook postrouting priority 100; }\nadd rule inet verify post meta mark 0x4c37002a counter\n")
 	if msg, err := nft.CombinedOutput(); err != nil {
 		t.Fatalf("%v %s", err, msg)
 	}
@@ -53,6 +53,11 @@ for app,expected in [(b'SSH-2.0-OpenSSH_9.6\r\n',False),(b'GET / HTTP/1.1\r\nHos
   try: ok=c.recv(2)==b'OK'
   except TimeoutError: ok=False
   assert ok==expected,(app,ok)`).CombinedOutput()
+	out, check := exec.Command("nft", "list", "chain", "inet", "verify", "post").CombinedOutput()
+	t.Log(string(out))
+	if check != nil || !strings.Contains(string(out), "counter packets ") || strings.Contains(string(out), "counter packets 0 ") {
+		t.Error("expected QoS mark on HTTP")
+	}
 	t.Logf("runtime %+v", e.Status())
 	if err != nil || e.Status().Denied == 0 || e.Status().Errors > 0 || e.Status().Hits == 0 {
 		t.Fatalf("%v %s", err, msg)

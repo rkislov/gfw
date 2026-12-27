@@ -80,6 +80,14 @@ function prepareWAN(form,index=-1) {
   let item;
   if (form===wanGateway) {
     item=m.wans?.[index];
+    const dyn=cfg.uplink?.mode==='pppoe'?'gfwppp0':cfg.uplink?.interface;
+    if(dyn==='gfwppp0')links.push(dyn);
+    form.elements.interface.onchange=()=>{
+      const auto=dyn&&form.elements.interface.value===dyn, gw=form.elements.gateway;
+      gw.readOnly=!!auto;
+      if(auto){gw.value='auto';form.elements.metric.value=cfg.uplink.metric}
+      else if(gw.value==='auto')gw.value='';
+    };
     form.elements.interface.replaceChildren(new Option('Выберите интерфейс',''),...links.map(n=>new Option(n,n)));
     form.elements.metric.value=Math.min(65535,Math.max(0,...(m.wans||[]).map(w=>w.metric))+100);
   } else if (form===wanGroup) {
@@ -93,6 +101,7 @@ function prepareWAN(form,index=-1) {
   for(const [k,v] of Object.entries(item||{})){
     if(form.elements[k]) form.elements[k].value=Array.isArray(v)?v.join('\n'):v;
   }
+  if(form===wanGateway) form.elements.interface.onchange();
   if(form===wanGroup) wanMembers(item);
   if(form===wanRule) wanPort();
   if(index>=0) showEditor(form.id);
@@ -116,7 +125,7 @@ for (const [form,id,label] of [[wanGateway,'multiwan-list','Шлюз'],[wanGroup
       const r={interface:w.interface,gateway:w.gateway,metric:w.metric,destination:wanFamily(w)===4?'0.0.0.0/0':'::/0'};
       const pos=old?routes.findIndex(x=>wanRoute(x,old)):-1;
       if(pos>=0) routes.splice(pos,1);
-      if(!routes.some(x=>wanRoute(x,w))) routes.push(r);
+      if(w.gateway!=="auto"&&!routes.some(x=>wanRoute(x,w))) routes.push(r);
       set(m.wans,w);
     } else if(form===wanGroup) {
       const name=f.name.trim();

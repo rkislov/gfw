@@ -1,0 +1,61 @@
+#!/bin/sh
+# Keep administrator policy intact, including local exceptions unrelated to GFW.
+set -eu
+cd /etc/apparmor.d 2>/dev/null || exit 0
+case "${1:-}" in
+  configure) enable=yes ;;
+  remove|deconfigure) enable=no ;;
+  *) exit 0 ;;
+esac
+for daemon in bgpd bfdd ospfd ospf6d isisd ripd ripngd staticd; do
+  file=local/$daemon
+  [ -f "$daemon" ] && [ ! -L "$file" ] || continue
+  grep -q "local/$daemon>" "$daemon" || continue
+  if [ "$enable" = no ] && ! grep -qs '^# BEGIN GFW FRR$' "$file"; then continue; fi
+  mkdir -p local
+  tmp=$(mktemp "local/.gfw-$daemon.XXXXXX")
+  trap 'rm -f "$tmp" "$tmp.old"' EXIT
+  if [ -f "$file" ]; then
+    cp -p "$file" "$tmp.old"
+    awk '
+      /^# BEGIN GFW FRR$/ { if (inside) exit 1; inside=1; next }
+      /^# END GFW FRR$/ { if (!inside) exit 1; inside=0; next }
+      !inside { print }
+      END { if (inside) exit 1 }
+    ' "$file" > "$tmp"
+    chown --reference="$file" "$tmp"
+    chmod --reference="$file" "$tmp"
+  else
+    [ "$enable" = yes ] || continue
+    chmod 644 "$tmp"
+  fi
+  if [ "$enable" = yes ]; then
+    cat >> "$tmp" <<EOF_RULES
+# BEGIN GFW FRR
+  /run/frr/gfw/ r,
+  /run/frr/gfw/$daemon.pid rwk,
+  /run/frr/gfw/$daemon.vty rw,
+  /run/frr/gfw/zserv.api rw,
+  /run/frr/gfw/mgmtd_be.sock rw,
+  /etc/frr/gfw/ r,
+  /etc/frr/gfw/frr.conf r,
+  /etc/frr/gfw/$daemon.conf r,
+EOF_RULES
+    case "$daemon" in
+      bfdd) echo '  /run/frr/gfw/bfdd.sock w,' >> "$tmp" ;;
+      ospfd|ospf6d) echo "  /run/frr/gfw/$daemon-gr.json w," >> "$tmp" ;;
+    esac
+    case "$daemon" in
+      ospfd|ospf6d|isisd)
+        echo "  /var/lib/frr/gfw/ r," >> "$tmp"
+        echo "  /var/lib/frr/gfw/$daemon.json{,.sav} rw," >> "$tmp" ;;
+    esac
+    echo '# END GFW FRR' >> "$tmp"
+  fi
+  mv "$tmp" "$file"
+  if [ -d /sys/kernel/security/apparmor ] && ! (apparmor_parser -Q -T "$daemon" && apparmor_parser -r -T "$daemon"); then
+    if [ -f "$tmp.old" ]; then mv "$tmp.old" "$file"; else rm -f "$file"; fi
+    exit 1
+  fi
+  rm -f "$tmp.old"
+done

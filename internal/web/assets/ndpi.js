@@ -5,7 +5,7 @@ const ndpiView=(()=>{
   $('app').append($('rule-editor'));
   const target=$('ndpi-target'),source=$('ndpi-source');
   const actions={log:'Наблюдать',allow:'Пропустить',drop:'Блокировать',limit:'Ограничить'};
-  const action=g=>actions[g.action]+(g.mbps?' · '+g.mbps+' Мбит/с':'');
+  const action=g=>actions[g.action]+(g.qos?' · QoS '+g.qos:'')+(g.mbps?' · '+g.mbps+' Мбит/с':'');
   let generation=0, native=null, profiles=[], engineMessage='', feedMessage='';
   const categories=data=>Array.from(new Set(data?.apps.map(a=>a.category).filter(Boolean))).sort();
   const local=()=> (snapshot?.config.rules||[]).flatMap(r=>(r.l7?.groups||[]).map(g=>({...g,caption:r.name+' · '+g.name})));

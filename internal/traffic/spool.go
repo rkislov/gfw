@@ -41,6 +41,7 @@ const (
 var errAwaitExport = errors.New("waiting for traffic ACK")
 
 type Collector struct {
+	portal                                       atomic.Pointer[portalUsers]
 	history                                      queueHistory
 	confirmed                                    atomic.Uint64
 	rates                                        queueRates
@@ -360,17 +361,15 @@ func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, 
 	}
 	// FIFO ACKs and retention only remove a prefix. Check the sequence
 	// span using indexed endpoints, after the checkpoint took the write lock.
+	var last int64
 	var depth, capacity int
-	if err := tx.QueryRowContext(ctx, "SELECT "+queueSize+",capacity FROM queue_config WHERE id=1").Scan(&depth, &capacity); err != nil {
+	if err := tx.QueryRowContext(ctx, "SELECT "+queueSize+",capacity,COALESCE((SELECT seq FROM sqlite_sequence WHERE name='spool'),0) FROM queue_config WHERE id=1").Scan(&depth, &capacity, &last); err != nil {
 		return err
 	}
 	if protect && depth+written > capacity {
 		return errAwaitExport
 	}
-	var last int64
-	if err := tx.QueryRowContext(ctx, "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='spool'),0)").Scan(&last); err != nil {
-		return err
-	}
+
 	// An explicit key is the last logical event of a block. AUTOINCREMENT
 	// preserves this high-water mark even after the last block is ACKed.
 	cut := max(min(trim, depth), depth+written-capacity)
@@ -633,5 +632,19 @@ func (c *Collector) LogApplication(e Event, master, app, category, group string)
 	e.Direction = "forward"
 	e.FlowID += strings.Join([]string{"", master, app, category, group}, "|")
 	e.Packets, e.Bytes, e.ReplyPackets, e.ReplyBytes = nil, nil, nil, nil
+	if users := c.portal.Load(); users != nil && time.Now().Before(users.until) {
+		if u := users.byIP[e.Source]; u != "" {
+			e.FlowID += "|" + u
+		}
+	}
 	c.enqueue(e)
+}
+
+type portalUsers struct {
+	byIP  map[string]string
+	until time.Time
+}
+
+func (c *Collector) SetPortalUsers(users map[string]string) {
+	c.portal.Store(&portalUsers{users, time.Now().Add(45 * time.Second)})
 }

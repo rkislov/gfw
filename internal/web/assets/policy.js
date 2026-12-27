@@ -261,7 +261,8 @@ $('policy-diagnose').addEventListener('submit', async event => {
   const packet = Object.fromEntries(new FormData(event.currentTarget));
   packet.source_port = Number(packet.source_port);
   packet.destination_port = Number(packet.destination_port);
-  const result = await api('/policy/diagnose', {method:'POST',body:JSON.stringify({config:snapshot.config,packet})});
+  const scenario={application:$('probe-app').value.trim(),category:$('probe-category').value.trim(),host:$('probe-host').value.trim(),access_group:$('probe-group').value.trim()};
+  const result = await api('/policy/diagnose', {method:'POST',body:JSON.stringify({config:snapshot.config,packet,scenario})});
   const actions = {accept:'Разрешено',drop:'Заблокировано',reject:'Отклонено',unknown:'Нужны дополнительные данные'};
   const stages=node('ol','','flex flex-wrap items-center gap-2');
   const steps=[...result.steps];
@@ -417,9 +418,11 @@ const layer7=(()=>{
     field('Приложения через запятую','apps',(g.apps||[]).join(', '),'YouTube, Telegram');
     field('Категории через запятую','categories',(g.categories||[]).join(', '),'Media, Chat');
     field('Домены и поддомены через запятую','hosts',(g.host_suffixes||[]).join(', '),'max.ru, example.org');
+    const tag=field('Метка класса QoS · 1–65535','qos',g.qos||'','Как в классе управления полосой');
+    tag.type='number';tag.min=1;tag.max=65535;
     const rate=field('Скорость, Мбит/с','rate',g.mbps||10);
     rate.type='number';rate.min=1;rate.max=100000;
-    action.onchange=()=>{rate.parentElement.hidden=rate.disabled=action.value!=='limit';};
+    action.onchange=()=>{rate.parentElement.hidden=rate.disabled=action.value!=='limit';tag.parentElement.hidden=tag.disabled=action.value==='drop';};
     action.onchange();
     const tools=node('div','','flex gap-2 items-end');
     for(const [label,fn] of [['Выше',()=>row.previousElementSibling?.before(row)],['Ниже',()=>row.nextElementSibling?.after(row)],['Удалить',()=>row.remove()]]){
@@ -493,7 +496,7 @@ const layer7=(()=>{
         if(!name||!apps.length&&!categories.length)throw new Error('Укажите название группы L7 и хотя бы одно приложение или категорию.');
         const hosts=list(get('hosts')).map(v=>v.toLowerCase().replace(/\.$/,''));
         if(hosts.length && (apps.length!==1 || categories.length || hosts.length>64 || new Set(hosts).size!==hosts.length || hosts.some(h=>h.length>253 || !h.includes('.') || /^[0-9.]+$/.test(h) || h.split('.').some(s=>!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(s))))) throw new Error('Для доменов нужны одна метка приложения, пустые категории и до 64 уникальных имён без масок.');
-        return {name,apps,categories,action,...(hosts.length?{host_suffixes:hosts}:{}),...(action==='limit'?{mbps:Number(get('rate'))}:{})};
+        return {name,apps,categories,action,...(action!=='drop'&&get('qos')?{qos:Number(get('qos'))}:{}),...(hosts.length?{host_suffixes:hosts}:{}),...(action==='limit'?{mbps:Number(get('rate'))}:{})};
       });
       return {groups,unknown:$('l7-unknown').value,except:splitValues($('l7-except').value)};
     }

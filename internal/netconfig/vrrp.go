@@ -13,6 +13,8 @@ import (
 
 // VRRP binds a floating address to a pair of existing, distinct on-link hosts.
 type VRRP struct {
+	Conntrack bool   `json:"conntrack,omitempty"`
+	Witness   bool   `json:"witness,omitempty"`
 	Interface string `json:"interface"`
 	Local     string `json:"local"`
 	Peer      string `json:"peer"`
@@ -75,6 +77,15 @@ vrrp_instance GFW {
  }
 }
 `, v.ID, v.Interface, v.ID, v.Priority, local, v.Peer, v.VIP, v.Interface, v.Interface)
+	if v.Conntrack || v.Witness {
+		body = strings.Replace(body, "global_defs {", "global_defs {\n enable_script_security\n script_user root", 1)
+	}
+	if v.Conntrack {
+		body = strings.Replace(body, " state BACKUP", " notify_master \"/usr/sbin/conntrackd -C /run/gfw-net/conntrackd.conf -c\" root\n state BACKUP", 1)
+	}
+	if v.Witness {
+		body = strings.Replace(body, "vrrp_instance GFW {", "vrrp_script gfw_lease {\n script \"/usr/sbin/gfw-agent ha-lease\"\n interval 2\n timeout 2\n rise 1\n fall 1\n init_fail\n}\nvrrp_instance GFW {\n track_script {\n  gfw_lease\n }", 1)
+	}
 	return daemon{"vrrp", "keepalived", body, []string{"-n", "-P", "-l", "-f", runDir + "/vrrp.conf", "-p", runDir + "/ha.pid", "-r", runDir + "/ha-child.pid"}}
 }
 
@@ -89,6 +100,9 @@ func (v VRRP) VRRPState() (bool, bool, string) {
 	defer cancel()
 	if !unitActive(ctx, v.daemon().unit()) {
 		return false, false, "Служба keepalived недоступна"
+	}
+	if v.Conntrack && !unitActive(ctx, v.conntrackDaemon().unit()) {
+		return false, false, "Нет связи с conntrackd"
 	}
 	iface, e := net.InterfaceByName(v.Interface)
 	if e != nil || iface.Flags&net.FlagUp == 0 {

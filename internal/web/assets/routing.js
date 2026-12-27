@@ -111,7 +111,7 @@ const routingUI = (() => {
   section('routeMaps','prefixes','Prefix Lists',[...action,['network','Префикс','text','10.0.0.0/8'],['le','Макс. длина',num]],'Для точного совпадения оставьте максимальную длину пустой.');
   section('routeMaps','maps','Route Maps',[...action,['prefix','Prefix List'],['community','Community','text','65001:10'],['preference','Local Preference',num]],'Пустой Prefix List охватывает все маршруты. Правила с одним именем выполняются по порядку номеров.');
   section('routeMaps','redistribute','Перераспределение',[['from','Источник',['connected','static','bgp',...protocols]],['into','Назначение',['bgp','bgp6','ospf','ospf6','rip','ripng']],['map','Route Map']],'Перераспределение требует явной политики. Для BGP IPv6 выберите bgp6.');
-  const reports={summary:'Сводка маршрутов',ipv4:'Маршруты IPv4',ipv6:'Маршруты IPv6',bgp:'Соседи BGP',received:'Принятые маршруты BGP',advertised:'Анонсированные маршруты BGP',ospf:'Соседи OSPFv2',ospf6:'Соседи OSPFv3',rip:'RIP',ripng:'RIPng',isis:'Соседи IS-IS',bfd:'Сессии BFD',policy:'Route Maps',log:'Журнал FRR'};
+  const reports={summary:'Сводка маршрутов',ipv4:'Маршруты IPv4',ipv6:'Маршруты IPv6',bgp:'Соседи BGP','bgp-detail':'Параметры соседей BGP','ospf-detail':'Интерфейсы OSPFv2','ospf6-detail':'Интерфейсы OSPFv3','bfd-counters':'Счётчики BFD',received:'Принятые маршруты BGP',advertised:'Анонсированные маршруты BGP',ospf:'Соседи OSPFv2',ospf6:'Соседи OSPFv3',rip:'RIP',ripng:'RIPng',isis:'Соседи IS-IS',bfd:'Сессии BFD',policy:'Route Maps',log:'Журнал FRR'};
   for(const [k,v] of Object.entries(reports))$('frr-view').add(new Option(v,k));
   let seq=0,active='';
   async function refresh(){

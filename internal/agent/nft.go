@@ -56,8 +56,8 @@ func (n NFT) identity() (string, string) {
 var printedLabelAssignment = regexp.MustCompile(`ct label set ct label & (\([^)]*\)) \| ([0-9]+(?: \| [0-9]+)*)`)
 
 // Do not persist dynamic elements or compare decreasing TTLs as policy edits.
-var temporaryCount = regexp.MustCompile(`(set gfw_tmp[46]\s*\{[^{}]*?size 1024)[ \t]+# count [0-9]+`)
-var temporaryElements = regexp.MustCompile(`(?m)(set gfw_tmp[46]\s*\{[^{}]*?)\s*elements\s*=\s*\{[^{}]*\}`)
+var temporaryCount = regexp.MustCompile(`(set (?:gfw_tmp[46]|portal_[0-9a-f]{16})\s*\{[^{}]*?size 1024)[ \t]+# count [0-9]+`)
+var temporaryElements = regexp.MustCompile(`(?m)(set (?:gfw_tmp[46]|portal_[0-9a-f]{16})\s*\{[^{}]*?)\s*elements\s*=\s*\{[^{}]*\}`)
 
 func restorableRules(raw string) string {
 	raw = temporaryCount.ReplaceAllString(raw, "$1")

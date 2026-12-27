@@ -119,6 +119,19 @@ submitIdentityForm('portal-totp-confirm', async (form, data) => {
   } finally { form.reset(); }
 });
 
+$('portal-refresh').onclick=async () => {
+  const hint=$('portal-networks');
+  $('portal-clients').replaceChildren();
+  try {
+    const data=await api('/access/clients');
+    if($('page-users').hidden || $('app').hidden) return;
+    hint.textContent=data.networks || 'Укажите сети клиентов в GFW_PORTAL_NETWORKS на узле панели.';
+    const rows=Object.entries(data.clients||{}).map(([ip,c])=>[ip,c.user,new Date(c.until).toLocaleString('ru')]);
+    if (rows.length) policyTable('portal-clients',['Адрес','Пользователь','До'],rows);
+    else if(data.networks) hint.textContent+=' · Нет активных клиентов';
+  } catch(e) { hint.textContent=e.message; }
+};
+
 function grantValues(text) { return [...new Set(text.split(/[\s,]+/).filter(Boolean))]; }
 
 function identityFill(form, values) {

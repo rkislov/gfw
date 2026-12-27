@@ -267,7 +267,7 @@ func (c *Controller) Run(action string, r Request, g Guard, now time.Time) ([]Ad
 	if r.Profile == "" {
 		r.Profile = "auto"
 	}
-	if !slices.Contains([]string{"auto", "firewall", "throughput", "latency", "ids", "xdp", "vpn", "vm", "custom"}, r.Profile) {
+	if !slices.Contains([]string{"auto", "1g", "10g", "25g", "firewall", "throughput", "latency", "ids", "xdp", "vpn", "vm", "custom"}, r.Profile) {
 		return nil, errors.New("неизвестный профиль")
 	}
 	if action != "plan" {

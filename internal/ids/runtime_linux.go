@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -336,9 +337,13 @@ outputs:
 		fmt.Fprintf(&b, "nfq:\n  mode: accept\n  fail-open: %s\n", yesNo(c.FailurePolicy == "open"))
 		return b.String()
 	}
+	threads := max(1, c.CaptureThreads)
+	if c.CaptureThreads == -1 {
+		threads = max(1, min(4, (runtime.GOMAXPROCS(0)-1)/max(1, len(c.Interfaces))))
+	}
 	b.WriteString("af-packet:\n")
 	for i, name := range c.Interfaces {
-		fmt.Fprintf(&b, "  - interface: %q\n    threads: %d\n    cluster-id: %d\n    cluster-type: cluster_flow\n    disable-promisc: yes\n    ring-size: 2048\n    tpacket-v3: yes\n    block-size: 262144\n", name, max(1, c.CaptureThreads), 37910+i)
+		fmt.Fprintf(&b, "  - interface: %q\n    threads: %d\n    cluster-id: %d\n    cluster-type: cluster_flow\n    disable-promisc: yes\n    ring-size: 2048\n    tpacket-v3: yes\n    block-size: 262144\n", name, threads, 37910+i)
 	}
 	return b.String()
 }

@@ -726,3 +726,11 @@ body:has(dialog[open]) { overflow: hidden; }
 #page-ndpi :is(label, select){max-width:100%; min-width:0}
 #page-ndpi #ndpi-target{max-width:min(100%,320px)}
 #ndpi-catalog td{overflow-wrap:anywhere}
+
+#overview-period {width:auto;min-width:8rem;margin-left:.5rem}
+#overview-layout label {cursor:pointer}
+#wizard-checks {margin:1rem 0}
+#connect label {display:block;font-weight:500}
+#connect input {display:block;width:100%;margin-top:.25rem;padding:.55rem;border:1px solid #94a3b8;border-radius:.375rem}
+#connect button {padding:.55rem .85rem;border:1px solid #08786d;border-radius:.375rem}
+#connect button.primary {background:#08786d;color:white}

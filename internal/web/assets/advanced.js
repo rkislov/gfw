@@ -5,8 +5,8 @@
 const advancedTables = {
   vrrp:{
     title:'Пара VRRP',single:true,
-    hint:'Укажите основной IPv4 с маской. На втором узле поменяйте адреса местами, задайте тот же VRID и меньший приоритет. Разрешите VRRP (112) между узлами в обоих направлениях. Нужен keepalived.',
-    fields:[['interface','Интерфейс','link'],['local','Адрес узла','text','10.2.0.2/24'],['peer','Сосед','text','10.2.0.3'],['vip','Общий IPv4','text','10.2.0.254'],['vrid','VRID','metric'],['priority','Приоритет','metric']]
+    hint:'Укажите основной IPv4 с маской. На втором узле поменяйте адреса местами, задайте тот же VRID и меньший приоритет. Разрешите VRRP (112) между узлами в обоих направлениях. Для синхронизации соединений нужны conntrackd и изолированный канал UDP 3780 между узлами. Для арбитра настройте /etc/gfw/ha-lease на обоих узлах.',
+    fields:[['interface','Интерфейс','link'],['local','Адрес узла','text','10.2.0.2/24'],['peer','Сосед','text','10.2.0.3'],['vip','Общий IPv4','text','10.2.0.254'],['vrid','VRID','metric'],['priority','Приоритет','metric'],['conntrack','Синхронизация соединений','toggle'],['witness','Обязательный арбитр VIP','toggle']]
   },
   uplink: {
     title:'Подключение WAN', single:true,
@@ -117,7 +117,7 @@ function mountAdvanced(key,spec) {
     const cfg=networkSnapshot.config;
     const row=Object.fromEntries([...new FormData(form)].map(([k,v])=>[k,v.trim()]));
     if(key==='cards') for(const k of ['gro','gso','tso'])row[k]=row[k]==='on';
-    if(key==='vrrp'){row.vrid=Number(row.vrid);row.priority=Number(row.priority);}
+    if(key==='vrrp'){row.conntrack=row.conntrack==='on';row.witness=row.witness==='on';row.vrid=Number(row.vrid);row.priority=Number(row.priority);}
     if(key==='uplink') row.metric=Number(row.metric);
     const rows=advancedRows(cfg,key).slice(), index=Number(form.dataset.index);
     if (index<0) rows.push(row); else rows[index]=row;
@@ -164,7 +164,8 @@ async function comparePair(){
     const row=(name,n)=>[name,n.vip||'—',n.vrid||'—',n.master==null?'Нет данных':n.master?'Активный':'Резервный',
       n.revision||'Нет подтверждения',n.digest?.slice(0,12)||'—'];
     policyTable('ha-nodes',['Узел','VIP','VRID','Роль','Ревизия','Транзит и NAT'],[row('Этот узел',pair.local),row('Сосед',pair.peer)]);
-    el.textContent=pair.status+' · '+new Date().toLocaleTimeString('ru');
+    el.classList.toggle('text-red-700',pair.status.includes('Конфликт'));
+    el.textContent=pair.status+' · Синхронизация '+({apply:'с применением',draft:'в черновик'}[pair.sync]||'вручную')+' · '+new Date().toLocaleTimeString('ru');
   }catch(e){if(seq===pairSequence)el.textContent=e.message;}
   finally{
     if(seq===pairSequence){

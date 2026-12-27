@@ -197,9 +197,11 @@ func inventory(r Request, g Guard) ([]Adapter, error) {
 				}
 				want := x.cur
 				switch a.Profile {
-				case "throughput", "xdp", "ids":
+				case "25g":
+					want = max(x.cur, min(x.limit, 4096))
+				case "10g", "throughput", "xdp", "ids":
 					want = max(x.cur, min(x.limit, 2048))
-				case "vpn", "firewall":
+				case "1g", "vpn", "firewall":
 					want = max(x.cur, min(x.limit, 1024))
 				}
 				if v, ok := r.Custom[x.k]; ok && (v < 64 || v > int(x.limit) || v > 4096) {
@@ -212,7 +214,11 @@ func inventory(r Request, g Guard) ([]Adapter, error) {
 			cur := int(v.RxCoalesceUsecs)
 			want := cur
 			switch a.Profile {
-			case "throughput":
+			case "10g":
+				want = 16
+			case "1g":
+				want = 8
+			case "25g", "throughput":
 				want = 32
 			case "latency":
 				want = 2

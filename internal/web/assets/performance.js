@@ -1,6 +1,6 @@
 'use strict';
 const performanceView = (() => {
-  const labels = {auto:'Автоматически',firewall:'МСЭ и NAT',throughput:'Пропускная способность',latency:'Низкая задержка',ids:'IDS / IPS',xdp:'XDP',vpn:'VPN',vm:'Виртуальная машина',custom:'Вручную'};
+  const labels = {auto:'Автоматически','1g':'1 Гбит/с','10g':'10 Гбит/с','25g':'25 Гбит/с',firewall:'МСЭ и NAT',throughput:'Пропускная способность',latency:'Низкая задержка',ids:'IDS / IPS',xdp:'XDP',vpn:'VPN',vm:'Виртуальная машина',custom:'Вручную'};
   const preset=$('nic-preset'), device=$('nic-device'), steer=$('nic-steer');
   for(const [k,v] of Object.entries(labels)) preset.add(new Option(v,k));
   let selected, draft={}, timer, busy=false;

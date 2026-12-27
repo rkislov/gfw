@@ -168,7 +168,9 @@ func run() error {
 		slog.Error("traffic logging unavailable", "error", err)
 	}
 	var workers sync.WaitGroup
-	workers.Add(14)
+	workers.Add(16)
+	go func() { defer workers.Done(); api.RunPortal(ctx) }()
+	go func() { defer workers.Done(); api.RunHA(ctx) }()
 	go func() { defer workers.Done(); api.RunMirrors(ctx) }()
 	go func() { defer workers.Done(); api.RunGeoIP(ctx) }()
 	go func() { defer workers.Done(); api.RunMonitor(ctx) }()

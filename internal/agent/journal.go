@@ -8,6 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"github.com/rkislov/gfw/internal/netconfig"
+	"github.com/rkislov/gfw/internal/policy"
 )
 
 // During IDS rollback the journal includes confirmed, previous and target snapshots.
@@ -61,7 +64,7 @@ func (d *diskJournal) load() (journal, error) {
 	if err = json.Unmarshal(raw, &j); err != nil {
 		return j, err
 	}
-	if j.Version < 1 || j.Version > 27 {
+	if j.Version < 1 || j.Version > 28 {
 		return j, fmt.Errorf("unsupported journal version %d", j.Version)
 	}
 	if j.Pending != nil && ((j.Pending.Record.Kind == "network") != (j.Pending.Network != nil)) {
@@ -88,7 +91,56 @@ func (d *diskJournal) load() (journal, error) {
 	}
 	return j, nil
 }
+
+// Do not let an older agent reinterpret a group-scoped allow as unconditional.
+func requiresPolicyV28(c *policy.Config) bool {
+	if c == nil {
+		return false
+	}
+	for _, r := range c.Rules {
+		if r.AccessGroup != "" {
+			return true
+		}
+		if r.L7 != nil {
+			for _, g := range r.L7.Groups {
+				if g.QoS != 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+func requiresNetworkV28(c *netconfig.Config) bool {
+	if c == nil {
+		return false
+	}
+	if c.VRRP != nil && (c.VRRP.Conntrack || c.VRRP.Witness) {
+		return true
+	}
+	if c.MultiWAN != nil {
+		for _, w := range c.MultiWAN.WANs {
+			if w.Gateway == "auto" {
+				return true
+			}
+		}
+	}
+	if c.QoS != nil {
+		for _, q := range c.QoS.Interfaces {
+			for _, cl := range q.Classes {
+				if cl.L7Tag != 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
 func (d *diskJournal) save(j journal) error {
+	if requiresPolicyV28(j.FirewallConfig) || requiresNetworkV28(j.NetworkConfirmed) || j.IDSConfirmed != nil && j.IDSConfirmed.CaptureThreads < 0 ||
+		j.Pending != nil && (requiresPolicyV28(j.Pending.FirewallConfig) || j.Pending.Network != nil && requiresNetworkV28(&j.Pending.Network.Target) || j.Pending.IDS != nil && j.Pending.IDS.Target.CaptureThreads < 0) {
+		j.Version = max(j.Version, 28)
+	}
 	if j.ServicesConfirmed != nil && len(j.ServicesConfirmed.DNS.ForwardZones) > 0 || j.Pending != nil && j.Pending.Services != nil && len(j.Pending.Services.Target.DNS.ForwardZones) > 0 {
 		j.Version = max(j.Version, 27)
 	}

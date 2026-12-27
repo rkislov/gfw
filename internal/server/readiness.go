@@ -119,6 +119,7 @@ func (s *Server) readiness(w http.ResponseWriter, r *http.Request) {
 	}
 	network, err := s.Store.ReadNetwork(ctx)
 	add("network", "Сеть и зависимости интерфейсов", err == nil && netconfig.Validate(network.Config) == nil)
+	checks = append(checks, dependencyChecks(snap.Config, network.Config)...)
 	installed, err := s.Store.Installed(ctx)
 	add("plugins", "Установленные плагины и зависимости", err == nil && plugins.CheckDependencies(installed) == nil)
 	checks = append(checks, s.archiveCheck(ctx))
@@ -137,4 +138,39 @@ func (s *Server) readiness(w http.ResponseWriter, r *http.Request) {
 	add("fresh", "Опрос служб за последние две минуты", !checked.IsZero() && time.Since(checked) < 2*time.Minute)
 	w.Header().Set("Cache-Control", "no-store")
 	respond(w, 200, map[string]any{"version": version, "at": time.Now().UTC(), "checks": checks, "monitor_at": checked})
+}
+
+func dependencyChecks(p policy.Config, n netconfig.Config) []monitor.Check {
+	var out []monitor.Check
+	tags := map[uint16]bool{}
+	if n.QoS != nil {
+		for _, it := range n.QoS.Interfaces {
+			for _, c := range it.Classes {
+				tags[c.L7Tag] = true
+			}
+		}
+	}
+	portal, used, matched := false, false, true
+	for _, r := range p.Rules {
+		if !r.Enabled {
+			continue
+		}
+		portal = portal || r.AccessGroup != ""
+		if r.L7 == nil {
+			continue
+		}
+		for _, g := range r.L7.Groups {
+			if g.QoS != 0 {
+				used = true
+				matched = matched && tags[g.QoS]
+			}
+		}
+	}
+	if used {
+		out = append(out, monitor.Probe("l7qos", "Классы QoS для меток nDPI", true, matched, "Каждой метке активных правил нужен класс на выходном интерфейсе"))
+	}
+	if portal {
+		out = append(out, monitor.Probe("portal", "Сети портала доступа", true, len(portalNetworks()) > 0, "Для групп МСЭ задайте GFW_PORTAL_NETWORKS в настройках панели"))
+	}
+	return out
 }

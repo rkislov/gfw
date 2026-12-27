@@ -7,9 +7,10 @@ import (
 
 func (s *Server) diagnosePolicy(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Config policy.Config `json:"config"`
-		Review bool          `json:"review"`
-		Packet policy.Probe  `json:"packet"`
+		Config   policy.Config   `json:"config"`
+		Review   bool            `json:"review"`
+		Scenario policy.Scenario `json:"scenario"`
+		Packet   policy.Probe    `json:"packet"`
 	}
 	if err := decode(w, r, &in); err != nil {
 		fail(w, 400, "некорректный запрос диагностики")
@@ -33,7 +34,7 @@ func (s *Server) diagnosePolicy(w http.ResponseWriter, r *http.Request) {
 	if state.Enabled {
 		safety = &state.Safety
 	}
-	result, err := policy.Diagnose(in.Config, safety, in.Packet)
+	result, err := policy.DiagnoseWith(in.Config, safety, in.Packet, in.Scenario)
 	if err != nil {
 		fail(w, 422, err.Error())
 		return

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/rkislov/gfw/internal/agent"
@@ -115,5 +116,78 @@ func TestHAStaticGroupsAndPair(t *testing.T) {
 	b.Digest = "b"
 	if !strings.Contains(pairState(a, b), "различаются") {
 		t.Fatal(pairState(a, b))
+	}
+}
+
+func TestHAImportAndRoleChange(t *testing.T) {
+	for _, mode := range []string{"draft", "apply", "promoted"} {
+		t.Run(mode, func(t *testing.T) {
+			s, _ := setup(t)
+			dir, err := os.MkdirTemp("/tmp", "gfw-ha-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(dir)
+			s.AgentSocket = filepath.Join(dir, "sock")
+			ln, err := net.Listen("unix", s.AgentSocket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var applied, confirmed atomic.Bool
+			srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/monitor":
+					master := mode == "promoted" && applied.Load()
+					respond(w, 200, agent.MonitorState{VIP: "192.0.2.1", VRID: 3, Master: &master, Pending: applied.Load()})
+				case "/v1/firewall":
+					respond(w, 200, agent.State{Enabled: true, ConfirmedRevision: 1})
+				case "/v1/firewall/apply":
+					var a agent.ApplyRequest
+					if json.NewDecoder(r.Body).Decode(&a) != nil || a.TimeoutSeconds != 120 || a.Revision != 2 || len(a.Config.Rules) != 1 {
+						t.Error("wrong apply request")
+					}
+					applied.Store(true)
+					respond(w, 200, agent.Record{ID: a.ID, Revision: a.Revision, Kind: "firewall"})
+				default:
+					if !strings.HasSuffix(r.URL.Path, "/confirm") {
+						t.Errorf("unexpected path %s", r.URL.Path)
+					}
+					confirmed.Store(true)
+					respond(w, 200, agent.Record{})
+				}
+			})}
+			go srv.Serve(ln)
+			defer srv.Close()
+			primary := policy.Default()
+			primary.Rules = []policy.Rule{{ID: "web", Enabled: true, Name: "Web", Chain: "forward", Action: "accept", Protocol: "tcp", DestinationPort: 443, Family: "ipv4"}}
+			tr := exportTransit(primary, 8)
+			master := true
+			fetch := func(_ *http.Request, path string, out any) error {
+				switch path {
+				case "/ha/v1/health":
+					*out.(*haHealth) = haHealth{VIP: "192.0.2.1", VRID: 3, Master: &master, Digest: transitDigest(tr), Revision: 8}
+				case "/ha/v1/transit":
+					*out.(*transitPolicy) = tr
+				default:
+					t.Fatal(path)
+				}
+				return nil
+			}
+			err = s.syncFromPeer(t.Context(), mode != "draft", fetch)
+			if (err != nil) != (mode == "promoted") || applied.Load() != (mode != "draft") || confirmed.Load() != (mode == "apply") {
+				t.Fatal(mode, err, applied.Load(), confirmed.Load())
+			}
+			now, err := s.Store.Read(t.Context())
+			if err != nil || now.Revision != 2 || len(now.Config.Rules) != 1 {
+				t.Fatal(err, now)
+			}
+			if err = s.syncFromPeer(t.Context(), true, fetch); err != nil {
+				t.Fatal(err)
+			}
+			again, err := s.Store.Read(t.Context())
+			if err != nil || again.Revision != 2 {
+				t.Fatal("overwrote a draft", err)
+			}
+		})
 	}
 }

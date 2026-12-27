@@ -241,7 +241,7 @@ const trafficFields = {
   ip:'Адрес (оба направления)',src:'Адрес источника',dst:'Адрес назначения',
   port:'Порт (оба направления)',sport:'Порт источника',dport:'Порт назначения',
   rule:'Правило',proto:'Протокол',action:'Действие',direction:'Направление',
-  application:'Приложение nDPI',category:'Категория nDPI',group:'Группа L7',master:'Базовый протокол L7',
+  user:'Пользователь портала',application:'Приложение nDPI',category:'Категория nDPI',group:'Группа L7',master:'Базовый протокол L7',
   nat:'NAT',kind:'Событие',flow_id:'ID соединения',device:'Устройство'
 };
 const trafficChoices = {
@@ -383,7 +383,7 @@ function trafficDetails(event) {
     ['Пакеты / объём',packetVolume(event.packets,event.bytes)],
     ['Ответ, пакеты / объём',packetVolume(event.reply_packets,event.reply_bytes)],
     ...(event.rule?.startsWith('@nat-') ? [['Правило NAT',trafficNATName(event)]] : []),
-    ...(event.kind==='l7' ? [['Приложение',event.application],['Базовый протокол',event.master],['Категория',event.category],['Группа',event.group]] : []),
+    ...(event.kind==='l7' ? [['Пользователь',event.user||'—'],['Приложение',event.application],['Базовый протокол',event.master],['Категория',event.category],['Группа',event.group]] : []),
     ['ID правила',event.rule],['Ревизия',event.revision],['ID соединения',event.flow_id],['ID события',event.event_id]
   ];
   for (const [label,value] of values) {

@@ -3,7 +3,7 @@
 function editQueue(q,cl) {
   const form=$('qos-class-form');
   form.reset();
-  for(const [name,value] of Object.entries({...cl,destination_port:cl.destination_port||'',interface:q.name,min_rate_mbit:cl.min_rate_bps/1e6,max_rate_mbit:cl.max_rate_bps/1e6})) {
+  for(const [name,value] of Object.entries({...cl,l7_tag:cl.l7_tag||'',destination_port:cl.destination_port||'',interface:q.name,min_rate_mbit:cl.min_rate_bps/1e6,max_rate_mbit:cl.max_rate_bps/1e6})) {
     if(form.elements.namedItem(name)) form.elements.namedItem(name).value=value;
   }
   form.dataset.classId=cl.id;
@@ -29,7 +29,7 @@ $('qos-class-form').addEventListener('submit',e=>{
   const cl={id:id||crypto.randomUUID().replaceAll('-',''),name:f.get('name').trim(),
     source:f.get('source').trim(),destination:f.get('destination').trim(),protocol:f.get('protocol'),
     destination_port:Number(f.get('destination_port')||0),priority:Number(f.get('priority')),
-    min_rate_bps:Math.round(Number(f.get('min_rate_mbit'))*1e6),max_rate_bps:Math.round(Number(f.get('max_rate_mbit'))*1e6)};
+    l7_tag:Number(f.get("l7_tag")||0),min_rate_bps:Math.round(Number(f.get('min_rate_mbit'))*1e6),max_rate_bps:Math.round(Number(f.get('max_rate_mbit'))*1e6)};
   const reserved=iface.classes.reduce((sum,c)=>sum+(c.id===id?0:c.min_rate_bps),0);
   if(cl.min_rate_bps>cl.max_rate_bps || cl.max_rate_bps>iface.rate_bps || reserved+cl.min_rate_bps>iface.rate_bps)
     return message('Проверьте минимум, максимум и сумму гарантий. Свободно '+dataUnits.rate(iface.rate_bps-reserved)+'.');
@@ -108,7 +108,7 @@ function renderQueues(interfaces){
     channels.push([q.name,dataUnits.rate(q.rate_bps),dataUnits.rate(reserved),dataUnits.rate(q.rate_bps-reserved),q.classes.length,
       editActions(q.name+' вместе с классами ('+q.classes.length+')',edit,remove)]);
     for(const c of q.classes){
-      const service=c.protocol==='any'?'Любой':c.protocol.toUpperCase()+(c.destination_port?' / '+c.destination_port:'');
+      const service=c.l7_tag?'nDPI · '+c.l7_tag:c.protocol==='any'?'Любой':c.protocol.toUpperCase()+(c.destination_port?' / '+c.destination_port:'');
       classes.push([q.name,c.name,c.source||'Любой',c.destination||'Любое',service,c.priority,
         dataUnits.rate(c.min_rate_bps)+' / '+dataUnits.rate(c.max_rate_bps),editActions(c.name,()=>editQueue(q,c),()=>{
           q.classes=q.classes.filter(other=>other.id!==c.id);

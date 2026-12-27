@@ -64,6 +64,7 @@ type QoSInterface struct {
 	Classes []QoSClass `json:"classes"`
 }
 type QoSClass struct {
+	L7Tag           uint16 `json:"l7_tag,omitempty"`
 	ID              string `json:"id"`
 	Name            string `json:"name"`
 	Source          string `json:"source,omitempty"`
@@ -320,47 +321,58 @@ func Validate(c Config) error {
 			for _, w := range m.WANs {
 				link, ok := links[w.Interface]
 				g, err := netip.ParseAddr(w.Gateway)
-				if !ok || !link.Up || err != nil || g.IsUnspecified() || g.IsMulticast() || g.IsLoopback() || w.Metric < 1 || w.Metric > 65535 || w.Weight < 1 || w.Weight > 256 || len(w.Targets) < 1 || len(w.Targets) > 8 {
+				dynamic := w.Gateway == "auto"
+				if dynamic {
+					if c.Uplink == nil || !(c.DHCP(w.Interface) || c.Uplink.Mode == "pppoe" && w.Interface == PPPName) || w.Metric != c.Uplink.Metric {
+						return errors.New("Для auto выберите интерфейс DHCP или gfwppp0 и метрику WAN")
+					}
+				} else if !ok || !link.Up || err != nil || !g.IsGlobalUnicast() && !g.IsLinkLocalUnicast() || g.Is4In6() || g.Zone() != "" {
+					return errors.New("Multi-WAN: проверьте интерфейс и шлюз")
+				}
+				ipv4 := w.Family() == 4
+				if w.Metric < 1 || w.Metric > 65535 || w.Weight < 1 || w.Weight > 256 || len(w.Targets) < 1 || len(w.Targets) > 8 {
 					return errors.New("Multi-WAN: укажите включённый интерфейс, IP-шлюз, метрику, вес и 1–8 проверок")
 				}
-				key := w.Interface + "/" + g.String()
-				if wanKeys[key] {
-					return errors.New("Multi-WAN: шлюз на интерфейсе повторяется")
-				}
-				wanKeys[key] = true
-				reachable := g.Is6() && g.IsLinkLocalUnicast()
-				for _, a := range link.Addresses {
-					p, _ := netip.ParsePrefix(a)
-					if p.Addr().Is4() == g.Is4() && p.Contains(g) && p.Addr() != g {
-						reachable = true
+				if !dynamic {
+					key := w.Interface + "/" + g.String()
+					if wanKeys[key] {
+						return errors.New("Multi-WAN: шлюз на интерфейсе повторяется")
 					}
-				}
-				if !reachable {
-					return fmt.Errorf("Multi-WAN: шлюз %s должен находиться в подключённой подсети %s", g, w.Interface)
-				}
-				routeKey := ""
-				for _, r := range c.Routes {
-					p, _ := netip.ParsePrefix(r.Destination)
-					if p.IsValid() && p.Bits() == 0 && r.Interface == w.Interface && r.Gateway == g.String() && r.Metric == w.Metric {
-						routeKey = fmt.Sprintf("%t/%s/%s/%d", g.Is4(), r.Interface, g, r.Metric)
-						break
+					wanKeys[key] = true
+					reachable := g.Is6() && g.IsLinkLocalUnicast()
+					for _, a := range link.Addresses {
+						p, _ := netip.ParsePrefix(a)
+						if p.Addr().Is4() == g.Is4() && p.Contains(g) && p.Addr() != g {
+							reachable = true
+						}
 					}
+					if !reachable {
+						return fmt.Errorf("Multi-WAN: шлюз %s должен находиться в подключённой подсети %s", g, w.Interface)
+					}
+					routeKey := ""
+					for _, r := range c.Routes {
+						p, _ := netip.ParsePrefix(r.Destination)
+						if p.IsValid() && p.Bits() == 0 && r.Interface == w.Interface && r.Gateway == g.String() && r.Metric == w.Metric {
+							routeKey = fmt.Sprintf("%t/%s/%s/%d", g.Is4(), r.Interface, g, r.Metric)
+							break
+						}
+					}
+					if routeKey == "" || routeKeys[routeKey] {
+						return errors.New("Multi-WAN: для каждого канала нужен отдельный default route с тем же шлюзом и метрикой")
+					}
+					routeKeys[routeKey] = true
 				}
-				if routeKey == "" || routeKeys[routeKey] {
-					return errors.New("Multi-WAN: для каждого канала нужен отдельный default route с тем же шлюзом и метрикой")
-				}
-				routeKeys[routeKey] = true
-				if m.Mode == "failover" && priorities[g.Is4()][w.Metric] {
+				if m.Mode == "failover" && priorities[ipv4][w.Metric] {
 					return errors.New("Multi-WAN: метрики каналов одного семейства должны различаться")
 				}
-				priorities[g.Is4()][w.Metric] = true
-				families[g.Is4()]++
+				priorities[ipv4][w.Metric] = true
+				families[ipv4]++
 				for _, target := range w.Targets {
 					host, port, err := net.SplitHostPort(target)
 					ip, ipErr := netip.ParseAddr(host)
 					_, portErr := strconv.Atoi(port)
 					portNumber, _ := strconv.Atoi(port)
-					if err != nil || ipErr != nil || portErr != nil || portNumber < 1 || portNumber > 65535 || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLoopback() || ip.Is4In6() || ip.Zone() != "" || ips[ip] != "" || ip.Is4() != g.Is4() {
+					if err != nil || ipErr != nil || portErr != nil || portNumber < 1 || portNumber > 65535 || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLoopback() || ip.Is4In6() || ip.Zone() != "" || ips[ip] != "" || ip.Is4() != ipv4 {
 						return fmt.Errorf("Multi-WAN: проверка %q должна быть числовым IP:порт того же семейства", target)
 					}
 				}
@@ -396,6 +408,7 @@ func Validate(c Config) error {
 				return errors.New("QoS: проверьте включённый интерфейс, скорость и количество классов")
 			}
 			usedIfaces[qi.Name] = true
+			tags := map[uint16]bool{}
 			classIDs := map[uint16]string{}
 			var minimum uint64
 			for _, cl := range qi.Classes {
@@ -430,7 +443,12 @@ func Validate(c Config) error {
 					}
 					family = f
 				}
-				if cl.Source == "" && cl.Destination == "" && cl.Protocol == "any" {
+				if cl.L7Tag != 0 {
+					if tags[cl.L7Tag] || cl.Source != "" || cl.Destination != "" || cl.Protocol != "any" || cl.DestinationPort != 0 {
+						return errors.New("QoS: для nDPI выберите уникальную метку и оставьте фильтры адресов и протокола пустыми")
+					}
+					tags[cl.L7Tag] = true
+				} else if cl.Source == "" && cl.Destination == "" && cl.Protocol == "any" {
 					return fmt.Errorf("QoS %s: класс должен содержать хотя бы одно условие", qi.Name)
 				}
 				minor := qosClassID(qi.Name, cl.ID)

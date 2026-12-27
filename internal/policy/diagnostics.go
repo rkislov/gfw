@@ -94,6 +94,17 @@ func serviceMatches(c Config, r Rule, p Probe) bool {
 // Routing has already selected the supplied outgoing interface. XDP and IPS
 // verdicts are runtime decisions outside this policy model.
 func Diagnose(c Config, safety *Safety, p Probe) (Diagnosis, error) {
+	return DiagnoseWith(c, safety, p, Scenario{})
+}
+
+type Scenario struct {
+	Application string `json:"application"`
+	Category    string `json:"category"`
+	Host        string `json:"host"`
+	AccessGroup string `json:"access_group"`
+}
+
+func DiagnoseWith(c Config, safety *Safety, p Probe, sc Scenario) (Diagnosis, error) {
 	result := Diagnosis{Steps: []string{}, Shadows: []Shadow{}}
 	c = Canonical(c)
 	if err := Validate(c); err != nil {
@@ -205,6 +216,14 @@ func Diagnose(c Config, safety *Safety, p Probe) (Diagnosis, error) {
 		if zoneContains(c, r.SourceZone, p.Incoming) && zoneContains(c, r.DestinationZone, p.Outgoing) &&
 			addressMatches(c, r.SourceGroup, r.Source, source) != r.SourceInvert &&
 			addressMatches(c, r.DestinationGroup, r.Destination, destination) != r.DestinationInvert && serviceMatches(c, r, p) {
+			if r.AccessGroup != "" {
+				if sc.AccessGroup == "" {
+					return finish("unknown", "Укажите группу портала для проверки правила «"+r.Name+"»", r.ID)
+				}
+				if sc.AccessGroup != r.AccessGroup {
+					continue
+				}
+			}
 			if r.Limits != nil && !inNetworks(r.Limits.Exemptions, source) {
 				return finish("unknown", "Подходит правило «"+r.Name+"», результат зависит от текущих счётчиков лимитов на узле", r.ID)
 			}
@@ -217,6 +236,24 @@ func Diagnose(c Config, safety *Safety, p Probe) (Diagnosis, error) {
 					reason += fmt.Sprintf(" · Suricata NFQUEUE %d, итог зависит от проверки трафика", r.Inspection.Queue())
 				} else {
 					reason += " · без IPS"
+				}
+			}
+			if r.Gateway != "" {
+				reason += " · шлюз " + r.Gateway
+			}
+			if r.L7 != nil {
+				action, group, tag := r.L7.Explain(source.String(), destination.String(), sc.Application, sc.Category, sc.Host)
+				reason += " · nDPI " + group + " (" + action + ")"
+				if tag != 0 {
+					reason += fmt.Sprintf(" · метка QoS %d", tag)
+				}
+				switch action {
+				case "unknown":
+					return finish("unknown", reason+" · укажите приложение, категорию или имя узла", r.ID)
+				case "drop":
+					return finish("drop", reason, r.ID)
+				case "limit":
+					return finish("unknown", reason+" · зависит от текущей скорости", r.ID)
 				}
 			}
 			return finish(r.Action, reason, r.ID)

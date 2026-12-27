@@ -39,6 +39,20 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "ha-lease" {
+		if !netconfig.HasLease() {
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) == 5 && os.Args[1] == "ha-witness" {
+		h, err := netconfig.Witness([2]string{os.Getenv("GFW_NODE_A"), os.Getenv("GFW_NODE_B")}, time.Now)
+		if err != nil {
+			log.Fatal(err)
+		}
+		srv := http.Server{Addr: os.Args[2], Handler: h, ReadTimeout: 3 * time.Second, WriteTimeout: 3 * time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 8192}
+		log.Fatal(srv.ListenAndServeTLS(os.Args[3], os.Args[4]))
+	}
 	if len(os.Args) == 2 && os.Args[1] == "updates" {
 		log.Fatal(update.Run())
 	}

@@ -173,10 +173,18 @@ func (c Config) validateAdvanced(members map[string]string) error {
 			return errors.New("WAN: выберите включённый Ethernet или VLAN без статических адресов и метрику 1–65535")
 		}
 		if c.MultiWAN != nil && c.MultiWAN.Enabled {
-			return errors.New("динамический WAN нельзя объединить со статической группой Multi-WAN")
+			found := false
+			for _, wan := range c.MultiWAN.WANs {
+				if wan.Gateway == "auto" {
+					found = true
+				}
+			}
+			if !found {
+				return errors.New("Добавьте динамический шлюз auto в Multi-WAN")
+			}
 		}
 		for _, r := range c.Routes {
-			if r.Interface == l.Name || r.Destination == "0.0.0.0/0" {
+			if r.Interface == l.Name || r.Destination == "0.0.0.0/0" && (c.MultiWAN == nil || !c.MultiWAN.Enabled) {
 				return errors.New("WAN: удалите конфликтующие статические маршруты и шлюз IPv4 по умолчанию")
 			}
 		}

@@ -60,7 +60,7 @@ func Analyze(c Config) Review {
 				continue
 			}
 			contains, intersects := true, true
-			for _, pair := range [][3]string{{a.Family, r.Family, "any"}, {a.Protocol, r.Protocol, "any"}, {a.SourceZone, r.SourceZone, ""}, {a.DestinationZone, r.DestinationZone, ""}} {
+			for _, pair := range [][3]string{{a.AccessGroup, r.AccessGroup, ""}, {a.Family, r.Family, "any"}, {a.Protocol, r.Protocol, "any"}, {a.SourceZone, r.SourceZone, ""}, {a.DestinationZone, r.DestinationZone, ""}} {
 				if pair[0] == pair[1] || pair[0] == pair[2] {
 					continue
 				}

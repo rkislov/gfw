@@ -7,7 +7,7 @@ import (
 )
 
 var Username = regexp.MustCompile(`^[a-z][a-z0-9._-]{0,62}$`)
-var Grant = regexp.MustCompile(`^(openvpn|ipsec):[a-zA-Z0-9_-]{1,64}$|^wireguard:[a-zA-Z0-9_-]{1,64}:[a-zA-Z0-9_-]{1,64}$`)
+var Grant = regexp.MustCompile(`^(group|openvpn|ipsec):[a-zA-Z0-9_-]{1,64}$|^wireguard:[a-zA-Z0-9_-]{1,64}:[a-zA-Z0-9_-]{1,64}$`)
 
 // Method describes the factors required by a managed VPN listener.
 type Method struct {

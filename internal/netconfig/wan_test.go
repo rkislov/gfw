@@ -33,3 +33,29 @@ func TestGatewayPolicies(t *testing.T) {
 		}
 	}
 }
+
+func TestDynamicWAN(t *testing.T) {
+	c := topology()
+	c.Interfaces = append(c.Interfaces, Link{Name: "eth3", Type: "physical", Up: true, MTU: 1500, Addresses: []string{}, Members: []string{}})
+	c.Uplink = &Uplink{Mode: "dhcp", Interface: "eth3", Metric: 200}
+	c.MultiWAN = &MultiWAN{Enabled: true, Mode: "failover", IntervalSeconds: 5, TimeoutMillis: 500, FailureCount: 1, RecoveryCount: 1, WANs: []WAN{
+		{Interface: "br100", Gateway: "192.0.2.254", Metric: 100, Weight: 1, Targets: []string{"203.0.113.1:443"}},
+		{Interface: "eth3", Gateway: "auto", Metric: 200, Weight: 1, Targets: []string{"203.0.113.2:443"}},
+	}}
+	if e := Validate(c); e != nil {
+		t.Fatal(e)
+	}
+	c.Uplink.Mode = "pppoe"
+	c.Uplink.User = "test"
+	if Validate(c) == nil {
+		t.Fatal("physical interface used instead of PPP")
+	}
+	c.MultiWAN.WANs[1].Interface = PPPName
+	if e := Validate(c); e != nil {
+		t.Fatal(e)
+	}
+	c.MultiWAN.WANs[1].Metric = 300
+	if Validate(c) == nil {
+		t.Fatal("mismatched metric")
+	}
+}

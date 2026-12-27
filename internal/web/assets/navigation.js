@@ -105,7 +105,12 @@ const panelNav = (() => {
     }
   }
   const help = {
-    vrrp:'Адрес управления каждого узла остаётся постоянным. Общий адрес переходит к соседу при потере объявлений VRRP.',
+    bgp:'Задайте локальную AS и соседей. Проверьте фильтры импорта и экспорта, затем откройте диагностику FRR.',
+    frr:'Установите плагин FRR и выберите протоколы. Перед применением проверьте соседей и политику обмена маршрутами.',
+    cards:'Профили 1, 10 и 25 Гбит/с задают начальные значения. Проверьте ограничения драйвера перед изменением очередей.',
+    users:'Настройте LDAP, Active Directory или RADIUS. Для входа через портал /connect назначьте пользователю группу МСЭ.',
+    ndpi:'Выберите приложения, категории и действие в транзитном правиле. Метку QoS свяжите с классом выходного интерфейса.',
+    vrrp:'Синхронизация соединений требует conntrackd. Для защиты от двух активных узлов настройте отдельный арбитр. Общий адрес переходит к соседу при потере объявлений VRRP.',
     plugins:'Системные плагины обновляются через APT до версии из пакета GFW. Перед обновлением прокси сохраните копию настроек.',
     quarantine:'Исключите доверенные сети. Автоблокировка учитывает только новые события Suricata на WAN. Ручные действия вступают в силу сразу.',
     firewall:'Проверяйте порядок в списке «Все правила». Фильтр не меняет приоритет. Ненужные столбцы можно скрыть под таблицей.',
@@ -345,13 +350,26 @@ const panelNav = (() => {
     search.setAttribute('aria-activedescendant',options[index].id);
     options[index].scrollIntoView({block:'nearest'});
   }
+  // Index static label text only. Never read field values or dynamic options.
+  const settings = new Map();
+  for (const key of Object.keys(titles)) {
+    const page=$('page-'+(views[key] || key));
+    const labels=[];
+    for (const el of page?.querySelectorAll('label,legend,h2') || []) {
+      const group=el.closest('[data-view]');
+      if(group && !group.dataset.view.split(' ').includes(key)) continue;
+      for(const child of el.childNodes) if(child.nodeType===3) labels.push(child.textContent.trim());
+    }
+    settings.set(key,[key,...titles[key],...labels].join(' ').toLowerCase());
+  }
   search.oninput = () => {
     const q = search.value.trim().toLowerCase();
     if (!q) return closeSearch();
     search.removeAttribute('aria-activedescendant');
     results.replaceChildren();
     for (const [key,item] of pages) {
-      if (!(item.full+' '+titles[key][0]+' '+key).toLowerCase().includes(q)) continue;
+      const haystack=item.full.toLowerCase()+' '+(settings.get(key)||'');
+      if (!q.split(/\s+/).every(word=>haystack.includes(word))) continue;
       const a = link(results,key,item.full);
       a.setAttribute('role','option');
       a.id = 'suggest-' + key;

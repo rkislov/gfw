@@ -125,6 +125,9 @@ func (s *Store) Save(ctx context.Context, revision int64, c policy.Config) (Snap
 	return s.savePolicy(ctx, revision, c, "admin", "policy.draft.save")
 }
 
+func (s *Store) SaveHADraft(ctx context.Context, rev int64, c policy.Config) (Snapshot, error) {
+	return s.savePolicy(ctx, rev, c, "ha", "ha.transit.sync")
+}
 func (s *Store) SaveAddressRefresh(ctx context.Context, revision int64, c policy.Config) (Snapshot, error) {
 	return s.savePolicy(ctx, revision, c, "scheduler", "policy.sources.update")
 }

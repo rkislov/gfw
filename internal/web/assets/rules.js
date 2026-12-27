@@ -260,6 +260,7 @@ function ruleRow(r,i,filtered,pos) {
   verdict.prepend(uiIcon(r.action));
   const result = row.insertCell();
   result.append(verdict);
+  if(r.access_group)result.append(node('small','Группа портала · '+r.access_group));
   if(r.gateway)result.append(node('small',r.gateway.replace(/^wan:/,'Шлюз · ').replace(/^group:/,'Группа · ')));
   if (!r.enabled) result.append(node('small','Выключено'));
   row.insertCell().append(directionIcon(r.chain));

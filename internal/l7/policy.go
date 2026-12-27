@@ -16,6 +16,7 @@ type Policy struct {
 	Unknown string   `json:"unknown"`
 }
 type Group struct {
+	QoS          uint16   `json:"qos,omitempty"`
 	HostSuffixes []string `json:"host_suffixes,omitempty"`
 	Name         string   `json:"name"`
 	Apps         []string `json:"apps,omitempty"`
@@ -53,6 +54,9 @@ func (p Policy) Validate() error {
 			return errors.New("L7: задайте уникальное имя группы до 128 байт")
 		}
 		names[g.Name] = true
+		if g.Action == "drop" && g.QoS != 0 {
+			return errors.New("L7: блокировка не использует QoS")
+		}
 		if len(g.Apps)+len(g.Categories) == 0 || !ValidNames(g.Apps) || !ValidNames(g.Categories) {
 			return errors.New("L7: проверьте названия приложений и категорий nDPI")
 		}
@@ -118,6 +122,7 @@ func matches(names []string, value string) bool {
 type decision struct {
 	action, name string
 	bucket       *bucket
+	qos          uint16
 }
 
 func (d *dispatch) decide(c Class) decision {
@@ -134,7 +139,7 @@ func (d *dispatch) decideHost(c *Class, host string) decision {
 						c.Master = c.App
 					}
 					c.App = g.Apps[0]
-					return decision{g.Action, g.Name, &d.limits[i]}
+					return decision{g.Action, g.Name, &d.limits[i], g.QoS}
 				}
 			}
 			continue
@@ -143,13 +148,33 @@ func (d *dispatch) decideHost(c *Class, host string) decision {
 			continue
 		}
 		if matches(g.Apps, c.App) || matches(g.Apps, c.Master) || matches(g.Categories, c.Category) {
-			return decision{g.Action, g.Name, &d.limits[i]}
+			return decision{g.Action, g.Name, &d.limits[i], g.QoS}
 		}
 	}
 	if c.App == "Unknown" {
 		return decision{action: d.Policy.Unknown}
 	}
 	return decision{action: "log"}
+}
+
+// Explain simulates classification of an already identified flow without charging the live bucket.
+func (p Policy) Explain(src, dst, app, category, host string) (string, string, uint16) {
+	if p.Validate() != nil {
+		return "unknown", "", 0
+	}
+	d := prepare(Binding{Policy: &p})
+	if d.exempt(src, dst) {
+		return "except", "", 0
+	}
+	if app == "" && category == "" && host == "" {
+		return "unknown", "", 0
+	}
+	if app == "" && category == "" {
+		app = "Unknown"
+	}
+	c := Class{App: app, Category: category}
+	v := d.decideHost(&c, dnsHost(host))
+	return v.action, v.name, v.qos
 }
 
 // One shared bidirectional token bucket per group, independent of flow count.

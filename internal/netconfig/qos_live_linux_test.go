@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestLiveQueueLifecycle(t *testing.T) {
@@ -26,13 +28,23 @@ func TestLiveQueueLifecycle(t *testing.T) {
 	run("ip", "neigh", "replace", "192.0.2.2", "lladdr", "02:00:00:00:00:02", "dev", "labq0")
 	l := Linux{}
 	q := &QoSConfig{[]QoSInterface{{"labq0", 10000000, []QoSClass{{ID: "one", Name: "UDP", Protocol: "udp", DestinationPort: 1053, Priority: 2, MinRate: 1000000, MaxRate: 2000000}}}}}
+	q.Interfaces[0].Classes = append(q.Interfaces[0].Classes, QoSClass{ID: "video", Name: "nDPI", Protocol: "any", Priority: 1, MinRate: 1000000, MaxRate: 2000000, L7Tag: 42})
 	if err := l.applyQoS(q, nil); err != nil {
 		t.Fatal(err)
 	}
-	for _, port := range []string{"1053", "1054"} {
+	for _, port := range []string{"1053", "1054", "1055"} {
 		conn, err := net.Dial("udp4", "192.0.2.2:"+port)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if port == "1055" {
+			raw, e := conn.(*net.UDPConn).SyscallConn()
+			if e != nil {
+				t.Fatal(e)
+			}
+			if e = raw.Control(func(fd uintptr) { err = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, 0x4c37002a) }); e != nil || err != nil {
+				t.Fatal(e, err)
+			}
 		}
 		_, err = conn.Write([]byte("test"))
 		conn.Close()
@@ -42,7 +54,7 @@ func TestLiveQueueLifecycle(t *testing.T) {
 	}
 	time.Sleep(250 * time.Millisecond)
 	rows, err := QueueStats(context.Background(), q)
-	if err != nil || len(rows) != 3 {
+	if err != nil || len(rows) != 4 {
 		t.Fatal(rows, err)
 	}
 	t.Log(rows)

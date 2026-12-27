@@ -38,3 +38,18 @@ func sign(p Plan) string {
 	b, _ := json.Marshal(p)
 	return fmt.Sprintf("%x", sha256.Sum256(b))
 }
+
+func linkTargets(base []uint64, profile string, mib uint64) []uint64 {
+	out := append([]uint64{}, base...)
+	backlog, budget, usecs := uint64(2048), uint64(400), uint64(2000)
+	switch profile {
+	case "10g":
+		backlog, budget, usecs = 16384, 1000, 4000
+	case "25g":
+		backlog, budget, usecs = 32768, 1600, 6000
+	}
+	out[1] = max(out[1], min(mib*2, backlog))
+	out[3] = max(out[3], budget)
+	out[4] = max(out[4], usecs)
+	return out
+}

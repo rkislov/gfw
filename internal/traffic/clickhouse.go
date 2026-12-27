@@ -167,7 +167,10 @@ func (c *ClickHouse) Search(ctx context.Context, input url.Values) ([]Event, err
 			return nil, errors.New("ClickHouse вернул некорректные события")
 		}
 		if e.Kind == "l7" {
-			if v := strings.SplitN(e.FlowID, "|", 5); len(v) == 5 {
+			if v := strings.SplitN(e.FlowID, "|", 6); len(v) >= 5 {
+				if len(v) == 6 {
+					e.User = v[5]
+				}
 				e.FlowID, e.Master, e.Application, e.Category, e.Group = v[0], v[1], v[2], v[3], v[4]
 			}
 		}

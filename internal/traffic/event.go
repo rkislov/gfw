@@ -16,6 +16,7 @@ type Event struct {
 	At                   int64   `json:"at_ms"`
 	Kind                 string  `json:"kind"`
 	Master               string  `json:"master,omitempty"`
+	User                 string  `json:"user,omitempty"`
 	Application          string  `json:"application,omitempty"`
 	Category             string  `json:"category,omitempty"`
 	Group                string  `json:"group,omitempty"`

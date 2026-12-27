@@ -201,6 +201,16 @@ function wizardStep(step){
   if(step!==3)return;
   const u=setupUplink(),summary=$('wizard-summary');
   summary.replaceChildren();
+  const lan=setupIPv4($('setup-lan-address').value);
+  const number=ip=>setupIPv4(ip+'/30') && ip.split('.').reduce((n,x)=>n*256+Number(x),0);
+  const start=number($('setup-pool-start').value.trim()),end=number($('setup-pool-end').value.trim());
+  const checks=[
+    [setupLan && u.interface && u.interface!==setupLan,'LAN и WAN используют разные интерфейсы'],
+    [lan && lan.cidr===$('setup-network').value,'Адрес управления соответствует подсети LAN'],
+    [lan && start && end && start<=end && start>lan.network && end<lan.broadcast && (number(lan.address)<start || number(lan.address)>end),'Диапазон DHCP внутри LAN и не включает шлюз'],
+    [$('setup-upstreams').value.trim(),'Указаны серверы DNS']
+  ];
+  $('wizard-checks').replaceChildren(...checks.map(([ok,text])=>node('li',(ok?'✓ ':'Проверьте · ')+text,ok?'text-teal-800':'text-red-700')));
   for(const [key,val] of [
     ['Внешний канал',(u.interface||'Не выбран')+' · '+$('setup-method').selectedOptions[0].textContent],
     ['Защищённый LAN',setupLan+' · '+($('setup-lan-address').value||'Нет адреса')],

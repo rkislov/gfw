@@ -51,6 +51,12 @@ func (c *ClickHouse) ReportGeo(ctx context.Context, args url.Values, slot string
 	mode, order := args.Get("mode"), args.Get("sort")
 	if mode == "l7" {
 		switch field {
+		case "client_app":
+			expr = "concat(src,' · '," + trafficFields["application"][0] + ")"
+		case "user_app":
+			expr = "concat(if(empty(splitByChar('|',flow_id)[6]),'Без авторизации',splitByChar('|',flow_id)[6]),' · '," + trafficFields["application"][0] + ")"
+		case "decision":
+			expr = "concat(toString(revision),' · ',rule,' · '," + trafficFields["group"][0] + ",' · ',toString(action))"
 		case "application", "category", "group", "master":
 			expr = trafficFields[field][0]
 		case "verdict":

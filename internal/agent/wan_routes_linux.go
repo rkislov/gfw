@@ -57,7 +57,9 @@ func wanPrefix(s string) *net.IPNet {
 }
 func buildWANPlan(c netconfig.Config, h []wanHealth) (wanPlan, error) {
 	var p wanPlan
-	m := c.MultiWAN
+	copyWAN := *c.MultiWAN
+	copyWAN.WANs = slices.Clone(copyWAN.WANs)
+	m := &copyWAN
 	if len(h) != len(m.WANs) {
 		return p, errors.New("изменился состав шлюзов")
 	}
@@ -76,11 +78,43 @@ func buildWANPlan(c netconfig.Config, h []wanHealth) (wanPlan, error) {
 			}
 		} else if l.Attrs().Flags&net.FlagUp != 0 {
 			indexes[i] = l.Attrs().Index
+			if w.Gateway == "auto" {
+				routes, err := netlink.RouteListFiltered(unix.AF_INET, &netlink.Route{LinkIndex: indexes[i], Table: unix.RT_TABLE_MAIN}, netlink.RT_FILTER_OIF|netlink.RT_FILTER_TABLE)
+				if err != nil {
+					return p, err
+				}
+				addr, err := netlink.AddrList(l, unix.AF_INET)
+				if err != nil {
+					return p, err
+				}
+				link := links[w.Interface]
+				link.Addresses = nil
+				for _, a := range addr {
+					if a.IP.IsGlobalUnicast() {
+						link.Addresses = append(link.Addresses, a.IPNet.String())
+					}
+				}
+				links[w.Interface] = link
+				gw, ok := dynamicNextHop(routes, w.Interface == netconfig.PPPName)
+				if !ok || len(link.Addresses) == 0 {
+					indexes[i] = 0
+					h[i].Gateway = "auto"
+				} else {
+					m.WANs[i].Gateway = gw
+					h[i].Gateway = gw
+					if gw == "" {
+						h[i].Gateway = "PPPoE"
+					}
+				}
+			}
 		}
 		if indexes[i] == 0 {
 			h[i].State = "down"
 			h[i].Successes = 0
 			h[i].Error = "Интерфейс выключен или отсутствует"
+			if w.Gateway == "auto" {
+				h[i].Error = "Ожидание адреса и маршрута DHCP или PPPoE"
+			}
 		}
 	}
 	addRoute := func(f, table int, chosen []int) {
@@ -310,4 +344,34 @@ func installWAN(next wanPlan) error {
 		return errors.Join(err, e)
 	}
 	return nil
+}
+
+func dynamicNextHop(routes []netlink.Route, ppp bool) (string, bool) {
+	best := -1
+	gw := ""
+	for _, r := range routes {
+		if r.Dst != nil {
+			if bits, _ := r.Dst.Mask.Size(); bits != 0 {
+				continue
+			}
+		}
+		if r.Type != unix.RTN_UNICAST || len(r.MultiPath) > 0 || (best >= 0 && r.Priority >= best) {
+			continue
+		}
+		if !ppp && r.Protocol != unix.RTPROT_DHCP && r.Protocol != unix.RTPROT_BOOT {
+			continue
+		}
+		if ppp && r.Protocol != unix.RTPROT_BOOT && r.Protocol != unix.RTPROT_STATIC && r.Protocol != unix.RTPROT_KERNEL {
+			continue
+		}
+		if len(r.Gw) == 0 && ppp {
+			gw = ""
+		} else if r.Gw.To4() != nil && r.Gw.IsGlobalUnicast() {
+			gw = r.Gw.String()
+		} else {
+			continue
+		}
+		best = r.Priority
+	}
+	return gw, best >= 0
 }

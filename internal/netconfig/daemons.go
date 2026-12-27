@@ -32,6 +32,9 @@ func (a Advanced) daemons(netplan bool) []daemon {
 		jobs = append(jobs, a.routingDaemon())
 	}
 	if a.VRRP != nil {
+		if a.VRRP.Conntrack {
+			jobs = append(jobs, a.VRRP.conntrackDaemon())
+		}
 		jobs = append(jobs, a.VRRP.daemon())
 	}
 	if u := a.Uplink; u != nil {
@@ -106,12 +109,18 @@ func (d daemon) preflight(ctx context.Context) error {
 			return errors.New("PPPoE: нужен /dev/ppp и поддержка PPP в ядре")
 		}
 	}
+	if d.id == "vrrp" && strings.Contains(d.config, "gfw_lease") {
+		if _, err := leaseRequest(); err != nil {
+			return err
+		}
+	}
 	conflicts := map[string][]string{
-		"ntp":   {"chronyd", "chrony", "ntpd", "ntp", "systemd-timesyncd", "ntpsec"},
-		"relay": {"dhcrelay", "isc-dhcp-relay", "isc-dhcp-server"},
-		"ra":    {"radvd"},
-		"vrrp":  {"keepalived"},
-		"dhcp":  {"dhcpcd"},
+		"conntrackd": {"conntrackd"},
+		"ntp":        {"chronyd", "chrony", "ntpd", "ntp", "systemd-timesyncd", "ntpsec"},
+		"relay":      {"dhcrelay", "isc-dhcp-relay", "isc-dhcp-server"},
+		"ra":         {"radvd"},
+		"vrrp":       {"keepalived"},
+		"dhcp":       {"dhcpcd"},
 	}
 	for _, n := range conflicts[d.id] {
 		if unitActive(ctx, n+".service") {

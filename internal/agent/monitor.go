@@ -77,7 +77,7 @@ func (m *Manager) monitorState() MonitorState {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s := MonitorState{Pending: m.stopping || m.j.Pending != nil, Collector: m.traffic != nil}
-	if s.Pending {
+	if s.Pending && (m.stopping || m.j.Pending.Record.Kind != "firewall") {
 		return s
 	}
 	add := func(id, name string, active, healthy bool, detail string, rev int64, restart bool) {
@@ -94,6 +94,10 @@ func (m *Manager) monitorState() MonitorState {
 			s.Master = &master
 		}
 		add("vrrp", "Отказоустойчивость VRRP", true, healthy, detail, m.j.NetworkRevision, false)
+	}
+	// Recheck ownership before an HA import is confirmed. Do not restart services during a trial.
+	if s.Pending {
+		return s
 	}
 	s.WAN = slices.Clone(m.wanStatus)
 	s.WANEvents = slices.Clone(m.wanEvents)

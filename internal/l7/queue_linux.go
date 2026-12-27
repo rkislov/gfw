@@ -82,13 +82,24 @@ func configure(fd int) error {
 	}
 	return nil
 }
-func verdict(fd int, id uint32, pass bool) error {
+func verdict(fd int, id uint32, pass bool, qos ...uint16) error {
 	var body [8]byte
 	if pass {
 		body[3] = 1
 	}
 	network.PutUint32(body[4:], id)
-	return send(fd, attr(message(verdictMsg), 2, body[:]))
+	var buf [40]byte
+	msg := buf[:20]
+	native.PutUint16(msg[4:], verdictMsg)
+	native.PutUint16(msg[6:], unix.NLM_F_REQUEST)
+	network.PutUint16(msg[18:], Queue)
+	msg = attr(msg, 2, body[:])
+	if pass && len(qos) > 0 && qos[0] != 0 {
+		var mark [4]byte
+		network.PutUint32(mark[:], 0x4c370000|uint32(qos[0]))
+		msg = attr(msg, 3, mark[:])
+	}
+	return send(fd, msg)
 }
 
 func attributes(data []byte) (a [24][]byte) {
@@ -110,6 +121,7 @@ func attributes(data []byte) (a [24][]byte) {
 
 type frame struct {
 	reply  bool
+	marked bool
 	id     uint32
 	label  uint64
 	buf    *[2048]byte
@@ -127,6 +139,7 @@ func decode(c *traffic.Collector, b []byte) (f frame, ok bool) {
 	}
 	f.id = network.Uint32(a[1])
 	f.packet = a[10]
+	f.marked = len(a[3]) == 4 && network.Uint32(a[3]) != 0
 	f.reply = len(a[12]) == 4 && network.Uint32(a[12]) >= 3 // NFQA_CT_INFO, IP_CT_IS_REPLY
 	ct := attributes(a[11])
 	if len(ct[22]) < 8 || len(ct[12]) != 4 || len(f.packet) == 0 || len(a[13]) != 0 {

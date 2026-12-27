@@ -41,6 +41,8 @@ type session struct {
 const sessionLifetime = 30 * 24 * time.Hour
 
 type Server struct {
+	portalMu              sync.Mutex
+	clients               map[string]portalLease
 	started               time.Time
 	systemSnapshots       sync.Map // bounded by built-in list IDs and address families
 	https                 httpsService
@@ -130,6 +132,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { respond(w, 200, map[string]string{"status": "ok"}) })
 	mux.HandleFunc("POST /api/v1/auth/login", s.login)
 	api := http.NewServeMux()
+	s.captiveRoutes(mux, api)
 	mux.HandleFunc("GET /ha/v1/health", s.exportHealth)
 	api.HandleFunc("GET /api/v1/ha/pair", s.checkPair)
 	mux.HandleFunc("GET /ha/v1/transit", s.exportHA)
@@ -415,7 +418,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, map[string]bool{"ok": true})
 }
 
-var version = "0.22.7-dev.74"
+var version = "0.22.7-dev.80"
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.Store.Read(r.Context())
