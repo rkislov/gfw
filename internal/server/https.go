@@ -24,6 +24,7 @@ type httpsService struct {
 	live        *httpsproxy.Proxy
 	srv         *http.Server
 	transparent net.Listener
+	security    securityHistory
 	events      []httpsproxy.Event
 }
 
@@ -78,6 +79,17 @@ func (s *Server) scanHTTPS(ctx context.Context, d ids.Download) (ids.Verdict, er
 func (h *httpsService) record(v httpsproxy.Event) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	b := h.security.slot(time.Now())
+	switch v.Result {
+	case "block":
+		b.Blocked++
+		b.Checked++
+	case "clean", "alert":
+		b.Checked++
+	}
+	if v.Verdict.IOC {
+		b.IOC++
+	}
 	h.events = append(h.events, v)
 	if len(h.events) > 256 {
 		h.events = h.events[1:]

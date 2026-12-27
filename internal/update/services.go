@@ -20,18 +20,23 @@ import (
 // binaries can be installed. Declarative mirrors cannot supply these IDs.
 var exporterSHA string // digest of the package bundled with gfw-agent
 
-var nginxSHA, haproxySHA, qemuSHA, vmwareSHA, nutSHA string
+var nginxSHA, haproxySHA, qemuSHA, vmwareSHA, nutSHA, ndpiSHA string
 
 // Only these packages may be requested through the privileged updater.
 var bundled = map[string]*string{
 	"nginx": &nginxSHA, "haproxy": &haproxySHA, "prometheus": &exporterSHA,
-	"qemu-guest-agent": &qemuSHA, "open-vm-tools": &vmwareSHA, "nut": &nutSHA,
+	"qemu-guest-agent": &qemuSHA, "open-vm-tools": &vmwareSHA, "nut": &nutSHA, "ndpi": &ndpiSHA,
 }
 
 func (pm packageManager) engine(id string) string {
 	switch id {
 	case "prometheus":
 		return ""
+	case "ndpi":
+		if pm.ubuntu {
+			return "libndpi4.2t64"
+		}
+		return "libndpi"
 	case "nut":
 		if pm.ubuntu {
 			return "nut-client"
@@ -164,7 +169,7 @@ func (m *manager) serviceInfo() (serviceView, error) {
 	if err != nil {
 		return view, err
 	}
-	for _, id := range []string{"nginx", "haproxy", "prometheus", "qemu-guest-agent", "open-vm-tools", "nut"} {
+	for _, id := range []string{"nginx", "haproxy", "prometheus", "qemu-guest-agent", "open-vm-tools", "nut", "ndpi"} {
 		entry := serviceEntry{ID: id, Installed: pkgs["gfw-"+id], Engine: pkgs[pm.engine(id)], Release: m.Current.Version}
 		entry.Upgradeable, entry.Conflict = pluginUpdate(m.Current, entry.Installed)
 		if pm.guestUnit(id) != "" {
@@ -210,7 +215,11 @@ func (m *manager) startServiceTask(id string, action string, actor string) error
 		var msg string
 		var err error
 		if action == "/plugins/remove" {
-			msg, err = pm.remove(id)
+			if id == "ndpi" {
+				msg, err = removeNDPI(pm)
+			} else {
+				msg, err = pm.remove(id)
+			}
 		} else {
 			var path string
 			path, err = pm.fetch(platform, id)

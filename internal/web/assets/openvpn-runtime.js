@@ -15,7 +15,7 @@ function ovpnRuntimeButtons(){
 }
 function ovpnRuntimeMark(){ovpnRuntimeDirty=true;$('ovpn-runtime-dirty').textContent='Есть изменения в форме. Сохраните экземпляр или очистите форму перед применением.';ovpnRuntimeButtons();}
 function ovpnRuntimeReset(){const f=$('ovpn-runtime-form');f.reset();f.elements.id.value='';ovpnRuntimeClients=[];ovpnRuntimeDirty=false;$('ovpn-runtime-dirty').textContent='';ovpnRuntimeMode();ovpnRuntimeRenderClients();ovpnRuntimeButtons();}
-function ovpnRuntimeRenderClients(){const list=$('ovpn-runtime-clients');list.replaceChildren();for(const [index,p]of ovpnRuntimeClients.entries()){const row=node('div','','mt-2 flex gap-4 text-sm');row.append(node('span',`${[p.username, ovpnCertificates.find(c=>c.id===p.certificate_id)?.name || p.certificate_id, p.address].filter(Boolean).join(' · ')}`),ovpnAction('Убрать',()=>{ovpnRuntimeClients.splice(index,1);ovpnRuntimeMark();ovpnRuntimeRenderClients();}));list.append(row);}}
+function ovpnRuntimeRenderClients(){const list=$('ovpn-runtime-clients');list.replaceChildren();for(const [index,p]of ovpnRuntimeClients.entries()){const row=node('div','','mt-2 flex gap-4 text-sm');row.append(node('span',`${[p.username, ovpnCertificates.find(c=>c.id===p.certificate_id)?.name || p.certificate_id, p.address,...(p.networks||[])].filter(Boolean).join(' · ')}`),ovpnAction('Убрать',()=>{ovpnRuntimeClients.splice(index,1);ovpnRuntimeMark();ovpnRuntimeRenderClients();}));list.append(row);}}
 function ovpnRuntimeInstance(){const f=new FormData($('ovpn-runtime-form')),mode=f.get('mode'),auth=vpnMethod($('ovpn-runtime-form'));return{id:f.get('id')||ovpnID(),name:f.get('name').trim(),interface:f.get('interface').trim(),mode,auth:mode==='server'&&(auth.password||auth.totp||!auth.certificate)?auth:undefined,public_endpoint:mode==='server'?f.get('public_endpoint').trim():'',client_routes:mode==='server'?ovpnSplit(f.get('client_routes')):[],enabled:f.has('enabled'),certificate_id:f.get('certificate_id'),server_certificate_id:mode==='client'?f.get('server_certificate_id'):'',address:f.get('address').trim(),bind_address:mode==='server'?f.get('bind_address').trim():'',remote:mode==='client'?f.get('remote').trim():'',port:Number(f.get('port')),protocol:f.get('protocol'),routes:mode==='client'?ovpnSplit(f.get('routes')):[],clients:mode==='server'?structuredClone(ovpnRuntimeClients):[]};}
 async function ovpnRuntimeSave(config){ovpnRuntimeSnapshot=await api('/openvpn/runtime/config',{method:'PUT',headers:{'If-Match':JSON.stringify(String(ovpnRuntimeSnapshot.revision))},body:JSON.stringify(config)});ovpnRuntimeRender();await ovpnRuntimePoll();}
 let openVPNLogRequest = 0;
@@ -81,7 +81,8 @@ function ovpnRuntimeRender(){
    }));
    const name = node('span',i.name);
    if (!i.enabled) name.append(node('small','Выключен в настройках'));
-   return [name,i.mode === 'server' ? 'Сервер' : 'Клиент',i.interface,i.address,
+   const site=i.clients?.some(c=>c.networks?.length);
+   return [name,i.mode === 'server' ? (site?'Сервер · Site-to-Site':'Сервер') : 'Клиент',i.interface,i.address,
      i.protocol.toUpperCase() + ' ' + (i.mode === 'server' ? i.bind_address : i.remote) + ':' + i.port,status,actions];
  });
  policyTable('ovpn-runtime-instances',['Имя','Режим','Интерфейс','Сеть','Подключение','Состояние','Действия'],rows,
@@ -119,12 +120,18 @@ $('ovpn-runtime-add-client').addEventListener('click', () => {
     message('Укажите адрес VPN и данные, требуемые выбранным методом входа.');
     return;
   }
-  ovpnRuntimeClients.push({username, certificate_id, address});
-  for (const field of ['add_client_username', 'add_client_certificate', 'add_client_address']) form.elements[field].value = '';
+  const networks=ovpnSplit(form.elements.add_client_networks.value);
+  if(networks.length&&!certificate_id)return message('Для связи площадок нужен клиентский сертификат шлюза.');
+  if(form.dataset.site&&!networks.length)return message('Укажите подсети за удалённым шлюзом.');
+  ovpnRuntimeClients.push({username,certificate_id,address,...(networks.length?{networks}:{})});
+  for (const field of ['add_client_username', 'add_client_certificate', 'add_client_address','add_client_networks']) form.elements[field].value = '';
   ovpnRuntimeMark();
   ovpnRuntimeRenderClients();
 });
-$('ovpn-runtime-form').addEventListener('submit',e=>{e.preventDefault();const instance=ovpnRuntimeInstance();ovpnRun(async()=>{const config=structuredClone(ovpnRuntimeSnapshot.config),index=config.instances.findIndex(x=>x.id===instance.id);if(index<0)config.instances.push(instance);else config.instances[index]=instance;await ovpnRuntimeSave(config);finishEditor($('ovpn-runtime-form'));ovpnRuntimeReset();message('Черновик OpenVPN сохранён. Проверьте план и примените с подтверждением.');});});
+$('ovpn-runtime-form').addEventListener('submit',e=>{e.preventDefault();const instance=ovpnRuntimeInstance();
+if(instance.mode==='server'&&e.target.elements.add_client_networks.value.trim())return message('Сначала нажмите «Добавить допуск клиента», чтобы сохранить сети за шлюзом.');
+if(e.target.dataset.site&&!(instance.mode==='server'?instance.clients.some(c=>c.networks?.length):instance.routes.length))return message('Для Site-to-Site добавьте удалённые сети.');
+ovpnRun(async()=>{const config=structuredClone(ovpnRuntimeSnapshot.config),index=config.instances.findIndex(x=>x.id===instance.id);if(index<0)config.instances.push(instance);else config.instances[index]=instance;await ovpnRuntimeSave(config);finishEditor($('ovpn-runtime-form'));ovpnRuntimeReset();message('Черновик OpenVPN сохранён. Проверьте план и примените с подтверждением.');});});
 $('ovpn-runtime-reset').addEventListener('click',ovpnRuntimeReset);
 $('ovpn-runtime-plan').addEventListener('click',()=>ovpnRun(async()=>{const p=await api('/openvpn/runtime/plan',{method:'POST',body:JSON.stringify(ovpnRuntimeSnapshot.config)});$('ovpn-runtime-preview').textContent=[...p.actions,...p.warnings].join('\n');$('ovpn-runtime-preview').hidden=false;}));
 $('ovpn-runtime-apply').addEventListener('click',()=>{const timeout=Number($('ovpn-runtime-timeout').value);if(!Number.isInteger(timeout)||timeout<30||timeout>600){message('Срок подтверждения: 30–600 секунд.');return;}ovpnRun(async()=>{try{await api('/openvpn/runtime/apply',{method:'POST',body:JSON.stringify({id:crypto.randomUUID(),revision:ovpnRuntimeSnapshot.revision,timeout_seconds:timeout})});message('OpenVPN применён временно. Проверьте LAN и туннели, затем подтвердите.');}finally{await ovpnRuntimePoll();await pollChanges();}});});

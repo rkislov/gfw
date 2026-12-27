@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -294,5 +296,46 @@ func (s *Server) addressSource(w http.ResponseWriter, r *http.Request) {
 			result.Warning = e.Error()
 		}
 	}
+	if result.Warning == "" && kind == "https" {
+		for _, l := range policy.SystemLists {
+			if name == l.URL() {
+				s.systemSnapshots.Store(l.GroupID(family), systemDigest(result.Source))
+			}
+		}
+	}
 	respond(w, 200, result)
+}
+
+// Authorize only snapshots actually fetched by the controller. Existing
+// confirmed or scheduled data remains usable after an offline restart.
+func systemDigest(src policy.AddressSource) [32]byte {
+	src.IntervalMinutes = 0
+	raw, _ := json.Marshal(src)
+	return sha256.Sum256(raw)
+}
+
+func (s *Server) verifySystemLists(old, next policy.Config) bool {
+	for _, g := range next.AddressGroups {
+		if !strings.HasPrefix(g.ID, policy.SystemPrefix) {
+			continue
+		}
+		if len(g.Sources) != 1 {
+			return false
+		}
+		hash := systemDigest(g.Sources[0])
+		known := false
+		for _, prev := range old.AddressGroups {
+			if prev.ID == g.ID && len(prev.Sources) == 1 {
+				known = hash == systemDigest(prev.Sources[0])
+				break
+			}
+		}
+		if !known {
+			got, ok := s.systemSnapshots.Load(g.ID)
+			if !ok || got != hash {
+				return false
+			}
+		}
+	}
+	return true
 }

@@ -1,6 +1,8 @@
 package server
 
 import (
+	"github.com/rkislov/gfw/internal/agentclient"
+	"github.com/rkislov/gfw/internal/l7"
 	"net/http"
 
 	"github.com/rkislov/gfw/internal/feed"
@@ -13,6 +15,14 @@ func (s *Server) publicNetworks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	respond(w, 200, lists)
+}
+func (s *Server) ndpiCatalog(w http.ResponseWriter, r *http.Request) {
+	var d l7.CatalogData
+	if err := agentclient.Call(r.Context(), s.AgentSocket, "GET", "/v1/firewall/ndpi", nil, &d); err != nil {
+		s.agentError(w, err)
+		return
+	}
+	respond(w, 200, d)
 }
 func (s *Server) ndpiProfiles(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")

@@ -95,6 +95,7 @@ type journal struct {
 }
 type State struct {
 	L7                *l7.Status          `json:"l7,omitempty"`
+	L7Required        bool                `json:"l7_required"`
 	HTTPSRequired     bool                `json:"https_required,omitempty"`
 	Schedules         []ScheduleStatus    `json:"schedules,omitempty"`
 	SecurityFeed      *feed.FilterSummary `json:"security_feed,omitempty"`
@@ -201,7 +202,7 @@ func (m *Manager) Close() error { m.dpi.Close(); return m.disk.close() }
 func (m *Manager) State() State {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s := State{L7: m.l7Status(), Enabled: true, HTTPSRequired: m.j.FirewallConfig.HasHTTPS() || (m.j.Pending != nil && m.j.Pending.FirewallConfig.HasHTTPS()), ConfirmedRevision: m.j.ConfirmedRevision, Safety: m.safety, History: append([]Record{}, m.j.History...)}
+	s := State{L7Required: m.j.FirewallConfig.HasL7() || (m.j.Pending != nil && m.j.Pending.FirewallConfig.HasL7()), L7: m.l7Status(), Enabled: true, HTTPSRequired: m.j.FirewallConfig.HasHTTPS() || (m.j.Pending != nil && m.j.Pending.FirewallConfig.HasHTTPS()), ConfirmedRevision: m.j.ConfirmedRevision, Safety: m.safety, History: append([]Record{}, m.j.History...)}
 	if m.j.FirewallConfig != nil {
 		s.SecurityFeed = m.j.FirewallConfig.SecurityFeed.Summary()
 		s.Schedules = scheduleStatuses(*m.j.FirewallConfig, m.now())
@@ -308,6 +309,13 @@ func (m *Manager) Apply(req ApplyRequest) (Record, error) {
 	return m.apply(req)
 }
 func (m *Manager) apply(req ApplyRequest) (Record, error) {
+	if req.Config.HasL7() {
+		unlock, err := l7.LockPackage(false)
+		if err != nil {
+			return Record{}, err
+		}
+		defer unlock()
+	}
 	req.Config = policy.Canonical(req.Config)
 	if m.stopping {
 		return Record{}, fmt.Errorf("%w: agent shutting down", ErrConflict)

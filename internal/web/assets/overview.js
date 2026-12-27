@@ -294,6 +294,75 @@ const [syncOverview, resetOverview] = (() => {
     }));
   }
 
+  // Align all four timelines, but scale each separately so a packet burst
+  // cannot hide a single file detection. Missing samples stay distinct from zero.
+  function renderSecurity(series){
+    const root=$('overview-security'),note=$('security-period');
+    const activeRow=root.contains(document.activeElement)?document.activeElement.dataset.row:null;
+    root.replaceChildren();
+    if(!series?.length){note.textContent='История событий недоступна.';return;}
+    const specs=[
+      ['checked','HTTPS · проверено','tlsproxy','#0f766e'],
+      ['blocked','HTTPS · блокировки','security','#be3656'],
+      ['ioc','Файловые IOC в HTTPS','security','#b45309'],
+      ['dropped','XDP · отброшено пакетов','xdp','#2563ae']
+    ];
+    const time=i=>new Date(series[i].at).toLocaleTimeString('ru-RU');
+    const svg=tag=>document.createElementNS('http://www.w3.org/2000/svg',tag);
+    const totalLabel=time(0)+' – сейчас · шаг 20 с · у каждой строки своя шкала';
+    note.textContent=totalLabel;
+    for(const [key,title,page,color] of specs){
+      const values=series.map(b=>b.available&&(key!=='dropped'||b.sampled)?b[key]:null);
+      const peak=Math.max(1,...values);
+      const total=values.some(n=>n!==null)?values.reduce((sum,n)=>sum+(n??0),0):null;
+      const label=node('a',title,'text-teal-800 hover:underline');label.href='#'+page;
+      const value=node('strong');
+      const chart=svg('svg');
+      chart.setAttribute('viewBox','0 0 '+values.length*10+' 36');
+      chart.setAttribute('preserveAspectRatio','none');
+      chart.setAttribute('tabindex','0');
+      chart.setAttribute('role','slider');
+      chart.setAttribute('aria-label',title+' по времени');
+      chart.setAttribute('aria-valuemin','0');
+      chart.setAttribute('aria-valuemax',String(values.length-1));
+      chart.dataset.row=key;
+      for(const v of values){
+        const bar=svg('rect'),height=v===null?36:v===0?1:Math.max(3,34*v/peak);
+        bar.setAttribute('x',chart.childElementCount*10+1);
+        bar.setAttribute('y',36-height);
+        bar.setAttribute('width',8);
+        bar.setAttribute('height',height);
+        bar.setAttribute('rx',1);
+        bar.setAttribute('fill',v===null?'#f1f5f9':v===0?'#cbd5e1':color);
+        chart.append(bar);
+      }
+      let pos=values.length-1;
+      function display(i){
+        const current=i!=null;
+        pos=current?Math.max(0,Math.min(i,values.length-1)):values.length-1;
+        const n=current?values[pos]:total;
+        value.textContent=n===null?'—':format.format(n);
+        chart.setAttribute('aria-valuenow',String(pos));
+        chart.setAttribute('aria-valuetext',time(pos)+' · '+(values[pos]??'нет данных'));
+        for(const [k,b] of Array.from(chart.children).entries())b.classList.toggle('selected',current&&k===pos);
+        note.textContent=current?title+' · '+time(pos)+' – '+(pos+1<series.length?time(pos+1):'сейчас')+' · '+(n??'нет данных'):totalLabel;
+      }
+      display(null);
+      chart.onpointermove=chart.onpointerdown=e=>{
+        const box=chart.getBoundingClientRect();
+        display(Math.floor((e.clientX-box.left)*values.length/box.width));
+      };
+      chart.onfocus=()=>display(pos);
+      chart.onkeydown=e=>{
+        const next={ArrowLeft:pos-1,ArrowRight:pos+1,Home:0,End:values.length-1}[e.key];
+        if(typeof next==='number'){e.preventDefault();display(next);}
+      };
+      chart.onblur=chart.onpointerleave=()=>display(null);
+      root.append(label,chart,value);
+      if(activeRow===key)chart.focus({preventScroll:true});
+    }
+  }
+
   function renderServices(data) {
     const rows = [];
     const add = (title, detail, page, condition) => { if (condition) rows.push([title, detail, page]); };
@@ -367,6 +436,9 @@ const [syncOverview, resetOverview] = (() => {
         format.format(dns.blocked) + ' блокировок из ' + format.format(dns.queries) + ' запросов','dnsblocks']
     ];
     renderRows('overview-ioc-work',rows);
+  }
+
+  function renderSnapshot(feed,ids){
     const status = $('overview-ioc-status');
     status.textContent = !feed ? 'Данные подписки недоступны' : !feed.success_at ? 'Снимок ещё не загружен' :
       feed.stale ? 'Снимок устарел' : 'Снимок актуален';
@@ -420,6 +492,7 @@ const [syncOverview, resetOverview] = (() => {
       firewall: '/changes/state', services: '/services/state', fess: '/fess/state', ids: '/ids/state',
       xdp: '/xdp/state', flow: '/firewall/flow', capture: '/captures', traffic: '/traffic/status'
     });
+    if (enabled('feed')) Object.assign(requests,{feed:'/feed',ids:'/ids/state'});
     if (enabled('ioc')) Object.assign(requests, {feed: '/feed', ids: '/ids/state', xdp:'/xdp/state', services:'/services/state'});
     const bounded = AbortSignal.any([signal, AbortSignal.timeout(7000)]);
     const data = Object.fromEntries(await Promise.all(Object.entries(requests).map(async ([key, path]) => {
@@ -430,22 +503,15 @@ const [syncOverview, resetOverview] = (() => {
     if(enabled('l7')){
       const s=data.firewall?.l7;
       renderRows('overview-l7',s?[
-        ['nDPI',s.running?'Работает · '+s.workers+' потоков':'Остановлен','firewall'],
+        ['nDPI',s.running?'Работает · '+s.workers+' потоков':'Остановлен','ndpi'],
         ['Решения / неизвестные',format.format(s.classified)+' / '+format.format(s.unknown),'analytics'],
         ['Пакеты / из кеша',format.format(s.packets)+' / '+format.format(s.hits),'traffic'],
         ['Отброшено / из них сверх лимита',format.format(s.denied)+' / '+format.format(s.limited),'traffic'],
         ['Ошибки',format.format(s.errors),'firewall']
-      ]:[['Анализ L7',data.firewall?'Выключен':'Нет данных','firewall']]);
+      ]:[['Анализ L7',data.firewall?'Выключен':'Нет данных','ndpi']]);
     }
-    if(enabled('security')){
-      const events=data.security?.https||[], drops=data.security?.xdp||[];
-      renderRows('overview-security',data.security?[
-        ['HTTPS · проверено',String(events.filter(e=>['clean','block','alert'].includes(e.result)).length),'tlsproxy'],
-        ['HTTPS · блокировки',String(events.filter(e=>e.result==='block').length),'security'],
-        ['Файловые IOC в HTTPS',String(events.filter(e=>e.verdict?.ioc).length),'security'],
-        ['XDP · отброшено пакетов',format.format(drops.reduce((sum,d)=>sum+d.manual+d.feed,0)),'xdp']
-      ]:[['Журналы недоступны','Проверить','security']]);
-    }
+    if(enabled('security'))renderSecurity(data.security?.series);
+    if(enabled('feed'))renderSnapshot(data.feed,data.ids);
     if (enabled('modules')) renderServices(data);
     if (enabled('vpn')) renderVPN(data);
     if (enabled('ioc')) renderIOC(data.feed, data.ids, data.xdp, data.services);
@@ -476,7 +542,7 @@ const [syncOverview, resetOverview] = (() => {
       polling = new AbortController();
       if (enabled('system') || enabled('interface') || enabled('xdp')) void collectMetrics(polling.signal);
     }
-    if (active() && (enabled('modules') || enabled('vpn') || enabled('ioc') || enabled('security') || enabled('l7')) && !runtimeBusy && !runtimeTimer) void collectRuntime(polling.signal);
+    if (active() && (enabled('modules') || enabled('vpn') || enabled('ioc') || enabled('feed') || enabled('security') || enabled('l7')) && !runtimeBusy && !runtimeTimer) void collectRuntime(polling.signal);
   }
 
   select.addEventListener('change', () => {
@@ -500,7 +566,9 @@ const [syncOverview, resetOverview] = (() => {
     account = null;
     clearMetrics('Собираем замеры…');
     renderRows('overview-l7', []);
-    renderRows('overview-security', []);
+    $('overview-security').replaceChildren();
+    $('security-period').textContent='Собираем события…';
+    renderSnapshot(null);
     renderRows('overview-running', []);
     renderRows('overview-vpn', []);
     renderIOC(null);

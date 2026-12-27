@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/rkislov/gfw/internal/identity"
 	"github.com/rkislov/gfw/internal/vpncred"
+	"net"
 	"net/netip"
 	"regexp"
 	"strconv"
@@ -15,9 +16,10 @@ import (
 )
 
 type Client struct {
-	Username      string `json:"username,omitempty"`
-	CertificateID string `json:"certificate_id"`
-	Address       string `json:"address"`
+	Networks      []string `json:"networks,omitempty"`
+	Username      string   `json:"username,omitempty"`
+	CertificateID string   `json:"certificate_id"`
+	Address       string   `json:"address"`
 }
 type Instance struct {
 	Auth                *identity.Method `json:"auth,omitempty"`
@@ -117,6 +119,40 @@ func Active(c RuntimeConfig) map[string]Instance {
 	}
 	return v
 }
+
+// Linux owns the routes to TUN. OpenVPN also needs per-client iroutes
+// to deliver each routed subnet to the right authenticated gateway.
+func (i Instance) routes() []string {
+	if i.Mode != "server" {
+		return i.Routes
+	}
+	var routes []string
+	for _, c := range i.Clients {
+		routes = append(routes, c.Networks...)
+	}
+	return routes
+}
+func (c *RuntimeConfig) HasSites() bool {
+	if c == nil {
+		return false
+	}
+	for _, i := range c.Instances {
+		if i.Mode == "server" && len(i.routes()) > 0 {
+			return true
+		}
+	}
+	return false
+}
+func (c Client) ccd(mask string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "ifconfig-push %s %s\n", c.Address, mask)
+	for _, s := range c.Networks {
+		n := netip.MustParsePrefix(s)
+		fmt.Fprintf(&b, "iroute %s %s\n", n.Addr(), net.IP(net.CIDRMask(n.Bits(), 32)))
+	}
+	return b.String()
+}
+
 func ValidateInstance(i Instance) error {
 	if !IDPattern.MatchString(i.ID) || !IDPattern.MatchString(i.CertificateID) || !regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_-]{0,14}$`).MatchString(i.Interface) || i.Interface == "lo" {
 		return errors.New("нужны ID, сертификат и имя TUN-интерфейса до 15 символов")
@@ -168,12 +204,38 @@ func ValidateInstance(i Instance) error {
 		if len(i.Clients) > 256 {
 			return errors.New("не более 256 клиентов на сервер")
 		}
+		p.Routes = i.routes()
+		if err := ValidateProfile(p); err != nil {
+			return err
+		}
+		var remoteNets []netip.Prefix
+		for _, s := range p.Routes {
+			n, _ := netip.ParsePrefix(s)
+			if n.Overlaps(a) || n.Contains(bind) {
+				return errors.New("Удалённая сеть пересекается с TUN или адресом сервера")
+			}
+			for _, other := range remoteNets {
+				if n.Overlaps(other) {
+					return errors.New("Подсети удалённых площадок пересекаются")
+				}
+			}
+			for _, local := range i.ClientRoutes {
+				prefix, _ := netip.ParsePrefix(local)
+				if n.Overlaps(prefix) {
+					return errors.New("Подсети локальной и удалённой площадок пересекаются")
+				}
+			}
+			remoteNets = append(remoteNets, n)
+		}
 		seen := map[string]bool{}
 		usernames := map[string]bool{}
 		ips := map[string]bool{}
 		for _, c := range i.Clients {
 			ip, e := netip.ParseAddr(c.Address)
 			cert := i.Auth == nil || i.Auth.Certificate
+			if len(c.Networks) > 0 && !cert {
+				return errors.New("Для Site-to-Site нужен сертификат удалённого шлюза")
+			}
 			if c.Username != "" || i.Auth != nil && i.Auth.Credentials() {
 				if !identity.Username.MatchString(c.Username) || c.Username == "default" || usernames[c.Username] {
 					return errors.New("клиентам нужны уникальные логины")
@@ -227,6 +289,24 @@ func ValidateRuntime(c RuntimeConfig) error {
 				continue
 			}
 			b, _ := netip.ParsePrefix(j.Address)
+			for _, pair := range [][2]Instance{{i, j}, {j, i}} {
+				if pair[0].Mode != "server" {
+					continue
+				}
+				for _, s := range pair[0].routes() {
+					n, _ := netip.ParsePrefix(s)
+					other, _ := netip.ParsePrefix(pair[1].Address)
+					if n.Overlaps(other) {
+						return errors.New("Сеть площадки пересекается с другой подсетью TUN")
+					}
+					for _, route := range pair[1].routes() {
+						x, _ := netip.ParsePrefix(route)
+						if n.Overlaps(x) {
+							return errors.New("Маршрут площадки пересекается с другим туннелем")
+						}
+					}
+				}
+			}
 			if a.Overlaps(b) {
 				return errors.New("подсети экземпляров OpenVPN пересекаются")
 			}
@@ -241,6 +321,11 @@ func PreviewRuntime(c RuntimeConfig) Plan {
 	p := Plan{Actions: []string{}, Warnings: []string{"Изменения требуют подтверждения. При тайм-ауте восстановятся предыдущие экземпляры.", "Откат не отменяет отзыв сертификатов и не понижает номер CRL.", "Применение и обновление CRL перезапускают соединения. Правила доступа VPN задаются в разделе firewall; LAN остаётся защищён."}}
 	for _, i := range c.Instances {
 		p.Actions = append(p.Actions, fmt.Sprintf("%s: %s · %s · %s", i.Name, i.Mode, i.Interface, i.Address))
+		for _, c := range i.Clients {
+			if len(c.Networks) > 0 {
+				p.Actions = append(p.Actions, fmt.Sprintf("Site-to-Site · %s через %s · %s", strings.Join(c.Networks, ", "), c.Address, i.Interface))
+			}
+		}
 	}
 	return p
 }

@@ -128,3 +128,27 @@ func TestManagementSessionParser(t *testing.T) {
 		t.Fatal(rows)
 	}
 }
+
+func TestSiteRoutes(t *testing.T) {
+	b, _, _ := runtimeFixture(t)
+	i := b.Instance
+	i.ClientRoutes = []string{"192.168.20.0/24"}
+	old := Ref(i)
+	i.Clients[0].Networks = []string{"10.12.0.0/16", "10.25.0.0/24"}
+	cfg := RuntimeConfig{Instances: []Instance{i}}
+	if err := ValidateRuntime(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.HasSites() || len(i.routes()) != 2 || Ref(i) == old {
+		t.Fatal("missing site routes")
+	}
+	if got := i.Clients[0].ccd("255.255.255.0"); got != "ifconfig-push 10.80.0.2 255.255.255.0\niroute 10.12.0.0 255.255.0.0\niroute 10.25.0.0 255.255.255.0\n" {
+		t.Fatal(got)
+	}
+	for _, s := range []string{"0.0.0.0/0", "10.12.0.0/24", "10.80.0.0/16", "192.168.20.0/24", "192.0.2.0/24", "2001:db8::/32", "10.15.0.1/16", "10.15.0.0/16\nup bad"} {
+		i.Clients[0].Networks = []string{"10.12.0.0/16", s}
+		if ValidateInstance(i) == nil {
+			t.Fatal("invalid site", s)
+		}
+	}
+}

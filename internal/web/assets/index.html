@@ -18,7 +18,9 @@
   <script src="/assets/address-sources.js" defer></script>
   <script src="/assets/tables.js" defer></script>
   <script src="/assets/quarantine.js" defer></script>
+  <script src="/assets/system-objects.js" defer></script>
   <script src="/assets/policy.js" defer></script>
+  <script src="/assets/ndpi.js" defer></script>
   <script src="/assets/rules.js" defer></script>
   <script src="/assets/rule-tools.js" defer></script>
   <script src="/assets/services.js" defer></script>
@@ -385,8 +387,8 @@
             </div>
             <section data-widget="security" data-title="События защиты" class="min-w-0 rounded-xl border border-slate-200 bg-white p-5">
              <div class="ops-tools"><h2 class="font-semibold">События защиты</h2><a class="text-link" href="#security">Центр безопасности</a></div>
-             <ul id="overview-security" class="text-sm"></ul>
-             <p class="text-xs text-slate-500">Последние 100 записей каждого журнала с момента запуска панели.</p>
+             <div id="overview-security" class="mt-3 text-sm"></div>
+             <p class="text-xs text-slate-500" id="security-period">Собираем события…</p>
             </section>
             <section data-widget="system" data-title="Загрузка системы" class="min-w-0 rounded-xl border border-slate-200 bg-white p-5">
               <div class="flex flex-wrap items-baseline justify-between gap-2"><h2 class="font-semibold">Загрузка системы</h2><span id="overview-uptime" class="text-xs text-slate-500"></span></div>
@@ -405,7 +407,7 @@
  <div id="overview-wan" class="table-wrap"></div>
  </section>
  <section data-widget="l7" data-title="Приложения nDPI" class="min-w-0 rounded-xl border border-slate-200 bg-white p-5">
-  <h2 class="font-semibold">Приложения nDPI</h2>
+  <div class="ops-tools"><h2 class="font-semibold">Приложения nDPI</h2><a class="text-link" href="#ndpi">Управление</a></div>
   <ul id="overview-l7" class="mt-3 text-sm"></ul>
  </section>
  <section data-widget="xdp" data-title="Фильтрация XDP" class="min-w-0 rounded-xl border border-slate-200 bg-white p-5 xl:col-span-2">
@@ -438,10 +440,12 @@
               <div class="flex flex-wrap items-baseline justify-between gap-2"><h2 class="font-semibold">Проверка трафика по IOC</h2><a href="#feed" class="text-sm text-teal-800 hover:underline">Security Feed</a></div>
               <div id="overview-file-activity"></div>
               <ul id="overview-ioc-work" class="mt-2 divide-y divide-slate-100 text-sm"></ul>
-              <details class="mt-2 text-sm"><summary class="cursor-pointer">Снимок Security Feed</summary>
+            </section>
+            <section data-widget="feed" data-title="Снимок Security Feed" class="min-w-0 rounded-xl border border-slate-200 bg-white p-5">
+              <div class="flex flex-wrap items-baseline justify-between gap-2"><h2 class="font-semibold">Снимок Security Feed</h2><a href="#feed" class="text-link">Настроить</a></div>
               <p id="overview-ioc-status" class="mt-3 font-medium">Проверяем подписку…</p>
               <dl id="overview-ioc-details" class="mt-2 space-y-1 text-sm text-slate-600"></dl>
-              <p id="overview-ioc-error" class="mt-2 text-xs text-red-700"></p></details>
+              <p id="overview-ioc-error" class="mt-2 text-xs text-red-700"></p>
             </section>
             <section data-widget="audit" data-title="Последние изменения" class="min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white">
               <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4">
@@ -701,6 +705,8 @@
     <div id="l7-groups" class="grid gap-3 mt-3"></div>
     <div class="mt-3 flex flex-wrap items-center gap-2">
       <button type="button" class="control" id="l7-add">Добавить группу</button>
+      <button type="button" class="control" id="l7-native">Встроенные и свои группы</button>
+      <select aria-label="Приложения и группы nDPI" id="l7-detector" hidden></select>
       <button type="button" class="control" id="l7-load">Загрузить профили по подписке</button>
       <select aria-label="Профиль nDPI" id="l7-profiles" hidden></select>
     </div>
@@ -821,6 +827,40 @@
             </form>
             <div id="policy-diagnosis" class="mt-4 space-y-2 text-sm" role="status"></div>
           </details></section>
+        <section id="page-ndpi" class="page space-y-4" hidden>
+          <div class="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+            <div class="inspection-heading">
+              <h2 class="font-semibold" id="ndpi-engine">Движок nDPI</h2>
+              <a class="control" href="#plugins">Системные плагины</a>
+            </div>
+            <div id="ndpi-state" class="live-tools" role="status"></div>
+            <p class="text-sm text-slate-600">Счётчики относятся к работающему движку. В таблице показана редактируемая политика. Изменения вступят в силу после применения и подтверждения.</p>
+          </div>
+          <div class="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+            <div class="inspection-heading">
+              <h2 class="font-semibold">Правила с проверкой L7</h2>
+              <button class="control" id="ndpi-new">Настроить проверку</button>
+            </div>
+            <div id="ndpi-rules" class="table-wrap"></div>
+          </div>
+          <div class="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+            <div class="inspection-heading">
+              <h2 class="font-semibold">Каталог nDPI</h2>
+              <label>Добавлять в <select id="ndpi-target" aria-label="Правило для проверки L7"></select></label>
+            </div>
+            <div class="live-tools">
+              <label>Источник <select id="ndpi-source">
+                <option value="native">Встроенные приложения</option>
+                <option value="categories">Категории</option>
+                <option value="feed">Профили Security Feed</option>
+                <option value="local">Группы из моих правил</option>
+              </select></label>
+              <span id="ndpi-count" class="text-sm text-slate-600" role="status"></span>
+            </div>
+            <p class="text-sm text-slate-600">Все встроенные детекторы работают при включённой проверке L7. Группы задают действия по порядку до первого совпадения. Профили Feed требуют подписки и копируются в правило. Каталог не меняет трафик.</p>
+            <div id="ndpi-catalog" class="table-wrap"></div>
+          </div>
+        </section>
         <section id="page-quarantine" class="page" hidden>
           <form id="ban-settings" class="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
             <h2 class="font-semibold">Карантин источников WAN</h2>
@@ -881,6 +921,9 @@
             <div class="tools"><button type="button" data-new="address" data-icon="add" class="control primary" disabled>Добавить группу адресов</button></div>
             <p id="source-health" hidden role="status"></p>
             <div id="address-list" class="table-wrap"></div>
+            <h3 class="font-semibold mt-4">Системные списки адресов</h3>
+            <p class="text-sm text-slate-600 mt-1">Выберите список в правиле или создайте свою копию. Сети загружаются с feed.kislovs.ru при первом использовании и обновляются каждые 6 часов.</p>
+            <div id="system-addresses" class="table-wrap"></div>
           </div>
           <dialog id="address-editor" aria-labelledby="address-title">
             <div class="dialog-heading"><h2 id="address-title">Добавить группу адресов</h2><button class="icon-btn" data-icon="close" aria-label="Закрыть" data-close></button></div>
@@ -925,6 +968,9 @@
           <div class="data-panel">
             <div class="tools"><button type="button" data-new="service" data-icon="add" class="control primary" disabled>Добавить группу сервисов</button></div>
             <div id="service-list" class="table-wrap"></div>
+            <h3 class="font-semibold mt-4">Системные группы сервисов</h3>
+            <p class="text-sm text-slate-600 mt-1">Готовы к использованию в правилах. Чтобы изменить протокол или порты, создайте копию.</p>
+            <div id="system-services" class="table-wrap"></div>
           </div>
           <dialog id="service-editor" aria-labelledby="service-title">
             <div class="dialog-heading"><h2 id="service-title">Добавить группу сервисов</h2><button class="icon-btn" data-icon="close" aria-label="Закрыть" data-close></button></div>
@@ -1041,9 +1087,9 @@
  <div data-view="wireguard" class="module-panel"><h2>Туннели</h2><div id="wg-tunnels" class="table-wrap"></div></div>
  <div data-view="peers" class="module-panel"><h2>Пиры и трафик</h2><div id="wg-peers" class="table-wrap"></div></div>
  <div class="mt-6 rounded-xl border border-slate-200 bg-white p-5"><h2 class="text-lg font-semibold">Создать или изменить туннель</h2><form id="wg-tunnel-form" class="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-3"><input name="id" type="hidden"><input name="key_ref" type="hidden"><label>Имя интерфейса WireGuard<input name="name" required maxlength="15" placeholder="wg0"></label><label>UDP-порт WireGuard<input name="listen_port" type="number" min="1" max="65535" required value="51820"></label><label>MTU WireGuard<input name="mtu" type="number" min="576" max="9000" required value="1420"></label><label>Адреса туннеля IP/префикс<textarea name="addresses" required rows="3" placeholder="10.50.0.1/24"></textarea></label><label>Внешний endpoint для клиентов<input name="client_endpoint" placeholder="vpn.example.org:51820"></label><label>Публичный ключ туннеля<input name="public_key" readonly required placeholder="Создайте ключ на агенте"></label><button id="wg-tunnel-key" type="button" class="text-left text-sm text-teal-800">Создать ключ туннеля</button><label class="flex items-center gap-3"><input name="enabled" type="checkbox" checked class="size-4 w-4">Туннель включён</label><label class="flex items-center gap-3"><input name="install_routes" type="checkbox" checked class="size-4 w-4">Добавлять маршруты AllowedIPs</label><p class="text-xs leading-6 text-slate-500 sm:col-span-2">Автоматический default route и пересечения с подключёнными сетями не допускаются. Генерация нового ключа меняет идентичность туннеля после применения.</p><div class="flex items-end gap-3"><button class="rounded-lg border border-teal-700 px-4 py-2 text-sm text-teal-800">Сохранить туннель в черновик</button><button id="wg-tunnel-reset" type="button" class="text-sm text-slate-500">Очистить туннель</button></div></form></div>
- <div class="mt-6 rounded-xl border border-slate-200 bg-white p-5"><h2 class="text-lg font-semibold">Добавить или изменить peer</h2><form id="wg-peer-form" class="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-3"><input name="id" type="hidden"><input name="key_ref" type="hidden"><input name="psk_ref" type="hidden"><label>Туннель peer<select name="tunnel_id" required></select></label><label>Название peer<input name="name" required maxlength="100"></label><label>Публичный ключ peer<input name="public_key" required placeholder="Вставьте ключ узла или создайте ключ клиента"></label><button id="wg-client-key" type="button" class="text-left text-sm text-teal-800">Создать ключ клиента</button><button id="wg-psk-key" type="button" class="text-left text-sm text-teal-800">Создать дополнительный PSK</button><p id="wg-psk-label" class="text-xs text-slate-500">PSK не выбран</p><div><label>Разрешённые адреса пира (AllowedIPs)<textarea name="allowed_ips" required rows="3" placeholder="10.50.0.2/32" aria-describedby="wg-allowed-hint wg-allowed-error"></textarea></label>
+ <div class="mt-6 rounded-xl border border-slate-200 bg-white p-5"><h2 class="text-lg font-semibold">Добавить или изменить peer</h2><form id="wg-peer-form" class="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-3"><input name="id" type="hidden"><input name="key_ref" type="hidden"><input name="psk_ref" type="hidden"><label>Туннель peer<select name="tunnel_id" required></select></label><label>Название peer<input name="name" required maxlength="100"></label><label>Публичный ключ peer<input name="public_key" required placeholder="Вставьте ключ узла или создайте ключ клиента"></label><button id="wg-client-key" type="button" class="text-left text-sm text-teal-800">Создать ключ клиента</button><button id="wg-psk-key" type="button" class="text-left text-sm text-teal-800">Создать дополнительный PSK</button><p id="wg-psk-label" class="text-xs text-slate-500">PSK не выбран</p><div><label>Адрес пира и сети за ним (AllowedIPs)<textarea name="allowed_ips" required rows="3" placeholder="10.50.0.2/32" aria-describedby="wg-allowed-hint wg-allowed-error"></textarea></label>
        <p id="wg-allowed-hint" class="wg-hint">Один клиент — 10.50.0.2/32 или IPv6 с /128. Для сети за пиром укажите адрес сети, например 192.168.20.0/24.</p>
-       <p id="wg-allowed-error" class="wg-field-error" role="alert" hidden></p></div><label>Endpoint удалённого peer, необязательно<input name="endpoint" placeholder="198.51.100.2:51820"></label><label>Keepalive, сек.<input name="keepalive" type="number" min="0" max="65535" required value="25" aria-describedby="wg-keepalive-tip"><span id="wg-keepalive-tip" class="block text-xs leading-5 text-slate-500">Для готового профиля GFW без Endpoint пира интервал действует только на клиенте. В остальных случаях — и на шлюзе. 0 отключает keepalive.</span></label><label class="flex items-center gap-3"><input name="enabled" type="checkbox" checked class="size-4 w-4">Peer включён</label><label>Адреса клиентского профиля<textarea name="client_addresses" rows="3" placeholder="10.50.0.2/32"></textarea></label><div><label>Маршруты клиентского профиля<textarea name="client_routes" rows="3" placeholder="10.50.0.0/24" aria-describedby="wg-routes-error"></textarea></label><p id="wg-routes-error" class="wg-field-error" role="alert" hidden></p></div><label>DNS клиентского профиля<input name="client_dns" placeholder="10.50.0.1"></label><p class="text-xs leading-6 text-slate-500 sm:col-span-2">Экспорт содержит закрытый ключ клиента и PSK. Он доступен только для подтверждённого черновика, если ключ клиента создан в GFW. Для собственного ключа peer генерация не требуется.</p><div class="flex items-end gap-3"><button class="rounded-lg border border-teal-700 px-4 py-2 text-sm text-teal-800">Сохранить peer в черновик</button><button id="wg-peer-reset" type="button" class="text-sm text-slate-500">Очистить peer</button></div></form></div>
+       <p id="wg-allowed-error" class="wg-field-error" role="alert" hidden></p></div><label>Endpoint удалённого peer, необязательно<input name="endpoint" placeholder="198.51.100.2:51820"></label><label>Keepalive, сек.<input name="keepalive" type="number" min="0" max="65535" required value="25" aria-describedby="wg-keepalive-tip"><span id="wg-keepalive-tip" class="block text-xs leading-5 text-slate-500">Для готового профиля GFW без Endpoint пира интервал действует только на клиенте. В остальных случаях — и на шлюзе. 0 отключает keepalive.</span></label><label class="flex items-center gap-3"><input name="enabled" type="checkbox" checked class="size-4 w-4">Peer включён</label><label>Адреса клиентского профиля<textarea name="client_addresses" rows="3" placeholder="10.50.0.2/32"></textarea></label><div><label>Локальные сети для профиля пира<textarea name="client_routes" rows="3" placeholder="10.50.0.0/24" aria-describedby="wg-routes-error"></textarea></label><p id="wg-routes-error" class="wg-field-error" role="alert" hidden></p></div><label>DNS клиентского профиля<input name="client_dns" placeholder="10.50.0.1"></label><p class="text-xs leading-6 text-slate-500 sm:col-span-2">Экспорт содержит закрытый ключ клиента и PSK. Он доступен только для подтверждённого черновика, если ключ клиента создан в GFW. Для собственного ключа peer генерация не требуется.</p><div class="flex items-end gap-3"><button class="rounded-lg border border-teal-700 px-4 py-2 text-sm text-teal-800">Сохранить peer в черновик</button><button id="wg-peer-reset" type="button" class="text-sm text-slate-500">Очистить peer</button></div></form></div>
 </section>
 
 <section id="page-fess" class="page" hidden>
@@ -1326,7 +1372,7 @@
     <form id="ipsec-form" class="grid content-start gap-3 rounded-xl border bg-white p-5">
       <h2 class="font-semibold">Настройка туннеля</h2>
       <input type="hidden" name="id">
-      <label>Режим<select name="access_mode"><option value="site">Между шлюзами</option><option value="user">Удалённый доступ IKEv2</option></select></label>
+      <label>Режим<select name="access_mode"><option value="site">Site-to-Site · между шлюзами</option><option value="user">Удалённый доступ IKEv2</option></select></label>
       <div id="ipsec-user-auth" hidden class="grid gap-3">
         <label>Публичное имя шлюза<input name="public_endpoint" placeholder="vpn.example.org"></label>
         <label>Источник пароля<select name="auth_password"><option value="">Без пароля</option><option value="local">Локальная база</option><option value="ldap">LDAP</option><option value="either">Локальная база или LDAP</option><option value="radius">RADIUS</option></select></label>
@@ -1366,9 +1412,9 @@
  <div class="mt-6 rounded-xl border border-slate-200 bg-white p-5"><h2 class="text-lg font-semibold">Добавить или изменить экземпляр</h2><form id="ovpn-runtime-form" class="mt-4 grid gap-4 sm:grid-cols-2"><input name="id" type="hidden"><label>Название экземпляра<input name="name" required maxlength="100"></label><label>Режим<select name="mode"><option value="server">Сервер</option><option value="client">Клиент</option></select></label><label>Имя TUN-интерфейса<input name="interface" required maxlength="15" placeholder="ovpn0"></label><label>IPv4-адрес TUN с маской<input name="address" required placeholder="10.80.0.1/24"></label><label>Сертификат этого экземпляра<select name="certificate_id" required></select></label><label>Порт сервера<input name="port" type="number" min="1" max="65535" required value="1194"></label><label>Протокол<select name="protocol"><option value="udp">UDP</option><option value="tcp">TCP</option></select></label><label class="flex items-center gap-3"><input name="enabled" type="checkbox" checked class="size-4 w-4">Экземпляр включён</label><div id="ovpn-runtime-server" class="grid gap-4 sm:col-span-2 sm:grid-cols-2"><label>Адрес сервера на шлюзе<input list="vpn-local-ip" name="bind_address" placeholder="192.0.2.1"></label><p class="text-xs leading-6 text-slate-500">Выберите IPv4 работающего интерфейса. Для входа по сертификату добавьте клиентский сертификат ниже.</p><label>Источник пароля<select name="auth_password"><option value="">Без пароля</option><option value="local">Локальная база</option><option value="ldap">LDAP</option><option value="either">Локальная база или LDAP</option><option value="radius">RADIUS</option></select></label>
           <label class="flex items-center gap-2"><input type="checkbox" name="auth_certificate" checked>Клиентский сертификат</label>
           <label class="flex items-center gap-2"><input type="checkbox" name="auth_totp">Одноразовый код (TOTP)</label><label>Публичный адрес OpenVPN<input name="public_endpoint" placeholder="vpn.example.org"></label>
-          <label>Маршруты для личных профилей<textarea name="client_routes" rows="2" placeholder="192.168.10.0/24"></textarea></label>
+          <label>Локальные сети для экспорта в профили клиентов<textarea name="client_routes" rows="2" placeholder="192.168.10.0/24"></textarea></label>
           <label>Логин клиента<input name="add_client_username" maxlength="63"></label>
-          <label>Добавить клиентский сертификат<select name="add_client_certificate"></select></label><label>Постоянный IPv4 клиента в VPN<input name="add_client_address" placeholder="10.80.0.2"></label><button id="ovpn-runtime-add-client" type="button" class="text-left text-sm text-teal-800">Добавить допуск клиента</button><div id="ovpn-runtime-clients" class="sm:col-span-2"></div></div><div id="ovpn-runtime-client" hidden class="grid gap-4 sm:col-span-2 sm:grid-cols-2"><label>Числовой IPv4 удалённого сервера<input name="remote" placeholder="198.51.100.10"></label><label>Сертификат удалённого сервера<select name="server_certificate_id"></select></label><label class="sm:col-span-2">IPv4-маршруты через VPN<textarea name="routes" rows="3" placeholder="10.90.0.0/24"></textarea></label></div><div class="flex flex-wrap gap-4 sm:col-span-2"><button class="rounded-lg border border-teal-700 px-4 py-2 text-sm text-teal-800">Сохранить экземпляр в черновик</button><button id="ovpn-runtime-reset" type="button" class="text-sm text-slate-500">Очистить форму экземпляра</button></div></form></div>
+          <label>Добавить клиентский сертификат<select name="add_client_certificate"></select></label><label>Постоянный IPv4 клиента в VPN<input name="add_client_address" placeholder="10.80.0.2"></label><label class="sm:col-span-2">Site-to-Site · сети за удалённым шлюзом<textarea name="add_client_networks" rows="2" placeholder="Например, 192.168.20.0/24. Для обычного клиента оставьте пустым."></textarea></label><button id="ovpn-runtime-add-client" type="button" class="text-left text-sm text-teal-800">Добавить допуск клиента</button><div id="ovpn-runtime-clients" class="sm:col-span-2"></div></div><div id="ovpn-runtime-client" hidden class="grid gap-4 sm:col-span-2 sm:grid-cols-2"><label>Числовой IPv4 удалённого сервера<input name="remote" placeholder="198.51.100.10"></label><label>Сертификат удалённого сервера<select name="server_certificate_id"></select></label><label class="sm:col-span-2">Удалённые сети IPv4 через VPN<textarea name="routes" rows="3" placeholder="10.90.0.0/24"></textarea></label></div><div class="flex flex-wrap gap-4 sm:col-span-2"><button class="rounded-lg border border-teal-700 px-4 py-2 text-sm text-teal-800">Сохранить экземпляр в черновик</button><button id="ovpn-runtime-reset" type="button" class="text-sm text-slate-500">Очистить форму экземпляра</button></div></form></div>
 
  <div class="rounded-xl border border-amber-300 bg-amber-50 p-5" data-view="profiles"><h2 class="font-semibold">Подготовка клиентских профилей OpenVPN</h2><p class="mt-2 text-sm leading-6">Клиентские файлы .ovpn выдаются отдельно от управления экземплярами. Сохранение профиля не применяет настройки сети.</p><p class="mt-2 text-sm leading-6">Нужен OpenVPN 2.6+. Сервер закреплён по SHA256 конкретного сертификата. После его замены потребуется новый профиль. Маршруты и DNS от удалённого сервера игнорируются. DNS из профиля применяется, если его поддерживает клиентская программа.</p></div>
  <div class="mt-6 rounded-xl border border-slate-200 bg-white p-5" data-view="profiles"><div class="flex flex-wrap items-center justify-between gap-3"><h2 class="text-lg font-semibold">Клиентские подключения</h2><button id="ovpn-refresh" type="button" class="text-sm text-teal-800">Обновить профили и сертификаты</button></div><p id="ovpn-revision" class="mt-2 text-xs text-slate-500"></p><label class="mt-4 flex items-center gap-3 text-sm"><input id="ovpn-secret-consent" type="checkbox" class="size-4 w-4">Понимаю, что скачанный .ovpn содержит закрытый ключ клиента</label><div id="ovpn-profiles" class="mt-4 divide-y divide-slate-100"></div><p class="mt-3 text-xs leading-6 text-slate-500">Удаление профиля не отзывает сертификат. Отзыв в CA запрещает новые экспорты; для отключения уже выданного клиента обновите CRL на OpenVPN-сервере и завершите его сеанс. Для управляемых экземпляров CRL доставляется автоматически с перезапуском сеансов. Внешние серверы требуют ручного обновления.</p></div>

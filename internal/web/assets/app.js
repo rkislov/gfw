@@ -60,7 +60,7 @@ function message(text) {
 }
 $('dismiss-message').addEventListener('click', () => { $('message').hidden = true; });
 $('dismiss-default-password').addEventListener('click', () => { $('default-password-notice').hidden = true; });
-function markDirty() { dirty = true; syncHitState(); editVersion++; if (typeof renderFeedConsumers === "function") renderFeedConsumers(); $('dirty').textContent = 'Есть несохранённые изменения'; $('preview-section').close(); updateApplyButtons(); }
+function markDirty() { if(snapshot)systemObjects.prune(snapshot.config); dirty = true; syncHitState(); editVersion++; if (typeof renderFeedConsumers === "function") renderFeedConsumers(); $('dirty').textContent = 'Есть несохранённые изменения'; $('preview-section').close(); updateApplyButtons(); }
 async function api(path, options = {}) {
   const headers = { 'Content-Type': 'application/json', ...options.headers };
   if (csrf) headers['X-GFW-CSRF'] = csrf;
@@ -105,6 +105,7 @@ function page(name) {
   if (view === "updates") void updates.refresh(); else updates.leave();
   if (view === "backups") void backups.refresh();
   for (const el of document.querySelectorAll('.page')) el.hidden = el.id !== 'page-' + view;
+  ndpiView.page(name);
   if (name === 'wgdevice') wgDeviceInit();
   if (name === 'dns' || name === 'dnsblocks') { dnsBlocks.options(name === 'dns'); void refreshFeed(); }
   if (name === 'dnsblocks') { void dnsBlocks.refresh(); }
@@ -176,6 +177,7 @@ function renderRules() {
   if (typeof renderFeedConsumers === "function") renderFeedConsumers();
   if (typeof renderPolicyObjects === "function") renderPolicyObjects();
   renderRuleTable();
+  ndpiView.rules();
   updateApplyButtons();
 }
 const siemForm = $('siem-form');
@@ -343,6 +345,7 @@ async function refresh(initial=false) {
   if (location.hash === '#portal' && currentAccount.personal) void refreshPortal();
   if (location.hash === '#ntp') void refreshClock();
   if (location.hash === '#states') void loadConnections();
+  if (location.hash === '#ndpi' && initial!==true) ndpiView.page('ndpi');
   if (location.hash === '#quarantine') {quarantineView.edit();void quarantineView.load();}
   if (location.hash === '#limits') $('limits-refresh').click();
   if (location.hash === '#users') void refreshIdentityUsers();
@@ -357,7 +360,7 @@ async function refresh(initial=false) {
   if (location.hash === '#dnsblocks') void dnsBlocks.refresh();
   if (typeof refreshIPsec === 'function') void refreshIPsec();
   const account = currentAccount;
-  const [status, links, audit, config] = await Promise.all([api('/status'), api('/interfaces').catch(e => { message(e.message); return null; }), api('/audit'), dirty ? Promise.resolve(snapshot) : api('/config')]);
+  const [status, links, audit, config] = await Promise.all([api('/status'), api('/interfaces').catch(e => { message(e.message); return null; }), api('/audit'), dirty ? Promise.resolve(snapshot) : api('/config'),systemObjects.load()]);
   if (account !== currentAccount || $('app').hidden) return;
   if (!dirty && !savingPolicy && (!snapshot || snapshot.revision <= config.revision)) snapshot = config;
   $('platform').textContent = status.os + ' / ' + status.arch;
@@ -418,7 +421,7 @@ $('login-form').addEventListener('submit', async e => {
 });
 $('refresh').addEventListener('click', async e => { e.currentTarget.disabled = true; try { if (!$('page-netdiag').hidden) await netDiagnostics.refresh(); else await refresh(); } catch (err) { message(err.message); } finally { $('refresh').disabled = false; } });
 $('logout').addEventListener('click', async () => { try { await api('/auth/logout', { method: 'POST', body: '{}' }); csrf = ''; currentAccount = null; tableViews.clear(); ntpJournal.page(''); queueMonitor.page(''); trafficReports.page(''); netDiagnostics.reset(); backups.reset(); updates.reset(); resetSIEM(); if (typeof resetOverview === 'function') resetOverview(); $('message').hidden = true; resetPortal(); if (typeof resetFlow === 'function') resetFlow(); if (typeof resetXDP === 'function') resetXDP(); if (typeof resetCapture === 'function') resetCapture(); if (typeof resetTraffic === 'function') resetTraffic(); if(typeof resetLimits==='function')resetLimits(); if (typeof resetFeed === 'function') resetFeed(); if (typeof resetIDS === 'function') resetIDS(); if (typeof resetFESS === 'function') resetFESS(); snapshot = null; dirty = false; resetHits(); if (typeof resetNetwork === 'function') resetNetwork(); if (typeof resetServices === 'function') resetServices(); if (typeof resetPKI === 'function') resetPKI(); if (typeof resetWireGuard === 'function') resetWireGuard(); if (typeof resetOpenVPN === 'function') resetOpenVPN(); $('dirty').textContent = 'Нет несохранённых изменений'; $('login').hidden = false; $('app').hidden = true; } catch (err) { message(err.message); } });
-$('rule-form').addEventListener('submit', e => {
+$('rule-form').addEventListener('submit', async e => {
   e.preventDefault(); const f = new FormData(e.target);
   const rule = Object.fromEntries(f); rule.id = rule.id || crypto.randomUUID(); rule.source = rule.source || ''; rule.destination = rule.destination || ''; rule.protocol = rule.service ? 'any' : (rule.protocol || 'any'); rule.destination_port = rule.service ? 0 : Number(rule.destination_port || 0);
   rule.fast_path = rule.flow_policy === 'fast';
@@ -434,6 +437,7 @@ $('rule-form').addEventListener('submit', e => {
     rule.schedule = readRuleSchedule(e.target);
     checkRuleSchedule(rule,rule.schedule);
     if (rule.https && (rule.schedule || readRuleLimits(e.target))) throw new Error('Для HTTPS отключите расписание и лимиты этого правила.');
+    if (!await systemObjects.resolve(rule)) return;
   } catch (error) {
     $('rule-error').textContent = error.message;
     $('rule-error').scrollIntoView({block:'center'});
@@ -501,6 +505,7 @@ function updateCountdown() {
 }
 function renderChanges(state) {
   firewallState = state;
+  ndpiView.status();
   syncHitState();
   updateSetupProgress();
   if (snapshot) renderSystemRules();
@@ -538,7 +543,7 @@ async function pollChanges() {
     renderChanges(state);
     renderScheduleStates(state);
   }
-  catch (err) { if (outdated()) return; firewallState = null; syncHitState(); if (typeof renderFeedConsumers === "function") renderFeedConsumers(); updateApplyButtons(); $('apply-status').textContent = err.message + '. Если изменение уже применено, таймер отката продолжает работать в агенте.'; $('countdown').textContent = 'Нет связи с агентом. Состояние правил не подтверждено.'; }
+  catch (err) { if (outdated()) return; firewallState = null; ndpiView.status(); syncHitState(); if (typeof renderFeedConsumers === "function") renderFeedConsumers(); updateApplyButtons(); $('apply-status').textContent = err.message + '. Если изменение уже применено, таймер отката продолжает работать в агенте.'; $('countdown').textContent = 'Нет связи с агентом. Состояние правил не подтверждено.'; }
 }
 $('apply').onclick = () => applyPolicy(false);
 $('policy-reload').onclick = () => applyPolicy(true);

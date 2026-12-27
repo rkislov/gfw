@@ -11,6 +11,7 @@ import (
 
 	"github.com/rkislov/gfw/internal/ids"
 	"github.com/rkislov/gfw/internal/ipsec"
+	"github.com/rkislov/gfw/internal/l7"
 	"github.com/rkislov/gfw/internal/metrics"
 	"github.com/rkislov/gfw/internal/netconfig"
 	"github.com/rkislov/gfw/internal/network"
@@ -514,6 +515,13 @@ func Handler(m *Manager) http.Handler {
 			return
 		}
 		call(w, m.ServiceDNSLogs(), nil)
+	})
+	mux.HandleFunc("GET /v1/firewall/ndpi", func(w http.ResponseWriter, r *http.Request) {
+		if !enabled(w) {
+			return
+		}
+		data, err := l7.Catalog()
+		call(w, data, err)
 	})
 	mux.HandleFunc("POST /v1/firewall/plan", func(w http.ResponseWriter, r *http.Request) {
 		if !enabled(w) {

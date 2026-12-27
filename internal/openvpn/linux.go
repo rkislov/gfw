@@ -208,7 +208,7 @@ func (l *Linux) Prepare(c, old RuntimeConfig) (Plan, error) {
 		}
 		network, _ := netip.ParsePrefix(i.Address)
 		wanted := []netip.Prefix{network.Masked()}
-		for _, s := range i.Routes {
+		for _, s := range i.routes() {
 			r, _ := netip.ParsePrefix(s)
 			wanted = append(wanted, r)
 		}
@@ -464,7 +464,7 @@ func (l *Linux) create(i Instance) error {
 	if e = netlink.LinkSetUp(link); e != nil {
 		return e
 	}
-	for _, s := range i.Routes {
+	for _, s := range i.routes() {
 		r, _ := netip.ParsePrefix(s)
 		if e = netlink.RouteAdd(&netlink.Route{LinkIndex: link.Attrs().Index, Dst: ipnet(r), Protocol: routeProtocol, Priority: 100, Table: unix.RT_TABLE_MAIN}); e != nil {
 			return e
@@ -542,7 +542,7 @@ func (l *Linux) configuration(i Instance) (string, error) {
 				}
 				fmt.Fprintln(&out, fp(raw))
 			}
-			if e = os.WriteFile(filepath.Join(dir, "ccd", cn), []byte(fmt.Sprintf("ifconfig-push %s %s\n", p.Address, mask)), 0600); e != nil {
+			if e = os.WriteFile(filepath.Join(dir, "ccd", cn), []byte(p.ccd(mask)), 0600); e != nil {
 				return "", e
 			}
 			count++
@@ -721,7 +721,7 @@ func (l *Linux) Verify(c RuntimeConfig) error {
 		if !found || len(addresses) != 1 {
 			return errors.New("TUN address drift")
 		}
-		for _, s := range i.Routes {
+		for _, s := range i.routes() {
 			routes, e := netlink.RouteList(link, netlink.FAMILY_V4)
 			if e != nil {
 				return e

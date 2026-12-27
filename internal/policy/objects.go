@@ -179,6 +179,9 @@ func validateObjects(c Config) error {
 		if g.Family != "ipv4" && g.Family != "ipv6" {
 			return errors.New("для группы адресов выберите IPv4 или IPv6")
 		}
+		if err := checkSystemAddress(g); err != nil {
+			return err
+		}
 		if err := g.validateSources(); err != nil {
 			return fmt.Errorf("%s: %w", g.Name, err)
 		}
@@ -193,6 +196,9 @@ func validateObjects(c Config) error {
 	}
 	services := map[string]ServiceGroup{}
 	for _, g := range c.ServiceGroups {
+		if err := checkSystemService(g); err != nil {
+			return err
+		}
 		if err := claim(g.ID, g.Name); err != nil {
 			return err
 		}

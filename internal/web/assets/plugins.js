@@ -127,10 +127,11 @@ const pluginsView=(()=>{
   $('nut-close').onclick=()=>ups.close();
   ups.onclose=clearUPS;
   let serviceTimer, catalog, native;
-  const services={nginx:'Nginx',haproxy:'HAProxy',prometheus:'Prometheus Exporter','qemu-guest-agent':'QEMU Guest Agent','open-vm-tools':'VMware Tools (open-vm-tools)',nut:'ИБП · Network UPS Tools'};
+  const services={ndpi:'nDPI · Контроль приложений',nginx:'Nginx',haproxy:'HAProxy',prometheus:'Prometheus Exporter','qemu-guest-agent':'QEMU Guest Agent','open-vm-tools':'VMware Tools (open-vm-tools)',nut:'ИБП · Network UPS Tools'};
   const descriptions={
     'qemu-guest-agent':'Гостевой агент QEMU/KVM для связи с гипервизором через virtio.',
     'open-vm-tools':'Гостевые службы для VMware ESXi и Workstation.',
+    ndpi:'Распознавание приложений и категорий L7 для правил транзита. Требуется nDPI 4.2 и Python 3.',
     nut:'Контроль питания от сети и батареи, заряда, нагрузки и времени автономной работы через NUT.',
     nginx:'Обратный прокси для HTTP и HTTPS.',
     haproxy:'Балансировка HTTP, HTTPS и TCP.',
@@ -139,7 +140,9 @@ const pluginsView=(()=>{
   async function changeService(entry,upgrade=false){
     const remove=!!entry.installed&&!upgrade;
     let prompt=remove?'Удалить gfw-'+entry.id+'?':'Установить gfw-'+entry.id+' через APT?';
-    if(['qemu-guest-agent','open-vm-tools','nut'].includes(entry.id)){
+    if(entry.id==='ndpi'){
+      prompt+=remove?' Отключите L7 в политике и подтвердите изменения до удаления.':' Классификация включается в правилах МСЭ.';
+    }else if(['qemu-guest-agent','open-vm-tools','nut'].includes(entry.id)){
       prompt+=remove?' GFW удалит собственные зависимости, если они больше не нужны. Пакеты, установленные до плагина, останутся.':entry.id==='nut'?' Будет установлен клиент NUT для чтения показателей ИБП.':' Гипервизор получит доступ к функциям гостевой ОС. Устанавливайте только на доверенной платформе.';
     }else if(entry.id==='prometheus'){
       prompt+=remove?' Сбор метрик Prometheus прекратится.':' Метрики будут доступны на шлюзе по адресу 127.0.0.1:9797/metrics.';
@@ -207,6 +210,7 @@ const pluginsView=(()=>{
       const busy=native.pending||native.task.running;
       if(entry.installed){
         const actions=node('div','','ops-tools');
+        if(entry.id==='ndpi')actions.append(btn('Управление',()=>{location.hash='ndpi';}));
         if(entry.id==='nut'&&!busy)actions.append(btn('Настроить',openUPS));
         if(entry.id==='nginx'||entry.id==='haproxy')actions.append(btn('Настроить',()=>{location.hash=entry.id;}));
         if(!busy&&entry.upgradeable)actions.append(btn('Обновить до '+release,()=>changeService(entry,true)));

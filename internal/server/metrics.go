@@ -46,6 +46,7 @@ func (s *Server) metricsError(w http.ResponseWriter, err error) {
 
 // Keep one extra baseline for the first rate in the two-minute chart.
 type metricWindow struct {
+	security   securityHistory
 	lastSample int64
 	lastPorts  map[int]metrics.XDPPort
 	drops      []xdpInterval

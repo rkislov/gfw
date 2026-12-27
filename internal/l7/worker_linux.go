@@ -2,13 +2,17 @@ package l7
 
 import (
 	"bufio"
+	"context"
 	_ "embed"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"net"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -24,6 +28,45 @@ type worker struct {
 	read *bufio.Reader
 }
 
+func classifierCommand(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "/usr/bin/python3", append([]string{"-I", "-S", "-B", "-c", program}, args...)...)
+	cmd.Env = []string{"LANG=C.UTF-8"}
+	cmd.Dir = "/"
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65534, Gid: 65534}}
+	return cmd
+}
+
+// Avoid spawning a classifier per concurrent browser request.
+var catalogCache struct {
+	sync.Mutex
+	until time.Time
+	data  CatalogData
+}
+
+func Catalog() (CatalogData, error) {
+	catalogCache.Lock()
+	defer catalogCache.Unlock()
+	if time.Now().Before(catalogCache.until) {
+		return catalogCache.data, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	b, err := classifierCommand(ctx, "catalog").Output()
+	var d CatalogData
+	if err != nil || json.Unmarshal(b, &d) != nil || d.Version == "" || len(d.Apps) == 0 || len(d.Apps) > 512 {
+		return CatalogData{}, errors.New("Установите Python 3 и nDPI 4.2 (API 9811) через системные плагины")
+	}
+	for _, a := range d.Apps {
+		if !ValidNames([]string{a.Name}) || a.Category != "" && !ValidNames([]string{a.Category}) {
+			return CatalogData{}, errors.New("Некорректный каталог nDPI")
+		}
+	}
+	slices.SortFunc(d.Apps, func(a, b Detector) int { return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)) })
+	catalogCache.data = d
+	catalogCache.until = time.Now().Add(10 * time.Second)
+	return d, nil
+}
+
 func start() (*worker, error) {
 	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
@@ -36,11 +79,8 @@ func start() (*worker, error) {
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.Command("/usr/bin/python3", "-I", "-S", "-B", "-c", program)
-	cmd.Env = []string{"LANG=C.UTF-8"}
-	cmd.Dir = "/"
+	cmd := classifierCommand(context.Background())
 	cmd.Stdin, cmd.Stdout = child, child
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65534, Gid: 65534}}
 	if err = cmd.Start(); err != nil {
 		conn.Close()
 		return nil, err

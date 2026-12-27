@@ -239,7 +239,7 @@ func TestUpgradeKeepsPreviousDependencies(t *testing.T) {
 
 func TestHardwarePluginLifecycle(t *testing.T) {
 	for _, ubuntu := range []bool{false, true} {
-		for _, id := range []string{"qemu-guest-agent", "open-vm-tools", "nut"} {
+		for _, id := range []string{"qemu-guest-agent", "open-vm-tools", "nut", "ndpi"} {
 			for _, prior := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/ubuntu=%v/preinstalled=%v", id, ubuntu, prior), func(t *testing.T) {
 					pm := packageManager{ubuntu: ubuntu, dir: t.TempDir()}
@@ -297,5 +297,17 @@ func TestHardwarePluginLifecycle(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestNDPIUse(t *testing.T) {
+	yes, no := true, false
+	for _, s := range []ndpiUse{{}, {Enabled: true}, {Enabled: true, Required: &yes}, {Enabled: true, Required: &no, Pending: &struct{}{}}} {
+		if s.check() == nil {
+			t.Fatal("unsafe nDPI removal allowed")
+		}
+	}
+	if err := (ndpiUse{Enabled: true, Required: &no}).check(); err != nil {
+		t.Fatal(err)
 	}
 }

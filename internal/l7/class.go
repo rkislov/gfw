@@ -3,6 +3,15 @@ package l7
 
 type Class struct{ Master, App, Category string }
 
+type Detector struct {
+	Name     string `json:"name"`
+	Category string `json:"category"`
+}
+type CatalogData struct {
+	Version string     `json:"version"`
+	Apps    []Detector `json:"apps"`
+}
+
 const Queue = 43200
 
 type Status struct {

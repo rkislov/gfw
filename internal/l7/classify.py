@@ -33,6 +33,17 @@ if not module or not 0 < size < 65536:
     raise RuntimeError("nDPI initialization failed")
 bind("set_protocol_detection_bitmask2", None, ptr, text)(module, b"\xff"*64)
 bind("finalize_initialization", None, ptr)(module)
+if sys.argv[1:] == ["catalog"]:
+    import json
+    count = bind("get_num_supported_protocols", u32, ptr)(module)
+    get_category = bind("get_proto_category", u32, ptr, Protocol)
+    apps = []
+    for i in range(1, count):
+        cat = get_category(module, Protocol(0, i, 0))
+        apps.append({"name": name(module, i).decode(), "category": category(module, cat).decode() if cat else ""})
+    print(json.dumps({"version": bind("revision", text)().decode(), "apps": apps}))
+    sys.exit(0)
+
 flows = collections.OrderedDict()
 header = struct.Struct("!QQH")
 out = sys.stdout.buffer

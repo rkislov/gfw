@@ -41,8 +41,41 @@ function registerEditor(id, target, title, reset, standalone = false) {
     actions.append(add,quick);
     toolbar.append(actions);
   } else toolbar.append(add);
+  const siteHelp={
+    'ipsec-form':'Укажите адреса обоих шлюзов и подсети площадок. На втором шлюзе поменяйте локальные и удалённые сети местами.',
+    'ovpn-runtime-form':'Серверу укажите сеть за каждым шлюзом в допуске клиента. На клиенте задайте маршруты к LAN сервера вручную. Нужны сертификаты обоих шлюзов.',
+    'wg-peer-form':'Укажите туннельный адрес пира и сети за ним в AllowedIPs. Локальные сети укажите в маршрутах удалённого профиля. Проверьте установку маршрутов на обоих шлюзах.'
+  }[id];
+  if(siteHelp){
+    const site=node('button','Site-to-Site','control');
+    site.id=id+'-site';site.type='button';
+    site.onclick=()=>{
+      add.click();
+      if(!dialog.open)return;
+      form.dataset.site='1';
+      name.textContent=title+' · Site-to-Site';
+      const help=node('p',siteHelp+' Разрешите транзит через МСЭ и настройте обратный маршрут. NAT не добавляется.','text-sm text-slate-600 p-4');
+      help.dataset.siteHelp='1';
+      note.after(help);
+      if(id==='wg-peer-form'){
+        form.elements.allowed_ips.placeholder='10.50.0.2/32, 192.168.20.0/24';
+        form.elements.client_routes.placeholder='192.168.10.0/24';
+      }
+      if(id==='ipsec-form'){form.elements.access_mode.value='site';ipsecMode();}
+    };
+    add.before(site);
+  }
   list.classList.add('table-wrap');
   const clear = () => {
+    if(form.dataset.site){
+      delete form.dataset.site;
+      dialog.querySelector('[data-site-help]')?.remove();
+      if(id==='wg-peer-form'){
+        form.elements.allowed_ips.placeholder='10.50.0.2/32';
+        form.elements.client_routes.placeholder='10.50.0.0/24';
+      }
+      name.textContent=title+' · добавление';
+    }
     form.reset();
     // reset() alone retains programmatically assigned hidden IDs and key references.
     for (const input of form.querySelectorAll('input[type=hidden]')) {

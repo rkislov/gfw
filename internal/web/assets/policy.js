@@ -58,11 +58,12 @@ function renderPolicyObjects(){
  for(const add of document.querySelectorAll('[data-new]'))add.disabled=false;
  $('stateful').checked=!!c.stateful;
  policyRows('zones-list',c.zones,z=>`${z.kind.toUpperCase()} · ${z.interfaces?.join(', ')||'интерфейсы не назначены'}`,'zone-form','zones');
- policyRows('address-list',c.address_groups,g => addressSources.summary(g),'address-form','address_groups');
- policyRows('service-list',c.service_groups,g=>`${g.protocol==='tcp_udp'?'TCP и UDP':g.protocol.toUpperCase()} · ${g.ports.join(', ')}`,'service-form','service_groups');
+ systemObjects.render(c);
+ policyRows('address-list',systemObjects.custom(c.address_groups),g => addressSources.summary(g),'address-form','address_groups');
+ policyRows('service-list',systemObjects.custom(c.service_groups),g=>`${g.protocol==='tcp_udp'?'TCP и UDP':g.protocol.toUpperCase()} · ${g.ports.join(', ')}`,'service-form','service_groups');
  for(const el of document.querySelectorAll('[data-policy-zone]'))updateSelect(el,c.zones,el.required?'Выберите зону':'Любая зона');
- for(const el of document.querySelectorAll('[data-policy-address]'))updateSelect(el,c.address_groups,'Прямой IP/CIDR или любой');
- for(const el of document.querySelectorAll('[data-policy-service]'))updateSelect(el,c.service_groups,'Задать протокол и порт вручную');
+ for(const el of document.querySelectorAll('[data-policy-address]'))systemObjects.select(el,c.address_groups,'Прямой IP/CIDR или любой',true);
+ for(const el of document.querySelectorAll('[data-policy-service]'))systemObjects.select(el,c.service_groups,'Задать протокол и порт вручную',false);
  renderNAT();syncRuleForm();
 }
 let ruleInspectionState;
@@ -151,7 +152,7 @@ function syncRuleForm(){
  if(f.elements.destination_port.disabled)f.elements.destination_port.value='';if(service){f.elements.protocol.value='any';f.elements.destination_port.value='';}
  f.elements.destination_zone.disabled=f.elements.chain.value==='input';if(f.elements.destination_zone.disabled)f.elements.destination_zone.value='';
  f.elements.source_zone.disabled=f.elements.chain.value==='output';if(f.elements.source_zone.disabled)f.elements.source_zone.value='';
- const transport = service ? policyConfig()?.service_groups.find(group => group.id === f.elements.service.value)?.protocol : f.elements.protocol.value;
+ const transport = service ? systemObjects.protocol(f.elements.service.value) : f.elements.protocol.value;
  const inspected=syncInspection(f,transport);
  layer7.sync(transport);
  const allowed = !$('l7-on').checked && !inspected && f.elements.chain.value === 'forward' && f.elements.action.value === 'accept' && ['tcp','udp','tcp_udp'].includes(transport);
@@ -425,10 +426,36 @@ const layer7=(()=>{
     row.append(tools);rows.append(row);
   }
   $('l7-add').onclick=()=>add();
+  const native=$('l7-native'), detector=$('l7-detector');
+  native.onclick=async()=>{
+    const id=++generation;
+    native.disabled=detector.hidden=load.disabled=true;
+    message.textContent='Читаем каталог nDPI…';
+    const items=await ndpiView.choices();
+    if(id!==generation)return;
+    native.disabled=load.disabled=false;
+    detector.replaceChildren(new Option('Добавить в правило…',''));
+    for(const [label,groups] of items.sections){
+      if(!groups.length)continue;
+      const opt=node('optgroup');opt.label=label;
+      for(const g of groups){
+        const option=new Option(g.caption||g.name,String(detector.options.length+opt.childElementCount));
+        option.group=g;opt.append(option);
+      }
+      detector.append(opt);
+    }
+    detector.onchange=()=>{
+      const g=detector.selectedOptions[0]?.group;
+      if(g)add(g);
+      detector.value='';
+    };
+    detector.hidden=detector.options.length===1;
+    message.textContent=items.error||'Выберите приложение, категорию или группу. Проверьте действие перед сохранением.';
+  };
   on.onchange=()=>syncRuleForm();
   load.onclick=async()=>{
     const id=++generation;
-    load.disabled=profiles.hidden=true;
+    native.disabled=load.disabled=profiles.hidden=true;
     message.textContent='Проверяем подписку Security Feed…';
     try{
       const data=await api('/policy/ndpi-profiles');
@@ -438,11 +465,12 @@ const layer7=(()=>{
       profiles.hidden=false;
       message.textContent='Профиль копируется в правило. Для доменов проверяются видимые TLS SNI и HTTP Host. Выберите действие.';
     }catch(e){if(id===generation)message.textContent=e.message;}
-    finally{if(id===generation)load.disabled=false;}
+    finally{if(id===generation)native.disabled=load.disabled=false;}
   };
   return {
+    add,
     edit(p){
-      generation++;load.disabled=false;profiles.hidden=true;profiles.onchange=null;profiles.replaceChildren();
+      generation++;native.disabled=false;detector.hidden=true;detector.replaceChildren();load.disabled=false;profiles.hidden=true;profiles.onchange=null;profiles.replaceChildren();
       rows.replaceChildren();message.textContent='';on.checked=!!p;
       $('l7-unknown').value=p?.unknown||'log';
       $('l7-except').value=(p?.except||[]).join('\n');

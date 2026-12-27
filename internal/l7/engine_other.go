@@ -10,6 +10,7 @@ import (
 
 type Engine struct{}
 
+func Catalog() (CatalogData, error)            { return CatalogData{}, Probe() }
 func Probe() error                             { return errors.New("nDPI требует Linux и NFQUEUE") }
 func Open(*traffic.Collector) (*Engine, error) { return nil, Probe() }
 func (*Engine) Close()                         {}

@@ -19,6 +19,24 @@ func TestL7Profiles(t *testing.T) {
 	if os.Getenv("GFW_L7_FORWARD") != "isolated" {
 		t.Skip("requires disposable Linux container")
 	}
+	catalog, err := l7.Catalog()
+	if err != nil || len(catalog.Apps) != 281 || !strings.HasPrefix(catalog.Version, "4.2") {
+		t.Fatal("unexpected nDPI catalog", err, len(catalog.Apps))
+	}
+	cats, apps := map[string]bool{}, map[string]bool{}
+	for _, d := range catalog.Apps {
+		if apps[d.Name] {
+			t.Fatal("duplicate", d.Name)
+		}
+		apps[d.Name] = true
+		if d.Category != "" {
+			cats[d.Category] = true
+		}
+	}
+	if len(cats) != 25 {
+		t.Fatal("missing categories", cats)
+	}
+	t.Log(catalog.Version, len(apps), "protocols", len(cats), "categories")
 	raw, err := os.ReadFile(os.Getenv("GFW_L7_PROFILES"))
 	if err != nil {
 		t.Fatal(err)
@@ -31,6 +49,18 @@ func TestL7Profiles(t *testing.T) {
 	c := Default()
 	var clients []string
 	for i, p := range profiles {
+		if len(p.HostSuffixes) == 0 {
+			for _, name := range p.Apps {
+				if !apps[name] {
+					t.Fatal(p.ID, name)
+				}
+			}
+			for _, name := range p.Categories {
+				if !cats[name] {
+					t.Fatal(p.ID, name)
+				}
+			}
+		}
 		g := l7.Group{Name: p.Name, Apps: p.Apps, Categories: p.Categories, HostSuffixes: p.HostSuffixes, Action: "drop"}
 		c.Rules = append(c.Rules, Rule{Enabled: true, ID: p.ID, Name: p.Name, Chain: "forward", Family: "ipv4", Protocol: "tcp", DestinationPort: 20443 + i, Action: "accept", L7: &l7.Policy{Unknown: "log", Groups: []l7.Group{g}}})
 		h := hosts[p.ID]

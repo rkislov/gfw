@@ -41,6 +41,8 @@ type session struct {
 const sessionLifetime = 30 * 24 * time.Hour
 
 type Server struct {
+	started               time.Time
+	systemSnapshots       sync.Map // bounded by built-in list IDs and address families
 	https                 httpsService
 	mirror                mirrorState
 	dataDir               string
@@ -79,7 +81,7 @@ type Server struct {
 }
 
 func New(s *store.Store, token, agent string) *Server {
-	return &Server{Store: s, Token: token, AgentSocket: agent, sessions: map[string]session{}}
+	return &Server{started: time.Now(), Store: s, Token: token, AgentSocket: agent, sessions: map[string]session{}}
 }
 func random() string {
 	var b [32]byte
@@ -227,6 +229,10 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("PUT /api/v1/config", s.save)
 	api.HandleFunc("POST /api/v1/changes/plan", s.plan)
 	api.HandleFunc("GET /api/v1/policy/public-networks", s.publicNetworks)
+	api.HandleFunc("GET /api/v1/policy/defaults", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, 200, map[string]any{"lists": policy.SystemLists, "services": policy.SystemServices})
+	})
+	api.HandleFunc("GET /api/v1/policy/ndpi", s.ndpiCatalog)
 	api.HandleFunc("GET /api/v1/policy/ndpi-profiles", s.ndpiProfiles)
 	api.HandleFunc("POST /api/v1/policy/address-source", s.addressSource)
 	api.HandleFunc("GET /api/v1/policy/address-sources", s.sourceStatus)
@@ -408,7 +414,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, map[string]bool{"ok": true})
 }
 
-var version = "0.22.7-dev.67.1"
+var version = "0.22.7-dev.67.2"
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.Store.Read(r.Context())
@@ -516,6 +522,10 @@ func (s *Server) save(w http.ResponseWriter, r *http.Request) {
 	}
 	if err = policy.Validate(c); err != nil {
 		fail(w, 422, err.Error())
+		return
+	}
+	if !s.verifySystemLists(draft.Config, c) {
+		fail(w, 422, "Снимок встроенной группы изменён. Загрузите список заново.")
 		return
 	}
 	snap, err := s.Store.Save(r.Context(), revision, c)
