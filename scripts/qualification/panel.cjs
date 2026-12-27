@@ -331,6 +331,12 @@ await p.evaluate(()=>{
 });
 assert.ok(await p.evaluate(()=>!snapshot.config.address_groups.some(g=>g.id.startsWith('gfw-sys-'))));
 await go('diagnose');
+await p.selectOption('#probe-service','udp:53');
+assert.equal(await p.inputValue('#policy-diagnose [name=destination_port]'),'53');
+assert.equal(await p.inputValue('#policy-diagnose [name=protocol]'),'udp');
+await p.selectOption('#policy-diagnose [name=protocol]','vrrp');
+assert(await p.isDisabled('#policy-diagnose [name=destination_port]'));
+await p.selectOption('#probe-service','tcp:443');
 await click('#review-policy');
 await p.waitForSelector('#review-table table');
 await fill('#review-table [type=search]','Дубликат');
@@ -798,6 +804,13 @@ for (const key of ['overview','adapters','accelerators','tlsproxy','tlslog','fir
  await p.waitForTimeout(140);
  const width=await p.evaluate(()=>document.documentElement.scrollWidth);console.log(key,width);
  assert.equal(width,390,key);
+ if(key==='access'){
+   const cell=p.locator('#role-list tbody td[data-label="Роль"]').first();
+   await cell.waitFor();
+   assert.equal(await cell.evaluate(c=>getComputedStyle(c,'::before').content),'"Роль"');
+   assert(await cell.evaluate(c=>c.closest('table').offsetWidth<=390));
+   await shot('access-mobile');
+ }
 }
 const op=await browser.newPage();
 op.setDefaultTimeout(7500);

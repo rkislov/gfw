@@ -80,3 +80,14 @@ func TestReviewAndSourceNAT(t *testing.T) {
 		t.Fatal(got, err)
 	}
 }
+
+func TestProbeRoutingProtocols(t *testing.T) {
+	for _, proto := range []string{"vrrp", "ospf"} {
+		c := Default()
+		c.Rules = []Rule{{ID: "routing", Name: "routing", Enabled: true, Chain: "input", Family: "ipv4", Protocol: proto, Action: "accept"}}
+		p := Probe{Direction: "input", Incoming: "lan0", Source: "192.0.2.1", Destination: "192.0.2.2", Protocol: proto}
+		if d, e := Diagnose(c, nil, p); e != nil || d.RuleID != "routing" {
+			t.Fatalf("%s: %+v %v", proto, d, e)
+		}
+	}
+}

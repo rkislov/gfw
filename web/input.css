@@ -749,3 +749,21 @@ body:has(dialog[open]) { overflow: hidden; }
 .risk-1 { color:#006e68 }
 .risk-2 { color:#9d5300 }
 .risk-3 { color:#b3203c }
+
+/* Keep the same table, paging, checkboxes and column preferences on narrow screens. */
+@media(max-width:680px){
+ #app table.grid-table.responsive-records,
+ #app .responsive-records :is(tbody,tr){display:block;min-width:0;width:100%}
+ #app .responsive-records:not(.with-selection) thead,
+ #app .responsive-records.with-selection th:not(:first-child){position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden;padding:0}
+ #app .responsive-records.with-selection thead,
+ #app .responsive-records.with-selection th:first-child{display:block;width:100%;text-align:left}
+ #app .responsive-records.with-selection th:first-child::after{content:"Выбрать страницу";margin-left:8px}
+ #app .responsive-records tbody tr+tr{border-top:5px solid #e8eff5}
+ #app table.responsive-records tbody tr td[data-label]:not([hidden]){
+   display:block;position:static;width:auto;min-width:0;max-width:100%;white-space:normal;
+   overflow-wrap:anywhere;box-shadow:none;text-align:left;padding:7px 10px;border-bottom:0
+ }
+ #app .responsive-records td[data-label]::before{display:block;content:attr(data-label);font-size:12px;color:#526881;font-weight:600}
+ #app .responsive-records td .ops-tools{flex-wrap:wrap}
+}

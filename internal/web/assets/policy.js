@@ -250,19 +250,43 @@ $('nat-form').elements.type.addEventListener('change',syncNATForm);
 $('nat-reset').addEventListener('click',()=>{$('nat-editor').close();});
 syncNATForm();
 
-$('policy-diagnose').addEventListener('submit', async event => {
+const probeForm=$('policy-diagnose'),probeService=$('probe-service');
+let probeRevision=0;
+function syncProbe(event){
+ const f=probeForm.elements;
+ if(event?.target===probeService && probeService.value){
+   [f.protocol.value,f.destination_port.value]=probeService.value.split(':');
+ }else if(event?.target===f.protocol || event?.target===f.destination_port){
+   probeService.value='';
+ }
+ f.incoming.disabled=f.direction.value==='output';
+ f.outgoing.disabled=f.direction.value==='input';
+ f.incoming.required=!f.incoming.disabled;
+ f.outgoing.required=!f.outgoing.disabled;
+ const ports=['tcp','udp'].includes(f.protocol.value);
+ for(const field of [f.source_port,f.destination_port]){
+   field.disabled=!ports;field.required=ports;field.min='1';
+ }
+ probeRevision++;
+ $('policy-diagnosis').replaceChildren();
+}
+probeForm.addEventListener('input',syncProbe);
+syncProbe();
+probeForm.addEventListener('submit', async event => {
  event.preventDefault();
  if (!snapshot) return;
- const button = event.submitter;
+ const revision=++probeRevision;
+ const button = event.submitter || probeForm.querySelector("button");
  button.disabled = true;
  const output = $('policy-diagnosis');
  output.replaceChildren();
  try {
   const packet = Object.fromEntries(new FormData(event.currentTarget));
-  packet.source_port = Number(packet.source_port);
-  packet.destination_port = Number(packet.destination_port);
+  packet.source_port = Number(packet.source_port||0);
+  packet.destination_port = Number(packet.destination_port||0);
   const scenario={application:$('probe-app').value.trim(),category:$('probe-category').value.trim(),host:$('probe-host').value.trim(),access_group:$('probe-group').value.trim()};
   const result = await api('/policy/diagnose', {method:'POST',body:JSON.stringify({config:snapshot.config,packet,scenario})});
+  if(revision!==probeRevision)return;
   const actions = {accept:'Разрешено',drop:'Заблокировано',reject:'Отклонено',unknown:'Нужны дополнительные данные'};
   const stages=node('ol','','packet-path');
   for(const step of result.path||[]){
@@ -276,7 +300,7 @@ $('policy-diagnose').addEventListener('submit', async event => {
     node('p',packet.source+' → '+packet.destination+' · '+packet.protocol.toUpperCase()),stages);
   const notes=result.notes || [];
   for (const note of notes) output.append(node('p',note,'text-slate-600'));
- } catch(error) { output.append(node('p',error.message,'text-red-700')); }
+ } catch(error) { if(revision===probeRevision)output.append(node('p',error.message,'text-red-700')); }
  finally { button.disabled=false; }
 });
 

@@ -121,6 +121,10 @@ function policyTable(target,headers,rows,empty,batch=null){
   choose.type=clear.type='button';
   tools.append(search,...actions,selection,choose,clear,paging);
   for(const btn of [back,forward])btn.type='button';
+  if(headers.length>=3){
+    table.classList.add('responsive-records');
+    if(selectable)table.classList.add('with-selection');
+  }
   const compact=rows.length<=10 && !view.query && !selectable;
   const columns=node('div','','list-columns');
   const applyColumns=rows.length && headers.length>=3 ? tableColumns(key,table,columns,selectable?[0,1]:[0]) : ()=>{};
@@ -155,9 +159,11 @@ function policyTable(target,headers,rows,empty,batch=null){
           if(check.checked)chosen.add(i);else chosen.delete(i);
           tr.classList.toggle('selected',check.checked);sync();
         };
-        tr.insertCell().append(check);
+        const cell=tr.insertCell();cell.dataset.label='Выбрать';cell.append(check);
       }
-      for(const value of row)tr.insertCell().append(value);
+      row.forEach((value,index)=>{
+        const cell=tr.insertCell();cell.dataset.label=headers[index]||'';cell.append(value);
+      });
     }
     if(!visible.length){
       const cell=body.insertRow().insertCell();

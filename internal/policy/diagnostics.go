@@ -125,12 +125,12 @@ func DiagnoseWith(c Config, safety *Safety, p Probe, sc Scenario) (Diagnosis, er
 	if err != nil || destination.Zone() != "" || destination.Is4In6() || destination.Is4() != source.Is4() {
 		return result, fmt.Errorf("нужны IP одного семейства")
 	}
-	if !slices.Contains([]string{"input", "forward", "output"}, p.Direction) || !slices.Contains([]string{"tcp", "udp", "icmp", "icmpv6"}, p.Protocol) {
+	if !slices.Contains([]string{"input", "forward", "output"}, p.Direction) || !slices.Contains([]string{"tcp", "udp", "icmp", "icmpv6", "vrrp", "ospf"}, p.Protocol) {
 		return result, fmt.Errorf("неизвестное направление или протокол")
 	}
 	if p.SourcePort < 0 || p.SourcePort > 65535 || p.DestinationPort < 0 || p.DestinationPort > 65535 ||
 		((p.Protocol == "tcp" || p.Protocol == "udp") && (p.SourcePort == 0 || p.DestinationPort == 0)) ||
-		(p.Protocol == "icmp" && !source.Is4()) || (p.Protocol == "icmpv6" && source.Is4()) {
+		((p.Protocol == "icmp" || p.Protocol == "vrrp") && !source.Is4()) || (p.Protocol == "icmpv6" && source.Is4()) {
 		return result, fmt.Errorf("проверьте семейство IP и порты 1–65535 для TCP/UDP")
 	}
 	if p.Direction != "output" && !interfaceName.MatchString(p.Incoming) || p.Direction != "input" && !interfaceName.MatchString(p.Outgoing) {

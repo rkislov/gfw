@@ -854,7 +854,8 @@
             <p class="mt-3 text-sm text-slate-600">Проверка нового соединения по текущему черновику. Укажите назначение до проброса портов и выходной интерфейс после маршрутизации.</p>
             <form id="policy-diagnose" class="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
               <label>Направление<select name="direction"><option value="forward">Транзит</option><option value="input">Входящий</option><option value="output">Исходящий</option></select></label>
-              <label>Протокол<select name="protocol"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP</option><option value="vrrp">VRRP (112)</option><option value="icmpv6">ICMPv6</option></select></label>
+              <label>Сервис<select id="probe-service"><option value="">Вручную</option><option value="tcp:443" selected>HTTPS</option><option value="tcp:80">HTTP</option><option value="tcp:22">SSH</option><option value="udp:53">DNS (UDP)</option><option value="tcp:53">DNS (TCP)</option><option value="udp:123">NTP</option></select></label>
+              <label>Протокол<select name="protocol"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP</option><option value="vrrp">VRRP (112)</option><option value="ospf">OSPF (89)</option><option value="icmpv6">ICMPv6</option></select></label>
               <label>IP источника<input name="source" required placeholder="192.168.1.10"></label>
               <label>IP назначения<input name="destination" required placeholder="1.1.1.1"></label>
               <label>Порт источника<input name="source_port" type="number" min="0" max="65535" value="50000"></label>
