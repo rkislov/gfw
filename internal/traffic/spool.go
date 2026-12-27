@@ -192,7 +192,16 @@ func (c *Collector) note(component int, err error) {
 	}
 }
 
+// The reader hands ownership to the writer. Never recycle objects held
+// by either correlation window (deferred closes and NAT tuples).
+var ingressEvents = sync.Pool{New: func() any { return new(Event) }}
+
+func recycleIngress(e *Event) {
+	*e = Event{}
+	ingressEvents.Put(e)
+}
 func (c *Collector) enqueue(e Event) {
+	item := ingressEvents.Get().(*Event)
 	e.Device, e.Boot, e.Namespace = c.device, c.boot, c.namespace
 	// Snapshot both input counters at the same sequence boundary as the event ID.
 	c.mu.Lock()
@@ -204,11 +213,13 @@ func (c *Collector) enqueue(e Event) {
 		c.conntrackReceived++
 	}
 	e.EventID = c.run + "-" + strconv.FormatUint(c.nflogReceived+c.conntrackReceived+c.l7Received, 10)
+	*item = e
 	pending := c.buffered.Add(1)
 	select {
-	case c.queue <- &e:
+	case c.queue <- item:
 		c.peak = max(c.peak, uint64(pending))
 	default:
+		recycleIngress(item)
 		c.buffered.Add(-1)
 		c.overflow++
 		c.lost.Add(1)
@@ -276,6 +287,9 @@ func (c *Collector) write(ctx context.Context) {
 					continue
 				}
 				batch = append(batch, *e)
+				if e.Kind != "new" || !e.NAT {
+					recycleIngress(e)
+				}
 				if len(batch) < normalBatch || (len(batch) < burstBatch && len(c.queue) > 0) {
 					continue
 				}
@@ -506,7 +520,7 @@ func (c *Collector) Peek(ctx context.Context) (Batch, error) {
 
 func (c *Collector) PeekBulk(ctx context.Context, limit int) (Bulk, error) {
 	var b Bulk
-	rows, err := c.reader.QueryContext(ctx, "SELECT seq,n,body FROM spool ORDER BY seq LIMIT ?", limit)
+	rows, err := c.reader.QueryContext(ctx, "SELECT seq,n,body,(SELECT max(seq) FROM spool) FROM spool ORDER BY seq LIMIT ?", limit)
 	if err != nil {
 		return b, err
 	}
@@ -516,7 +530,8 @@ func (c *Collector) PeekBulk(ctx context.Context, limit int) (Bulk, error) {
 		var seq int64
 		var n int
 		var data sql.RawBytes
-		if err = rows.Scan(&seq, &n, &data); err != nil {
+		var tailSeq int64
+		if err = rows.Scan(&seq, &n, &data, &tailSeq); err != nil {
 			return b, err
 		}
 		body, off, err := unpack(data, n)
@@ -547,7 +562,10 @@ func (c *Collector) PeekBulk(ctx context.Context, limit int) (Bulk, error) {
 		}
 		last = len(b.Body) + off
 		if b.Count == 0 && n >= 256 {
-			b.Body = make([]byte, 0, min(limit, 8192)*300)
+			// The indexed tail comes from this same read snapshot. Estimate from
+			// the first complete block and cap speculative allocation at BulkBytes.
+			count := min(int64(limit), int64(BulkSize), max(int64(n), tailSeq-seq+int64(n)))
+			b.Body = make([]byte, 0, min(BulkBytes, int(count)*((len(body)+n-1)/n)))
 		}
 		b.Body = append(b.Body, body...)
 		b.Cursor = seq

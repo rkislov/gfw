@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/rkislov/gfw/internal/traffic"
+	"github.com/rkislov/gfw/internal/tuning"
 	"golang.org/x/sys/unix"
 )
 
@@ -82,7 +83,14 @@ func Open(c *traffic.Collector) (*Engine, error) {
 		return nil, err
 	}
 	e := &Engine{fd: fd, collector: c, stop: make(chan struct{})}
-	for range max(1, min(8, runtime.GOMAXPROCS(0)-1)) {
+	// Respect a smaller cpuset after the panel reservation. Do not
+	// subtract the panel twice if the process is already pinned.
+	cpus := tuning.CurrentCPUs()
+	workers := runtime.GOMAXPROCS(0) - 1
+	if cpus.Active {
+		workers = min(runtime.GOMAXPROCS(0), len(cpus.Workers))
+	}
+	for range max(1, min(8, workers)) {
 		w, err := start()
 		if err != nil {
 			e.Close()

@@ -62,8 +62,12 @@ func stamp(tag string) string {
 	return "ct label set (ct label & " + labelMask(64, 127) + ") | " + labelValue(tag)
 }
 
-func prefixes(g AddressGroup) []string {
-	xs := make([]netip.Prefix, 0, len(g.Networks))
+func mergedPrefixes(g AddressGroup) []netip.Prefix {
+	size := len(g.Networks)
+	for _, src := range g.Sources {
+		size += src.Count
+	}
+	xs := make([]netip.Prefix, 0, min(size, MaxPackedCount))
 	for _, n := range g.Networks {
 		p, _ := netip.ParsePrefix(n)
 		xs = append(xs, p)
@@ -85,6 +89,10 @@ func prefixes(g AddressGroup) []string {
 			kept = append(kept, p)
 		}
 	}
+	return kept
+}
+func prefixes(g AddressGroup) []string {
+	kept := mergedPrefixes(g)
 	out := make([]string, 0, len(kept))
 	for _, p := range kept {
 		out = append(out, p.String())
@@ -108,7 +116,15 @@ func emitSets(b *strings.Builder, c Config) {
 		if g.Family == "ipv6" {
 			typ = "ipv6_addr"
 		}
-		fmt.Fprintf(b, "  set %s {\n    type %s\n    flags interval\n    elements = { %s }\n  }\n", symbol("addr", g.ID), typ, strings.Join(prefixes(g), ", "))
+		fmt.Fprintf(b, "  set %s {\n    type %s\n    flags interval\n    elements = { ", symbol("addr", g.ID), typ)
+		var buf [64]byte
+		for i, p := range mergedPrefixes(g) {
+			if i != 0 {
+				b.WriteString(", ")
+			}
+			b.Write(p.AppendTo(buf[:0]))
+		}
+		b.WriteString(" }\n  }\n")
 	}
 	for _, g := range c.ServiceGroups {
 		fmt.Fprintf(b, "  set %s {\n    type inet_service\n    flags interval\n    elements = { %s }\n  }\n", symbol("svc", g.ID), strings.Join(servicePorts(g), ", "))
