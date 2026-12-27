@@ -741,3 +741,11 @@ body:has(dialog[open]) { overflow: hidden; }
 .packet-path small::before { content:counter(stage) " · "; font-weight:700 }
 .packet-path :is([data-state=drop],[data-state=reject]) { border-top-color:#bd3141; background:#fff5f5 }
 .packet-path :is([data-state=unknown],[data-state=runtime]) { border-top-color:#d58c09; background:#fffbef }
+#sec-timeline { display:flex; height:6rem; gap:2px; margin:.6rem 0; }
+#sec-timeline button { flex:1; min-width:0; display:flex; align-items:end; padding:0; background:#f1f5f9; }
+#sec-timeline span { width:100%; background:currentColor; border-radius:3px 3px 0 0 }
+.sec-risk { font-weight:600; font-size:.8rem }
+.risk-0 { color:#526a80 }
+.risk-1 { color:#006e68 }
+.risk-2 { color:#9d5300 }
+.risk-3 { color:#b3203c }

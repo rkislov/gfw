@@ -360,14 +360,21 @@ await p.route('**/api/v1/security/events',r=>r.fulfill({json:{
  https:[{time:new Date().toISOString(),client:'192.0.2.2',host:'test.example.org',result:'block',verdict:{ioc:true}}],
  xdp:[{at:new Date().toISOString(),port:'eth0',duration_ms:2000,manual:0,feed:7}]
 }}));
+await p.route('**/api/v1/traffic/events?kind=l7&hours=*',r=>r.fulfill({json:[{at_ms:Date.now(),kind:'l7',application:'YouTube',action:'drop',src:'192.0.2.2'}]}));
 await go('security');await p.waitForSelector('#sec-list tbody button');
+assert.equal(await p.locator('#sec-timeline button').count(),24);
+await p.selectOption('#sec-kind','nDPI');
+assert.match(await p.innerText('#sec-list'),/YouTube/);
+await p.selectOption('#sec-risk','3');
+assert.doesNotMatch(await p.innerText('#sec-list'),/YouTube/);
+await click('#sec-clear');
 await p.selectOption('#sec-kind','XDP');
 assert.match(await p.innerText('#sec-list'),/Security Feed 7/);
 await p.selectOption('#sec-kind','HTTPS');
 await click('#sec-list tbody button');
 assert.match(await p.innerText('#sec-source'),/192\.0\.2\.2/);
 await click('#sec-clear');
-await p.check('#sec-linked');await p.waitForFunction(()=>document.querySelectorAll('#sec-list tbody tr').length===3);await shot('security');
+await p.check('#sec-linked');await p.waitForFunction(()=>document.querySelectorAll('#sec-list tbody tr').length===4);await shot('security');
 await p.evaluate(()=>api('/users',{method:'PUT',body:JSON.stringify({name:'observer',source:'local',role:'user',password:'isolated test observer'})}));
 await go('access');await click('#role-new');await fill('#role-form [name=role]','Reports');
 await p.check('#role-rights [value=analytics]');await p.check('#role-members [value=observer]');await click('#role-form button:not([type=button])');await p.waitForSelector('#role-list tbody button');await shot('access');

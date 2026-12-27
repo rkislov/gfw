@@ -1542,7 +1542,8 @@
 
 <div class="ops-card">
  <div class="ops-tools"><label>Период<select id="sec-hours"><option value="1">За час</option><option value="24">За сутки</option></select></label>
- <label>Источник данных<select id="sec-kind"><option value="">Все</option><option>Suricata</option><option>Файловый IOC</option><option>DNS</option><option>NFLOG</option><option>HTTPS</option><option>XDP</option></select></label>
+ <label>Источник данных<select id="sec-kind"><option value="">Все</option><option>Suricata</option><option>Файловый IOC</option><option>DNS</option><option>NFLOG</option><option>nDPI</option><option>HTTPS</option><option>XDP</option></select></label>
+ <label>Приоритет<select id="sec-risk"><option value="0">Все</option><option value="1">От блокировки</option><option value="2">От повышенного</option><option value="3">Высокий</option></select></label>
  <label>IP, домен или правило<input id="sec-search" type="search"></label>
  <label><input id="sec-linked" type="checkbox"> Только связанные</label>
  <button class="control" id="sec-clear">Сбросить</button></div>
@@ -1550,6 +1551,11 @@
  <p class="text-sm text-slate-600 mt-3" role="status" id="sec-status"></p>
 </div>
 <div class="ops-grid">
+ <div class="ops-card"><h2>События за выбранный период</h2>
+ <div id="sec-timeline"></div>
+ <div class="flex justify-between text-xs"><span id="sec-start"></span><span id="sec-end"></span></div>
+ <p class="text-sm" id="sec-slice" aria-live="polite"></p>
+ <details class="text-sm"><summary>Как оценён приоритет</summary>Высокий — совпадение файлового IOC. Повышенный — сигнал Suricata, оповещение HTTPS или блокировка со связанным событием. Связь означает общий IP в пределах пяти минут. Остальные блокировки и сведения показаны отдельно. Каждый столбец показывает число записей в выборке и максимальный приоритет. Интервал XDP считается одной записью без привязки к IP.</details></div>
  <div class="ops-card"><h2>Частые источники событий</h2><div id="sec-top"></div></div>
  <div class="ops-card"><h2>Блокировки XDP</h2><div id="sec-xdp"></div><p class="text-xs text-slate-500">Счётчики с момента запуска профиля. IP отдельных пакетов недоступны.</p></div>
 </div>
