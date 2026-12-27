@@ -1,0 +1,140 @@
+package l7
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"syscall"
+	"time"
+
+	"github.com/rkislov/gfw/internal/traffic"
+	"golang.org/x/sys/unix"
+)
+
+// NFNETLINK_QUEUE. Request conntrack metadata so both directions, including
+// NAT, use the same flow identity and the firewall's confirmed rule label.
+const (
+	packetMsg  = 0x300
+	verdictMsg = 0x301
+	configMsg  = 0x302
+)
+
+var native = binary.NativeEndian
+var network = binary.BigEndian
+
+func attr(buf []byte, kind uint16, data []byte) []byte {
+	n := len(data) + 4
+	buf = native.AppendUint16(buf, uint16(n))
+	buf = native.AppendUint16(buf, kind)
+	buf = append(buf, data...)
+	return append(buf, make([]byte, (-n)&3)...)
+}
+func message(kind uint16) []byte {
+	b := make([]byte, 20, 76)
+	native.PutUint16(b[4:], kind)
+	native.PutUint16(b[6:], unix.NLM_F_REQUEST)
+	network.PutUint16(b[18:], Queue)
+	return b
+}
+func send(fd int, b []byte) error {
+	native.PutUint32(b, uint32(len(b)))
+	return unix.Sendto(fd, b, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK})
+}
+func listen() (int, error) {
+	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_NETFILTER)
+	if err != nil {
+		return -1, err
+	}
+	if err = configure(fd); err != nil {
+		unix.Close(fd)
+		return -1, fmt.Errorf("NFQUEUE L7 %d: %w", Queue, err)
+	}
+	return fd, nil
+}
+func configure(fd int) error {
+	if err := unix.Bind(fd, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
+		return err
+	}
+	_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, 4<<20)
+	timeout := unix.NsecToTimeval(int64(2 * time.Second))
+	if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &timeout); err != nil {
+		return err
+	}
+	b := attr(message(configMsg), 1, []byte{1, 0, 0, 0}) // BIND
+	b = attr(b, 2, []byte{0, 0, 255, 255, 2})            // COPY_PACKET
+	b = attr(b, 3, network.AppendUint32(nil, 4096))
+	b = attr(b, 4, network.AppendUint32(nil, 2)) // mask, flags: NFQA_CFG_F_CONNTRACK
+	b = attr(b, 5, network.AppendUint32(nil, 2))
+	native.PutUint16(b[6:], unix.NLM_F_REQUEST|unix.NLM_F_ACK)
+	if err := send(fd, b); err != nil {
+		return err
+	}
+	var ack [4096]byte
+	n, from, err := unix.Recvfrom(fd, ack[:], 0)
+	if err != nil {
+		return err
+	}
+	if n < 20 || from.(*unix.SockaddrNetlink).Pid != 0 || native.Uint16(ack[4:]) != unix.NLMSG_ERROR {
+		return errors.New("invalid queue ACK")
+	}
+	if code := int32(native.Uint32(ack[16:])); code != 0 {
+		return syscall.Errno(-code)
+	}
+	return nil
+}
+func verdict(fd int, id uint32, pass bool) error {
+	var body [8]byte
+	if pass {
+		body[3] = 1
+	}
+	network.PutUint32(body[4:], id)
+	return send(fd, attr(message(verdictMsg), 2, body[:]))
+}
+
+func attributes(data []byte) (a [24][]byte) {
+	for len(data) >= 4 {
+		n := int(native.Uint16(data))
+		k := int(native.Uint16(data[2:]) & 0x3fff)
+		step := (n + 3) &^ 3
+		if n < 4 || step > len(data) {
+			break
+		}
+		if k < len(a) {
+			a[k] = data[4:n]
+		}
+		data = data[step:]
+	}
+	return
+}
+
+type frame struct {
+	id     uint32
+	label  uint64
+	packet []byte
+	event  traffic.Event
+}
+
+func decode(b []byte) (f frame, ok bool) {
+	if len(b) < 20 || native.Uint16(b[4:]) != packetMsg {
+		return
+	}
+	a := attributes(b[20:])
+	if len(a[1]) < 4 {
+		return
+	}
+	f.id = network.Uint32(a[1])
+	f.packet = a[10]
+	ct := attributes(a[11])
+	if len(ct[22]) < 8 || len(ct[12]) != 4 || len(f.packet) == 0 || len(a[13]) != 0 {
+		return
+	}
+	f.label = native.Uint64(ct[22])
+	f.event, ok = traffic.DecodeConnection(append([]byte{0, 0, 0, 0}, a[11]...))
+	if len(a[5]) == 4 {
+		f.event.In = network.Uint32(a[5])
+	}
+	if len(a[6]) == 4 {
+		f.event.Out = network.Uint32(a[6])
+	}
+	return
+}
