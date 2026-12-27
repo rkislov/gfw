@@ -32,7 +32,7 @@ func (s *Server) RunAddressSources(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			if err := s.refreshSources(ctx, time.Now().UTC(), s.fetchSource); err != nil && ctx.Err() == nil {
+			if err := s.refreshDocuments(ctx, time.Now().UTC(), s.fetchDocument); err != nil && ctx.Err() == nil {
 				slog.Warn("address refresh deferred", "error", err)
 			}
 			timer.Reset(30 * time.Second)
@@ -41,6 +41,9 @@ func (s *Server) RunAddressSources(ctx context.Context) {
 }
 
 func (s *Server) fetchSource(ctx context.Context, kind, name string) ([]byte, error) {
+	return s.fetchDocument(ctx, kind, name, nil)
+}
+func (s *Server) fetchDocument(ctx context.Context, kind, name string, registry *string) ([]byte, error) {
 	switch kind {
 	case "geoip":
 		m := s.traffic
@@ -62,7 +65,7 @@ func (s *Server) fetchSource(ctx context.Context, kind, name string) ([]byte, er
 		}
 		return raw, err
 	case "https":
-		return readAddressURL(ctx, name)
+		return downloadAddressURL(ctx, name, registry)
 	case "feed":
 		m := s.feed
 		if m == nil {
@@ -102,6 +105,9 @@ type refreshItem struct {
 }
 
 func (s *Server) refreshSources(ctx context.Context, now time.Time, fetch func(context.Context, string, string) ([]byte, error)) error {
+	return s.refreshDocuments(ctx, now, func(ctx context.Context, kind, name string, _ *string) ([]byte, error) { return fetch(ctx, kind, name) })
+}
+func (s *Server) refreshDocuments(ctx context.Context, now time.Time, fetch func(context.Context, string, string, *string) ([]byte, error)) error {
 	snap, err := s.Store.Read(ctx)
 	if err != nil {
 		return err
@@ -162,7 +168,8 @@ func (s *Server) refreshSources(ctx context.Context, now time.Time, fetch func(c
 		if time.Since(start) > 25*time.Second {
 			break
 		}
-		raw, fetchErr := fetch(ctx, k.kind, k.name)
+		var registry string
+		raw, fetchErr := fetch(ctx, k.kind, k.name, &registry)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -200,7 +207,7 @@ func (s *Server) refreshSources(ctx context.Context, now time.Time, fetch func(c
 				continue
 			}
 			before := *src
-			src.Data, src.Count = result.src.Data, result.src.Count
+			src.Data, src.Count, src.Registry = result.src.Data, result.src.Count, registry
 			if !fitsFeedDraft(snap.Config) {
 				*src = before
 				st.Error = "Политика с новым списком превышает 2 МиБ"

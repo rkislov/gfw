@@ -153,7 +153,8 @@ function syncRuleForm(){
  f.elements.source_zone.disabled=f.elements.chain.value==='output';if(f.elements.source_zone.disabled)f.elements.source_zone.value='';
  const transport = service ? policyConfig()?.service_groups.find(group => group.id === f.elements.service.value)?.protocol : f.elements.protocol.value;
  const inspected=syncInspection(f,transport);
- const allowed = !inspected && f.elements.chain.value === 'forward' && f.elements.action.value === 'accept' && ['tcp','udp','tcp_udp'].includes(transport);
+ layer7.sync(transport);
+ const allowed = !$('l7-on').checked && !inspected && f.elements.chain.value === 'forward' && f.elements.action.value === 'accept' && ['tcp','udp','tcp_udp'].includes(transport);
  const fast = f.elements.flow_policy.querySelector('option[value="fast"]');
  fast.disabled = !allowed;
  if (!allowed && f.elements.flow_policy.value === 'fast') f.elements.flow_policy.value = 'normal';
@@ -189,7 +190,6 @@ for(const button of document.querySelectorAll('[data-service-preset]'))button.ad
  [f.protocol.value,f.destination_port.value]=presets[button.dataset.servicePreset];
  f.protocol.dispatchEvent(new Event('change',{bubbles:true}));
 });
-syncRuleForm();
 $('stateful').addEventListener('change',()=>{const c=policyConfig();if(c){c.stateful=$('stateful').checked;markDirty();renderRuleTable();}});
 $('zone-presets').addEventListener('click',()=>{const c=policyConfig();if(!c)return;for(const kind of ['lan','wan','dmz','vpn'])if(!c.zones.some(x=>x.kind===kind))c.zones.push({id:crypto.randomUUID(),name:kind.toUpperCase(),kind,interfaces:[]});markDirty();renderRules();});
 function savePolicyObject(form,collection,build){$(form).addEventListener('submit',e=>{e.preventDefault();const c=policyConfig();if(!c)return;const f=new FormData(e.target),o=build(f);if(!o)return;o.id=f.get('id')||crypto.randomUUID();o.name=f.get('name').trim();const i=c[collection].findIndex(x=>x.id===o.id);if(i<0)c[collection].push(o);else c[collection][i]=o;e.target.closest('dialog').close();e.target.reset();if(form==='nat-form')syncNATForm();markDirty();renderRules();});}
@@ -390,3 +390,80 @@ $('review-policy').addEventListener('click',async event=>{
  }catch(error){info.textContent=error.message;}
  finally{button.disabled=false;}
 });
+
+// A downloaded profile only fills in selectors. Its action is always chosen locally.
+const layer7=(()=>{
+  const on=$('l7-on'), rows=$('l7-groups'), options=$('l7-options'), message=$('l7-message');
+  const load=$('l7-load'), profiles=$('l7-profiles');
+  let generation=0, eligible=false;
+  const list=text=>text.split(/[,\n]/).map(s=>s.trim()).filter(Boolean);
+  function add(g={}){
+    if(rows.childElementCount>=32){message.textContent='Допускается до 32 групп.';return;}
+    const row=node('div','','grid gap-3 sm:grid-cols-2 rounded-lg border border-slate-200 p-3');
+    function field(label,key,value,hint='',tag='input'){
+      const box=node('label',label),el=node(tag,'');
+      el.dataset.key=key;
+      el.placeholder=hint;
+      el.value=value;
+      box.append(el);row.append(box);return el;
+    }
+    field('Название группы','name',g.name||'','Например, Видео');
+    const action=field('Действие','action','','','select');
+    for(const [key,name] of Object.entries({log:'Наблюдать',allow:'Пропустить',drop:'Блокировать',limit:'Ограничить скорость'}))action.add(new Option(name,key));
+    action.value=g.action||'log';
+    field('Приложения через запятую','apps',(g.apps||[]).join(', '),'YouTube, Telegram');
+    field('Категории через запятую','categories',(g.categories||[]).join(', '),'Media, Chat');
+    const rate=field('Скорость, Мбит/с','rate',g.mbps||10);
+    rate.type='number';rate.min=1;rate.max=100000;
+    action.onchange=()=>{rate.parentElement.hidden=rate.disabled=action.value!=='limit';};
+    action.onchange();
+    const tools=node('div','','flex gap-2 items-end');
+    for(const [label,fn] of [['Выше',()=>row.previousElementSibling?.before(row)],['Ниже',()=>row.nextElementSibling?.after(row)],['Удалить',()=>row.remove()]]){
+      const b=node('button',label,'control');b.type='button';b.onclick=fn;tools.append(b);
+    }
+    row.append(tools);rows.append(row);
+  }
+  $('l7-add').onclick=()=>add();
+  on.onchange=()=>syncRuleForm();
+  load.onclick=async()=>{
+    const id=++generation;
+    load.disabled=profiles.hidden=true;
+    message.textContent='Проверяем подписку Security Feed…';
+    try{
+      const data=await api('/policy/ndpi-profiles');
+      if(id!==generation)return;
+      profiles.replaceChildren(new Option('Добавить профиль…',''),...data.map((g,i)=>new Option(g.name,String(i))));
+      profiles.onchange=()=>{if(profiles.value!=='')add(data[+profiles.value]);profiles.value='';};
+      profiles.hidden=false;
+      message.textContent='Профиль копируется в правило. Проверьте состав и выберите действие.';
+    }catch(e){if(id===generation)message.textContent=e.message;}
+    finally{if(id===generation)load.disabled=false;}
+  };
+  return {
+    edit(p){
+      generation++;load.disabled=false;profiles.hidden=true;profiles.onchange=null;profiles.replaceChildren();
+      rows.replaceChildren();message.textContent='';on.checked=!!p;
+      $('l7-unknown').value=p?.unknown||'log';
+      $('l7-except').value=(p?.except||[]).join('\n');
+      for(const group of p?.groups||[])add(group);
+    },
+    sync(transport){
+      const f=$('rule-form').elements;
+      eligible=f.chain.value==='forward'&&f.action.value==='accept'&&['tcp','udp','tcp_udp','any'].includes(transport)&&f.inspection_mode.value!=='https'&&!!policyConfig()?.stateful;
+      $('layer7').hidden=!eligible&&!on.checked;
+      options.hidden=!on.checked;
+      for(const el of options.querySelectorAll('input[type=number]'))el.disabled=!on.checked||el.parentElement.hidden;
+    },
+    read(){
+      if(!eligible)throw new Error('Для nDPI нужен разрешённый транзит TCP или UDP с отслеживанием состояний без перехвата HTTPS. Измените условия или отключите L7.');
+      const groups=Array.from(rows.children,row=>{
+        const get=k=>row.querySelector('[data-key="'+k+'"]').value.trim();
+        const name=get('name'),apps=list(get('apps')),categories=list(get('categories')),action=get('action');
+        if(!name||!apps.length&&!categories.length)throw new Error('Укажите название группы L7 и хотя бы одно приложение или категорию.');
+        return {name,apps,categories,action,...(action==='limit'?{mbps:Number(get('rate'))}:{})};
+      });
+      return {groups,unknown:$('l7-unknown').value,except:splitValues($('l7-except').value)};
+    }
+  };
+})();
+syncRuleForm();

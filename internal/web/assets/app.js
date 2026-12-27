@@ -428,6 +428,7 @@ $('rule-form').addEventListener('submit', e => {
   try {
     readRuleAddresses(rule,e.target);
     readInspection(rule);
+    if ($('l7-on').checked) rule.l7=layer7.read();
     rule.groups = parseGroups(rule.groups);
     rule.separator = rule.separator.trim();
     rule.schedule = readRuleSchedule(e.target);

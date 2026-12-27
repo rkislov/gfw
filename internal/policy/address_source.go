@@ -1,16 +1,19 @@
 package policy
 
 import (
+	"encoding/binary"
 	"errors"
 	"net/netip"
 	"slices"
 	"strings"
+	"time"
 )
 
 // Imported snapshots travel with the revision so rollback and boot never
 // depend on a network fetch. Each record is a prefix length and 4 or 16 bytes
 // in network order. JSON encodes the binary slice as base64.
 type AddressSource struct {
+	Registry        string `json:"registry_updated_at,omitempty"`
 	IntervalMinutes int    `json:"interval_minutes,omitempty"`
 	Kind            string `json:"kind"`
 	Name            string `json:"name"`
@@ -21,6 +24,14 @@ type AddressSource struct {
 const MaxSourceBytes = 1350 * 1024
 
 func (src AddressSource) visit(family string, fn func(netip.Prefix) bool) error {
+	if src.Registry != "" {
+		if _, err := time.Parse(time.RFC3339, src.Registry); err != nil || src.Name != RegistryURL || src.Kind != "https" {
+			return errors.New("проверьте дату реестра РКН")
+		}
+	}
+	if family == "ipv4" && len(src.Data) > 0 && src.Data[0] == 0 {
+		return src.visitPacked(fn)
+	}
 	width := 5
 	if family == "ipv6" {
 		width = 17
@@ -92,4 +103,86 @@ func cloneSources(sources []AddressSource) []AddressSource {
 
 func CountryCode(s string) bool {
 	return len(s) == 2 && s[0] >= 'A' && s[0] <= 'Z' && s[1] >= 'A' && s[1] <= 'Z'
+}
+
+const RegistryURL = "https://feed.kislovs.ru/feeds/v1/networks/rkn.txt"
+const MaxPackedCount = 600000
+
+// Zero is never a valid prefix length here. It marks a delta-coded IPv4
+// snapshot. A low bit of 1 means an explicit prefix byte follows the delta.
+func PackIPv4(sorted []netip.Prefix) ([]byte, error) {
+	data := []byte{0}
+	var prev uint32
+	for i, p := range sorted {
+		if !p.Addr().Is4() || p.Bits() <= 0 || p != p.Masked() || i >= MaxPackedCount {
+			return nil, errors.New("недопустимый снимок IPv4")
+		}
+		a := p.Addr().As4()
+		current := binary.BigEndian.Uint32(a[:])
+		if current < prev {
+			return nil, errors.New("нарушен порядок IPv4")
+		}
+		delta := uint64(current-prev) << 1
+		if p.Bits() < 32 {
+			delta++
+			data = append(binary.AppendUvarint(data, delta), byte(p.Bits()))
+		} else {
+			data = binary.AppendUvarint(data, delta)
+		}
+		prev = current
+	}
+	if len(data) > MaxSourceBytes || len(sorted) == 0 {
+		return nil, errors.New("проверьте размер снимка IPv4")
+	}
+	return data, nil
+}
+func (src AddressSource) visitPacked(fn func(netip.Prefix) bool) error {
+	bad := errors.New("повреждён сжатый снимок IPv4")
+	if len(src.Data) > MaxSourceBytes || src.Count < 1 || src.Count > MaxPackedCount {
+		return bad
+	}
+	data := src.Data[1:]
+	var addr uint64
+	for range src.Count {
+		delta, n := binary.Uvarint(data)
+		if n <= 0 || delta>>1 > 0xffffffff-addr {
+			return bad
+		}
+		addr += delta >> 1
+		data = data[n:]
+		bits := 32
+		if delta&1 != 0 {
+			if len(data) == 0 || data[0] == 0 || data[0] >= 32 {
+				return bad
+			}
+			bits = int(data[0])
+			data = data[1:]
+		}
+		var b [4]byte
+		binary.BigEndian.PutUint32(b[:], uint32(addr))
+		p := netip.PrefixFrom(netip.AddrFrom4(b), bits)
+		if p != p.Masked() {
+			return bad
+		}
+		if fn != nil && !fn(p) {
+			return nil
+		}
+	}
+	if len(data) != 0 {
+		return bad
+	}
+	return nil
+}
+func (c *Config) HasPacked() bool {
+	if c == nil {
+		return false
+	}
+	for _, g := range c.AddressGroups {
+		for _, src := range g.Sources {
+			if src.Registry != "" || len(src.Data) > 0 && src.Data[0] == 0 {
+				return true
+			}
+		}
+	}
+	return false
 }

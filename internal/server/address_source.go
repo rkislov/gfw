@@ -47,6 +47,10 @@ func publicFeedAddress(addr netip.Addr) bool {
 }
 
 func readAddressURL(ctx context.Context, raw string) ([]byte, error) {
+	return downloadAddressURL(ctx, raw, nil)
+}
+
+func downloadAddressURL(ctx context.Context, raw string, registry *string) ([]byte, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || (u.Port() != "" && u.Port() != "443") {
 		return nil, errors.New("Укажите ссылку HTTPS на открытый список без логина, параметров или нестандартного порта")
@@ -86,6 +90,11 @@ func readAddressURL(ctx context.Context, raw string) ([]byte, error) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("Источник вернул HTTP %d. Нужна прямая ссылка без перенаправлений", resp.StatusCode)
+	}
+	if registry != nil && raw == policy.RegistryURL {
+		if t, e := time.Parse(time.RFC3339, resp.Header.Get("X-Registry-Updated-At")); e == nil {
+			*registry = t.UTC().Format(time.RFC3339)
+		}
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, maxSourceFile+1))
 }
@@ -137,7 +146,7 @@ func parseAddressSource(raw []byte, kind, name, family string) (sourcePreview, e
 			out.Duplicates++
 			continue
 		}
-		if (len(seen)+1)*width > policy.MaxSourceBytes {
+		if (len(seen)+1)*width > policy.MaxSourceBytes && (family != "ipv4" || len(seen) >= policy.MaxPackedCount) {
 			return out, errors.New("Список превышает лимит снимка. Разделите или сократите источник.")
 		}
 		seen[p] = true
@@ -151,6 +160,17 @@ func parseAddressSource(raw []byte, kind, name, family string) (sourcePreview, e
 	}
 	slices.SortFunc(values, func(a, b netip.Prefix) int { return a.Compare(b) })
 	out.Source.Count = len(values)
+	if width == 5 && (len(values)*width > policy.MaxSourceBytes || (name == policy.RegistryURL && len(values) > 50000)) {
+		data, err := policy.PackIPv4(values)
+		if err != nil {
+			return out, err
+		}
+		out.Source.Data = data
+		for _, p := range values[:6] {
+			out.Sample = append(out.Sample, p.String())
+		}
+		return out, nil
+	}
 	out.Source.Data = make([]byte, 0, len(values)*width)
 	for _, p := range values {
 		if len(out.Sample) < 6 {
@@ -163,6 +183,7 @@ func parseAddressSource(raw []byte, kind, name, family string) (sourcePreview, e
 }
 
 func (s *Server) addressSource(w http.ResponseWriter, r *http.Request) {
+	var registry string
 	family := r.URL.Query().Get("family")
 	kind := r.URL.Query().Get("kind")
 	if family != "ipv4" && family != "ipv6" {
@@ -209,7 +230,7 @@ func (s *Server) addressSource(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		name = strings.TrimSpace(string(body))
-		raw, err = readAddressURL(r.Context(), name)
+		raw, err = downloadAddressURL(r.Context(), name, &registry)
 		if err != nil {
 			fail(w, 422, err.Error())
 			return
@@ -227,5 +248,6 @@ func (s *Server) addressSource(w http.ResponseWriter, r *http.Request) {
 		fail(w, 422, err.Error())
 		return
 	}
+	result.Source.Registry = registry
 	respond(w, 200, result)
 }

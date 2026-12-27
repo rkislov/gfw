@@ -89,7 +89,7 @@ func (d *diskJournal) load() (journal, error) {
 	return j, nil
 }
 func (d *diskJournal) save(j journal) error {
-	if j.FirewallConfig.HasL7() || (j.Pending != nil && j.Pending.FirewallConfig.HasL7()) {
+	if j.FirewallConfig.HasPacked() || (j.Pending != nil && j.Pending.FirewallConfig.HasPacked()) || j.FirewallConfig.HasL7() || (j.Pending != nil && j.Pending.FirewallConfig.HasL7()) {
 		j.Version = max(j.Version, 23)
 	}
 	if j.FirewallConfig.RequiresRuleV22() || (j.Pending != nil && j.Pending.FirewallConfig.RequiresRuleV22()) {

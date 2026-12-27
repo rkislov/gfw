@@ -31,7 +31,7 @@ func (m *Manager) RefreshSources(req ApplyRequest) (Record, error) {
 			if old.Count >= 100 && src.Count*10 < old.Count {
 				return Record{}, ErrConflict
 			}
-			old.Data, old.Count = src.Data, src.Count
+			old.Data, old.Count, old.Registry = src.Data, src.Count, src.Registry
 			changed = true
 		}
 	}

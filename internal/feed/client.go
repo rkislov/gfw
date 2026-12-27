@@ -63,7 +63,9 @@ func (c *Client) fetch(ctx context.Context, key, name string, limit int64) (Entr
 	if err != nil {
 		return e, errors.New("не удалось создать запрос Security Feed")
 	}
-	req.Header.Set("X-Api-Key", key)
+	if key != "" {
+		req.Header.Set("X-Api-Key", key)
+	}
 	req.Header.Set("User-Agent", "GFW/1")
 	raw, header, err := Fetch(ctx, c.http, req, limit)
 	switch err {

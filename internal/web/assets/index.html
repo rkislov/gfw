@@ -406,7 +406,7 @@
  </section>
  <section data-widget="l7" data-title="Приложения nDPI" class="min-w-0 rounded-xl border border-slate-200 bg-white p-5">
   <h2 class="font-semibold">Приложения nDPI</h2>
-  <div id="overview-l7" class="mt-3 text-sm"></div>
+  <ul id="overview-l7" class="mt-3 text-sm"></ul>
  </section>
  <section data-widget="xdp" data-title="Фильтрация XDP" class="min-w-0 rounded-xl border border-slate-200 bg-white p-5 xl:col-span-2">
               <div class="flex flex-wrap items-center justify-between gap-3">
@@ -691,6 +691,27 @@
 </div></div>
 <div class="grid gap-4 lg:grid-cols-[1fr_auto]"><section class="rounded-xl border border-slate-200 p-4"><h3 class="font-semibold">Сервис</h3><div class="mt-3 flex flex-wrap gap-2"><button type="button" data-service-preset="any" class="rounded-full border px-3 py-1.5 text-sm hover:bg-slate-50">Любой сервис</button><button type="button" data-service-preset="https" class="rounded-full border px-3 py-1.5 text-sm hover:bg-slate-50">HTTPS · 443</button><button type="button" data-service-preset="http" class="rounded-full border px-3 py-1.5 text-sm hover:bg-slate-50">HTTP · 80</button><button type="button" data-service-preset="dns" class="rounded-full border px-3 py-1.5 text-sm hover:bg-slate-50">DNS · 53</button><button type="button" data-service-preset="ssh" class="rounded-full border px-3 py-1.5 text-sm hover:bg-slate-50">SSH · 22</button></div><div class="mt-4 grid gap-3 sm:grid-cols-3"><label>Готовая группа сервисов<select name="service" data-policy-service aria-label="Группа сервисов"></select></label><label>Протокол<select name="protocol"><option value="tcp">TCP</option><option value="udp">UDP</option><option value="any">Любой</option><option value="icmp">ICMP (IPv4)</option><option value="vrrp">VRRP (112)</option><option value="icmpv6">ICMPv6</option></select></label><label>Порт назначения<input name="destination_port" type="number" min="1" max="65535" placeholder="Любой порт"></label></div></section>
 <div><p class="mb-2 text-sm font-medium">Действие</p><input name="action" type="hidden" value="accept"><div class="grid gap-2"><button type="button" data-rule-action="accept" class="min-w-36 rounded-lg border px-4 py-2 text-sm">✓ Разрешить</button><button type="button" data-rule-action="drop" class="min-w-36 rounded-lg border px-4 py-2 text-sm">× Блокировать</button><button type="button" data-rule-action="reject" class="min-w-36 rounded-lg border px-4 py-2 text-sm">↩ Отклонить</button></div></div></div>
+<fieldset id="layer7" class="rounded-xl border border-slate-200 p-4" hidden>
+  <div class="inspection-heading">
+    <h3 class="font-semibold">Приложения · nDPI</h3>
+    <label class="rule-invert"><input id="l7-on" type="checkbox"> Проверять транзит L7</label>
+  </div>
+  <div id="l7-options" hidden>
+    <p class="mt-2 text-sm text-slate-600">Без групп работает наблюдение. Для решения достаточно совпадения приложения или категории в первой подходящей группе. Первые пакеты могут пройти до распознавания. При сбое анализа трафик этого правила блокируется.</p>
+    <div id="l7-groups" class="grid gap-3 mt-3"></div>
+    <div class="mt-3 flex flex-wrap items-center gap-2">
+      <button type="button" class="control" id="l7-add">Добавить группу</button>
+      <button type="button" class="control" id="l7-load">Загрузить профили по подписке</button>
+      <select aria-label="Профиль nDPI" id="l7-profiles" hidden></select>
+    </div>
+    <p id="l7-message" role="status" class="mt-2 text-sm text-slate-600"></p>
+    <div class="mt-3 grid gap-3 sm:grid-cols-2">
+      <label>Не распознано за 12 пакетов<select id="l7-unknown"><option value="log">Журналировать</option><option value="drop">Блокировать</option></select></label>
+      <label>Исключения по адресу любой стороны<textarea id="l7-except" rows="2" placeholder="По одной сети CIDR на строку"></textarea></label>
+    </div>
+    <p class="mt-2 text-xs text-slate-600">Расписание распространяется на всё правило. Лимит общий для группы в обоих направлениях. Пакеты сверх лимита отбрасываются. Требуются Python 3 и nDPI 4.2 на шлюзе.</p>
+  </div>
+</fieldset>
 <fieldset id="rule-inspection" class="rounded-xl border border-slate-200 p-4">
   <div class="inspection-heading">
     <h3 class="font-semibold">Suricata · проверка трафика</h3>
@@ -873,11 +894,13 @@
                 <p id="source-auto-note" hidden class="text-xs text-slate-600">Интервал от 5 до 10 080 минут. После подтверждения политики адреса в правилах будут обновляться автоматически. При ошибке загрузки останется прежний список.</p>
                 <div class="live-tools" id="source-picker">
                   <select id="source-kind" aria-label="Источник списка">
+                    <option value="public">Готовые сети · без ключа</option>
                     <option value="feed">Security Feed · ips.txt</option>
                     <option value="geoip">GeoIP · страна</option>
                     <option value="https">Список по HTTPS</option>
                     <option value="file">Файл со списком</option>
                   </select>
+                  <select id="source-public" hidden disabled aria-label="Готовый список сетей"></select>
                   <input id="source-country" hidden disabled maxlength="2" placeholder="Код страны, например RU" aria-label="Код страны GeoIP">
                   <input id="source-url" type="url" hidden maxlength="512" placeholder="https://example.org/networks.txt" aria-label="Прямая ссылка HTTPS">
                   <input id="source-file" type="file" hidden aria-label="Файл с адресами">

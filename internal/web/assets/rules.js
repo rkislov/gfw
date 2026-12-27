@@ -62,7 +62,7 @@ function inRuleScope(r) {
   const c = snapshot.config;
   const service = r.service && c.service_groups.find(x => x.id === r.service);
   const values = [r.name,r.groups,r.separator,r.id,r.family,ruleVerdicts[r.action],directions[r.chain],policyRuleAddresses(r),
-    policyRuleService(r),service?.protocol,service?.ports,inspectionSummary(r.inspection),r.https && 'HTTPS '+inspectionSummary(r.https),r.https?.bypass];
+    policyRuleService(r),service?.protocol,service?.ports,inspectionSummary(r.inspection),r.l7 && "nDPI L7 "+JSON.stringify(r.l7.groups),r.https && 'HTTPS '+inspectionSummary(r.https),r.https?.bypass];
   for (const id of [r.source_group,r.destination_group]) {
     if (id) values.push(c.address_groups.find(x => x.id === id)?.networks);
   }
@@ -96,6 +96,7 @@ function revealRule(id) {
 function openRule(rule, copy = false) {
   const form = $('rule-form'), fields = form.elements;
   form.reset();
+  layer7.edit(rule?.l7);
   ruleInspectionState=null;
   fields.id.value = '';
   fields.action.value = 'accept';
@@ -286,6 +287,7 @@ function ruleRow(r,i,filtered,pos) {
   }
   const flags = [r.limits && 'Лимиты',r.fast_path && 'Ускорение',r.log_required && 'Журнал',({start:'Журнал · начало',session:'Журнал · начало и завершение',off:'Без журнала правил'})[r.log_mode]].filter(Boolean);
   if (flags.length) description.append(node('small',flags.join(' · ')));
+  if (r.l7) description.append(node('small','L7 · '+(r.l7.groups?.map(g=>g.name).join(', ')||'Наблюдение'),'inspection-label'));
   if (r.https) description.append(node('small','HTTPS · '+inspectionSummary(r.https),'inspection-label'));
   if (r.inspection) description.append(node('small',inspectionSummary(r.inspection),'inspection-label'));
   const hit = row.insertCell();
