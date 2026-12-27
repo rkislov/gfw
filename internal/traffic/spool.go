@@ -41,30 +41,30 @@ const (
 var errAwaitExport = errors.New("waiting for traffic ACK")
 
 type Collector struct {
-	history                          queueHistory
-	confirmed                        atomic.Uint64
-	rates                            queueRates
-	db, reader                       *sql.DB
-	cancelWriter                     context.CancelFunc
-	spaceChanged, draining           chan struct{}
-	allowEviction                    bool   // writer only, after a stalled exporter
-	peak, overflow                   uint64 // guarded by mu
-	writerErr                        error
-	queue                            chan *Event
-	stop                             context.CancelFunc
-	sources, writer                  sync.WaitGroup
-	lost                             atomic.Uint64
-	nflogInvalid                     atomic.Uint64
-	retries                          atomic.Uint64
-	buffered                         atomic.Int64
-	incompleteSnapshots              atomic.Uint64
-	conntrack                        atomic.Bool
-	nflog                            atomic.Bool
-	nflogConntrack                   atomic.Bool
-	mu                               sync.Mutex
-	issues                           [3]string
-	conntrackReceived, nflogReceived uint64
-	device, boot, namespace, run     string
+	history                                      queueHistory
+	confirmed                                    atomic.Uint64
+	rates                                        queueRates
+	db, reader                                   *sql.DB
+	cancelWriter                                 context.CancelFunc
+	spaceChanged, draining                       chan struct{}
+	allowEviction                                bool   // writer only, after a stalled exporter
+	peak, overflow                               uint64 // guarded by mu
+	writerErr                                    error
+	queue                                        chan *Event
+	stop                                         context.CancelFunc
+	sources, writer                              sync.WaitGroup
+	lost                                         atomic.Uint64
+	nflogInvalid                                 atomic.Uint64
+	retries                                      atomic.Uint64
+	buffered                                     atomic.Int64
+	incompleteSnapshots                          atomic.Uint64
+	conntrack                                    atomic.Bool
+	nflog                                        atomic.Bool
+	nflogConntrack                               atomic.Bool
+	mu                                           sync.Mutex
+	issues                                       [3]string
+	conntrackReceived, nflogReceived, l7Received uint64
+	device, boot, namespace, run                 string
 }
 
 func deviceID(dir string) (string, error) {
@@ -195,12 +195,14 @@ func (c *Collector) enqueue(e Event) {
 	e.Device, e.Boot, e.Namespace = c.device, c.boot, c.namespace
 	// Snapshot both input counters at the same sequence boundary as the event ID.
 	c.mu.Lock()
-	if e.Kind == "rule" {
+	if e.Kind == "l7" {
+		c.l7Received++
+	} else if e.Kind == "rule" {
 		c.nflogReceived++
 	} else {
 		c.conntrackReceived++
 	}
-	e.EventID = c.run + "-" + strconv.FormatUint(c.nflogReceived+c.conntrackReceived, 10)
+	e.EventID = c.run + "-" + strconv.FormatUint(c.nflogReceived+c.conntrackReceived+c.l7Received, 10)
 	pending := c.buffered.Add(1)
 	select {
 	case c.queue <- &e:
@@ -622,4 +624,14 @@ func (c *Collector) Status(ctx context.Context) (Status, error) {
 		c.rates.report(time.Now(), &s)
 	}
 	return s, err
+}
+
+// LogApplication uses a tagged flow id so an existing RowBinary v1 collector
+// and table can ingest application records without a destructive migration.
+func (c *Collector) LogApplication(e Event, master, app, category, group string) {
+	e.Kind = "l7"
+	e.Direction = "forward"
+	e.FlowID += strings.Join([]string{"", master, app, category, group}, "|")
+	e.Packets, e.Bytes, e.ReplyPackets, e.ReplyBytes = nil, nil, nil, nil
+	c.enqueue(e)
 }

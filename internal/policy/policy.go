@@ -13,9 +13,11 @@ import (
 
 	"github.com/rkislov/gfw/internal/feed"
 	"github.com/rkislov/gfw/internal/inspection"
+	"github.com/rkislov/gfw/internal/l7"
 )
 
 type Rule struct {
+	L7                *l7.Policy          `json:"l7,omitempty"`
 	SourceInvert      bool                `json:"source_invert,omitempty"`
 	DestinationInvert bool                `json:"destination_invert,omitempty"`
 	HTTPS             *inspection.HTTPS   `json:"https,omitempty"`
@@ -87,6 +89,9 @@ func Validate(c Config) error {
 	ids := map[string]bool{}
 	for i, r := range c.Rules {
 		if err := validateLogging(c, r); err != nil {
+			return fmt.Errorf("правило %d: %w", i+1, err)
+		}
+		if err := validateL7(c, r); err != nil {
 			return fmt.Errorf("правило %d: %w", i+1, err)
 		}
 		if err := validateInspection(c, r); err != nil {

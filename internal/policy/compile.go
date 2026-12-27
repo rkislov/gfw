@@ -441,6 +441,9 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 		}
 		if c.Stateful {
 			for _, r := range c.Rules {
+				if chain == "forward" && r.Enabled && r.L7 != nil && r.Schedule == nil {
+					fmt.Fprintf(&b, "    ct direction reply ct state { established, related } ct label & %s == %s counter accept comment %q\n", labelMask(0, 63), labelValue(scheduleTag(tag, r)), "gfw:l7-reply:"+r.ID)
+				}
 				if !r.Enabled || r.Schedule == nil || r.Action != "accept" {
 					continue
 				}
@@ -477,6 +480,7 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 		}
 		b.WriteString("  }\n")
 	}
+	emitL7(&b, c, tag)
 	emitHTTPS(&b, c, tag, feedSets, revision)
 	emitNAT(&b, c, safety, revision)
 	b.WriteString("}\n")

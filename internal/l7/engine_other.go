@@ -1,0 +1,16 @@
+//go:build !linux
+
+package l7
+
+import (
+	"errors"
+	"github.com/rkislov/gfw/internal/traffic"
+)
+
+type Engine struct{}
+
+func Probe() error                             { return errors.New("nDPI требует Linux и NFQUEUE") }
+func Open(*traffic.Collector) (*Engine, error) { return nil, Probe() }
+func (*Engine) Close()                         {}
+func (*Engine) Sync(map[uint64]Binding)        {}
+func (*Engine) Status() *Status                { return nil }

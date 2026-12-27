@@ -96,13 +96,13 @@ func attributes(data []byte) (a [24][]byte) {
 		n := int(native.Uint16(data))
 		k := int(native.Uint16(data[2:]) & 0x3fff)
 		step := (n + 3) &^ 3
-		if n < 4 || step > len(data) {
+		if n < 4 || n > len(data) {
 			break
 		}
 		if k < len(a) {
 			a[k] = data[4:n]
 		}
-		data = data[step:]
+		data = data[min(step, len(data)):]
 	}
 	return
 }

@@ -92,7 +92,7 @@ func limitStages(l *Limits) []limitStage {
 	return stages
 }
 func ruleTag(c Config, r Rule, tag string) string {
-	if r.Schedule != nil {
+	if r.Schedule != nil || r.L7 != nil {
 		return scheduleTag(tag, r)
 	}
 	if r.Inspection != nil {

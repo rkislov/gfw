@@ -19,6 +19,7 @@ import (
 	"github.com/rkislov/gfw/internal/ids"
 	"github.com/rkislov/gfw/internal/inspection"
 	"github.com/rkislov/gfw/internal/ipsec"
+	"github.com/rkislov/gfw/internal/l7"
 	"github.com/rkislov/gfw/internal/monitor"
 	"github.com/rkislov/gfw/internal/netconfig"
 	"github.com/rkislov/gfw/internal/openvpn"
@@ -93,6 +94,7 @@ type journal struct {
 	History            []Record               `json:"history"`
 }
 type State struct {
+	L7                *l7.Status          `json:"l7,omitempty"`
 	HTTPSRequired     bool                `json:"https_required,omitempty"`
 	Schedules         []ScheduleStatus    `json:"schedules,omitempty"`
 	SecurityFeed      *feed.FilterSummary `json:"security_feed,omitempty"`
@@ -111,6 +113,7 @@ type Plan struct {
 	Warnings        []string      `json:"warnings"`
 }
 type Manager struct {
+	dpi          *l7.Engine
 	httpsConfig  *policy.Config
 	httpsRules   map[uint64]inspection.Target
 	adapters     *tuning.Controller
@@ -193,11 +196,11 @@ func NewManager(dir string, b Backend, safety policy.Safety) (*Manager, error) {
 	}
 	return m, nil
 }
-func (m *Manager) Close() error { return m.disk.close() }
+func (m *Manager) Close() error { m.dpi.Close(); return m.disk.close() }
 func (m *Manager) State() State {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s := State{Enabled: true, HTTPSRequired: m.j.FirewallConfig.HasHTTPS() || (m.j.Pending != nil && m.j.Pending.FirewallConfig.HasHTTPS()), ConfirmedRevision: m.j.ConfirmedRevision, Safety: m.safety, History: append([]Record{}, m.j.History...)}
+	s := State{L7: m.dpi.Status(), Enabled: true, HTTPSRequired: m.j.FirewallConfig.HasHTTPS() || (m.j.Pending != nil && m.j.Pending.FirewallConfig.HasHTTPS()), ConfirmedRevision: m.j.ConfirmedRevision, Safety: m.safety, History: append([]Record{}, m.j.History...)}
 	if m.j.FirewallConfig != nil {
 		s.SecurityFeed = m.j.FirewallConfig.SecurityFeed.Summary()
 		s.Schedules = scheduleStatuses(*m.j.FirewallConfig, m.now())
@@ -224,6 +227,16 @@ func (m *Manager) plan(c policy.Config, revision int64) (Plan, error) {
 	}
 	if err != nil {
 		return Plan{}, err
+	}
+	if len(c.L7Bindings(m.safety, revision)) != 0 {
+		if m.traffic == nil {
+			return Plan{}, errors.New("L7 требует включённый сбор трафика")
+		}
+		if m.dpi == nil {
+			if err = l7.Probe(); err != nil {
+				return Plan{}, err
+			}
+		}
 	}
 	if err = m.checkInspections(&c); err != nil {
 		return Plan{}, err
@@ -351,7 +364,10 @@ func (m *Manager) apply(req ApplyRequest) (Record, error) {
 	}
 	// Once the durable intent exists, client cancellation cannot interrupt the
 	// transaction. Ambiguous nft timeouts always trigger compensating rollback.
-	if err = m.syncInspections(p.FirewallConfig, m.j.FirewallConfig, true); err == nil {
+	if err = m.syncL7(p.FirewallConfig, req.Revision, true); err == nil {
+		err = m.syncInspections(p.FirewallConfig, m.j.FirewallConfig, true)
+	}
+	if err == nil {
 		err = m.pauseFlow()
 	}
 	if err == nil {
@@ -467,6 +483,9 @@ func (m *Manager) rollback(reason string) (Record, error) {
 		}
 	} else {
 		err = m.replaceFirewall(p.Previous, m.j.FirewallConfig)
+		if err == nil {
+			err = m.syncL7(nil, 0, false)
+		}
 		if err == nil && m.ipsConfirmed != nil {
 			err = m.syncInspections(m.j.FirewallConfig, p.FirewallConfig, false)
 		}
@@ -626,6 +645,9 @@ func (m *Manager) confirm(id string) (Record, error) {
 		drift = current != p.Observed
 		if err == nil && !drift && p.FirewallConfig != nil {
 			err = m.checkInspections(p.FirewallConfig)
+			if err == nil && len(p.FirewallConfig.L7Bindings(m.safety, p.Record.Revision)) > 0 && (m.dpi == nil || !m.dpi.Status().Running) {
+				err = errors.New("Очередь nDPI недоступна")
+			}
 		}
 		if err == nil && !drift {
 			err = m.verifyFlow()
@@ -684,6 +706,9 @@ func (m *Manager) confirm(id string) (Record, error) {
 		return Record{}, fmt.Errorf("confirmation not durable: %w", err)
 	}
 	if p.FirewallConfig != nil {
+		if err := m.syncL7(nil, 0, false); err != nil {
+			return r, err
+		}
 		// The committed table cannot dispatch to retired listeners. Surface any
 		// cleanup error without rolling back an already durable confirmation.
 		if err := m.syncInspections(p.FirewallConfig, old.FirewallConfig, false); err != nil {
@@ -736,6 +761,9 @@ func (m *Manager) Recover() error {
 		}
 	}
 	if err := m.pauseFlow(); err != nil {
+		return err
+	}
+	if err := m.syncL7(nil, 0, false); err != nil {
 		return err
 	}
 	// Restore the confirmed filter before opening any VPN/service listeners.
@@ -865,6 +893,7 @@ func (m *Manager) Shutdown() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.stopping = true
+	defer func() { m.dpi.Close() }()
 	var err error
 	if m.j.Pending != nil {
 		_, err = m.rollback("agent shutdown: unconfirmed change")

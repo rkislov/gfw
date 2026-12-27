@@ -1,0 +1,248 @@
+package l7
+
+import (
+	"container/list"
+	"errors"
+	"hash/maphash"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/rkislov/gfw/internal/traffic"
+	"golang.org/x/sys/unix"
+)
+
+const budget = 12
+
+type flowKey struct {
+	label uint64
+	flow  string
+}
+type entry struct {
+	key     flowKey
+	id      uint64
+	last    time.Time
+	samples int
+	done    bool
+	result  decision
+}
+type rules map[uint64]*dispatch
+type Engine struct {
+	fd                                                          int
+	collector                                                   *traffic.Collector
+	table                                                       atomic.Pointer[rules]
+	closed, dead                                                atomic.Bool
+	wg                                                          sync.WaitGroup
+	stop                                                        chan struct{}
+	workers                                                     []*shard
+	packets, hits, denied, limited, faults, unknown, classified atomic.Uint64
+}
+type shard struct {
+	*Engine
+	input  chan frame
+	worker *worker
+	next   uint64
+	recent list.List
+	cache  map[flowKey]*list.Element
+}
+
+func Probe() error {
+	w, e := start()
+	if e == nil {
+		w.close()
+	}
+	return e
+}
+func Open(c *traffic.Collector) (*Engine, error) {
+	fd, err := listen()
+	if err != nil {
+		return nil, err
+	}
+	e := &Engine{fd: fd, collector: c, stop: make(chan struct{})}
+	for range max(1, min(4, runtime.GOMAXPROCS(0)-1)) {
+		w, err := start()
+		if err != nil {
+			e.Close()
+			return nil, err
+		}
+		s := &shard{Engine: e, input: make(chan frame, 256), worker: w, cache: map[flowKey]*list.Element{}}
+		e.workers = append(e.workers, s)
+		e.wg.Go(s.run)
+	}
+	e.wg.Go(e.read)
+	return e, nil
+}
+func (e *Engine) Sync(set map[uint64]Binding) {
+	next := rules{}
+	for label, b := range set {
+		d := prepare(b)
+		if old := e.table.Load(); old != nil && (*old)[label] != nil {
+			d.limits = (*old)[label].limits
+		}
+		next[label] = d
+	}
+	e.table.Store(&next)
+}
+func (e *Engine) Close() {
+	if e == nil || e.closed.Swap(true) {
+		return
+	}
+	close(e.stop)
+	e.wg.Wait()
+	unix.Close(e.fd)
+}
+func (e *Engine) Status() *Status {
+	if e == nil {
+		return nil
+	}
+	return &Status{Running: !e.dead.Load() && !e.closed.Load(), Workers: len(e.workers), Packets: e.packets.Load(), Hits: e.hits.Load(), Denied: e.denied.Load(), Limited: e.limited.Load(), Errors: e.faults.Load(), Unknown: e.unknown.Load(), Classified: e.classified.Load()}
+}
+func (e *Engine) answer(id uint32, pass bool) {
+	if !pass {
+		e.denied.Add(1)
+	}
+	if err := verdict(e.fd, id, pass); err != nil {
+		e.faults.Add(1)
+	}
+}
+func (e *Engine) read() {
+	defer e.dead.Store(true)
+	buf := make([]byte, 128<<10)
+	seed := maphash.MakeSeed()
+	poll := []unix.PollFd{{Fd: int32(e.fd), Events: unix.POLLIN}}
+	for !e.closed.Load() {
+		ready, err := unix.Poll(poll, 100)
+		if errors.Is(err, unix.EINTR) || ready == 0 {
+			continue
+		}
+		if err != nil {
+			return
+		}
+		n, from, err := unix.Recvfrom(e.fd, buf, unix.MSG_DONTWAIT)
+		if err == unix.EINTR || err == unix.EAGAIN {
+			continue
+		}
+		if err != nil {
+			e.faults.Add(1)
+			if err == unix.ENOBUFS {
+				continue
+			}
+			return
+		}
+		if from.(*unix.SockaddrNetlink).Pid != 0 {
+			continue
+		}
+		e.packets.Add(1)
+		f, ok := decode(buf[:n])
+		if !ok {
+			e.faults.Add(1)
+			e.answer(f.id, false)
+			continue
+		}
+		s := e.workers[maphash.String(seed, f.event.FlowID)%uint64(len(e.workers))]
+		f.packet = append([]byte(nil), f.packet...)
+		select {
+		case s.input <- f:
+		default:
+			e.faults.Add(1)
+			e.answer(f.id, false)
+		}
+	}
+}
+func (s *shard) run() {
+	defer func() {
+		if s.worker != nil {
+			s.worker.close()
+		}
+	}()
+	for !s.closed.Load() {
+		select {
+		case <-s.stop:
+			return
+		case f := <-s.input:
+			table := s.table.Load()
+			if table == nil || (*table)[f.label] == nil {
+				s.faults.Add(1)
+				s.answer(f.id, false)
+				continue
+			}
+			s.answer(f.id, s.handle(f, (*table)[f.label], time.Now()))
+		}
+	}
+}
+func (s *shard) handle(f frame, d *dispatch, now time.Time) bool {
+	k := flowKey{f.label, f.event.FlowID}
+	el := s.cache[k]
+	if el != nil && now.Sub(el.Value.(*entry).last) > 2*time.Minute {
+		s.recent.Remove(el)
+		delete(s.cache, k)
+		el = nil
+	}
+	if el == nil {
+		if len(s.cache) >= 16384 {
+			old := s.recent.Back()
+			delete(s.cache, s.recent.Remove(old).(*entry).key)
+		}
+		s.next++
+		el = s.recent.PushFront(&entry{key: k, id: s.next})
+		s.cache[k] = el
+	} else {
+		s.recent.MoveToFront(el)
+	}
+	v := el.Value.(*entry)
+	v.last = now
+	if v.done {
+		s.hits.Add(1)
+	} else {
+		c := Class{App: "Exempt"}
+		if d.exempt(f.event.Source, f.event.Destination) {
+			v.result = decision{action: "allow"}
+		} else {
+			if s.worker == nil {
+				var err error
+				s.worker, err = start()
+				if err != nil {
+					s.faults.Add(1)
+					return false
+				}
+			}
+			var err error
+			c, err = s.worker.detect(v.id, f.packet, now)
+			if err != nil {
+				s.faults.Add(1)
+				s.worker.close()
+				s.worker = nil
+				return false
+			}
+			v.samples++
+			if c.App == "Unknown" && v.samples < budget {
+				return true
+			}
+			if c.App == "Unknown" {
+				s.unknown.Add(1)
+			}
+			v.result = d.decide(c)
+		}
+		v.done = true
+		s.classified.Add(1)
+		a := f.event
+		a.At = now.UnixMilli()
+		a.Rule = d.ID
+		a.Revision = d.Revision
+		a.Action = v.result.action
+		if s.collector != nil {
+			s.collector.LogApplication(a, c.Master, c.App, c.Category, v.result.name)
+		}
+	}
+	switch v.result.action {
+	case "drop":
+		return false
+	case "limit":
+		if !v.result.bucket.take(len(f.packet), now) {
+			s.limited.Add(1)
+			return false
+		}
+	}
+	return true
+}
