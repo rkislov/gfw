@@ -334,13 +334,21 @@ func (s *Server) syncFromPeer(ctx context.Context, apply bool, fetch func(*http.
 	if tr.Revision != peer.Revision || transitDigest(tr) != peer.Digest {
 		return errors.New("статус соседа изменился")
 	}
+	// A transit download may outlive a promotion or a different VIP lease.
+	var refreshed haHealth
+	if err := fetch(req, "/ha/v1/health", &refreshed); err != nil {
+		return err
+	}
+	if !canSyncHA(local, refreshed) || refreshed.Digest != peer.Digest || refreshed.Revision != peer.Revision {
+		return errors.New("сосед сменил роль или политику до импорта")
+	}
 	s.changeMu.Lock()
 	defer s.changeMu.Unlock()
 	snap, err := s.Store.Read(ctx)
 	if err != nil {
 		return err
 	}
-	if snap.Revision != local.Revision || !canSyncHA(s.haLocal(req), peer) {
+	if current := s.haLocal(req); snap.Revision != local.Revision || current.Revision != local.Revision || current.Digest != local.Digest || !canSyncHA(current, peer) {
 		return nil
 	}
 	cfg, err := mergeTransit(snap.Config, tr)
@@ -363,6 +371,22 @@ func (s *Server) syncFromPeer(ctx context.Context, apply bool, fetch func(*http.
 	if err = agentclient.Call(ctx, s.AgentSocket, "POST", "/v1/firewall/apply", a, &rec); err != nil {
 		return err
 	}
+	// Do not wait out the entire watchdog on loss of the peer. Limit the
+	// rollback to our own pending operation, even if the request was cancelled.
+	confirming := false
+	defer func() {
+		if confirming {
+			return
+		}
+		undo, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer stop()
+		var result agent.Record
+		event := "ha.rollback"
+		if e := agentclient.Call(undo, s.AgentSocket, "POST", "/v1/firewall/"+a.ID+"/rollback", nil, &result); e != nil {
+			event = "ha.rollback.failed"
+		}
+		s.Store.LogAuditActor(undo, "ha", event, saved.Revision)
+	}()
 	var after haHealth
 	if err = fetch(req, "/ha/v1/health", &after); err != nil {
 		return err
@@ -378,5 +402,6 @@ func (s *Server) syncFromPeer(ctx context.Context, apply bool, fetch func(*http.
 	if err = s.Store.LogAuditActor(ctx, "ha", "ha.confirm.request", saved.Revision); err != nil {
 		return err
 	}
+	confirming = true
 	return agentclient.Call(ctx, s.AgentSocket, "POST", "/v1/firewall/"+a.ID+"/confirm", nil, &rec)
 }

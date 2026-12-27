@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -120,7 +121,7 @@ func TestHAStaticGroupsAndPair(t *testing.T) {
 }
 
 func TestHAImportAndRoleChange(t *testing.T) {
-	for _, mode := range []string{"draft", "apply", "promoted"} {
+	for _, mode := range []string{"draft", "apply", "promoted", "disconnect", "split", "changed"} {
 		t.Run(mode, func(t *testing.T) {
 			s, _ := setup(t)
 			dir, err := os.MkdirTemp("/tmp", "gfw-ha-")
@@ -133,7 +134,7 @@ func TestHAImportAndRoleChange(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var applied, confirmed atomic.Bool
+			var applied, confirmed, rolled atomic.Bool
 			srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/v1/monitor":
@@ -149,6 +150,11 @@ func TestHAImportAndRoleChange(t *testing.T) {
 					applied.Store(true)
 					respond(w, 200, agent.Record{ID: a.ID, Revision: a.Revision, Kind: "firewall"})
 				default:
+					if strings.HasSuffix(r.URL.Path, "/rollback") {
+						rolled.Store(true)
+						respond(w, 200, agent.Record{})
+						return
+					}
 					if !strings.HasSuffix(r.URL.Path, "/confirm") {
 						t.Errorf("unexpected path %s", r.URL.Path)
 					}
@@ -162,9 +168,20 @@ func TestHAImportAndRoleChange(t *testing.T) {
 			primary.Rules = []policy.Rule{{ID: "web", Enabled: true, Name: "Web", Chain: "forward", Action: "accept", Protocol: "tcp", DestinationPort: 443, Family: "ipv4"}}
 			tr := exportTransit(primary, 8)
 			master := true
+			healthCalls := 0
 			fetch := func(_ *http.Request, path string, out any) error {
 				switch path {
 				case "/ha/v1/health":
+					healthCalls++
+					if mode == "disconnect" && applied.Load() {
+						return context.DeadlineExceeded
+					}
+					if mode == "split" && applied.Load() {
+						master = false
+					}
+					if mode == "changed" && healthCalls == 2 {
+						master = false
+					}
 					*out.(*haHealth) = haHealth{VIP: "192.0.2.1", VRID: 3, Master: &master, Digest: transitDigest(tr), Revision: 8}
 				case "/ha/v1/transit":
 					*out.(*transitPolicy) = tr
@@ -174,7 +191,18 @@ func TestHAImportAndRoleChange(t *testing.T) {
 				return nil
 			}
 			err = s.syncFromPeer(t.Context(), mode != "draft", fetch)
-			if (err != nil) != (mode == "promoted") || applied.Load() != (mode != "draft") || confirmed.Load() != (mode == "apply") {
+			if mode == "changed" {
+				now, e := s.Store.Read(t.Context())
+				if err == nil || e != nil || now.Revision != 1 || applied.Load() {
+					t.Fatal("stale policy saved")
+				}
+				return
+			}
+			failure := mode == "promoted" || mode == "disconnect" || mode == "split"
+			if rolled.Load() != failure {
+				t.Fatal("rollback", rolled.Load(), err)
+			}
+			if (err != nil) != failure || applied.Load() != (mode != "draft") || confirmed.Load() != (mode == "apply") {
 				t.Fatal(mode, err, applied.Load(), confirmed.Load())
 			}
 			now, err := s.Store.Read(t.Context())

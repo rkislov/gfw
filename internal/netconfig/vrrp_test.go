@@ -64,7 +64,7 @@ func TestHAConnectionLab(t *testing.T) {
 		t.Skip("container only")
 	}
 	for _, node := range []string{"a", "b"} {
-		v := VRRP{Interface: "eth0", Local: "192.0.2.1/24", Peer: "192.0.2.2", VIP: "192.0.2.3", ID: 50, Priority: 150, Conntrack: true}
+		v := VRRP{Interface: "eth0", Local: "192.0.2.1/24", Peer: "192.0.2.2", VIP: "192.0.2.3", ID: 50, Priority: 150, Conntrack: true, Witness: os.Getenv("GFW_WITNESS_LAB") == "1"}
 		if node == "b" {
 			v.Local = "192.0.2.2/24"
 			v.Peer = "192.0.2.1"
