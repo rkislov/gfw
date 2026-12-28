@@ -373,7 +373,7 @@ func (s *Server) deliverTraffic(ctx context.Context) bool {
 			err = bulk.SkipThrough(pending)
 		}
 		if err == nil && bulk.Count > 0 {
-			err = client.InsertBulk(op, *bulk)
+			err = client.InsertParallel(op, *bulk)
 			if err == nil {
 				pending = bulk.LastID
 				inserted = true

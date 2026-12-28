@@ -44,6 +44,7 @@ func (d Destination) Validate() error {
 }
 
 type ClickHouse struct {
+	parallel    parallelWriter
 	destination Destination
 	client      *http.Client
 }

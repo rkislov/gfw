@@ -50,14 +50,17 @@ func appendRow(b []byte, e *Event) []byte {
 
 var errRow = errors.New("invalid traffic RowBinary data")
 
-func readRow(b []byte) (Event, []byte, error) {
+func readRow(b []byte) (Event, []byte, error) { return parseRow(b, true) }
+func parseRow(b []byte, decode bool) (Event, []byte, error) {
 	var e Event
 	str := func(s *string) bool {
 		n, k := binary.Uvarint(b)
 		if k <= 0 || n > uint64(len(b)-k) {
 			return false
 		}
-		*s = string(b[k : k+int(n)])
+		if decode {
+			*s = string(b[k : k+int(n)])
+		}
 		b = b[k+int(n):]
 		return true
 	}
@@ -97,8 +100,10 @@ func readRow(b []byte) (Event, []byte, error) {
 		if len(b) < 9 {
 			return e, nil, errRow
 		}
-		v := le.Uint64(b[1:])
-		*p = &v
+		if decode {
+			v := le.Uint64(b[1:])
+			*p = &v
+		}
 		b = b[9:]
 	}
 	if !str(&e.Rule) || len(b) < 8 {
