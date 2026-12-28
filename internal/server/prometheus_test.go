@@ -70,3 +70,14 @@ func TestInfraMetrics(t *testing.T) {
 		t.Fatal("sensitive label")
 	}
 }
+
+func TestTransitMetrics(t *testing.T) {
+	e := exposition{}
+	e.host(metrics.Sample{Transit: &metrics.Transit{Engine: "af-xdp", Confirmed: true, Ports: [2]metrics.TransitPort{{Name: "gfw0", RX: 32}, {Name: "gfw1", Drops: 7}}}})
+	text := string(e.render())
+	for _, want := range []string{"gfw_dataplane_up 1", `gfw_dataplane_receive_packets_total{engine="af-xdp",port="gfw0"} 32`, `gfw_dataplane_drops_total{engine="af-xdp",port="gfw1"} 7`} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %s in %s", want, text)
+		}
+	}
+}

@@ -108,6 +108,91 @@ const performanceView = (() => {
     try{sessions=await api('/ids/tls');renderTLS();}
     catch(e){$('tls-count').textContent=e.message;}
   };
+  let dpTimer,dpView,dpBusy=false,dpJSON='';
+  $('dp-policy').value=JSON.stringify({'stateful': true, 'default_input': 'drop', 'default_forward': 'drop', 'zones': [{'id': 'lan', 'name': 'LAN', 'kind': 'lan', 'interfaces': ['fast0']}, {'id': 'wan', 'name': 'WAN', 'kind': 'wan', 'interfaces': ['fast1']}], 'rules': [{'id': 'ping', 'name': 'Probe', 'enabled': true, 'family': 'ipv4', 'chain': 'forward', 'protocol': 'icmp', 'source_zone': 'lan', 'destination_zone': 'wan', 'action': 'accept', 'log_mode': 'off'}]},null,2);
+  const dpProfile=$('dp-mode').closest('details');
+  dpProfile.oninput=()=>{
+    $('dp-save').disabled=true;dpJSON='';
+    $('dp-plan').textContent='';
+    $('dp-pci-box').hidden=$('dp-mode').value!=='dpdk';
+  };
+  $('dp-check').onclick=async()=>{
+    dpProfile.oninput();
+    const text=k=>$('dp-'+k).value.trim();
+    try{
+      const payload=JSON.stringify({engine:text('mode'),cpu:Number(text('cpu')),inside:text('in'),outside:text('out'),
+        pci:text('mode')==='dpdk'?text('pci').split(/\s+/):[],ha:$('dp-ha').checked,mirror:$('dp-mirror').checked,
+        routes:text('routes').split('\n').filter(Boolean).map(row=>{
+          const parts=row.trim().split(/\s+/);
+          if(parts.length!==2)throw new Error('В каждой строке маршрута укажите сеть и шлюз.');
+          return {prefix:parts[0],via:parts[1]};
+        }),policy:JSON.parse(text('policy'))},null,2);
+      dpJSON=payload;
+      const plan=await api('/sysctl/dataplane/preview',{method:'POST',body:payload});
+      if(dpJSON!==payload)return;
+      $('dp-plan').textContent=[plan.startup,...(plan.interfaces||[]),...plan.commands].join('\n');
+      $('dp-save').disabled=false;
+    }catch(e){$('dp-plan').textContent=e.message;}
+  };
+  $('dp-save').onclick=()=>{
+    if(!dpJSON)return;
+    const a=node('a');a.href=URL.createObjectURL(new Blob([dpJSON],{type:'application/json'}));
+    a.download='dataplane.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+  };
+  function transitGraph(history,started){
+    const box=$('dp-plot');box.replaceChildren();
+    const samples=history.map(x=>x.transit).filter(v=>v?.Started===started);
+    const points=[];
+    for(let i=1;i<samples.length;i++){
+      const a=samples[i-1],b=samples[i],ms=b.At-a.At;
+      if(ms<=0||ms>6000)continue;
+      points.push([b.At,...b.Ports.map((p,j)=>Math.max(0,p.RX-a.Ports[j].RX)*1000/ms)]);
+    }
+    if(!points.length)return;
+    const end=points.at(-1)[0],peak=Math.max(1,...points.flatMap(p=>p.slice(1)));
+    const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+    svg.setAttribute('viewBox','0 0 640 90');svg.setAttribute('width','100%');
+    svg.setAttribute('role','img');svg.setAttribute('aria-label','Входящие пакеты VPP за две минуты');
+    for(const [index,color] of ['#087f75','#d97706'].entries()){
+      const path=document.createElementNS(svg.namespaceURI,'path');
+      path.setAttribute('d',points.map(([t,...v],j)=>(!j||t-points[j-1][0]>6000?'M':'L')+(638-(end-t)*636/120000)+' '+(87-v[index]*83/peak)).join(' '));
+      path.setAttribute('stroke',color);path.setAttribute('stroke-width','2');path.setAttribute('fill','none');svg.append(path);
+    }
+    box.append(node('p','Входящие пакеты за 2 мин · fast0 бирюзовый · fast1 оранжевый · пик '+peak.toLocaleString('ru',{maximumFractionDigits:1})+' пак/с','text-sm mt-4'),svg);
+  }
+  async function dataplane(){
+    if(dpBusy||$('page-accelerators').hidden||!$('login').hidden||!isAdmin())return;
+    dpBusy=true;
+    try{
+      const a=await api('/sysctl/dataplane'),v=a.Live;
+      if(!isAdmin()||!$('login').hidden)return;
+      dpView=a;
+      $('dp-state').textContent=v?v.Engine+' · '+(v.Confirmed?'подтверждено':'ожидает подтверждения')+(v.HA?' · HA':'')+(v.Mirror?' · зеркало':''):a.Note||(a.Trial?'Запускается':'Остановлен · '+a.Ready);
+      $('dp-start').hidden=!a.Ready||!!a.Trial||!!v;
+      $('dp-confirm').hidden=!a.Trial||!v||v.Confirmed;
+      $('dp-stop').hidden=!a.Trial;
+      const status=(key,label)=>label+' '+(a[key]?'✓':'—');
+      $('dp-info').textContent=[status('VPP','VPP'),status('DPDK','testpmd'),status('DPDKPlugin','VPP DPDK'),status('XDPPlugin','VPP AF_XDP'),status('VFIO','VFIO'),
+        'HugePages свободно '+a.HugeFree+' из '+a.HugeTotal+' по '+a.PageKB+' КиБ','CPU панели '+(a.CPU.panel?.join(', ')||'—'),'рабочие CPU '+(a.CPU.workers?.join(', ')||'—'),a.CPU.warning].filter(Boolean).join(' · ');
+      grid($('dp-ports'),['Порт','Драйвер','PCI','NUMA','IOMMU','RX / TX','SR-IOV'],(a.Ports||[]).map(p=>[p.Name,p.Driver||'—',p.PCI||'—',p.NUMA==='-1'?'—':p.NUMA||'—',p.IOMMU||'—',p.RX+' / '+p.TX,p.MaxVFs?p.VFs+' / '+p.MaxVFs:'—']));
+      grid($('dp-numa'),['NUMA','CPU','Свободно 2 МиБ','Свободно 1 ГиБ'],(a.Nodes||[]).map(n=>[n.Name,n.CPUs,n.Free2M,n.Free1G]));
+      if(v){
+        grid($('dp-counters'),['Порт','Принято','Передано','Отброшено'],v.Ports.map(p=>[p.Name,dataUnits.bytes(p.RXBytes)+' · '+p.RX+' пак.',dataUnits.bytes(p.TXBytes)+' · '+p.TX+' пак.',p.Drops]));
+        try{transitGraph((await api('/metrics/history')).samples,v.Started);}
+        catch{$('dp-plot').textContent='История скоростей пока недоступна.';}
+      }else{$('dp-plot').replaceChildren();$('dp-counters').replaceChildren();}
+    }catch(e){$('dp-state').textContent=e.message;dpView=null;for(const k of ['start','confirm','stop'])$('dp-'+k).hidden=true;}
+    finally{dpBusy=false;}
+  }
+  for(const action of ['start','confirm','stop'])$('dp-'+action).onclick=async()=>{
+    if(!dpView||dpBusy)return;
+    const id=action==='start'?dpView.Ready:dpView.Trial;
+    if(!confirm({start:'Запустить профиль с диска шлюза на 90 секунд?',confirm:'Транзит и доступ к управлению проверены?',stop:'Остановить выделенный транзит VPP?'}[action]))return;
+    dpBusy=true;
+    try{await api('/sysctl/dataplane/'+action,{method:'POST',body:JSON.stringify({id})});$('dp-error').textContent='Команда отправлена. Проверьте состояние службы.';}
+    catch(e){$('dp-error').textContent=e.message;}
+    finally{dpBusy=false;void dataplane();}
+  };
   async function hardware(run=false){
     $('hw-run').disabled=$('hw-refresh').disabled=true;
     $('hw-status').textContent=run?'Выполняется замер…':'';
@@ -135,7 +220,7 @@ const performanceView = (() => {
     finally{$('hw-run').disabled=$('hw-refresh').disabled=false;}
   }
   $('hw-run').onclick=()=>void hardware(true);
-  $('hw-refresh').onclick=()=>void hardware();
+  $('hw-refresh').onclick=()=>{void hardware();void dataplane();};
   const form=$('https-form'), f=form.elements;
   let policy={},pem='',loading=false;
   for(const field of [f.ioc,f.signatures]){
@@ -210,7 +295,8 @@ const performanceView = (() => {
   };
   form.onsubmit=e=>{e.preventDefault();void https('PUT');};
   function page(name){
-    if(name==='accelerators')void hardware();
+    clearInterval(dpTimer);
+    if(name==='accelerators'){void hardware();void dataplane();dpTimer=setInterval(dataplane,5000);}
     if(name==='tlsproxy')void https();
     if(name==='tlslog') $('tls-refresh').click();
     else {sessions=[];$('tls-rows').replaceChildren();}

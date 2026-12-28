@@ -23,6 +23,46 @@ func (s *Server) sysctlRoutes(api *http.ServeMux) {
 		v.CPU.CheckPanel()
 		respond(w, 200, v)
 	})
+	api.HandleFunc("POST /api/v1/sysctl/dataplane/{action}", func(w http.ResponseWriter, r *http.Request) {
+		u := requestIdentity(r)
+		if u.Role != "admin" {
+			fail(w, 403, "нужна роль администратора")
+			return
+		}
+		action := r.PathValue("action")
+		if action == "preview" {
+			var c dataplane.Config
+			if decode(w, r, &c) != nil {
+				fail(w, 400, "проверьте формат профиля")
+				return
+			}
+			p, e := dataplane.Compile(c)
+			if e != nil {
+				fail(w, 422, e.Error())
+				return
+			}
+			respond(w, 200, p)
+			return
+		}
+		var req dataplane.Request
+		if (action != "start" && action != "stop" && action != "confirm") || decode(w, r, &req) != nil {
+			fail(w, 400, "неверный запрос")
+			return
+		}
+		if s.AgentSocket == "" {
+			fail(w, 503, "нужен Linux-агент")
+			return
+		}
+		if e := s.Store.LogAuditActor(r.Context(), u.Name, "dataplane."+action+".request", 0); e != nil {
+			s.internal(w, e)
+			return
+		}
+		if e := agentclient.Call(r.Context(), s.AgentSocket, "POST", "/v1/sysctl/dataplane/"+action, req, &struct{}{}); e != nil {
+			s.agentError(w, e)
+			return
+		}
+		respond(w, 200, struct{}{})
+	})
 	api.HandleFunc("GET /api/v1/sysctl/cpu", func(w http.ResponseWriter, r *http.Request) {
 		if s.AgentSocket == "" {
 			fail(w, 503, "нужен Linux-агент")

@@ -1,0 +1,17 @@
+[Unit]
+Description=GFW isolated VPP transit trial
+After=network-online.target
+ConditionPathExists=/etc/gfw/dataplane.json
+ConditionPathExists=/run/netns/gfw-fast
+
+[Service]
+Type=simple
+UMask=0077
+LimitMEMLOCK=infinity
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+KillMode=mixed
+TimeoutStopSec=12
+ExecStart=/usr/sbin/gfw-agent dataplane run /etc/gfw/dataplane.json 90

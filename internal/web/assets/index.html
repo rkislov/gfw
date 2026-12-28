@@ -310,6 +310,42 @@
         </section>
         <section id="page-accelerators" class="page" hidden>
           <div class="module-panel">
+            <div class="module-title"><h2>Транзит VPP</h2><a class="text-link" href="#plugins">Системные плагины</a></div>
+            <p class="text-sm">Экспериментальный режим для двух выделенных портов. Основной шлюз Linux, его правила и VPN работают независимо. Проба остановится через 90 секунд без подтверждения.</p>
+            <div class="flex flex-wrap gap-2 items-center my-3">
+              <strong id="dp-state" role="status">Загрузка…</strong>
+              <button class="control primary" hidden id="dp-start">Начать пробу</button>
+              <button class="control primary" hidden id="dp-confirm">Подтвердить транзит</button>
+              <button class="control" hidden id="dp-stop">Остановить VPP</button>
+            </div>
+            <p class="text-sm text-red-700" role="alert" id="dp-error"></p>
+            <div id="dp-counters" class="table-wrap"></div>
+            <div id="dp-plot"></div>
+            <details class="mt-4"><summary>Подготовить профиль</summary>
+              <p class="text-sm my-3">Загрузите отдельную политику транзита GFW в формате JSON. Разрешены только поддерживаемые правила IPv4. Пример разрешает ICMP из fast0 в fast1. Проверьте команды и сохраните файл на шлюзе от имени root в /etc/gfw/dataplane.json. Подготовьте порты в пространстве gfw-fast.</p>
+              <div class="grid md:grid-cols-3 gap-3">
+                <label>Движок<select id="dp-mode"><option value="af-xdp">AF_XDP</option><option value="af-packet">AF_PACKET</option><option value="dpdk">DPDK · VFIO</option><option value="dpdk-null">DPDK · тест без трафика</option></select></label>
+                <label>CPU VPP<input id="dp-cpu" type="number" min="0" max="4095" value="0"></label>
+                <label id="dp-pci-box" hidden>Два PCI BDF через пробел<input id="dp-pci" placeholder="0000:01:00.0 0000:02:00.0"></label>
+                <label>Внутренний порт fast0<input id="dp-in" value="192.0.2.1/24"></label>
+                <label>Внешний порт fast1<input id="dp-out" value="198.51.100.1/24"></label>
+                <label><input id="dp-ha" type="checkbox"> Требовать разрешение арбитра HA</label>
+                <label><input id="dp-mirror" type="checkbox"> Копия для Suricata и nDPI</label>
+              </div>
+              <label>Маршруты · сеть и шлюз по одному на строку<textarea id="dp-routes" rows="2" placeholder="0.0.0.0/0 198.51.100.2"></textarea></label>
+              <label>Политика транзита JSON<textarea id="dp-policy" rows="8" spellcheck="false"></textarea></label>
+              <button class="control" id="dp-check">Проверить профиль</button>
+              <button class="control" disabled id="dp-save">Скачать профиль</button>
+              <pre class="whitespace-pre-wrap break-words text-sm" id="dp-plan" role="status"></pre>
+            </details>
+          </div>
+          <div class="module-panel mt-4">
+            <div class="module-title"><h2>Готовность DPDK и AF_XDP</h2></div>
+            <p id="dp-info" class="text-sm my-3"></p>
+            <div id="dp-ports" class="table-wrap"></div>
+            <div id="dp-numa" class="table-wrap mt-4"></div>
+          </div>
+          <div class="module-panel mt-4">
             <div class="module-title"><h2>Оборудование шлюза</h2><button class="control" id="hw-refresh">Обновить</button></div>
             <div id="hw-inventory" class="table-wrap"></div>
           </div>

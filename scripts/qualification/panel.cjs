@@ -789,9 +789,29 @@ assert.equal(await p.isEnabled('#nic-apply'),false);
 const manualPlan=p.waitForRequest(r=>r.url().endsWith('/sysctl/adapters/plan')&&r.postDataJSON().cpus==='1,3');
 await click('#nic-plan');
 assert.equal((await manualPlan).postDataJSON().steering,true);
+await p.route('**/api/v1/metrics/history',r=>r.fulfill({json:{samples:[0,1,2].map(i=>({transit:{Started:10,At:1000+i*2000,Ports:[{RX:i*200},{RX:i*50}]}}))}}));
+await p.route('**/api/v1/sysctl/dataplane',r=>r.fulfill({json:{
+ VPP:true,DPDK:true,VFIO:true,XDPPlugin:true,DPDKPlugin:true,CPU:{active:true,panel:[3],workers:[0,1,2]},
+ HugeFree:100,HugeTotal:128,PageKB:2048,Nodes:[{Name:'node0',CPUs:'0-3',Free2M:100,Free1G:0}],
+ Ports:[{Name:'eth0',Driver:'virtio_net',PCI:'0000:01:00.0',NUMA:'0',IOMMU:'1',RX:4,TX:4,MaxVFs:0}],
+ Trial:'test',Live:{Engine:'af-xdp',Confirmed:false,Started:10,Ports:[{Name:'gfw0',RX:122,TX:32,RXBytes:59372,TXBytes:14578,Drops:1}]}
+}}));
 await go('accelerators');await click('#hw-run');
 await p.waitForSelector('#hw-rates tbody tr');
+await p.waitForSelector('#dp-counters tbody tr');
+await p.waitForSelector('#dp-plot svg');
+assert(await p.isVisible('#dp-confirm'));
 await shot('accelerators');
+await p.unroute('**/api/v1/metrics/history');
+await click('#dp-mode >> xpath=ancestor::details/summary');
+await click('#dp-check');
+await p.waitForSelector('#dp-save:enabled');
+assert.match(await p.innerText('#dp-plan'),/permit\+reflect/);
+await fill('#dp-in','198.51.100.10/24');
+assert(await p.isDisabled('#dp-save'));
+await click('#dp-check');
+await p.waitForFunction(()=>document.getElementById('dp-plan').textContent.includes('пересекаются'));
+await click('#dp-mode >> xpath=ancestor::details/summary');
 await p.route('**/api/v1/ids/tls',r=>r.fulfill({json:[{
  at:'2026-12-24T18:24:15Z',client:'10.2.0.10',server:'192.0.2.15',sni:'download.example.org',version:'TLS 1.3',ja3:'',ja4:'',subject:'',issuer:'',fingerprint:''}]}));
 await go('tlslog');
@@ -837,7 +857,7 @@ await op.fill('#personal-login [name=password]','isolated test observer');
 await op.click('#personal-login button');await op.waitForSelector('#report-form');
 assert.equal(await op.isVisible('#geo-form'),false);
 assert.equal(await op.locator('#navigation a[data-page=plugins]').count(),0);
-for (const route of ['pki/https','ids/tls','sysctl/hardware','sysctl/cpu'])assert.equal(await op.evaluate(async route=>(await fetch('/api/v1/'+route)).status,route),403);
+for (const route of ['pki/https','ids/tls','sysctl/hardware','sysctl/cpu','sysctl/dataplane'])assert.equal(await op.evaluate(async route=>(await fetch('/api/v1/'+route)).status,route),403);
 assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/policy/quarantine')).status),403);
 assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/plugins')).status),403);
 assert.equal(await op.evaluate(async()=>(await fetch('/api/v1/services/dns-blocks')).status),403);

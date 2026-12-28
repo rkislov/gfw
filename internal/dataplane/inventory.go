@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/rkislov/gfw/internal/metrics"
 	"github.com/rkislov/gfw/internal/tuning"
 )
 
@@ -21,7 +22,12 @@ type Node struct {
 	Name, CPUs     string
 	Free2M, Free1G int
 }
+type Request struct {
+	ID string `json:"id"`
+}
 type Inventory struct {
+	Live                                   *metrics.Transit
+	Trial, Ready, Note                     string
 	Ports                                  []Port
 	Nodes                                  []Node
 	CPU                                    tuning.CPUAllocation

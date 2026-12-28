@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
+
 	"time"
 )
 
@@ -96,6 +96,8 @@ func Serve(ctx context.Context, c Config, lease func() bool, ttl time.Duration) 
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		confirmed := false
+		start := time.Now().UnixMilli()
+		defer os.Remove(sampleFile)
 		for {
 			select {
 			case <-ctx.Done():
@@ -116,17 +118,8 @@ func Serve(ctx context.Context, c Config, lease func() bool, ttl time.Duration) 
 				if e != nil {
 					return e
 				}
-				for _, port := range p.Ports {
-					ok := false
-					for _, row := range strings.Split(line, "\n") {
-						f := strings.Fields(row)
-						if len(f) > 2 && f[0] == port && f[2] == "up" {
-							ok = true
-						}
-					}
-					if !ok {
-						return fmt.Errorf("интерфейс %s не поднят", port)
-					}
+				if e := snapshot(line, p, c, start, confirmed); e != nil {
+					return e
 				}
 			}
 		}

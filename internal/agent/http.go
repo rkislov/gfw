@@ -86,6 +86,7 @@ func Handler(m *Manager) http.Handler {
 			return
 		}
 		sample.XDP = xdp
+		sample.Transit = dataplane.Counters()
 		jsonResponse(w, 200, sample)
 	})
 	mux.HandleFunc("GET /v1/capabilities", func(w http.ResponseWriter, r *http.Request) {
@@ -119,8 +120,19 @@ func Handler(m *Manager) http.Handler {
 
 	mux.HandleFunc("GET /v1/sysctl/dataplane", func(w http.ResponseWriter, r *http.Request) {
 		if enabled(w) {
-			jsonResponse(w, 200, dataplane.Inspect())
+			jsonResponse(w, 200, dataplane.View())
 		}
+	})
+	mux.HandleFunc("POST /v1/sysctl/dataplane/{action}", func(w http.ResponseWriter, r *http.Request) {
+		if !enabled(w) {
+			return
+		}
+		var req dataplane.Request
+		if jsonRequest(w, r, &req) != nil {
+			jsonResponse(w, 400, map[string]string{"error": "неверный запрос"})
+			return
+		}
+		call(w, struct{}{}, dataplane.Control(r.Context(), r.PathValue("action"), req.ID))
 	})
 	mux.HandleFunc("GET /v1/sysctl/cpu", func(w http.ResponseWriter, r *http.Request) {
 		if enabled(w) {

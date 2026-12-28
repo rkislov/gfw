@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strconv"
@@ -75,12 +76,29 @@ func (h *metricWindow) add(sample metrics.Sample, err error) {
 }
 
 func (s *Server) RunMetrics(ctx context.Context) {
+	var next time.Time
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {
 		sample, err := s.readMetrics(ctx)
 		s.metricHistory.add(sample, err)
 		s.writePrometheus(sample, err)
+		if v := sample.Transit; err == nil && v != nil && s.traffic != nil && time.Now().After(next) {
+			next = time.Now().Add(30 * time.Second)
+			m := s.traffic
+			m.mu.Lock()
+			client, ready := m.client, m.initialized
+			m.mu.Unlock()
+			if ready && client != nil {
+				go func(sample metrics.Transit) {
+					timeout, stop := context.WithTimeout(ctx, 5*time.Second)
+					defer stop()
+					if err := client.Transit(timeout, sample); err != nil {
+						slog.Warn("ClickHouse: статистика VPP", "error", err)
+					}
+				}(*v)
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return

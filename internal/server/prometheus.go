@@ -82,6 +82,15 @@ func (e exposition) render() []byte {
 	return []byte(b.String())
 }
 func (e exposition) host(m metrics.Sample) {
+	e.set("dataplane_up", m.Transit != nil)
+	if v := m.Transit; v != nil {
+		e.set("dataplane_confirmed", v.Confirmed, "engine", v.Engine)
+		for _, p := range v.Ports {
+			for k, x := range map[string]uint64{"receive_packets": p.RX, "transmit_packets": p.TX, "receive_bytes": p.RXBytes, "transmit_bytes": p.TXBytes, "drops": p.Drops} {
+				e.set("dataplane_"+k+"_total", x, "engine", v.Engine, "port", p.Name)
+			}
+		}
+	}
 	e.set("uptime_seconds", float64(m.UptimeMS)/1000)
 	e.set("memory_bytes", m.MemoryTotal)
 	e.set("memory_available_bytes", m.MemoryAvailable)

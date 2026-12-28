@@ -47,6 +47,7 @@ type XDP struct {
 }
 
 type Sample struct {
+	Transit         *Transit    `json:"transit,omitempty"`
 	XDP             *XDP        `json:"xdp,omitempty"`
 	UptimeMS        int64       `json:"uptime_ms"`
 	CPU             CPU         `json:"cpu"`
