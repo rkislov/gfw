@@ -127,9 +127,10 @@ const pluginsView=(()=>{
   $('nut-close').onclick=()=>ups.close();
   ups.onclose=clearUPS;
   let serviceTimer, catalog, native;
-  const services={dpdk:'DPDK · Пакетный ввод и вывод',frr:'FRRouting · Динамическая маршрутизация',ndpi:'nDPI · Контроль приложений',nginx:'Nginx',haproxy:'HAProxy',prometheus:'Prometheus Exporter','qemu-guest-agent':'QEMU Guest Agent','open-vm-tools':'VMware Tools (open-vm-tools)',nut:'ИБП · Network UPS Tools'};
+  const services={vpp:'VPP · Маршрутизация и ACL',dpdk:'DPDK · Пакетный ввод и вывод',frr:'FRRouting · Динамическая маршрутизация',ndpi:'nDPI · Контроль приложений',nginx:'Nginx',haproxy:'HAProxy',prometheus:'Prometheus Exporter','qemu-guest-agent':'QEMU Guest Agent','open-vm-tools':'VMware Tools (open-vm-tools)',nut:'ИБП · Network UPS Tools'};
   const descriptions={
     dpdk:'Утилиты DPDK для проверки выделенных портов. Драйверы и резерв памяти не меняются автоматически.',
+    vpp:'Экспериментальный транзит на выделенных портах. Нужны совместимые пакеты VPP, core и DPDK из доверенного репозитория ОС.',
     frr:'BGP, OSPF, RIP, IS-IS и BFD. Перед удалением отключите FRR и подтвердите сетевую ревизию.',
     'qemu-guest-agent':'Гостевой агент QEMU/KVM для связи с гипервизором через virtio.',
     'open-vm-tools':'Гостевые службы для VMware ESXi и Workstation.',
@@ -142,7 +143,7 @@ const pluginsView=(()=>{
   async function changeService(entry,upgrade=false){
     const remove=!!entry.installed&&!upgrade;
     let prompt=remove?'Удалить gfw-'+entry.id+'?':'Установить gfw-'+entry.id+' через APT?';
-    if(entry.id==='ndpi'){
+    if(['dpdk','vpp'].includes(entry.id)){prompt+=remove?' Остановите выделенный транзит перед удалением.':' Нужны пакеты в репозиториях ОС. Транзит запускается отдельно.';}else if(entry.id==='ndpi'){
       prompt+=remove?' Отключите L7 в политике и подтвердите изменения до удаления.':' Классификация включается в правилах МСЭ.';
     }else if(['qemu-guest-agent','open-vm-tools','nut'].includes(entry.id)){
       prompt+=remove?' GFW удалит собственные зависимости, если они больше не нужны. Пакеты, установленные до плагина, останутся.':entry.id==='nut'?' Будет установлен клиент NUT для чтения показателей ИБП.':' Гипервизор получит доступ к функциям гостевой ОС. Устанавливайте только на доверенной платформе.';
@@ -213,6 +214,7 @@ const pluginsView=(()=>{
       if(entry.installed){
         const actions=node('div','','ops-tools');
         if(entry.id==='dpdk')actions.append(btn('Ускорители',()=>{location.hash='accelerators';}));
+        if(entry.id==='vpp')actions.append(btn('Ускорители',()=>{location.hash='accelerators';}));
         if(entry.id==='frr')actions.append(btn('Управление',()=>{location.hash='frr';}));
         if(entry.id==='ndpi')actions.append(btn('Управление',()=>{location.hash='ndpi';}));
         if(entry.id==='nut'&&!busy)actions.append(btn('Настроить',openUPS));

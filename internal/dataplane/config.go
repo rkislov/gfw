@@ -74,6 +74,10 @@ func (c Config) ports() (Plan, error) {
 			p.Ports = [2]string{"gfw0", "gfw1"}
 			extra = fmt.Sprintf("dpdk { dev %s { name gfw0 } dev %s { name gfw1 } }\n", c.PCI[0], c.PCI[1])
 		}
+	case "af-packet":
+		plugins += " plugin af_packet_plugin.so { enable }"
+		p.Ports = [2]string{"host-fast0", "host-fast1"}
+		p.Interfaces = []string{"create host-interface name fast0", "create host-interface name fast1"}
 	case "af-xdp":
 		plugins += " plugin af_xdp_plugin.so { enable }"
 		for i := range p.Ports {
