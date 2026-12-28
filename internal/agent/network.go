@@ -16,6 +16,9 @@ import (
 )
 
 type WANStatus struct {
+	JitterMS  float64   `json:"jitter_ms"`
+	MeanMS    float64   `json:"mean_ms"`
+	Excluded  []string  `json:"sla_excluded,omitempty"`
 	Name      string    `json:"name"`
 	LatencyMS float64   `json:"latency_ms"`
 	Loss      float64   `json:"loss_percent"`
@@ -61,7 +64,10 @@ type NetworkRequest struct {
 	TimeoutSeconds int              `json:"timeout_seconds"`
 	Config         netconfig.Config `json:"config"`
 }
+
 type NetworkState struct {
+	SDWANProfiles     []sdwanProfile   `json:"sd_wan_profiles,omitempty"`
+	SDWANInstalled    bool             `json:"sd_wan_installed"`
 	WANError          string           `json:"wan_error,omitempty"`
 	Backend           string           `json:"backend,omitempty"`
 	Enabled           bool             `json:"enabled"`
@@ -117,7 +123,8 @@ func (m *Manager) networkMode() string {
 func (m *Manager) NetworkState() NetworkState {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s := NetworkState{WANError: m.wanError, Backend: m.networkMode(), Enabled: m.network != nil, ConfirmedRevision: m.j.NetworkRevision, Confirmed: m.networkConfig(), History: append([]Record{}, m.j.History...), LAN: m.safety.LANInterface, WANs: append([]WANStatus{}, m.wanStatus...)}
+	profiles := sdwanProfiles(sdwanProfilesPath)
+	s := NetworkState{SDWANInstalled: len(profiles) > 0, SDWANProfiles: profiles, WANError: m.wanError, Backend: m.networkMode(), Enabled: m.network != nil, ConfirmedRevision: m.j.NetworkRevision, Confirmed: m.networkConfig(), History: append([]Record{}, m.j.History...), LAN: m.safety.LANInterface, WANs: append([]WANStatus{}, m.wanStatus...)}
 	if m.j.Pending != nil {
 		r := m.j.Pending.Record
 		s.Pending = &r
@@ -284,6 +291,9 @@ func keepRoutingLinks[T any](c netconfig.Config, before, after map[string]T) err
 }
 
 func (m *Manager) checkZoneDependencies(c netconfig.Config) error {
+	if c.MultiWAN.UsesSDWAN() && len(sdwanProfiles(sdwanProfilesPath)) == 0 {
+		return errors.New("установите системный плагин SD-WAN или отключите SD-WAN в группах шлюзов")
+	}
 	if err := keepRoutingLinks(c, m.networkConfig().Map(), c.Map()); err != nil {
 		return err
 	}

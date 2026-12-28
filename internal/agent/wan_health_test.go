@@ -68,3 +68,79 @@ func TestWANLevelSelection(t *testing.T) {
 		t.Fatal("dead gateway selected")
 	}
 }
+
+func TestSDWANSLA(t *testing.T) {
+	g := netconfig.GatewayGroup{Name: "voice", Family: 4, SDWAN: &netconfig.SDWAN{Strategy: "latency", LatencyMS: 45, MarginMS: 5}, Members: []netconfig.GatewayMember{{Interface: "a", Tier: 1}, {Interface: "b", Tier: 1}}}
+	m := &netconfig.MultiWAN{WANs: []netconfig.WAN{{Interface: "a"}, {Interface: "b"}}, Groups: []netconfig.GatewayGroup{g}, FailureCount: 2, RecoveryCount: 2}
+	h := make([]wanHealth, 2)
+	round := func(a, b int, want int) {
+		t.Helper()
+		for i, v := range []int{a, b} {
+			h[i].observe(m, m.WANs[i], wanSample{latency: time.Duration(v) * time.Millisecond}, time.Now())
+		}
+		got := selectWAN(m, h, 4, &g)
+		if want < 0 && len(got) != 0 || want >= 0 && (len(got) != 1 || got[0] != want) {
+			t.Fatalf("expected %d, got %v states=%+v", want, got, h)
+		}
+	}
+	round(12, 14, -1)
+	round(12, 14, 0)
+	prev := h[1].sla[g.Name]
+	prev.selected = true
+	h[1].sla[g.Name] = prev
+	round(12, 14, 1)
+	round(12, 200, 0)
+	round(12, 200, 0)
+	if h[1].JitterMS <= 0 || len(h[1].Excluded) != 1 || len(selectWAN(m, h, 4, nil)) != 2 {
+		t.Fatal(h)
+	}
+	round(200, 200, 0)
+	round(200, 200, -1)
+	g.SDWAN.JitterMS = 2
+	for range 24 {
+		for i := range h {
+			h[i].observe(m, m.WANs[i], wanSample{latency: 10 * time.Millisecond}, time.Now())
+		}
+	}
+	g.SDWAN.Strategy = "balance"
+	g.SDWAN.MarginMS = 0
+	if len(selectWAN(m, h, 4, &g)) != 2 {
+		t.Fatal(h)
+	}
+}
+
+func TestSDWANRecoveryAndAlerts(t *testing.T) {
+	g := netconfig.GatewayGroup{Name: "office", Family: 4, SDWAN: &netconfig.SDWAN{Strategy: "balance", Loss: 25}, Members: []netconfig.GatewayMember{{Interface: "a", Tier: 1}, {Interface: "b", Tier: 1}}}
+	m := &netconfig.MultiWAN{Enabled: true, WANs: []netconfig.WAN{{Interface: "a"}, {Interface: "b"}}, Groups: []netconfig.GatewayGroup{g}, FailureCount: 1, RecoveryCount: 2}
+	h := wanHealth{WANStatus: WANStatus{Interface: "a"}}
+	sample := func(err error, want string) {
+		t.Helper()
+		h.observe(m, m.WANs[0], wanSample{err: err, latency: 10 * time.Millisecond}, time.Now())
+		h.Groups = nil
+		if h.sla["office"].eligible {
+			h.Groups = []string{"office"}
+		}
+		if c := sdwanChecks(m, []WANStatus{h.WANStatus}); len(c) != 1 || c[0].State != want {
+			t.Fatal(c, h)
+		}
+	}
+	sample(nil, "unknown")
+	sample(nil, "ok")
+	sample(errors.New("down"), "error")
+	sample(nil, "error")
+	sample(nil, "ok")
+	sample(errors.New("down"), "error")
+	sample(nil, "error")
+	sample(nil, "error")
+	sample(nil, "ok")
+}
+
+func TestSDWANTemplates(t *testing.T) {
+	profiles := sdwanProfiles("../../deploy/integrations/sd-wan.json")
+	if len(profiles) != 3 || profiles[0].Policy.Strategy != "latency" || profiles[2].Policy.Strategy != "balance" {
+		t.Fatal(profiles)
+	}
+	if sdwanProfiles(t.TempDir()) != nil || sdwanProfiles("missing.json") != nil {
+		t.Fatal("plugin marker")
+	}
+}

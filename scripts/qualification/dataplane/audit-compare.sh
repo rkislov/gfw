@@ -15,6 +15,23 @@ cleanup(){
 }
 trap cleanup EXIT
 q=scripts/qualification/dataplane
+profile=${GFW_AUDIT_PROFILE:-smoke}
+size=${GFW_ACL_SIZE:-}
+case "$size" in
+ "") ;;
+ 2000|10000|50000) test "$profile" != smoke || exit 2 ;;
+ *) echo "Use GFW_ACL_SIZE=2000, 10000 or 50000" >&2;exit 2 ;;
+esac
+limits=(--cpus=3 --memory=1g)
+case "$profile" in
+ smoke) ;;
+ udp|dns)
+  cp "${GFW_AUDIT_RULES:?Specify a trusted gzip file of enabled ET Open alert rules}" "$lab/all.rules.gz"
+  gzip -t "$lab/all.rules.gz"
+  limits=(--cpus=6 --memory=5g)
+  ;;
+ *) echo "Unknown GFW_AUDIT_PROFILE: $profile" >&2;exit 2 ;;
+esac
 cp "$q/audit.sh" "$q/audit.py" "$lab"
 GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go test -c -o "$lab/audit.test" "./$q"
 for path in ${GFW_AUDIT_PATHS:-linux vpp dpdk};do
@@ -25,7 +42,7 @@ for path in ${GFW_AUDIT_PATHS:-linux vpp dpdk};do
   sleep .3
  done
  docker exec "$db" clickhouse-client -q 'SELECT version()'
- docker run --rm --network "container:$db" --cpus=3 --memory=1g \
+ docker run --rm --network "container:$db" "${limits[@]}" -e GFW_AUDIT_PROFILE="$profile" -e GFW_ACL_SIZE="$size" \
    --cap-add=NET_ADMIN --cap-add=SYS_ADMIN --cap-add=NET_RAW \
    -e GFW_AUDIT_LAB=isolated -v "$lab:/lab:ro" \
    --entrypoint /bin/bash "$image" /lab/audit.sh "$path"

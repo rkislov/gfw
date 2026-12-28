@@ -1,22 +1,53 @@
 """Validate numbered UDP echoes, TCP, NAT, two blocked probes and the audit log."""
 import json
+import os
 import pathlib
 import select
 import socket
+import struct
 import subprocess
 import sys
 import time
 import urllib.request
 
+PROFILE = os.getenv("GFW_AUDIT_PROFILE", "smoke")
+DNS = PROFILE == "dns"
+PORT = 53 if DNS else 9000
+SCALE = 2000 if PROFILE in ("dns", "udp") else 0
+ACL = int(os.getenv("GFW_ACL_SIZE") or 0)
+if ACL:
+    SCALE = ACL - 1
 COUNT = 20000
 WINDOW = 32
 PAYLOAD = bytes(range(256)) * 4096
 WAN = "198.51.100.2"
 
 
+def datagram(n, response=False):
+    if not DNS:
+        return n.to_bytes(512, "big")
+
+    def pack(*args):
+        return struct.pack("!" + "H" * len(args), *args)
+
+    # EDNS padding keeps queries and replies at the same size as plain UDP.
+    data = pack(n, 0x8180 if response else 0x0100, 1, int(response), 0, 1)
+    data += b"\x05audit\x07example\x00" + pack(1, 1)
+    if response:
+        data += pack(0xc00c, 1, 1, 0, 60, 4) + bytes([192, 0, 2, 22])
+    pad = 512 - len(data) - 15
+    return data + b"\x00" + pack(41, 1232, 0, 0, pad + 4, 12, pad) + bytes(pad)
+
+
+def number(data, response=False):
+    n = int.from_bytes(data[:2] if DNS else data, "big")
+    assert data == datagram(n, response)
+    return n
+
+
 def server():
     listeners = []
-    for port in (9000, 9001, 9002):
+    for port in (PORT, 9001, 9002):
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.bind((WAN, port))
         listeners.append(s)
@@ -27,12 +58,13 @@ def server():
     pathlib.Path("/tmp/listening").touch()
     seen = set()
     for seq in range(COUNT):
-        ready, _, _ = select.select(listeners, [], [], 5)
+        ready, _, _ = select.select(listeners, [], [], 90 if ACL and seq == 0 else 15)
         assert ready == listeners[:1], ("missing or prohibited packet", seq)
         data, peer = ready[0].recvfrom(1500)
         assert peer[0] == "198.51.100.1"
-        seen.add(int.from_bytes(data, "big"))
-        ready[0].sendto(data, peer)
+        n = number(data)
+        seen.add(n)
+        ready[0].sendto(datagram(n, True), peer)
     assert seen == set(range(COUNT))
     with stream.accept()[0] as conn:
         conn.settimeout(6)
@@ -67,15 +99,33 @@ def client():
         s.settimeout(2)
         s.sendto(b"deny", (WAN, 9001))
         s.sendto(b"audit-deny", (WAN, 9002))
+        for idx in range(SCALE):
+            s.sendto(b"blocked-rule-probe", (WAN, 10000 + idx))
+            if idx % 16 == 15:
+                time.sleep(.007)
+        sockets = []
         start = time.monotonic()
         for base in range(0, COUNT, WINDOW):
-            pending = {n.to_bytes(512, "big") for n in range(base, min(COUNT, base + WINDOW))}
-            for data in pending:
-                s.sendto(data, (WAN, 9000))
+            sender = s
+            if SCALE:
+                # Keep each source port bound until the last window completes.
+                sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sockets.append(sender)
+                sender.settimeout(6)
+            pending = set(range(base, min(COUNT, base + WINDOW)))
+            # Send all IDs, including 0x0400, in a fixed order. With 0x0400
+            # first, Suricata 8.0.3 detects DCE/RPC on this DNS flow.
+            for n in sorted(pending, reverse=True):
+                sender.sendto(datagram(n), (WAN, PORT))
             while pending:
-                reply, addr = s.recvfrom(1500)
-                assert addr == (WAN, 9000)
-                pending.remove(reply)
+                try:
+                    reply, addr = sender.recvfrom(1500)
+                except TimeoutError as exc:
+                    raise AssertionError(("missing replies", base, sorted(pending))) from exc
+                assert addr == (WAN, PORT)
+                pending.remove(number(reply, True))
+        for sender in sockets:
+            sender.close()
         print("echoes", COUNT, "elapsed_s", round(time.monotonic() - start, 3))
 
     with socket.create_connection((WAN, 8443), timeout=6) as conn:
@@ -112,15 +162,48 @@ def verify():
     print("independent counters", counts)
     assert counts["echo"] == COUNT + 1 and counts["denied"] == 1
     assert counts["stream"] > 0 and counts["replies"] > COUNT
-    assert counts["inspected"] == counts["stream"] + counts["echo"] + counts["replies"] - counts["web_replies"]
+    assert counts["inspected"] == counts["stream"] + counts["echo"] + (SCALE if ACL else 0) + counts["replies"] - counts["web_replies"]
     assert 0 < counts["files"] < counts["web"] + counts["web_replies"]
     assert counts["delivered"] < counts["inspected"] + counts["files"] - 1
     def query(sql):
         with urllib.request.urlopen("http://127.0.0.1:8123/", (sql+" FORMAT JSONEachRow").encode(), timeout=6) as response:
             return [json.loads(line) for line in response]
-    rows = query("""SELECT kind, direction, rule,action,count() AS n,uniqExact(event_id) AS ids
+    if ACL:
+        expected = set(range(10031, 10000 + SCALE, 32))
+        sink = json.loads(subprocess.check_output(["ip", "netns", "exec", "wan", "nft", "-j", "list", "table", "inet", "sink"]))
+        received = set()
+        packets = 0
+        for item in sink["nftables"]:
+            for v in item.get("set", {}).get("elem", []):
+                received.add(v if isinstance(v, int) else v["elem"]["val"])
+            for expr in item.get("rule", {}).get("expr", []):
+                if "counter" in expr:
+                    packets += expr["counter"]["packets"]
+        print("ACL receiver", packets, "expected", len(expected), "mismatch", sorted(received ^ expected)[:10])
+        assert packets == len(expected) and received == expected
+        result = query("""SELECT count() AS n, uniqExact(dport) AS ports,
+          countIf(rule!=concat('acl',leftPad(toString(dport-10000),5,'0'))) AS wrong
+          FROM gfw_traffic_v1 WHERE kind='packet' AND direction='original'
+          AND proto=17 AND dport BETWEEN 10000 AND 59999""")[0]
+        print("ACL coverage", result)
+        assert int(result["ports"]) == int(result["n"]) == counts["scale"] == SCALE
+        assert int(result["wrong"]) == 0
+        assert int(query("""SELECT count() AS n FROM gfw_traffic_v1 WHERE kind='packet' AND proto=17 AND
+         ((direction='reply' AND rule='pass-lan') OR (direction='original' AND rule='pass-wan' AND dport<10000))""")[0]["n"]) == 2*COUNT+2
+    rows = query("""SELECT kind, direction, if(kind='packet','',rule) AS matched,action,count() AS n,uniqExact(event_id) AS ids
              FROM gfw_traffic_v1 WHERE kind='packet' OR (kind='rule' AND direction IN ('forward','reply'))
-             GROUP BY kind,direction,rule,action""")
+             GROUP BY kind,direction,matched,action""")
+    for r in rows:
+        r["rule"] = r.pop("matched")
+    if ACL:
+        assert not any(r["rule"].startswith("scale") for r in rows)
+    checks = [r for r in rows if r["rule"].startswith("scale")]
+    rows = [r for r in rows if not r["rule"].startswith("scale")]
+    assert len(checks) == (0 if ACL else counts["scale"]) and counts["scale"] == SCALE
+    assert {r["rule"] for r in checks} == {f"scale{i:04d}" for i in range(0 if ACL else SCALE)}
+    assert all(int(r["n"]) == 1 and r["action"] == "drop" for r in checks)
+    if not ACL:
+        print("verified deny rules", len(checks))
     assert all(r["n"] == r["ids"] for r in rows)
     actual = {(r["kind"],r["direction"],r["rule"],r["action"]): int(r["n"]) for r in rows}
     print("ClickHouse", actual)
@@ -132,19 +215,35 @@ def verify():
     assert int(sequence["first_id"]) == 1
     assert int(sequence["last_id"]) == int(sequence["n"]) == int(sequence["ids"])
     assert actual == {("rule","forward","deny","drop"): 1,
-                      ("rule","forward","echo","accept"): counts["echo"],
+                      ("rule","forward","echo","accept"): counts["echo"] + (SCALE if ACL else 0),
                       ("rule","forward","stream","accept"): counts["stream"],
                       ("rule","reply","echo","accept"): COUNT,
                       ("rule","reply","stream","accept"): counts["replies"]-COUNT-counts["web_replies"],
                       ("rule","forward","web","accept"): counts["web"],
                       ("rule","reply","web","accept"): counts["web_replies"],
-                      ("packet","original","","observed"): counts["echo"]+counts["stream"]+counts["web"]+1,
+                      ("packet","original","","observed"): counts["echo"]+counts["stream"]+counts["web"]+1+SCALE,
                       ("packet","reply","","observed"): counts["replies"]}
-    assert int(query("""SELECT count() AS n FROM gfw_traffic_v1 WHERE kind='rule'
+    assert int(query(f"""SELECT count() AS n FROM gfw_traffic_v1 WHERE kind='rule'
         AND rule='echo' AND direction='reply' AND src='198.51.100.2' AND dst='192.0.2.2'
-        AND sport=9000 AND flow_id!=''""")[0]["n"]) == COUNT
+        AND sport={PORT} AND flow_id!=''""")[0]["n"]) == COUNT
     assert int(query("""SELECT count() AS n FROM gfw_traffic_v1 WHERE kind='rule'
         AND direction='nat' AND action='masquerade' AND nat=1""")[0]["n"]) > 0
+
+    if DNS:
+        # nDPI records the decision once per conntrack flow, even if a cached
+        # decision covers multiple requests. Match every packet to its flow.
+        coverage = query("""SELECT count() AS flows, sum(p) AS packets,
+              countIf(id='' OR p=0 OR decisions!=1) AS bad
+            FROM (
+              SELECT splitByChar('|',flow_id)[1] AS id,
+                     countIf(kind='packet') AS p,
+                     countIf(kind='l7' AND splitByChar('|',flow_id)[3]='DNS' AND action='log') AS decisions
+              FROM gfw_traffic_v1 WHERE proto=17 AND dport=53
+                AND ((kind='packet' AND direction='original') OR (kind='l7' AND rule='echo'))
+              GROUP BY id
+            )""")[0]
+        print("DNS coverage", coverage)
+        assert int(coverage["packets"]) == COUNT and int(coverage["bad"]) == 0
 
 
 if __name__ == "__main__":

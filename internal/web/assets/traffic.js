@@ -213,6 +213,8 @@ async function refreshTraffic() {
         const a = agent.audit;
         parts.push('Обработчик аудита ' + (a.ready ? 'готов' : 'недоступен'),
           'Записано пакетов на диск ' + trafficNumber(a.committed),
+          'Прямые / ответные ' + trafficNumber(a.original || 0) + ' / ' + trafficNumber(a.reply || 0),
+          'Пакетов в транзакции в среднем ' + (a.batches ? (a.committed/a.batches).toLocaleString('ru-RU',{maximumFractionDigits:1}) : '—'),
           'Отклонено при записи ' + trafficNumber(a.rejected),
           'Потери NFQUEUE аудита ' + trafficNumber(a.kernel_drops),
           'Ошибки аудита ' + trafficNumber(a.errors));

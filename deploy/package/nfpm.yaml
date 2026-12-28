@@ -23,6 +23,8 @@ contents:
     dst: /usr/share/gfw/plugins/gfw-qemu-guest-agent.__GFW_FORMAT__
   - src: __GFW_BIN_DIR__/gfw-open-vm-tools.__GFW_FORMAT__
     dst: /usr/share/gfw/plugins/gfw-open-vm-tools.__GFW_FORMAT__
+  - src: __GFW_BIN_DIR__/gfw-sd-wan.__GFW_FORMAT__
+    dst: /usr/share/gfw/plugins/gfw-sd-wan.__GFW_FORMAT__
   - src: __GFW_BIN_DIR__/gfw-frr.__GFW_FORMAT__
     dst: /usr/share/gfw/plugins/gfw-frr.__GFW_FORMAT__
   - src: __GFW_BIN_DIR__/gfw-ndpi.__GFW_FORMAT__

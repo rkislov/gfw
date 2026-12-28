@@ -8,13 +8,15 @@ import (
 )
 
 // InlinePlan is for an isolated fabric namespace. Linux owns routing,
-// conntrack and every verdict. Each xconnect ends on the same side of
+// conntrack and mandatory security checks. Optional egress ACLs can only
+// reject more packets. Each xconnect ends on the same side of
 // the firewall. Neither VPP nor a missing worker can bridge LAN to WAN.
 type InlinePlan struct {
 	NFT      string
 	Startup  string
 	Commands []string
 	Activate []string
+	Egress   []ACLStep `json:",omitempty"`
 }
 
 func CompileInline(engine string, c policy.Config, s policy.Safety, rev int64) (InlinePlan, error) {
@@ -60,6 +62,42 @@ func CompileInline(engine string, c policy.Config, s policy.Safety, rev int64) (
 			pair(fmt.Sprintf("memif1/%d", 2*i+1), "host-"+side+"f")
 		} else {
 			pair("host-"+side+"p", "host-"+side+"f")
+		}
+	}
+	return p, nil
+}
+
+// ACLStep requires a fresh VPP instance. Check the returned index, list
+// length and binding for each step before running Activate.
+type ACLStep struct {
+	Side   string
+	Index  int
+	Count  int
+	Create string
+	Attach string
+}
+
+// WithACLs compiles both egress legs or returns no usable plan.
+func (p InlinePlan) WithACLs(wan, lan *PortACL) (InlinePlan, error) {
+	if p.NFT == "" || len(p.Egress) != 0 || strings.Contains(p.NFT, "table inet audit_acl ") ||
+		wan == nil || lan == nil || len(wan.ordered) == 0 || len(lan.ordered) == 0 {
+		return InlinePlan{}, fmt.Errorf("требуется новый план с аудитом и обе ACL")
+	}
+	if p.Startup == "" {
+		p.NFT += "\ntable inet audit_acl { chain denied { counter drop; }\n chain leg { type filter hook postrouting priority 110; policy accept; }\n}\n"
+	} else {
+		p.Startup = strings.Replace(p.Startup, "plugin default { disable }", "plugin default { disable } plugin acl_plugin.so { enable }", 1)
+	}
+	for i, acl := range []*PortACL{wan, lan} {
+		side := []string{"wan", "lan"}[i]
+		if p.Startup == "" {
+			body, err := acl.NFT(side + "0")
+			if err != nil {
+				return InlinePlan{}, err
+			}
+			p.NFT += body
+		} else {
+			p.Egress = append(p.Egress, ACLStep{Side: side, Index: i, Count: len(acl.ordered) + 3, Create: acl.VPP(), Attach: fmt.Sprintf("set acl-plugin interface host-%sf input acl %d", side, i)})
 		}
 	}
 	return p, nil

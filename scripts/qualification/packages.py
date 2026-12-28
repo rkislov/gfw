@@ -22,13 +22,20 @@ def metadata(path):
         text=True).split())
 
 
-def unpack(core, target):
+def plugins_for(version):
+    dev = re.fullmatch(r"0\.22\.7-dev\.(\d+)(?:\.\d+)*", version)
+    if version == "0.22.7" or dev and int(dev[1]) < 117:
+        return PLUGINS
+    return PLUGINS + ("sd-wan",)
+
+
+def unpack(core, target, plugins):
     if core.suffix == ".deb":
         subprocess.run(["dpkg-deb", "-x", core, target], check=True)
     else:
         with subprocess.Popen(["rpm2cpio", core], stdout=subprocess.PIPE) as archive:
             subprocess.run(["cpio", "-idm", "--quiet", "./usr/sbin/gfw-agent",
-                            *("./usr/share/gfw/plugins/gfw-" + name + ".rpm" for name in PLUGINS)],
+                            *("./usr/share/gfw/plugins/gfw-" + name + ".rpm" for name in plugins)],
                            stdin=archive.stdout, cwd=target, check=True)
             if archive.wait():
                 raise ValueError(f"{core}: rpm2cpio failed")
@@ -38,6 +45,7 @@ def verify(root):
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-(?:dev|rc)\.[0-9.]+)?", root.name):
         raise ValueError("expected dist/vVERSION")
     version = root.name[1:]
+    plugins = plugins_for(version)
     expected = set()
     for distro in ("ubuntu26.04", "altp10", "altp11"):
         deb = distro.startswith("ubuntu")
@@ -59,10 +67,10 @@ def verify(root):
                 expected.add(package)
             core = root / ("gfw" + suffix)
             with tempfile.TemporaryDirectory() as temp:
-                unpack(core, temp)
+                unpack(core, temp, plugins)
                 usr = Path(temp) / "usr"
                 agent = (usr / "sbin/gfw-agent").read_bytes()
-                for plugin in PLUGINS:
+                for plugin in plugins:
                     name = "gfw-" + plugin
                     embedded = usr / "share/gfw/plugins" / (name + core.suffix)
                     check(embedded, name)

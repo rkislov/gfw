@@ -633,11 +633,25 @@
  <button class="control primary">Готово</button></form>
 </section>
 <section data-view="wanGroups" class="module-panel">
- <h2>Группы шлюзов</h2><div id="wan-groups"></div>
- <p class="wan-hint">Сначала используется уровень 1. Внутри уровня трафик распределяется по весу. Если все шлюзы уровня недоступны, подключается следующий уровень. Без доступных шлюзов группы выход через неё закрыт.</p>
+ <h2>Группы шлюзов</h2>
+ <p class="wan-hint" id="sdwan-status" role="status"></p>
+ <div id="wan-groups"></div>
+ <p class="wan-hint">Сначала используется уровень 1. Внутри уровня каналы выбираются по весу или по задержке, если включён SD-WAN. Если все шлюзы уровня недоступны, подключается следующий уровень. Без доступных шлюзов группы выход через неё закрыт.</p>
  <form id="wan-group-form" class="grid gap-4 sm:grid-cols-2">
  <label>Группа<input name="name" required maxlength="48" placeholder="Каналы офиса"></label>
  <label>Семейство<select name="family"><option value="4">IPv4</option><option value="6">IPv6</option></select></label>
+ <label class="sm:col-span-2" id="sdwan-presets" hidden>Шаблон SLA<select id="sdwan-preset"></select></label>
+ <label class="sm:col-span-2">SD-WAN · Выбор канала
+ <select name="strategy"><option value="">По уровням и весам</option><option value="latency">Минимальная задержка в пределах SLA</option><option value="balance">Балансировка в пределах SLA</option></select></label>
+ <fieldset id="sdwan-options" class="sm:col-span-2" hidden>
+ <legend>Требования к качеству канала</legend>
+ <p class="wan-hint">Выберите минимум два шлюза. Ноль отключает порог. При нарушении SLA действуют счётчики отказов и восстановления Multi-WAN. Если нет подходящего канала, выход через группу закрыт.</p>
+ <div class="grid gap-4 sm:grid-cols-2">
+ <label>Средняя задержка до, мс<input name="latency_ms" type="number" min="0" max="5000" value="0"></label>
+ <label>Джиттер до, мс<input name="jitter_ms" type="number" min="0" max="5000" value="0"></label>
+ <label>Потери до, %<input name="loss_percent" type="number" min="0" max="100" value="0"></label>
+ <label>Преимущество для переключения, мс<input name="margin_ms" type="number" min="0" max="5000" value="0"></label>
+ </div></fieldset>
  <div id="wan-members" class="sm:col-span-2 grid gap-3 sm:grid-cols-2"></div>
  <button class="control primary">Готово</button></form>
 </section>

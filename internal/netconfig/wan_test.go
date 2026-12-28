@@ -59,3 +59,17 @@ func TestDynamicWAN(t *testing.T) {
 		t.Fatal("mismatched metric")
 	}
 }
+
+func TestSDWANConfig(t *testing.T) {
+	c := Config{MultiWAN: &MultiWAN{TimeoutMillis: 1000, WANs: []WAN{{Interface: "a"}, {Interface: "b"}}, Groups: []GatewayGroup{{Name: "sla", Family: 4, Members: []GatewayMember{{"a", 1}, {"b", 1}}, SDWAN: &SDWAN{Strategy: "latency", MarginMS: 5}}}}}
+	if err := c.MultiWAN.validatePolicy(); err != nil || !c.MultiWAN.UsesSDWAN() {
+		t.Fatal(err)
+	}
+	for _, bad := range []SDWAN{{}, {Strategy: "balance", MarginMS: 1}, {Strategy: "latency", JitterMS: -1}, {Strategy: "latency", Loss: 101}, {Strategy: "latency", LatencyMS: 1001}} {
+		cp := Canonical(c)
+		*cp.MultiWAN.Groups[0].SDWAN = bad
+		if cp.MultiWAN.validatePolicy() == nil || c.MultiWAN.validatePolicy() != nil {
+			t.Fatal(bad)
+		}
+	}
+}

@@ -21,13 +21,14 @@ import (
 var exporterSHA string // digest of the package bundled with gfw-agent
 
 var vppSHA, dpdkSHA,
-	nginxSHA, haproxySHA, qemuSHA, vmwareSHA, nutSHA, ndpiSHA, frrSHA string
+	nginxSHA, haproxySHA, qemuSHA, vmwareSHA, nutSHA, ndpiSHA, frrSHA, sdwanSHA string
 
 // Only these packages may be requested through the privileged updater.
 var bundled = map[string]*string{
-	"dpdk":  &dpdkSHA,
-	"vpp":   &vppSHA,
-	"nginx": &nginxSHA, "haproxy": &haproxySHA, "prometheus": &exporterSHA,
+	"sd-wan": &sdwanSHA,
+	"dpdk":   &dpdkSHA,
+	"vpp":    &vppSHA,
+	"nginx":  &nginxSHA, "haproxy": &haproxySHA, "prometheus": &exporterSHA,
 	"qemu-guest-agent": &qemuSHA, "open-vm-tools": &vmwareSHA, "nut": &nutSHA, "ndpi": &ndpiSHA, "frr": &frrSHA,
 }
 
@@ -35,7 +36,7 @@ func (pm packageManager) engine(id string) string {
 	switch id {
 	case "dpdk":
 		return "dpdk-dev"
-	case "prometheus":
+	case "prometheus", "sd-wan":
 		return ""
 	case "ndpi":
 		if pm.ubuntu {
@@ -174,7 +175,7 @@ func (m *manager) serviceInfo() (serviceView, error) {
 	if err != nil {
 		return view, err
 	}
-	for _, id := range []string{"nginx", "haproxy", "prometheus", "qemu-guest-agent", "open-vm-tools", "nut", "ndpi", "dpdk", "vpp", "frr"} {
+	for _, id := range []string{"nginx", "haproxy", "prometheus", "qemu-guest-agent", "open-vm-tools", "nut", "ndpi", "dpdk", "vpp", "frr", "sd-wan"} {
 		entry := serviceEntry{ID: id, Installed: pkgs["gfw-"+id], Engine: pkgs[pm.engine(id)], Release: m.Current.Version}
 		entry.Upgradeable, entry.Conflict = pluginUpdate(m.Current, entry.Installed)
 		if pm.guestUnit(id) != "" {
@@ -225,7 +226,9 @@ func (m *manager) startServiceTask(id string, action string, actor string) error
 		var msg string
 		var err error
 		if action == "/plugins/remove" {
-			if id == "frr" {
+			if id == "sd-wan" {
+				msg, err = removeSDWAN(pm)
+			} else if id == "frr" {
 				msg, err = removeFRR(pm)
 			} else if id == "ndpi" {
 				msg, err = removeNDPI(pm)

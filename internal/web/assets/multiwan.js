@@ -2,6 +2,9 @@
 
 function renderWANStatus(state) {
   const values = state?.multi_wan || [];
+  $('sdwan-status').textContent = !state ? 'Нет связи с агентом' : state.sd_wan_installed ?
+    'SD-WAN установлен. Задайте SLA при создании или изменении группы.' :
+    'Для выбора по качеству канала установите SD-WAN в системных плагинах.';
   const labels = {checking:'Проверка', healthy:'Доступен', degraded:'Нестабилен', down:'Недоступен'};
   const number = value => value.toLocaleString('ru-RU',{maximumFractionDigits:1});
   for (const id of ['multiwan-status','overview-wan']) {
@@ -12,15 +15,17 @@ function renderWANStatus(state) {
       const detail = node('div','');
       detail.append(badge);
       if (w.error) detail.append(node('small',w.error));
+      if(w.sla_excluded?.length) detail.append(node('small','Вне SLA или ожидание замеров · '+w.sla_excluded.join(', ')));
       const roles = [...(w.active ? ['По умолчанию'] : []), ...(w.groups || [])];
       const role = roles.join(', ') || (w.state==='down'||state.wan_error ? '—' : 'Резерв');
       return [title,detail,role,w.latency_ms ? number(w.latency_ms)+' мс' : '—',
+        w.samples ? number(w.mean_ms || 0)+' / '+number(w.jitter_ms || 0)+' мс' : '—',
         w.samples ? number(w.loss_percent)+'%' : '—',
         w.samples ? new Date(w.checked_at).toLocaleTimeString('ru-RU') : '—'];
     });
     const empty = !state ? 'Нет связи с агентом' : state.confirmed?.multi_wan?.enabled ? 'Ожидается проверка' : 'Multi-WAN выключен';
     if (!rows.length) $(id).replaceChildren(node('p',empty,'wan-hint'));
-    else policyTable(id,['Шлюз','Состояние','Активные маршруты','Задержка','Потери TCP','Проверка'],rows,'');
+    else policyTable(id,['Шлюз','Состояние','Активные маршруты','Задержка','Средняя / джиттер','Потери TCP','Проверка'],rows,'');
     if (state?.wan_error) $(id).prepend(node('p',state.wan_error,'text-red-700 text-sm'));
   }
 }
@@ -49,6 +54,29 @@ for (const key of wanFields) $('multiwan-'+key).addEventListener('change',()=>{
   networkMarkDirty();
 });
 
+function sdwanFields() {
+  const f=wanGroup.elements;
+  $('sdwan-options').hidden=!f.strategy.value;
+  for(const name of ['latency_ms','jitter_ms','loss_percent','margin_ms']){
+    const input=f[name];
+    input.disabled=!f.strategy.value || (name==='margin_ms' && f.strategy.value!=='latency');
+    if(name!=='loss_percent') input.max=$('multiwan-timeout').value || '5000';
+  }
+}
+wanGroup.elements.strategy.onchange=sdwanFields;
+function sdwanPresets(){
+  const list=$('sdwan-preset'), profiles=networkState?.sd_wan_profiles||[];
+  $('sdwan-presets').hidden=!profiles.length;
+  list.replaceChildren(new Option('Выберите для заполнения полей',''),...profiles.map(({name},i)=>new Option(name,String(i))));
+  list.onchange=()=>{
+    if(!list.value)return;
+    const p=profiles[Number(list.value)].policy, f=wanGroup.elements;
+    f.strategy.value=p.strategy;
+    for(const k of ['latency_ms','jitter_ms','loss_percent','margin_ms']) f[k].value=p[k]||0;
+    sdwanFields();
+    list.value='';
+  };
+}
 function wanMembers(group) {
   const members=(wanConfig().wans||[]).filter(w=>wanFamily(w)===+wanGroup.elements.family.value);
   const fields=members.map(w=>{
@@ -102,7 +130,14 @@ function prepareWAN(form,index=-1) {
     if(form.elements[k]) form.elements[k].value=Array.isArray(v)?v.join('\n'):v;
   }
   if(form===wanGateway) form.elements.interface.onchange();
-  if(form===wanGroup) wanMembers(item);
+  if(form===wanGroup) {
+    for(const [k,v] of Object.entries(item?.sd_wan||{})) if(form.elements[k]) form.elements[k].value=v;
+    for(const opt of form.elements.strategy.options) opt.disabled=!!opt.value && !networkState?.sd_wan_installed;
+    form.elements.strategy.disabled=!networkState?.sd_wan_installed && !item?.sd_wan;
+    sdwanPresets();
+    sdwanFields();
+    wanMembers(item);
+  }
   if(form===wanRule) wanPort();
   if(index>=0) showEditor(form.id);
 }
@@ -132,9 +167,13 @@ for (const [form,id,label] of [[wanGateway,'multiwan-list','Шлюз'],[wanGroup
       if(!name||m.groups.some((g,j)=>j!==i&&g.name===name)) return message('Укажите уникальное имя группы.');
       const members=[...$('wan-members').querySelectorAll('select')].filter(s=>+s.value).map(s=>({interface:s.dataset.interface,tier:+s.value}));
       if(!members.length) return message('Назначьте уровень хотя бы одному шлюзу.');
+      const strategy=form.elements.strategy.value;
+      if(strategy && !networkState?.sd_wan_installed) return message('Установите плагин SD-WAN или выберите режим по уровням и весам.');
+      if(strategy && members.length<2) return message('Для SD-WAN выберите не менее двух шлюзов.');
+      const sd_wan=strategy ? {strategy,latency_ms:+f.latency_ms,jitter_ms:+f.jitter_ms,loss_percent:+f.loss_percent,margin_ms:Number(f.margin_ms||0)} : undefined;
       const old=m.groups[i];
       if(old) m.policies=m.policies.map(r=>r.group===old.name?{...r,group:name}:r);
-      set(m.groups,{name,family:+f.family,members});
+      set(m.groups,{name,family:+f.family,members,sd_wan});
     } else {
       set(m.policies,{...f,source:f.source.trim(),destination:f.destination.trim(),port:Number(f.port||0)});
     }
@@ -155,8 +194,9 @@ function renderWANConfig(m) {
   policyTable('multiwan-list',['Название','Интерфейс','Шлюз','Метрика','Вес','Узлы TCP','Действия'],(m.wans||[]).map((w,i)=>
     [w.name||w.interface,w.interface,w.gateway,String(w.metric),String(w.weight),w.targets.join(', '),actions('wans',i,w.name||w.interface,wanGateway)]
   ),'Добавьте шлюз для каждого канала.');
-  policyTable('wan-groups',['Название','Семейство','Уровни по приоритету','Действия'],(m.groups||[]).map((g,i)=>
-    [g.name,'IPv'+g.family,[...g.members].sort((a,b)=>a.tier-b.tier).map(v=>v.tier+' · '+v.interface).join('     '),actions('groups',i,g.name,wanGroup)]
+  policyTable('wan-groups',['Название','Семейство','Уровни по приоритету','SD-WAN','Действия'],(m.groups||[]).map((g,i)=>
+    [g.name,'IPv'+g.family,[...g.members].sort((a,b)=>a.tier-b.tier).map(v=>v.tier+' · '+v.interface).join('     '),
+      g.sd_wan ? [g.sd_wan.strategy==='balance'?'Балансировка':'Минимальная задержка',g.sd_wan.latency_ms&&'RTT ≤ '+g.sd_wan.latency_ms+' мс',g.sd_wan.jitter_ms&&'Джиттер ≤ '+g.sd_wan.jitter_ms+' мс',g.sd_wan.loss_percent&&'Потери ≤ '+g.sd_wan.loss_percent+'%'].filter(Boolean).join(' · ') : 'Выкл.',actions('groups',i,g.name,wanGroup)]
   ),'Одинаковый уровень объединяет каналы для балансировки.');
   policyTable('wan-rules',['Порядок','Вход','Источник','Назначение','Протокол','Группа','Действия'],(m.policies||[]).map((r,i)=>{
     const order=node('div','','row-actions');

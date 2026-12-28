@@ -61,6 +61,37 @@ await p.evaluate(()=>api('/network/plan',{method:'POST',body:JSON.stringify(netw
 await shot('routing-bgp');
 for(const k of ['ospf','ospf6','rip','isis','bfd','routeMaps','routeDiag'])await go(k);
 await p.evaluate(async()=>{networkDirty=false;await refreshNetwork()});
+await go('wanGroups');
+await p.waitForFunction(()=>!!networkSnapshot && !!networkState);
+const templates=JSON.parse(fs.readFileSync(path.join(__dirname,'../../deploy/integrations/sd-wan.json'),'utf8'));
+await p.route('**/api/v1/network/state',async route=>{
+ const response=await route.fetch();
+ await route.fulfill({response,json:{...await response.json(),sd_wan_installed:true,sd_wan_profiles:templates}});
+});
+await p.evaluate(async()=>{
+  await networkPoll();
+  networkSnapshot.config.multi_wan={...readWAN(),groups:[],policies:[],wans:['wan0','wan1'].map((name,i)=>({
+    name,interface:name,gateway:i?'198.51.100.1':'192.0.2.1',metric:100+i,weight:1,targets:['203.0.113.1:443']
+  }))};
+  networkMarkDirty();
+  networkRender();
+});
+await click('[aria-label="Добавить · Группа шлюзов"]');
+await fill('#wan-group-form [name=name]','voice');
+for(const id of ['wan0','wan1'])await p.selectOption('#wan-members [data-interface='+id+']','1');
+await p.selectOption('#sdwan-preset','0');
+await shot('sdwan');
+await click('#wan-group-form button');
+assert.deepEqual(await p.evaluate(()=>networkSnapshot.config.multi_wan.groups[0].sd_wan),templates[0].policy);
+await click('#wan-groups tbody button');
+assert.equal(await p.inputValue('#wan-group-form [name=jitter_ms]'),'20');
+await p.selectOption('#sdwan-preset','2');
+assert(await p.isDisabled('#wan-group-form [name=margin_ms]'));
+await click('#wan-group-form button');
+assert.match(await p.innerText('#wan-groups'),/Балансировка.*20%/);
+await p.unroute('**/api/v1/network/state');
+await p.evaluate(async()=>{networkDirty=false;await refreshNetwork()});
+console.log('SD-WAN templates and group editor OK');
 await go('dnsForward');
 await p.waitForFunction(()=>!!servicesSnapshot);
 await click('[aria-label="Добавить · Зона пересылки"]');

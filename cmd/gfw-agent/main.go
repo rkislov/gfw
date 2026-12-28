@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/rkislov/gfw/internal/identity"
 	"github.com/rkislov/gfw/internal/tuning"
+	"io"
 	"log"
 	"log/slog"
 	"net"
@@ -45,6 +46,10 @@ func main() {
 			log.Fatal("usage: gfw-agent inline-plan linux|vpp|dpdk < request.json")
 		}
 		var req struct {
+			Egress *struct {
+				WAN []policy.Rule `json:"wan"`
+				LAN []policy.Rule `json:"lan"`
+			} `json:"egress"`
 			Config   policy.Config `json:"config"`
 			Revision int64         `json:"revision"`
 			LAN      string        `json:"lan"`
@@ -55,9 +60,26 @@ func main() {
 		if err := dec.Decode(&req); err != nil {
 			log.Fatal(err)
 		}
+		if dec.Decode(new(any)) != io.EOF {
+			log.Fatal("expected one inline plan request")
+		}
 		plan, err := dataplane.CompileInline(os.Args[2], req.Config, policy.Safety{LANInterface: req.LAN, ManagementPort: req.Port}, req.Revision)
 		if err != nil {
 			log.Fatal(err)
+		}
+		if req.Egress != nil {
+			wan, e := dataplane.CompilePortACL(req.Egress.WAN)
+			if e != nil {
+				log.Fatal("WAN ", e)
+			}
+			lan, e := dataplane.CompilePortACL(req.Egress.LAN)
+			if e != nil {
+				log.Fatal("LAN ", e)
+			}
+			plan, err = plan.WithACLs(wan, lan)
+			if err != nil {
+				log.Fatal(err)
+			}
 		}
 		if err = json.NewEncoder(os.Stdout).Encode(plan); err != nil {
 			log.Fatal(err)

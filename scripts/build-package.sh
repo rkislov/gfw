@@ -2,7 +2,7 @@
 set -eu
 cd "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 gfw_arch=${GFW_PACKAGE_ARCH:-$(go env GOARCH)}
-gfw_version=${GFW_PACKAGE_VERSION:-0.22.7-dev.112}
+gfw_version=${GFW_PACKAGE_VERSION:-0.22.7-dev.118}
 gfw_build=${GFW_PACKAGE_RELEASE:-1}
 case "$gfw_build" in ''|0*|*[!0-9]*) echo 'Invalid package release' >&2; exit 1;; esac
 gfw_target=${1:-altp10}
@@ -74,19 +74,23 @@ for engine in nginx haproxy; do
     plugin_flags="$plugin_flags -X github.com/rkislov/gfw/internal/update.${engine}SHA=${hash%% *}"
 done
 # Separate opt-in packages depend on vendor-maintained tools, never on a mirror executable.
-for integration in dpdk vpp qemu-guest-agent open-vm-tools nut ndpi frr; do
+for integration in dpdk vpp qemu-guest-agent open-vm-tools nut ndpi frr sd-wan; do
     dependency=$integration
     case "$integration" in
         qemu-guest-agent) key=qemu ;;
         open-vm-tools) key=vmware ;;
         dpdk) key=dpdk; dependency="dpdk-dev" ;;
         vpp) key=vpp; dependency="vpp, vpp-plugin-core, vpp-plugin-dpdk" ;;
+        sd-wan) key=sdwan; dependency=iproute2 ;;
         frr) key=frr ;;
         ndpi) key=ndpi; dependency="libndpi.so.4.2()(64bit), python3"; if [ "$gfw_format" = deb ]; then dependency="libndpi4.2t64, python3"; fi ;;
         nut) key=nut; if [ "$gfw_format" = deb ]; then dependency=nut-client; fi ;;
     esac
     sed -e "s/__GFW_ARCH__/$gfw_arch/g" -e "s/__GFW_VERSION__/$gfw_version/g" -e "s/__GFW_RELEASE__/$gfw_release/g" \
         -e "s/__ID__/$integration/g" -e "s/__DEPENDENCY__/$dependency/g" deploy/integrations/nfpm.yaml > "$gfw_stage/$integration.yaml"
+    if [ "$integration" = sd-wan ]; then
+        printf '  - src: ./deploy/integrations/sd-wan.json\n    dst: /usr/share/gfw/integrations/sd-wan/profiles.json\n' >> "$gfw_stage/$integration.yaml"
+    fi
     if [ "$integration" = frr ] && [ "$gfw_format" = deb ]; then
         printf "\nscripts:\n  postinstall: deploy/integrations/frr-apparmor\n  preremove: deploy/integrations/frr-apparmor\n" >> "$gfw_stage/$integration.yaml"
     fi

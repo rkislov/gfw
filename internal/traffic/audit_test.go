@@ -23,6 +23,9 @@ func TestPacketProtection(t *testing.T) {
 	if err := c.CommitPackets(ctx, []Event{{Direction: "original"}, {Direction: "reply"}}); err != nil {
 		t.Fatal(err)
 	}
+	if s := c.PacketAuditStats(); s.Original != 1 || s.Reply != 1 || s.Committed != 2 || s.Batches != 1 {
+		t.Fatalf("committed counters %+v", s)
+	}
 	c.db.Close()
 	c.reader.Close()
 	c = open()
@@ -31,8 +34,11 @@ func TestPacketProtection(t *testing.T) {
 	if err := c.appendBatch(ctx, make([]Event, 9998), true); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.CommitPackets(ctx, []Event{{}}); !errors.Is(err, errAwaitExport) {
+	if err := c.CommitPackets(ctx, []Event{{Direction: "reply"}}); !errors.Is(err, errAwaitExport) {
 		t.Fatal(err)
+	}
+	if s := c.PacketAuditStats(); s.Rejected != 1 || s.Committed != 0 || s.Reply != 0 || s.Batches != 0 {
+		t.Fatalf("failed commit counted %+v", s)
 	}
 	if err := c.appendBatch(ctx, []Event{{Kind: "rule"}}, false); !errors.Is(err, errAwaitExport) {
 		t.Fatal(err)

@@ -1,0 +1,5 @@
+[
+  {"name":"Голос и видеосвязь","policy":{"strategy":"latency","latency_ms":100,"jitter_ms":20,"loss_percent":5,"margin_ms":10}},
+  {"name":"Интерактивная работа","policy":{"strategy":"latency","latency_ms":150,"jitter_ms":40,"loss_percent":10,"margin_ms":15}},
+  {"name":"Передача данных","policy":{"strategy":"balance","loss_percent":20}}
+]

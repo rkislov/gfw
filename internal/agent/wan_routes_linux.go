@@ -192,6 +192,14 @@ func buildWANPlan(c netconfig.Config, h []wanHealth) (wanPlan, error) {
 				continue
 			}
 			selected := selectWAN(m, h, f, &g)
+			if g.SDWAN != nil {
+				for j := range h {
+					if st, ok := h[j].sla[g.Name]; ok {
+						st.selected = slices.Contains(selected, j)
+						h[j].sla[g.Name] = st
+					}
+				}
+			}
 			for _, j := range selected {
 				h[j].Groups = append(h[j].Groups, g.Name)
 			}

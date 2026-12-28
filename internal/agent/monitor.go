@@ -99,6 +99,18 @@ func (m *Manager) monitorState() MonitorState {
 	if s.Pending {
 		return s
 	}
+	if fw := m.j.FirewallConfig; fw != nil && fw.PacketAudit {
+		ready := m.traffic.AuditReady()
+		detail := "Обработчик недоступен. Транзит закрыт"
+		if m.traffic != nil {
+			a := m.traffic.PacketAuditStats()
+			if ready {
+				detail = fmt.Sprintf("На диске за время работы · %d прямых и %d ответных", a.Original, a.Reply)
+			}
+			s.Checks = append(s.Checks, monitor.Loss("audit-queue", "NFQUEUE аудита", a.KernelDrops), monitor.Loss("audit-rejected", "Пакеты без фиксации в журнале", a.Rejected), monitor.Loss("audit-errors", "Ошибки обработчика аудита", a.Errors))
+		}
+		add("packet-audit", "Аудит транзитных пакетов", true, ready, detail, 0, false)
+	}
 	s.WAN = slices.Clone(m.wanStatus)
 	s.WANEvents = slices.Clone(m.wanEvents)
 	if len(m.wanStatus) > 0 || m.wanError != "" {
@@ -110,6 +122,9 @@ func (m *Manager) monitorState() MonitorState {
 			}
 			s.Checks = append(s.Checks, check)
 		}
+	}
+	if cfg := m.j.NetworkConfirmed; cfg != nil {
+		s.Checks = append(s.Checks, sdwanChecks(cfg.MultiWAN, m.wanStatus)...)
 	}
 	sc := m.servicesConfig()
 	active := sc.DNS.Enabled || sc.DHCP.Enabled
@@ -351,4 +366,36 @@ func (m *Manager) recordWANChanges(before []WANStatus) {
 			m.wanEvents = m.wanEvents[1:]
 		}
 	}
+}
+
+func sdwanChecks(cfg *netconfig.MultiWAN, status []WANStatus) []monitor.Check {
+	if !cfg.UsesSDWAN() || !cfg.Enabled {
+		return nil
+	}
+	var result []monitor.Check
+	for _, g := range cfg.Groups {
+		if g.SDWAN == nil {
+			continue
+		}
+		var active []string
+		warming := false
+		for _, w := range status {
+			if slices.Contains(w.Groups, g.Name) {
+				active = append(active, w.Interface)
+			}
+			if slices.Contains(w.Excluded, g.Name) && w.Samples < cfg.RecoveryCount || w.State == "checking" && slices.ContainsFunc(g.Members, func(m netconfig.GatewayMember) bool { return m.Interface == w.Interface }) {
+				warming = true
+			}
+		}
+		id := "sdwan/" + g.Name
+		c := monitor.Probe(id, "SD-WAN · "+g.Name, true, len(active) > 0, "Нет доступных каналов в пределах SLA")
+		if len(active) > 0 {
+			c.Detail = "Активны · " + strings.Join(active, ", ")
+		} else if warming {
+			c.State = "unknown"
+			c.Detail = "Ожидание первых замеров"
+		}
+		result = append(result, c)
+	}
+	return result
 }

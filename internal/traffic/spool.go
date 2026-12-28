@@ -646,7 +646,7 @@ func (c *Collector) Status(ctx context.Context) (Status, error) {
 	c.mu.Unlock()
 	acct, _ := os.ReadFile("/proc/sys/net/netfilter/nf_conntrack_acct")
 	s := Status{
-		Audit: c.auditStats(),
+		Audit: c.PacketAuditStats(),
 		Run:   c.run, ConntrackReceived: ct, NFLOGReceived: nf,
 		Buffered: buffered, BufferPeak: peak, BufferOverflow: overflow,
 		BufferLimit: cap(c.queue) + burstBatch + 2*natWindowLimit + 2*closeWindowLimit, WriteRetries: c.retries.Load(),

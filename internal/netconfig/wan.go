@@ -9,7 +9,33 @@ import (
 	"unicode/utf8"
 )
 
+type SDWAN struct {
+	Strategy  string `json:"strategy"`
+	LatencyMS int    `json:"latency_ms,omitempty"`
+	JitterMS  int    `json:"jitter_ms,omitempty"`
+	Loss      int    `json:"loss_percent,omitempty"`
+	MarginMS  int    `json:"margin_ms,omitempty"`
+}
+
+func (p SDWAN) Valid(timeout int) bool {
+	return (p.Strategy == "latency" || p.Strategy == "balance" && p.MarginMS == 0) &&
+		p.LatencyMS >= 0 && p.LatencyMS <= timeout && p.JitterMS >= 0 && p.JitterMS <= timeout &&
+		p.Loss >= 0 && p.Loss <= 100 && p.MarginMS >= 0 && p.MarginMS <= timeout
+}
+
+func (m *MultiWAN) UsesSDWAN() bool {
+	if m != nil {
+		for _, g := range m.Groups {
+			if g.SDWAN != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 type GatewayGroup struct {
+	SDWAN   *SDWAN          `json:"sd_wan,omitempty"`
 	Name    string          `json:"name"`
 	Family  int             `json:"family"`
 	Members []GatewayMember `json:"members"`
@@ -61,6 +87,11 @@ func (m MultiWAN) validatePolicy() error {
 	for _, g := range m.Groups {
 		if !validWANName(g.Name) || groups[g.Name] != 0 || len(g.Members) == 0 || len(g.Members) > 8 {
 			return errors.New("Multi-WAN: задайте уникальное имя группы и выберите шлюзы")
+		}
+		if p := g.SDWAN; p != nil {
+			if !p.Valid(m.TimeoutMillis) || len(g.Members) < 2 {
+				return fmt.Errorf("SD-WAN: в группе %s нужны два канала, корректная стратегия, потери до 100%% и пороги не выше таймаута", g.Name)
+			}
 		}
 		seen := map[string]bool{}
 		for _, v := range g.Members {

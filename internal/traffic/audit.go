@@ -9,6 +9,9 @@ import (
 // Audit rows bypass the best-effort ingress ring. Only a committed block
 // authorises the kernel to continue to the firewall.
 type AuditStats struct {
+	Original    uint64 `json:"original"`
+	Reply       uint64 `json:"reply"`
+	Batches     uint64 `json:"batches"`
 	Ready       bool   `json:"ready"`
 	Committed   uint64 `json:"committed"`
 	Rejected    uint64 `json:"rejected"`
@@ -16,6 +19,7 @@ type AuditStats struct {
 	KernelDrops uint64 `json:"kernel_drops"`
 }
 type auditState struct {
+	original, reply, batches                   atomic.Uint64
 	ready                                      atomic.Bool
 	serial, committed, rejected, errors, drops atomic.Uint64
 }
@@ -24,22 +28,36 @@ func (c *Collector) SetAuditReady(ready bool) { c.audit.ready.Store(ready) }
 func (c *Collector) AuditReady() bool         { return c != nil && c.audit.ready.Load() }
 func (c *Collector) AuditError()              { c.audit.errors.Add(1) }
 func (c *Collector) AuditRejected()           { c.audit.rejected.Add(1) }
-func (c *Collector) AuditDrops(n uint64)      { c.audit.drops.Store(n) }
-func (c *Collector) auditStats() AuditStats {
+func (c *Collector) AuditDrops(n uint64)      { c.audit.drops.Add(n) }
+func (c *Collector) PacketAuditStats() AuditStats {
 	a := &c.audit
-	return AuditStats{a.ready.Load(), a.committed.Load(), a.rejected.Load(), a.errors.Load(), a.drops.Load()}
+	return AuditStats{Ready: a.ready.Load(), Committed: a.committed.Load(), Rejected: a.rejected.Load(), Errors: a.errors.Load(), KernelDrops: a.drops.Load(), Original: a.original.Load(), Reply: a.reply.Load(), Batches: a.batches.Load()}
 }
 func (c *Collector) CommitPackets(ctx context.Context, batch []Event) error {
+	if len(batch) == 0 {
+		return nil
+	}
+	var original, reply uint64
+	last := c.audit.serial.Add(uint64(len(batch)))
 	for i := range batch {
 		e := &batch[i]
+		switch e.Direction {
+		case "reply":
+			reply++
+		case "original":
+			original++
+		}
 		e.Kind, e.Action = "packet", "observed"
 		e.Device, e.Boot, e.Namespace = c.device, c.boot, c.namespace
-		e.EventID = c.run + "-p-" + strconv.FormatUint(c.audit.serial.Add(1), 10)
+		e.EventID = c.run + "-p-" + strconv.FormatUint(last-uint64(len(batch)-1-i), 10)
 	}
 	if err := c.appendBatch(ctx, batch, true); err != nil {
 		c.audit.rejected.Add(uint64(len(batch)))
 		return err
 	}
+	c.audit.original.Add(original)
+	c.audit.reply.Add(reply)
+	c.audit.batches.Add(1)
 	c.audit.committed.Add(uint64(len(batch)))
 	return nil
 }

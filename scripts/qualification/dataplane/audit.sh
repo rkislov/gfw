@@ -49,7 +49,7 @@ table inet fault_lab {
 }
 NFT
  send_probe(){ ip netns exec lan python3 -I -c 'import socket; socket.socket(socket.AF_INET,socket.SOCK_DGRAM).sendto(b"probe",("198.51.100.2",9999))'; }
- wait_ready(){ for i in {1..200};do [ ! -f "/tmp/$1" ] || return 0;kill -0 "$worker"; sleep .05;done;return 1; }
+ wait_ready(){ for i in {1..1800};do [ ! -f "/tmp/$1" ] || return 0;kill -0 "$worker"; sleep .05;done;return 1; }
  GFW_PHASE=fill /lab/audit.test -test.run '^TestAuditRecovery$' -test.v & worker=$!
  wait_ready fill
  send_probe
@@ -69,7 +69,20 @@ NFT
  nft delete table inet fault_lab
 fi
 /lab/audit.test -test.run '^TestInlineAudit$' -test.v >/tmp/collector.log 2>&1 & collector=$!
-trap 'cat /tmp/collector.log; tail -n 6 /tmp/ioc.log /tmp/ips.log /tmp/ioc/fast.log 2>/dev/null || true' EXIT
+dump_failure(){
+ nft list table inet lab_ips || true
+ ip -n wan -s link show eth0 || true
+ ip -n lan -s link show eth0 || true
+ grep -Ei 'drop|reject|blocked' /tmp/ips/stats.log|tail -10 || true
+ python3 -I - <<'PYTHON' || true
+import urllib.request
+for q in ("SELECT kind,direction,action,count(),uniqExact(event_id) FROM gfw_traffic_v1 GROUP BY kind,direction,action", "SELECT sport,kind,direction,count() FROM gfw_traffic_v1 WHERE sport=(SELECT argMax(sport,at_ms) FROM gfw_traffic_v1 WHERE kind='packet' AND direction='original') GROUP BY sport,kind,direction"):
+    print(urllib.request.urlopen("http://127.0.0.1:8123/", q.encode(),timeout=3).read().decode())
+PYTHON
+ cat /proc/net/netfilter/nfnetlink_queue || true
+ tail -n 4 /tmp/ips/fast.log || true
+}
+trap 'if [ "$?" -ne 0 ];then dump_failure;fi; cat /tmp/collector.log; tail -n 6 /tmp/ioc.log /tmp/ips.log /tmp/ioc/fast.log 2>/dev/null || true' EXIT
 for i in {1..300};do [ ! -s /tmp/ready ] || break;kill -0 "$collector";sleep .05;done
 if [ "$1" != linux ];then
 ip netns exec fabric vpp -c /tmp/audit.conf >/tmp/vpp.log 2>&1 & vpp=$!
@@ -97,14 +110,57 @@ fi
 read -r queue filequeue </tmp/ready
 echo 'drop udp any any -> any 9002 (msg:"GFW audit marker"; content:"audit-deny"; sid:1002001; rev:1;)' >/tmp/test.rules
 mkdir /tmp/ips /tmp/ioc
+opts=()
+if [ -f /lab/all.rules.gz ];then
+ gzip -dc /lab/all.rules.gz >/tmp/et.rules
+ total=$(grep -c '^alert ' /tmp/et.rules)
+ test "$total" -gt 0
+ echo "ET Open alerts: $total"
+ for name in test local;do cat /tmp/et.rules >>"/tmp/$name.rules"; done
+ opts=(--set threading.detect-thread-ratio=0.25)
+fi
 cd /tmp
-suricata -c /etc/suricata/suricata.yaml -q "$filequeue" -S /tmp/local.rules -l /tmp/ioc >/tmp/ioc.log 2>&1 & ioc=$!
-for i in {1..200};do grep -qw "$filequeue" /proc/net/netfilter/nfnetlink_queue && break;kill -0 "$ioc";sleep .05;done
+suricata "${opts[@]}" -c /etc/suricata/suricata.yaml -q "$filequeue" -S /tmp/local.rules -l /tmp/ioc >/tmp/ioc.log 2>&1 & ioc=$!
+for i in {1..1800};do grep -qw "$filequeue" /proc/net/netfilter/nfnetlink_queue && break;kill -0 "$ioc";sleep .05;done
 grep -qw "$filequeue" /proc/net/netfilter/nfnetlink_queue
-suricata -c /etc/suricata/suricata.yaml -q "$queue" -S /tmp/test.rules -l /tmp/ips >/tmp/ips.log 2>&1 & ips=$!
-for i in {1..200};do grep -qw "$queue" /proc/net/netfilter/nfnetlink_queue && break;kill -0 "$ips";sleep .05;done
+suricata "${opts[@]}" -c /etc/suricata/suricata.yaml -q "$queue" -S /tmp/test.rules -l /tmp/ips >/tmp/ips.log 2>&1 & ips=$!
+for i in {1..1800};do grep -qw "$queue" /proc/net/netfilter/nfnetlink_queue && break;kill -0 "$ips";sleep .05;done
 grep -qw "$queue" /proc/net/netfilter/nfnetlink_queue
+if [ -f /lab/all.rules.gz ];then
+ for log in /tmp/ips/suricata.log /tmp/ioc/suricata.log;do
+  for n in {1..1200};do grep -q 'Engine started' "$log" && break; sleep .1;done
+  grep -q 'Engine started' "$log"
+  grep -F " $((total+1)) rules successfully loaded, 0 rules failed, 0 rules skipped" "$log"
+ done
+fi
 nft -f /tmp/lab.nft
+if [ -n "${GFW_ACL_SIZE:-}" ];then
+ # A set at the receiver observes exactly which ports actually arrived,
+ # without ICMP responses or userspace capture buffer loss.
+ ip netns exec wan nft -f - <<'SINK'
+table inet sink {
+ set seen { type inet_service; flags dynamic; size 65536; }
+ chain measure { type filter hook input priority -10; policy accept;
+   udp dport 10000-59999 add @seen { udp dport } counter drop
+ }
+}
+SINK
+ if [ "$1" != linux ];then
+  index=0
+  for side in wan lan;do
+   result=$(ctl exec /tmp/$side.acl | tr -d '\r')
+   test -z "$result" || test "$result" = "ACL index:$index" || { echo "$result" |head -c300;exit 1; }
+   total=4; if [ "$side" = wan ];then total=$((GFW_ACL_SIZE+3));fi
+   ctl show acl-plugin acl index "$index" >/tmp/$side.dump
+   grep -F "acl-index $index count $total " /tmp/$side.dump
+   test "$(cat /tmp/$side.attach)" = "set acl-plugin interface host-${side}f input acl $index"
+   test -z "$(ctl exec /tmp/$side.attach | tr -d '\r')"
+   index=1
+  done
+  ctl show acl-plugin interface |tee /tmp/bindings
+  for i in 0 1;do grep -F "input acl(s): $i" /tmp/bindings >/dev/null;done
+ fi
+fi
 if [ "$1" != linux ];then
  while read -r -a command;do ctl "${command[@]}";done </tmp/activate.cli
  ctl clear errors
@@ -117,9 +173,22 @@ wait "$server"
 if [ "$1" != linux ];then
  kill -0 "$vpp"
  echo 'VPP workload counters'
- ctl show errors
+ ctl show errors |tee /tmp/vpp.errors
  ctl show interface |tee /tmp/vpp.work
- if grep -Eq '(drops|tx-error|rx-error) +[1-9]' /tmp/vpp.work;then exit 1; fi
+ if [ -n "${GFW_ACL_SIZE:-}" ];then
+  ! grep -Eq '(tx-error|rx-error) +[1-9]' /tmp/vpp.work || exit 1
+ elif grep -Eq '(drops|tx-error|rx-error) +[1-9]' /tmp/vpp.work;then exit 1; fi
+fi
+if [ -n "${GFW_ACL_SIZE:-}" ];then
+ expected=$((GFW_ACL_SIZE-1-(GFW_ACL_SIZE-1)/32))
+ if [ "$1" = linux ];then
+  denied=$(nft list chain inet audit_acl denied |awk '/counter packets/{print $3}')
+ else
+  denied=$(awk '/ACL deny packets/{n+=$1}END{print n+0}' /tmp/vpp.errors)
+  test "$(awk '/drops +[0-9]/{n+=$NF}END{print n+0}' /tmp/vpp.work)" = "$expected"
+ fi
+ echo "ACL drops $denied expected $expected"
+ test "$denied" = "$expected"
 fi
 # Close both traffic sources before draining the collector. A blocked HTTP
 # response can otherwise keep retransmitting after the measurement window.

@@ -17,6 +17,12 @@ import (
 const AuditQueue = 43150
 
 func StartAudit(c *traffic.Collector) (func(), error) {
+	return StartAnnotatedAudit(c, nil)
+}
+
+// StartAnnotatedAudit attaches a read-only policy prediction to observed
+// packets before the durable commit. It never grants a firewall verdict.
+func StartAnnotatedAudit(c *traffic.Collector, annotate func(*traffic.Event)) (func(), error) {
 	fd, err := listenQueue(AuditQueue)
 	if err != nil {
 		return nil, err
@@ -28,18 +34,22 @@ func StartAudit(c *traffic.Collector) (func(), error) {
 		defer close(done)
 		defer unix.Close(fd)
 		defer c.SetAuditReady(false)
-		if err := auditLoop(ctx, fd, c); err != nil && ctx.Err() == nil {
+		if err := auditLoop(ctx, fd, c, annotate); err != nil && ctx.Err() == nil {
 			c.AuditError()
 		}
 	}()
 	return func() { cancel(); <-done }, nil
 }
 
-func auditLoop(ctx context.Context, fd int, c *traffic.Collector) error {
+func auditLoop(ctx context.Context, fd int, c *traffic.Collector, annotate func(*traffic.Event)) error {
 	buf := make([]byte, 128<<10)
 	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 	var ids [256]uint32
+	var verdicts [256 * 32]byte
 	var batch [256]traffic.Event
+	// Each newly bound socket has fresh 32-bit counters. Keep the collector
+	// totals across worker restarts and handle wrap on either counter.
+	var kernelDrops, userDrops uint32
 	next := time.Now()
 	for ctx.Err() == nil {
 		if !time.Now().Before(next) {
@@ -47,9 +57,12 @@ func auditLoop(ctx context.Context, fd int, c *traffic.Collector) error {
 				for _, line := range strings.Split(string(data), "\n") {
 					f := strings.Fields(line)
 					if len(f) >= 7 && f[0] == strconv.Itoa(AuditQueue) {
-						a, _ := strconv.ParseUint(f[5], 10, 64)
-						b, _ := strconv.ParseUint(f[6], 10, 64)
-						c.AuditDrops(a + b)
+						a, ea := strconv.ParseUint(f[5], 10, 32)
+						b, eb := strconv.ParseUint(f[6], 10, 32)
+						if ea == nil && eb == nil {
+							c.AuditDrops(uint64(uint32(a)-kernelDrops) + uint64(uint32(b)-userDrops))
+							kernelDrops, userDrops = uint32(a), uint32(b)
+						}
 					}
 				}
 			}
@@ -104,6 +117,9 @@ func auditLoop(ctx context.Context, fd int, c *traffic.Collector) error {
 				}
 				continue
 			}
+			if annotate != nil {
+				annotate(&e)
+			}
 			ids[size], batch[size] = id, e
 			size++
 		}
@@ -111,11 +127,35 @@ func auditLoop(ctx context.Context, fd int, c *traffic.Collector) error {
 			continue
 		}
 		pass := c.CommitPackets(ctx, batch[:size]) == nil
-		for _, id := range ids[:size] {
-			if err := verdictQueue(fd, AuditQueue, id, pass); err != nil {
-				return err
-			}
+		messages := auditVerdicts(verdicts[:], ids[:size], pass)
+		if err := unix.Sendto(fd, messages, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// A single datagram carries independent verdicts for exactly the packet IDs
+// included in this commit. NFQNL_MSG_VERDICT_BATCH would also release earlier
+// uncommitted IDs if a message was lost or the kernel counter wrapped.
+func auditVerdicts(buf []byte, ids []uint32, pass bool) []byte {
+	out := buf[:0]
+	var action uint32
+	if pass {
+		action = 1
+	}
+	for _, id := range ids {
+		msg := buf[len(out) : len(out)+32]
+		clear(msg)
+		native.PutUint32(msg, 32)
+		native.PutUint16(msg[4:], verdictMsg)
+		native.PutUint16(msg[6:], unix.NLM_F_REQUEST)
+		network.PutUint16(msg[18:], AuditQueue)
+		native.PutUint16(msg[20:], 12)
+		native.PutUint16(msg[22:], 2)
+		network.PutUint32(msg[24:], action)
+		network.PutUint32(msg[28:], id)
+		out = buf[:len(out)+32]
+	}
+	return out
 }

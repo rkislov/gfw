@@ -4,15 +4,15 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"github.com/rkislov/gfw/internal/dataplane"
-	"github.com/rkislov/gfw/internal/ids"
-	"github.com/rkislov/gfw/internal/l7"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/rkislov/gfw/internal/dataplane"
+	"github.com/rkislov/gfw/internal/ids"
 	"github.com/rkislov/gfw/internal/inspection"
+	"github.com/rkislov/gfw/internal/l7"
 	"github.com/rkislov/gfw/internal/policy"
 	"github.com/rkislov/gfw/internal/traffic"
 )
@@ -42,7 +42,38 @@ func TestInlineAudit(t *testing.T) {
 		{Name: "Forbidden", Apps: []string{"TestSite"}, HostSuffixes: []string{"blocked.example"}, Action: "drop"},
 		{Name: "Web", Apps: []string{"HTTP"}, Action: "log"},
 	}}
-	c.Rules = []policy.Rule{deny, allow, stream, web}
+	native := os.Getenv("GFW_ACL_SIZE") != ""
+	profile := os.Getenv("GFW_AUDIT_PROFILE")
+	port := 9000
+	deadline := 60 * time.Second
+	if profile == "udp" || profile == "dns" {
+		deadline = 5 * time.Minute
+		if profile == "dns" {
+			port = 53
+		}
+		cat, err := l7.Catalog()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("nDPI %s catalog %d", cat.Version, len(cat.Apps))
+		if len(cat.Apps) < 200 {
+			t.Fatal("incomplete nDPI catalog")
+		}
+		allow.L7 = &l7.Policy{Unknown: "log", Groups: []l7.Group{{Name: "Network", Apps: []string{"DNS", "QUIC", "HTTP", "TLS"}, Action: "log"}}}
+		stream.L7 = allow.L7
+		if !native {
+			for i := range 2000 {
+				r := deny
+				r.ID = fmt.Sprintf("scale%04d", i)
+				r.Name = r.ID
+				r.DestinationPort = 10000 + i
+				r.Source = "192.0.2.0/24"
+				r.Destination = "198.51.100.2/32"
+				c.Rules = append(c.Rules, r)
+			}
+		}
+	}
+	c.Rules = append(c.Rules, deny, allow, stream, web)
 	ioc := ids.FileIOC{Snapshot: strings.Repeat("a", 64), Lists: map[string]string{"sha256": fmt.Sprintf("%x\n", sha256.Sum256([]byte("GFW-file-marker")))}}
 	if err := ioc.Validate(); err != nil {
 		t.Fatal(err)
@@ -59,6 +90,10 @@ func TestInlineAudit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var annotate func(*traffic.Event)
+	if native {
+		annotate = prepareACL(t, &plan)
+	}
 	fw := plan.NFT
 	for name, body := range map[string]string{"audit.conf": plan.Startup, "activate.cli": strings.Join(plan.Activate, "\n") + "\n", "vpp.cli": strings.Join(plan.Commands, "\n") + "\n"} {
 		if err := os.WriteFile("/tmp/"+name, []byte(body), 0600); err != nil {
@@ -69,8 +104,9 @@ func TestInlineAudit(t *testing.T) {
 table inet lab_ips {
  chain reference {
   type filter hook forward priority -10; policy accept;
+  iifname "lan0" oifname "wan0" udp dport 10000-59999 counter comment "scale"
   iifname "lan0" oifname "wan0" udp dport 9001 counter comment "denied"
-  iifname "lan0" oifname "wan0" udp dport {9000,9002} counter comment "echo"
+  iifname "lan0" oifname "wan0" udp dport {%d,9002} counter comment "echo"
   iifname "lan0" oifname "wan0" tcp dport 8443 counter comment "stream"
   iifname "lan0" oifname "wan0" tcp dport 8080 counter comment "web"
   iifname "wan0" oifname "lan0" tcp sport 8080 counter comment "web_replies"
@@ -86,15 +122,15 @@ table inet lab_ips {
   counter comment "delivered"
  }
 }
-`, policy.InspectionMatch(prof), prof.Queue(), policy.InspectionMatch(files), files.Queue())
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+`, port, policy.InspectionMatch(prof), prof.Queue(), policy.InspectionMatch(files), files.Queue())
+	ctx, cancel := context.WithTimeout(context.Background(), deadline)
 	defer cancel()
 	col, err := traffic.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer col.Close()
-	stop, err := l7.StartAudit(col)
+	stop, err := l7.StartAnnotatedAudit(col, annotate)
 	if err != nil {
 		t.Fatal(err)
 	}

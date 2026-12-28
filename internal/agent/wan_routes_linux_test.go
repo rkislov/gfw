@@ -121,6 +121,30 @@ func TestWANIsolated(t *testing.T) {
 	route(netlink.RouteGetOptions{}, "192.0.2.1")
 	route(netlink.RouteGetOptions{Iif: "lan0", SrcAddr: net.ParseIP("10.0.0.3")}, "198.51.100.1")
 	t.Log("LAN policy selects group B")
+	mw.Groups[0].SDWAN = &netconfig.SDWAN{Strategy: "latency", LatencyMS: 50}
+	mw.Groups[0].Members[1].Tier = 1
+	sample := func(a, b int) {
+		for i, v := range []int{a, b} {
+			h[i].observe(mw, mw.WANs[i], wanSample{latency: time.Duration(v) * time.Millisecond}, time.Now())
+		}
+		sync()
+	}
+	marked := netlink.RouteGetOptions{Iif: "lan0", SrcAddr: net.ParseIP("10.0.0.3"), Mark: policy.GatewayMark("group:B")}
+	sample(10, 30)
+	sample(10, 30)
+	route(marked, "192.0.2.1")
+	sample(250, 30)
+	route(marked, "198.51.100.1")
+	route(netlink.RouteGetOptions{}, "192.0.2.1")
+	sample(250, 250)
+	if _, err := netlink.RouteGetWithOptions(net.ParseIP("203.0.113.8"), &marked); err == nil {
+		t.Fatal("traffic leaked out of group without SLA")
+	}
+	mw.Groups[0].SDWAN = nil
+	mw.Groups[0].Members[1].Tier = 2
+	h = make([]wanHealth, 2)
+	sync()
+	t.Log("SD-WAN latency selection, failover, no leakage and default isolation OK")
 	route(netlink.RouteGetOptions{Iif: "lan0", SrcAddr: net.ParseIP("10.0.0.3"), Mark: policy.GatewayMark("wan:wan0")}, "192.0.2.1")
 	route(netlink.RouteGetOptions{Iif: "lan0", SrcAddr: net.ParseIP("10.0.0.3"), Mark: policy.GatewayMark("group:B")}, "198.51.100.1")
 	t.Log("firewall marks select WAN or group ahead of policy")

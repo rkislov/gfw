@@ -97,6 +97,10 @@ func Canonical(c Config) Config {
 		copy := *c.MultiWAN
 		copy.Groups = append([]GatewayGroup(nil), copy.Groups...)
 		for i, g := range copy.Groups {
+			if g.SDWAN != nil {
+				v := *g.SDWAN
+				copy.Groups[i].SDWAN = &v
+			}
 			copy.Groups[i].Members = append([]GatewayMember(nil), g.Members...)
 		}
 		copy.Policies = append([]WANPolicy(nil), copy.Policies...)
