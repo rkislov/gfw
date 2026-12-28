@@ -206,6 +206,9 @@ func (s *Server) previewHA(w http.ResponseWriter, r *http.Request) {
 }
 
 type haHealth struct {
+	// Private to the local confirmation check. Never expose the change ID to peers.
+	pending *agent.Record
+
 	VIP      string `json:"vip"`
 	VRID     int    `json:"vrid"`
 	Master   *bool  `json:"master"`
@@ -231,6 +234,9 @@ func (s *Server) haLocal(r *http.Request) haHealth {
 		return status
 	}
 	fw, err := s.agentState(r.WithContext(ctx))
+	if err == nil && fw.Enabled && fw.Pending != nil {
+		status.pending = fw.Pending
+	}
 	if err == nil && fw.Enabled && fw.Pending == nil && fw.ConfirmedRevision == snap.Revision {
 		status.Revision = snap.Revision
 		status.Digest = transitDigest(exportTransit(snap.Config, 0))
@@ -392,6 +398,10 @@ func (s *Server) syncFromPeer(ctx context.Context, apply bool, fetch func(*http.
 		return err
 	}
 	here := s.haLocal(req)
+	pending := here.pending
+	if pending == nil || pending.Kind != "firewall" || pending.Status != "pending" || pending.ID != a.ID || pending.Revision != a.Revision || pending.Digest != rec.Digest || time.Until(pending.Deadline) <= 0 {
+		return errors.New("агент больше не ожидает подтверждения этой политики HA")
+	}
 	if rec.ID != a.ID || rec.Revision != a.Revision || here.Master == nil || *here.Master || here.VIP != local.VIP || here.VRID != local.VRID || !canSyncHA(local, after) || after.Revision != peer.Revision || after.Digest != peer.Digest {
 		return errors.New("роль или политика HA изменилась")
 	}

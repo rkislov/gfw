@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/rkislov/gfw/internal/agent"
 	"github.com/rkislov/gfw/internal/policy"
@@ -121,7 +122,7 @@ func TestHAStaticGroupsAndPair(t *testing.T) {
 }
 
 func TestHAImportAndRoleChange(t *testing.T) {
-	for _, mode := range []string{"draft", "apply", "promoted", "disconnect", "split", "changed"} {
+	for _, mode := range []string{"draft", "apply", "promoted", "disconnect", "split", "changed", "expired", "replaced", "missing", "different-digest"} {
 		t.Run(mode, func(t *testing.T) {
 			s, _ := setup(t)
 			dir, err := os.MkdirTemp("/tmp", "gfw-ha-")
@@ -135,17 +136,30 @@ func TestHAImportAndRoleChange(t *testing.T) {
 				t.Fatal(err)
 			}
 			var applied, confirmed, rolled atomic.Bool
+			var change atomic.Pointer[agent.Record]
 			srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/v1/monitor":
 					master := mode == "promoted" && applied.Load()
 					respond(w, 200, agent.MonitorState{VIP: "192.0.2.1", VRID: 3, Master: &master, Pending: applied.Load()})
 				case "/v1/firewall":
-					respond(w, 200, agent.State{Enabled: true, ConfirmedRevision: 1})
+					respond(w, 200, agent.State{Enabled: true, ConfirmedRevision: 1, Pending: change.Load()})
 				case "/v1/firewall/apply":
 					var a agent.ApplyRequest
 					if json.NewDecoder(r.Body).Decode(&a) != nil || a.TimeoutSeconds != 120 || a.Revision != 2 || len(a.Config.Rules) != 1 {
 						t.Error("wrong apply request")
+					}
+					record := agent.Record{ID: a.ID, Kind: "firewall", Status: "pending", Revision: a.Revision, Deadline: time.Now().Add(time.Minute)}
+					switch mode {
+					case "expired":
+						record.Deadline = time.Now().Add(-time.Minute)
+					case "replaced":
+						record.ID = "other"
+					case "different-digest":
+						record.Digest = "other"
+					}
+					if mode != "missing" {
+						change.Store(&record)
 					}
 					applied.Store(true)
 					respond(w, 200, agent.Record{ID: a.ID, Revision: a.Revision, Kind: "firewall"})
@@ -198,7 +212,7 @@ func TestHAImportAndRoleChange(t *testing.T) {
 				}
 				return
 			}
-			failure := mode == "promoted" || mode == "disconnect" || mode == "split"
+			failure := mode != "draft" && mode != "apply"
 			if rolled.Load() != failure {
 				t.Fatal("rollback", rolled.Load(), err)
 			}
