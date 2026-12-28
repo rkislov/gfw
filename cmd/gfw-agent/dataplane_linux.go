@@ -15,6 +15,7 @@ import (
 	"github.com/rkislov/gfw/internal/l7"
 	"github.com/rkislov/gfw/internal/netconfig"
 	"github.com/rkislov/gfw/internal/tuning"
+	bench "github.com/rkislov/gfw/scripts/qualification/dataplane"
 )
 
 func init() {
@@ -29,7 +30,7 @@ func init() {
 
 func fast(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("dataplane inventory | plan FILE | run FILE [5..300] | confirm ID | stop ID | sensor FILE CPU CPU | ndpi")
+		return fmt.Errorf("dataplane inventory | bench linux|af-xdp|af-packet|all | plan FILE | run FILE [5..300] | confirm ID | stop ID | sensor FILE CPU CPU | ndpi")
 	}
 	if args[0] == "inventory" {
 		return json.NewEncoder(os.Stdout).Encode(dataplane.Inspect())
@@ -49,6 +50,11 @@ func fast(args []string) error {
 		return fmt.Errorf("укажите путь профиля или идентификатор пробы")
 	}
 	switch args[0] {
+	case "bench":
+		if len(args) != 2 {
+			return fmt.Errorf("укажите только движок")
+		}
+		return bench.Run(ctx, args[1])
 	case "confirm", "stop":
 		return dataplane.Signal(args[0], args[1])
 	case "plan", "run", "sensor":
