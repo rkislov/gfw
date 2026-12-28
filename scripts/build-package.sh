@@ -74,11 +74,12 @@ for engine in nginx haproxy; do
     plugin_flags="$plugin_flags -X github.com/rkislov/gfw/internal/update.${engine}SHA=${hash%% *}"
 done
 # Separate opt-in packages depend on vendor-maintained tools, never on a mirror executable.
-for integration in qemu-guest-agent open-vm-tools nut ndpi frr; do
+for integration in dpdk qemu-guest-agent open-vm-tools nut ndpi frr; do
     dependency=$integration
     case "$integration" in
         qemu-guest-agent) key=qemu ;;
         open-vm-tools) key=vmware ;;
+        dpdk) key=dpdk; dependency="dpdk-dev" ;;
         frr) key=frr ;;
         ndpi) key=ndpi; dependency="libndpi.so.4.2()(64bit), python3"; if [ "$gfw_format" = deb ]; then dependency="libndpi4.2t64, python3"; fi ;;
         nut) key=nut; if [ "$gfw_format" = deb ]; then dependency=nut-client; fi ;;

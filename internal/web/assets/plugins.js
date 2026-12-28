@@ -127,8 +127,9 @@ const pluginsView=(()=>{
   $('nut-close').onclick=()=>ups.close();
   ups.onclose=clearUPS;
   let serviceTimer, catalog, native;
-  const services={frr:'FRRouting · Динамическая маршрутизация',ndpi:'nDPI · Контроль приложений',nginx:'Nginx',haproxy:'HAProxy',prometheus:'Prometheus Exporter','qemu-guest-agent':'QEMU Guest Agent','open-vm-tools':'VMware Tools (open-vm-tools)',nut:'ИБП · Network UPS Tools'};
+  const services={dpdk:'DPDK · Пакетный ввод и вывод',frr:'FRRouting · Динамическая маршрутизация',ndpi:'nDPI · Контроль приложений',nginx:'Nginx',haproxy:'HAProxy',prometheus:'Prometheus Exporter','qemu-guest-agent':'QEMU Guest Agent','open-vm-tools':'VMware Tools (open-vm-tools)',nut:'ИБП · Network UPS Tools'};
   const descriptions={
+    dpdk:'Утилиты DPDK для проверки выделенных портов. Драйверы и резерв памяти не меняются автоматически.',
     frr:'BGP, OSPF, RIP, IS-IS и BFD. Перед удалением отключите FRR и подтвердите сетевую ревизию.',
     'qemu-guest-agent':'Гостевой агент QEMU/KVM для связи с гипервизором через virtio.',
     'open-vm-tools':'Гостевые службы для VMware ESXi и Workstation.',
@@ -211,6 +212,7 @@ const pluginsView=(()=>{
       const busy=native.pending||native.task.running;
       if(entry.installed){
         const actions=node('div','','ops-tools');
+        if(entry.id==='dpdk')actions.append(btn('Ускорители',()=>{location.hash='accelerators';}));
         if(entry.id==='frr')actions.append(btn('Управление',()=>{location.hash='frr';}));
         if(entry.id==='ndpi')actions.append(btn('Управление',()=>{location.hash='ndpi';}));
         if(entry.id==='nut'&&!busy)actions.append(btn('Настроить',openUPS));

@@ -62,6 +62,18 @@ func (c Config) ports() (Plan, error) {
 	plugins := "plugin default { disable } plugin acl_plugin.so { enable } plugin nat_plugin.so { enable } plugin dhcp_plugin.so { enable } plugin ping_plugin.so { enable }"
 	extra := ""
 	switch c.Engine {
+	case "dpdk", "dpdk-null":
+		plugins += " plugin dpdk_plugin.so { enable }"
+		if c.Engine == "dpdk-null" {
+			extra = "dpdk { no-pci no-hugetlb vdev net_null0 vdev net_null1 }\n"
+			p.Ports = [2]string{"Ethernet0", "Ethernet1"}
+		} else {
+			if len(c.PCI) != 2 || !bdf.MatchString(c.PCI[0]) || !bdf.MatchString(c.PCI[1]) || c.PCI[0] == c.PCI[1] {
+				return p, errors.New("для DPDK нужны два различных PCI BDF")
+			}
+			p.Ports = [2]string{"gfw0", "gfw1"}
+			extra = fmt.Sprintf("dpdk { dev %s { name gfw0 } dev %s { name gfw1 } }\n", c.PCI[0], c.PCI[1])
+		}
 	case "af-xdp":
 		plugins += " plugin af_xdp_plugin.so { enable }"
 		for i := range p.Ports {

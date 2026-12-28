@@ -25,3 +25,18 @@ func TestPorts(t *testing.T) {
 		t.Fatal("via")
 	}
 }
+func TestDedicatedPCI(t *testing.T) {
+	c := sample()
+	c.Engine = "dpdk"
+	for _, bad := range [][]string{nil, {"0000:01:00.0", "0000:01:00.0"}, {"0000:01:00.0", "0000:01:00.1 } no-pci"}} {
+		c.PCI = bad
+		if _, e := c.ports(); e == nil {
+			t.Fatal(bad)
+		}
+	}
+	c.PCI = []string{"0000:01:00.0", "0000:01:00.1"}
+	p, e := c.ports()
+	if e != nil || !strings.Contains(p.Startup, "name gfw1") {
+		t.Fatal(p, e)
+	}
+}

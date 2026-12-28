@@ -13,6 +13,8 @@ vendor: 'Кислов Роман Сергеевич'
 license: Apache-2.0
 depends: __GFW_DEPENDENCIES__
 contents:
+  - src: __GFW_BIN_DIR__/gfw-dpdk.__GFW_FORMAT__
+    dst: /usr/share/gfw/plugins/gfw-dpdk.__GFW_FORMAT__
   - src: __GFW_BIN_DIR__/gfw-qemu-guest-agent.__GFW_FORMAT__
     dst: /usr/share/gfw/plugins/gfw-qemu-guest-agent.__GFW_FORMAT__
   - src: __GFW_BIN_DIR__/gfw-open-vm-tools.__GFW_FORMAT__

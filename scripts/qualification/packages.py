@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 
-PLUGINS = ("nginx", "haproxy", "prometheus", "ndpi", "frr", "nut",
+PLUGINS = ("dpdk", "nginx", "haproxy", "prometheus", "ndpi", "frr", "nut",
            "qemu-guest-agent", "open-vm-tools")
 
 
