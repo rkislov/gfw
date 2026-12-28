@@ -1,0 +1,135 @@
+package traffic
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strconv"
+	"strings"
+)
+
+// Segment metadata and protected RowBinary blocks share the same FULL WAL
+// transaction. ACKs release payloads, never the recent reconciliation index.
+const segmentSchema = `
+CREATE TABLE IF NOT EXISTS packet_ranges (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, run TEXT NOT NULL, lo INTEGER NOT NULL, hi INTEGER NOT NULL,
+ orig INTEGER NOT NULL, reply INTEGER NOT NULL, earliest INTEGER NOT NULL, latest INTEGER NOT NULL, reply_sum INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS export_flight (id INTEGER PRIMARY KEY CHECK(id=1),begin_seq INTEGER NOT NULL,end_seq INTEGER NOT NULL);
+`
+
+type AuditSegment struct {
+	ID     int64       `json:"id"`
+	Run    string      `json:"run"`
+	Window AuditWindow `json:"window"`
+}
+
+// Only extend a continuous range. In particular a failed durable write
+// leaves its serial unclaimed, even if the next batch succeeds.
+func saveRange(ctx context.Context, tx *sql.Tx, run string, events []Event) error {
+	if len(events) == 0 || events[0].Kind != "packet" || !runPattern.MatchString(run) {
+		return nil
+	}
+	first, err := strconv.ParseUint(strings.TrimPrefix(events[0].EventID, run+"-p-"), 10, 63)
+	if err != nil || first == 0 {
+		return errRow
+	}
+	for len(events) > 0 {
+		n := min(len(events), auditSpan)
+		w := AuditWindow{First: first, Last: first + uint64(n) - 1, MinMS: events[0].At}
+		for i := range n {
+			e := &events[i]
+			w.MinMS = min(w.MinMS, e.At)
+			w.MaxMS = max(w.MaxMS, e.At)
+			switch e.Direction {
+			case "original":
+				w.Original++
+			case "reply":
+				w.Reply++
+				w.ReplySum += (first + uint64(i)) & 0xffffffff
+			default:
+				return errRow
+			}
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE packet_ranges SET hi=?,orig=orig+?,reply=reply+?,earliest=min(earliest,?),latest=max(latest,?),reply_sum=reply_sum+?
+ WHERE id=(SELECT max(id) FROM packet_ranges) AND run=? AND hi=? AND lo>?`, w.Last, w.Original, w.Reply, w.MinMS, w.MaxMS, w.ReplySum, run, first-1, int64(w.Last)-auditSpan)
+		if err != nil {
+			return err
+		}
+		changed, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if changed == 0 {
+			if _, err = tx.ExecContext(ctx, "INSERT INTO packet_ranges(run,lo,hi,orig,reply,earliest,latest,reply_sum) VALUES(?,?,?,?,?,?,?,?)", run, w.First, w.Last, w.Original, w.Reply, w.MinMS, w.MaxMS, w.ReplySum); err != nil {
+				return err
+			}
+			if _, err = tx.ExecContext(ctx, "DELETE FROM packet_ranges WHERE id <= (SELECT max(id)-8192 FROM packet_ranges)"); err != nil {
+				return err
+			}
+		}
+		events = events[n:]
+		first = w.Last + 1
+	}
+	return nil
+}
+
+func (c *Collector) AuditSegments(ctx context.Context, before int64) ([]AuditSegment, error) {
+	rows, err := c.reader.QueryContext(ctx, `SELECT id,run,lo,hi,orig,reply,earliest,latest,reply_sum FROM packet_ranges WHERE (?=0 OR id<?) ORDER BY id DESC LIMIT 32`, before, before)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	list := []AuditSegment{}
+	for rows.Next() {
+		var s AuditSegment
+		w := &s.Window
+		if err := rows.Scan(&s.ID, &s.Run, &w.First, &w.Last, &w.Original, &w.Reply, &w.MinMS, &w.MaxMS, &w.ReplySum); err != nil {
+			return nil, err
+		}
+		list = append(list, s)
+	}
+	return list, rows.Err()
+}
+
+// Pin the exact protected export boundary before the first network write.
+// Even after a restart or concurrent append, a retry submits the same bytes
+// and the same ClickHouse deduplication tokens, including the final part.
+func (c *Collector) ExportBulk(ctx context.Context) (Bulk, error) {
+	c.exportMu.Lock()
+	defer c.exportMu.Unlock()
+	var begin, end int64
+	err := c.reader.QueryRowContext(ctx, "SELECT begin_seq,end_seq FROM export_flight WHERE id=1").Scan(&begin, &end)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return Bulk{}, err
+	}
+	b, err := c.peekBulk(ctx, BulkSize, end)
+	if err != nil {
+		return Bulk{}, err
+	}
+	start := b.Cursor - int64(b.Count) + 1
+	if end != 0 {
+		if b.Cursor != end || start != begin {
+			return Bulk{}, errors.New("changed traffic export segment")
+		}
+		return b, nil
+	}
+	if b.Count == 0 {
+		return b, nil
+	}
+	var high int64
+	if err = c.reader.QueryRowContext(ctx, "SELECT COALESCE((SELECT protected_until FROM audit_checkpoint),0)").Scan(&high); err != nil {
+		return Bulk{}, err
+	}
+	if high < start {
+		return b, nil
+	}
+	// Reject stale read snapshots if a trim raced with the initial selection.
+	res, err := c.db.ExecContext(ctx, `INSERT INTO export_flight SELECT 1,?,? WHERE (SELECT seq-n+1 FROM spool ORDER BY seq LIMIT 1)=?`, start, b.Cursor, start)
+	if err != nil {
+		return Bulk{}, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return Bulk{}, errors.New("traffic queue changed before export")
+	}
+	return b, nil
+}

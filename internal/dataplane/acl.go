@@ -13,6 +13,7 @@ import (
 // PortACL is a second, stateless, ordered filter on a routed egress leg.
 // Its inputs are post-translation tuples. It cannot replace conntrack or IPS.
 type PortACL struct {
+	entries      []entry
 	src          netip.Prefix
 	bits         int
 	blocks       map[netip.Prefix]*portBlock
@@ -71,6 +72,9 @@ func CompilePortACL(rules []policy.Rule) (*PortACL, error) {
 }
 
 func (a *PortACL) Lookup(src, dst netip.Addr, port uint16) (string, string) {
+	if len(a.entries) > 0 {
+		return a.LookupPacket(src, dst, 17, port)
+	}
 	if b := a.blocks[netip.PrefixFrom(dst, a.bits).Masked()]; b != nil && a.src.Contains(src) && dst.Is4() {
 		r := b.ports[port]
 		if r.ID == "" {
@@ -86,6 +90,9 @@ func (a *PortACL) Lookup(src, dst netip.Addr, port uint16) (string, string) {
 // VPP emits a single ACL transaction. Keep the ports down until its
 // returned index, length and attachment have been checked.
 func (a *PortACL) VPP() string {
+	if len(a.entries) > 0 {
+		return a.orderedVPP()
+	}
 	var b strings.Builder
 	b.WriteString("set acl-plugin acl ")
 	for _, r := range a.ordered {
@@ -107,6 +114,9 @@ func (a *PortACL) VPP() string {
 func (a *PortACL) NFT(iface string) (string, error) {
 	if !aclID.MatchString(iface) || len(iface) > 15 {
 		return "", fmt.Errorf("ACL: интерфейс")
+	}
+	if len(a.entries) > 0 {
+		return a.orderedNFT(iface), nil
 	}
 	// Index the first matching rule per port. A linear traversal of 50k
 	// rules on reinjection would stall the inline IPS queue.

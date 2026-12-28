@@ -30,6 +30,19 @@ func registerTraffic(mux *http.ServeMux, m *Manager) {
 		}
 		jsonResponse(w, 200, map[string]bool{"ok": true})
 	})
+	mux.HandleFunc("GET /v1/traffic/segments", func(w http.ResponseWriter, r *http.Request) {
+		before, err := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
+		if err != nil || before < 0 {
+			jsonResponse(w, 400, map[string]string{"error": "invalid segment"})
+			return
+		}
+		list, err := m.traffic.AuditSegments(r.Context(), before)
+		if err != nil {
+			jsonResponse(w, 503, map[string]string{"error": "audit history unavailable"})
+			return
+		}
+		jsonResponse(w, 200, list)
+	})
 	mux.HandleFunc("GET /v1/traffic/status", func(w http.ResponseWriter, r *http.Request) {
 		s, err := m.traffic.Status(r.Context())
 		if err != nil {
@@ -46,7 +59,7 @@ func registerTraffic(mux *http.ServeMux, m *Manager) {
 	})
 	mux.HandleFunc("GET /v1/traffic/batch", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("format") == "rowbinary-v1" {
-			b, err := m.traffic.PeekBulk(r.Context(), traffic.BulkSize)
+			b, err := m.traffic.ExportBulk(r.Context())
 			if err != nil {
 				jsonResponse(w, 503, map[string]string{"error": "traffic spool unavailable"})
 				return

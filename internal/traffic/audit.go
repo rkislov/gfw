@@ -3,6 +3,7 @@ package traffic
 import (
 	"context"
 	"strconv"
+	"sync"
 	"sync/atomic"
 )
 
@@ -21,6 +22,7 @@ type AuditStats struct {
 	KernelDrops uint64 `json:"kernel_drops"`
 }
 type auditState struct {
+	commitMu                                   sync.Mutex
 	ledger                                     auditLedger
 	vppSerial, vppCommitted, vppErrors         atomic.Uint64
 	original, reply, batches                   atomic.Uint64
@@ -41,6 +43,8 @@ func (c *Collector) CommitPackets(ctx context.Context, batch []Event) error {
 	if len(batch) == 0 {
 		return nil
 	}
+	c.audit.commitMu.Lock()
+	defer c.audit.commitMu.Unlock()
 	var original, reply uint64
 	last := c.audit.serial.Add(uint64(len(batch)))
 	for i := range batch {

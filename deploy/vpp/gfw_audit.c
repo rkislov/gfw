@@ -14,10 +14,10 @@ VLIB_PLUGIN_REGISTER () = {
   .description = "GFW durable egress audit",
 };
 
-// Single-main-thread isolated fabric only. Each message contains 1..256
+// Each VPP thread owns a separate ordered ACK channel. Each message contains 1..256
 // fixed size records. No packet payload is passed to the collector.
 static u32 wan = ~0, lan = ~0;
-static int fd = -1;
+static __thread int fd = -1;
 static int
 commit_frame (u8 *rows, int bytes)
 {
@@ -127,10 +127,10 @@ static clib_error_t *
 enable (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 {
   u32 a, b;
-  if (vlib_num_workers () || wan != ~0 ||
+  if (vlib_num_workers () > 32 || wan != ~0 ||
       !unformat (input, "%U %U", unformat_vnet_sw_interface, vnet_get_main (), &a,
                   unformat_vnet_sw_interface, vnet_get_main (), &b) || a == b)
-    return clib_error_return (0, "expected two distinct ports and no workers");
+    return clib_error_return (0, "expected two distinct ports and at most 32 workers");
   if (vnet_feature_enable_disable ("interface-output","gfw-audit",a,1,0,0))
     return clib_error_return (0, "cannot attach WAN");
   if (vnet_feature_enable_disable ("interface-output","gfw-audit",b,1,0,0))

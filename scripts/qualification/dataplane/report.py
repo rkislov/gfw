@@ -45,7 +45,8 @@ def main():
     for record in rows:
         print("| " + " | ".join(map(str, record)) + " |")
     print()
-    print("Всего проверено %d записей packet." % sum(r[4] for r in rows))
+    print("Всего проверено %d записей packet. Прямых %d, ответных %d." %
+          (sum(r[4] for r in rows), sum(r[2] for r in rows), sum(r[3] for r in rows)))
 
 
 if __name__ == "__main__":

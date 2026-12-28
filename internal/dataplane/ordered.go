@@ -1,0 +1,222 @@
+package dataplane
+
+import (
+	"fmt"
+	"net/netip"
+	"reflect"
+	"slices"
+	"sort"
+	"strings"
+
+	"github.com/rkislov/gfw/internal/policy"
+)
+
+// A separate post-NAT list for one egress leg. Primary inspection, NAT,
+// routing and logging are mandatory in Linux, including on an ACL permit.
+type EgressRules struct {
+	Rules     []policy.Rule         `json:"rules"`
+	Addresses []policy.AddressGroup `json:"address_groups"`
+	Services  []policy.ServiceGroup `json:"service_groups"`
+}
+type entry struct {
+	src, dst   netip.Prefix
+	proto      uint8
+	port       uint16
+	id, action string
+}
+
+const maxEntries = 100000
+
+// Decompose the complement of the union, not the union of complements.
+// Sorted canonical prefixes permit single-pass subtree pruning.
+func expandNetworks(items []string, ipv6, invert bool) ([]netip.Prefix, error) {
+	root := netip.MustParsePrefix("0.0.0.0/0")
+	if ipv6 {
+		root = netip.MustParsePrefix("::/0")
+	}
+	if len(items) == 0 {
+		return nil, fmt.Errorf("пустая группа адресов")
+	}
+	var nets []netip.Prefix
+	for _, s := range items {
+		if s == "" {
+			s = root.String()
+		}
+		p, err := netip.ParsePrefix(s)
+		if err != nil || p.Masked() != p || p.Addr().Is6() != ipv6 || p.Addr().Is4In6() {
+			return nil, fmt.Errorf("неверная сеть ACL %s", s)
+		}
+		nets = append(nets, p)
+	}
+	if !invert {
+		return nets, nil
+	}
+	slices.SortFunc(nets, func(a, b netip.Prefix) int {
+		if c := a.Addr().Compare(b.Addr()); c != 0 {
+			return c
+		}
+		return a.Bits() - b.Bits()
+	})
+	var out []netip.Prefix
+	var walk func(netip.Prefix, []netip.Prefix)
+	walk = func(p netip.Prefix, n []netip.Prefix) {
+		if len(out) > maxEntries {
+			return
+		}
+		if len(n) == 0 {
+			out = append(out, p)
+			return
+		}
+		if n[0] == p {
+			return
+		}
+		bit := p.Bits()
+		left := netip.PrefixFrom(p.Addr(), bit+1)
+		raw := p.Addr().AsSlice()
+		raw[bit/8] |= 128 >> uint(bit%8)
+		addr, _ := netip.AddrFromSlice(raw)
+		right := netip.PrefixFrom(addr, bit+1)
+		i := sort.Search(len(n), func(i int) bool { return n[i].Addr().Compare(addr) >= 0 })
+		walk(left, n[:i])
+		walk(right, n[i:])
+	}
+	walk(root, nets)
+	if len(out) == 0 || len(out) > maxEntries {
+		return nil, fmt.Errorf("инверсия исключает все адреса или превышает предел ACL")
+	}
+	return out, nil
+}
+
+func CompileEgress(list EgressRules) (*PortACL, error) {
+	c := policy.Default()
+	c.PacketAudit = true
+	c.Rules, c.AddressGroups, c.ServiceGroups = list.Rules, list.Addresses, list.Services
+	if err := policy.Validate(c); err != nil {
+		return nil, err
+	}
+	get := func(group, direct string, v6, invert bool) ([]netip.Prefix, error) {
+		if group == "" {
+			return expandNetworks([]string{direct}, v6, invert)
+		}
+		for _, g := range list.Addresses {
+			if g.ID == group && len(g.Sources) == 0 {
+				return expandNetworks(g.Networks, v6, invert)
+			}
+		}
+		return nil, fmt.Errorf("нужна статическая группа %s", group)
+	}
+	a := new(PortACL)
+	for _, r := range list.Rules {
+		if !r.Enabled {
+			continue
+		}
+		want := policy.Rule{ID: r.ID, Name: r.Name, Enabled: true, Chain: "forward", Family: r.Family, Protocol: r.Protocol, Source: r.Source, Destination: r.Destination, DestinationPort: r.DestinationPort, SourceGroup: r.SourceGroup, DestinationGroup: r.DestinationGroup, Service: r.Service, SourceInvert: r.SourceInvert, DestinationInvert: r.DestinationInvert, Action: r.Action, LogRequired: true, Groups: r.Groups, Separator: r.Separator}
+		if !reflect.DeepEqual(r, want) || r.Family == "any" || r.Action == "reject" {
+			return nil, fmt.Errorf("правило %s несовместимо с выходной ACL", r.ID)
+		}
+		src, err := get(r.SourceGroup, r.Source, r.Family == "ipv6", r.SourceInvert)
+		if err != nil {
+			return nil, err
+		}
+		dst, err := get(r.DestinationGroup, r.Destination, r.Family == "ipv6", r.DestinationInvert)
+		if err != nil {
+			return nil, err
+		}
+		single := c
+		rr := r
+		rr.SourceGroup, rr.DestinationGroup = "", ""
+		rr.SourceInvert, rr.DestinationInvert = false, false
+		single.Rules = []policy.Rule{rr}
+		ports, err := single.StaticTransit(maxEntries - len(a.entries))
+		if err != nil {
+			return nil, err
+		}
+		if len(ports) == 0 || len(src) > (maxEntries-len(a.entries))/len(dst)/len(ports) {
+			return nil, fmt.Errorf("после раскрытия групп более %d записей ACL", maxEntries)
+		}
+		for _, p := range ports {
+			proto, ok := map[string]uint8{"any": 0, "tcp": 6, "udp": 17, "icmp": 1, "icmpv6": 58}[p.Protocol]
+			if !ok {
+				return nil, fmt.Errorf("протокол %s не поддерживается", p.Protocol)
+			}
+			for _, s := range src {
+				for _, d := range dst {
+					a.entries = append(a.entries, entry{s, d, proto, uint16(p.DestinationPort), r.ID, r.Action})
+				}
+			}
+		}
+	}
+	if len(a.entries) == 0 {
+		return nil, fmt.Errorf("нет активных правил ACL")
+	}
+	return a, nil
+}
+
+func (a *PortACL) LookupPacket(src, dst netip.Addr, proto uint8, port uint16) (string, string) {
+	if len(a.entries) == 0 {
+		if proto == 17 && src.Is4() && dst.Is4() {
+			return a.Lookup(src, dst, port)
+		}
+		return "@primary", "accept"
+	}
+	for _, e := range a.entries {
+		if (e.proto == 0 || proto == e.proto) && (e.port == 0 || port == e.port) && e.src.Contains(src) && e.dst.Contains(dst) {
+			return e.id, e.action
+		}
+	}
+	return "@default", "drop"
+}
+
+func (a *PortACL) orderedVPP() string {
+	var b strings.Builder
+	b.WriteString("set acl-plugin acl ")
+	for _, e := range a.entries {
+		action := "deny"
+		if e.action == "accept" {
+			action = "permit"
+		}
+		fmt.Fprintf(&b, "%s src %s dst %s", action, e.src, e.dst)
+		if e.proto != 0 {
+			fmt.Fprintf(&b, " proto %d", e.proto)
+		}
+		if e.port != 0 {
+			fmt.Fprintf(&b, " dport %d", e.port)
+		}
+		b.WriteString(", ")
+	}
+	b.WriteString("deny src 0.0.0.0/0 dst 0.0.0.0/0, deny src ::/0 dst ::/0\n")
+	return b.String()
+}
+
+func (a *PortACL) orderedNFT(iface string) string {
+	var b strings.Builder
+	for _, e := range a.entries {
+		family := "ip"
+		if e.src.Addr().Is6() {
+			family = "ip6"
+		}
+		fmt.Fprintf(&b, "add rule inet audit_acl leg oifname %q %s saddr %s %s daddr %s", iface, family, e.src, family, e.dst)
+		if e.proto != 0 {
+			fmt.Fprintf(&b, " meta l4proto %d", e.proto)
+		}
+		if e.port != 0 {
+			fmt.Fprintf(&b, " th dport %d", e.port)
+		}
+		action := "goto denied"
+		if e.action == "accept" {
+			action = "accept"
+		}
+		fmt.Fprintf(&b, " counter %s comment %q\n", action, e.id)
+	}
+	fmt.Fprintf(&b, "add rule inet audit_acl leg oifname %q goto denied\n", iface)
+	return b.String()
+}
+func (a *PortACL) count() int {
+	if len(a.entries) > 0 {
+		return len(a.entries) + 2
+	}
+	if len(a.ordered) > 0 {
+		return len(a.ordered) + 3
+	}
+	return 0
+}

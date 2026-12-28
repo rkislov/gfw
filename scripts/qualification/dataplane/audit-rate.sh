@@ -16,4 +16,4 @@ for i in {1..50};do
  if docker exec "$db" clickhouse-client -q 'SELECT version()' 2>/dev/null;then break;fi
  sleep .3
 done
-docker exec -e GFW_AUDIT_RATE=isolated "$db" /lab/audit.test -test.run '^TestAuditLoad$' -test.v
+docker exec -e GFW_AUDIT_BATCH="${GFW_AUDIT_BATCH:-2048}" -e GFW_AUDIT_RATE=isolated "$db" /lab/audit.test -test.run '^TestAuditLoad$' -test.v

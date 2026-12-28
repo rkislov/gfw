@@ -43,7 +43,7 @@ func decodeVPP(b []byte, at int64) ([]Event, error) {
 	return events, nil
 }
 
-// ServeVPP is opt-in. The single VPP main thread has at most one frame
+// ServeVPP is opt-in. Each VPP thread has at most one frame
 // outstanding. A lost ACK closes the connection and cannot release a later frame.
 func (c *Collector) ServeVPP(dir string) (func(), error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -62,15 +62,27 @@ func (c *Collector) ServeVPP(dir string) (func(), error) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		var workers sync.WaitGroup
+		defer workers.Wait()
+		slots := make(chan struct{}, 33) // main thread and up to 32 packet workers
 		for {
 			conn, e := l.AcceptUnix()
 			if e != nil {
 				return
 			}
-			stop := context.AfterFunc(ctx, func() { conn.Close() })
-			c.receiveVPP(ctx, conn)
-			stop()
-			conn.Close()
+			select {
+			case slots <- struct{}{}:
+				workers.Go(func() {
+					defer func() { <-slots }()
+					defer conn.Close()
+					stop := context.AfterFunc(ctx, func() { conn.Close() })
+					defer stop()
+					c.receiveVPP(ctx, conn)
+				})
+			default:
+				c.audit.vppErrors.Add(1)
+				conn.Close()
+			}
 		}
 	}()
 	return sync.OnceFunc(func() { cancel(); l.Close(); <-done }), nil

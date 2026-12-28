@@ -15,6 +15,7 @@ import (
 	"github.com/rkislov/gfw/internal/l7"
 	"github.com/rkislov/gfw/internal/policy"
 	"github.com/rkislov/gfw/internal/traffic"
+	"github.com/rkislov/gfw/internal/tuning"
 )
 
 // TestInlineAudit only runs in the offline topology created by audit.sh.
@@ -90,6 +91,12 @@ func TestInlineAudit(t *testing.T) {
 	plan, err := dataplane.CompileInline(os.Getenv("GFW_PATH"), c, policy.Safety{LANInterface: "lan0", ManagementPort: 8443}, 1)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if plan.Startup != "" && os.Getenv("GFW_MULTI_WORKER") == "1" {
+		plan, err = plan.WithWorkers(tuning.CPUAllocation{Panel: []int{0}, Workers: []int{1, 2, 3}, Active: true}, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	var annotate func(*traffic.Event)
 	if native {
@@ -178,7 +185,7 @@ table inet lab_ips {
 			}
 			ready = true
 		}
-		batch, e := col.PeekBulk(ctx, traffic.BulkSize)
+		batch, e := col.ExportBulk(ctx)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -196,7 +203,22 @@ table inet lab_ips {
 			if err != nil || !check.Matched {
 				t.Fatalf("audit reconciliation %+v %v", check, err)
 			}
-			t.Logf("reconciled %d unique packet IDs", check.Unique)
+			segments, err := col.AuditSegments(ctx, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var total uint64
+			for _, seg := range segments {
+				v, err := db.CheckAudit(ctx, seg.Run, seg.Window)
+				if err != nil || !v.Matched {
+					t.Fatalf("segment reconciliation %+v %v", v, err)
+				}
+				total += v.Unique
+			}
+			if total != st.Audit.Committed {
+				t.Fatalf("verified %d of %d", total, st.Audit.Committed)
+			}
+			t.Logf("reconciled %d unique packet IDs", total)
 			t.Logf("audit %+v L7 %+v", st.Audit, dpi.Status())
 			if dpi.Status().Errors > 0 || dpi.Status().Denied == 0 || dpi.Status().Classified < 3 {
 				t.Fatal("L7 not enforced")

@@ -44,9 +44,12 @@ func StartAnnotatedAudit(c *traffic.Collector, annotate func(*traffic.Event)) (f
 func auditLoop(ctx context.Context, fd int, c *traffic.Collector, annotate func(*traffic.Event)) error {
 	buf := make([]byte, 128<<10)
 	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
-	var ids [256]uint32
+	// Drain an existing burst without waiting for more packets. Keep half
+	// of the 4096-entry kernel queue free while the FULL WAL commit runs.
+	const maxBatch = 2048
+	var ids [maxBatch]uint32
 	var verdicts [256 * 32]byte
-	var batch [256]traffic.Event
+	batch := make([]traffic.Event, maxBatch)
 	// Each newly bound socket has fresh 32-bit counters. Keep the collector
 	// totals across worker restarts and handle wrap on either counter.
 	var kernelDrops, userDrops uint32
@@ -127,10 +130,13 @@ func auditLoop(ctx context.Context, fd int, c *traffic.Collector, annotate func(
 			continue
 		}
 		pass := c.CommitPackets(ctx, batch[:size]) == nil
-		messages := auditVerdicts(verdicts[:], ids[:size], pass)
-		if err := unix.Sendto(fd, messages, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
-			return err
+		for start := 0; start < size; start += 256 {
+			messages := auditVerdicts(verdicts[:], ids[start:min(start+256, size)], pass)
+			if err := unix.Sendto(fd, messages, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
+				return err
+			}
 		}
+		clear(batch[:size])
 	}
 	return nil
 }

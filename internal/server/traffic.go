@@ -491,10 +491,45 @@ func (s *Server) trafficAuditCheck(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 9*time.Second)
 	defer cancel()
+	w.Header().Set("Cache-Control", "no-store")
+	var seg *traffic.AuditSegment
+	q := r.URL.Query()
+	if q.Has("before") || q.Has("segment") {
+		key := "before"
+		if q.Has("segment") {
+			key = "segment"
+		}
+		id, err := strconv.ParseInt(q.Get(key), 10, 62)
+		if err != nil || id < 0 || key == "segment" && id == 0 {
+			fail(w, 400, "Некорректный диапазон")
+			return
+		}
+		before := id
+		if key == "segment" {
+			before++
+		}
+		var list []traffic.AuditSegment
+		if s.AgentSocket == "" || agentclient.Call(ctx, s.AgentSocket, "GET", "/v1/traffic/segments?before="+strconv.FormatInt(before, 10), nil, &list) != nil {
+			fail(w, 503, "Не удалось получить историю пакетов")
+			return
+		}
+		if key == "before" {
+			respond(w, 200, map[string]any{"segments": list})
+			return
+		}
+		if len(list) == 0 || list[0].ID != id {
+			fail(w, 404, "Диапазон уже недоступен")
+			return
+		}
+		seg = &list[0]
+	}
 	var st traffic.Status
 	if s.AgentSocket == "" || agentclient.Call(ctx, s.AgentSocket, "GET", "/v1/traffic/status", nil, &st) != nil {
 		fail(w, 503, "Коллектор агента недоступен")
 		return
+	}
+	if seg != nil {
+		st.Run, st.AuditWindow = seg.Run, seg.Window
 	}
 	if st.AuditWindow.First == 0 {
 		fail(w, 409, "После запуска агента ещё нет записанных транзитных пакетов")
@@ -505,5 +540,12 @@ func (s *Server) trafficAuditCheck(w http.ResponseWriter, r *http.Request) {
 		fail(w, 503, "Не удалось сверить диапазон с ClickHouse")
 		return
 	}
-	respond(w, 200, map[string]any{"result": check, "audit": st.Audit, "queued": st.Queued})
+	if s.Store != nil {
+		entry := fmt.Sprintf("traffic.audit.check run=%s serial=%d-%d original=%d/%d reply=%d/%d missing=%d duplicates=%d matched=%t", st.Run, check.Window.First, check.Window.Last, check.Original, check.Window.Original, check.Reply, check.Window.Reply, check.Missing, check.Duplicates, check.Matched)
+		if err := s.Store.LogAuditActor(ctx, requestIdentity(r).Name, entry, 0); err != nil {
+			fail(w, 503, "Не удалось сохранить результат сверки")
+			return
+		}
+	}
+	respond(w, 200, map[string]any{"result": check, "audit": st.Audit, "queued": st.Queued, "run": st.Run})
 }

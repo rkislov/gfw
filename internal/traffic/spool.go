@@ -28,7 +28,7 @@ const spoolSchema = `PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA bu
  CREATE TABLE IF NOT EXISTS writer_checkpoint(id INTEGER PRIMARY KEY CHECK(id=1), last_event TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS totals(id INTEGER PRIMARY KEY CHECK(id=1), evicted INTEGER NOT NULL);
 	INSERT OR IGNORE INTO totals VALUES(1,0);
-` + queueSchema
+` + queueSchema + segmentSchema
 
 const (
 	// Reserve pointers only. Event payloads live until the writer consumes them.
@@ -42,6 +42,8 @@ const (
 var errAwaitExport = errors.New("waiting for traffic ACK")
 
 type Collector struct {
+	conntrackLoss, nflogLoss                     atomic.Uint64
+	exportMu                                     sync.Mutex
 	audit                                        auditState
 	portal                                       atomic.Pointer[portalUsers]
 	history                                      queueHistory
@@ -416,7 +418,10 @@ func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, 
 	if err := tx.QueryRowContext(ctx, "SELECT "+queueSize+",capacity,COALESCE((SELECT seq FROM sqlite_sequence WHERE name='spool'),0) FROM queue_config WHERE id=1").Scan(&depth, &capacity, &last); err != nil {
 		return err
 	}
-	if protect && depth+written > capacity {
+	// Retain the accompanying decisions too, even if the administrator
+	// disables strict mode before the ClickHouse exporter catches up.
+	durable := audit || c.AuditReady()
+	if durable && trim != 0 || (protect || durable) && depth+written > capacity {
 		return errAwaitExport
 	}
 
@@ -455,6 +460,11 @@ func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, 
 		}
 	}
 	if audit {
+		if err = saveRange(ctx, tx, c.run, batch); err != nil {
+			return err
+		}
+	}
+	if durable {
 		if _, err = tx.ExecContext(ctx, "INSERT OR REPLACE INTO audit_checkpoint VALUES(1,?)", last); err != nil {
 			return err
 		}
@@ -559,8 +569,14 @@ func (c *Collector) Peek(ctx context.Context) (Batch, error) {
 }
 
 func (c *Collector) PeekBulk(ctx context.Context, limit int) (Bulk, error) {
+	return c.peekBulk(ctx, limit, 0)
+}
+func (c *Collector) peekBulk(ctx context.Context, limit int, end int64) (Bulk, error) {
 	var b Bulk
-	rows, err := c.reader.QueryContext(ctx, "SELECT seq,n,body,(SELECT max(seq) FROM spool) FROM spool ORDER BY seq LIMIT ?", limit)
+	if end == 0 {
+		end = 1<<63 - 1
+	}
+	rows, err := c.reader.QueryContext(ctx, "SELECT seq,n,body,(SELECT max(seq) FROM spool) FROM spool WHERE seq<=? ORDER BY seq LIMIT ?", end, limit)
 	if err != nil {
 		return b, err
 	}
@@ -630,6 +646,27 @@ func (c *Collector) Ack(ctx context.Context, seq int64) error {
 		return err
 	}
 	defer tx.Rollback()
+	var until, protected int64
+	if err = tx.QueryRowContext(ctx, "SELECT COALESCE((SELECT end_seq FROM export_flight),0),COALESCE((SELECT protected_until FROM audit_checkpoint),0)").Scan(&until, &protected); err != nil {
+		return err
+	}
+	if until != 0 && seq != until {
+		return errors.New("unexpected protected export ACK")
+	}
+	if protected != 0 && seq > protected {
+		var tail int64
+		if err = tx.QueryRowContext(ctx, "SELECT COALESCE(max(seq),0) FROM spool").Scan(&tail); err != nil {
+			return err
+		}
+		if seq > tail && tail != 0 {
+			return errors.New("ACK beyond traffic queue")
+		}
+	}
+	if until != 0 {
+		if _, err = tx.ExecContext(ctx, "DELETE FROM export_flight WHERE id=1"); err != nil {
+			return err
+		}
+	}
 	n, err := trimPrefix(ctx, tx, seq)
 	if err != nil {
 		return err
@@ -666,7 +703,7 @@ func (c *Collector) Status(ctx context.Context) (Status, error) {
 	c.mu.Unlock()
 	acct, _ := os.ReadFile("/proc/sys/net/netfilter/nf_conntrack_acct")
 	s := Status{
-		Audit: c.PacketAuditStats(), AuditWindow: c.audit.ledger.snapshot(),
+		ConntrackLoss: c.conntrackLoss.Load(), NFLOGLoss: c.nflogLoss.Load(), Audit: c.PacketAuditStats(), AuditWindow: c.audit.ledger.snapshot(),
 		Run: c.run, ConntrackReceived: ct, NFLOGReceived: nf,
 		Buffered: buffered, BufferPeak: peak, BufferOverflow: overflow,
 		BufferLimit: cap(c.queue) + burstBatch + 2*natWindowLimit + 2*closeWindowLimit, WriteRetries: c.retries.Load(),

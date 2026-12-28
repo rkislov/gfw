@@ -57,7 +57,17 @@ func (c *Collector) receive(ctx context.Context, logging bool) error {
 	if err = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Sec: 1}); err != nil {
 		return err
 	}
-	_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, 4<<20)
+	// A burst of conntrack expirations can coincide with a large NFLOG
+	// flush. Size each socket locally; do not modify host-wide sysctls.
+	const burst = 64 << 20
+	if unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, burst) != nil {
+		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, burst)
+	}
+	loss := &c.conntrackLoss
+	if logging {
+		loss = &c.nflogLoss
+	}
+	reportLoss := func(n uint64) { loss.Add(n); c.lost.Add(n) }
 	sa := &unix.SockaddrNetlink{Family: unix.AF_NETLINK}
 	if !logging {
 		sa.Groups = 7
@@ -111,7 +121,7 @@ func (c *Collector) receive(ctx context.Context, logging bool) error {
 			continue
 		}
 		if errors.Is(e, unix.ENOBUFS) || flags&unix.MSG_TRUNC != 0 {
-			c.lost.Add(1)
+			reportLoss(1)
 			seenSeq = false
 			if !logging {
 				nextSnapshot = lastSnapshot.Add(30 * time.Second)
@@ -126,7 +136,7 @@ func (c *Collector) receive(ctx context.Context, logging bool) error {
 		}
 		messages, e := syscall.ParseNetlinkMessage(buffer[:n])
 		if e != nil {
-			c.lost.Add(1)
+			reportLoss(1)
 			continue
 		}
 		for _, m := range messages {
@@ -149,7 +159,7 @@ func (c *Collector) receive(ctx context.Context, logging bool) error {
 				if seq := attrs[12]; len(seq) == 4 {
 					current := binary.BigEndian.Uint32(seq)
 					if seenSeq && current != logSeq+1 {
-						c.lost.Add(uint64(current - logSeq - 1))
+						reportLoss(uint64(current - logSeq - 1))
 					}
 					seenSeq, logSeq = true, current
 				}

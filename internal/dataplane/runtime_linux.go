@@ -47,8 +47,16 @@ func checkLinks(ctx context.Context, c Config) error {
 			return err
 		}
 	}
+	if c.Inline != nil {
+		if e := a.checkFabric(c); e != nil {
+			return e
+		}
+		if e := fabricGuard(ctx); e != nil {
+			return e
+		}
+	}
 	var names []string
-	if c.Engine == "af-xdp" || c.Engine == "af-packet" {
+	if c.Inline != nil || c.Engine == "af-xdp" || c.Engine == "af-packet" {
 		names = append(names, "fast0", "fast1")
 	}
 	if c.Mirror {
@@ -57,6 +65,8 @@ func checkLinks(ctx context.Context, c Config) error {
 	for _, name := range names {
 		b, e := exec.CommandContext(ctx, "/usr/sbin/ip", "-n", Namespace, "-j", "-d", "address", "show", "dev", name).Output()
 		var links []struct {
+			Index int `json:"ifindex"`
+			Peer  int `json:"link_index"`
 			Link  string
 			NetNS *int `json:"link_netnsid"`
 			Info  struct {
@@ -69,6 +79,17 @@ func checkLinks(ctx context.Context, c Config) error {
 		}
 		if e != nil || json.Unmarshal(b, &links) != nil || len(links) != 1 || links[0].Master != "" || len(links[0].XDP) > 0 {
 			return fmt.Errorf("%s отсутствует, занят или уже использует XDP", name)
+		}
+		if c.Inline != nil {
+			peer := map[string]string{"fast0": "lan0", "fast1": "wan0"}[name]
+			l := links[0]
+			read := func(field string) string {
+				b, _ := os.ReadFile("/sys/class/net/" + peer + "/" + field)
+				return strings.TrimSpace(string(b))
+			}
+			if l.Info.Kind != "veth" || l.NetNS == nil || l.Peer <= 0 || l.Index <= 0 || fmt.Sprint(l.Peer) != read("ifindex") || fmt.Sprint(l.Index) != read("iflink") || read("mtu") != "1500" {
+				return fmt.Errorf("нужна отдельная пара veth %s ↔ %s с MTU 1500", peer, name)
+			}
 		}
 		if peer := (map[string]string{"fastmon": "fastids", "fastids": "fastmon"})[name]; peer != "" {
 			l := links[0]
@@ -166,6 +187,18 @@ func run(ctx context.Context, c Config, p Plan, monitor func(context.Context) er
 		if e != nil {
 			return e
 		}
+		if c.Inline != nil && i < len(p.Interfaces) {
+			if out != fmt.Sprintf("host-fast%d", i) {
+				return fmt.Errorf("не подтверждён интерфейс host-fast%d: %.120s", i, out)
+			}
+			continue
+		}
+		if c.Inline != nil && line == "gfw audit gfw1 gfw0" {
+			if out != "GFW audit enabled" {
+				return fmt.Errorf("не подтверждён выходной аудит VPP")
+			}
+			continue
+		}
 		if line == "create host-interface name fastmon" && out == "host-fastmon" {
 			continue
 		}
@@ -180,6 +213,11 @@ func run(ctx context.Context, c Config, p Plan, monitor func(context.Context) er
 		}
 		if out != "" {
 			return fmt.Errorf("VPP, команда %d: %.180s", i+1, out)
+		}
+	}
+	if c.Inline != nil {
+		if err := attachFabric(ctx, p); err != nil {
+			return err
 		}
 	}
 	return monitor(ctx)

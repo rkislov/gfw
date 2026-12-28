@@ -16,21 +16,24 @@ const Namespace = "gfw-fast"
 // fast0 is inside, fast1 is outside. Only links in our dedicated namespace
 // can be attached. We never move a host port or replace its XDP program.
 type Config struct {
-	Engine  string        `json:"engine"`
-	CPU     int           `json:"cpu"`
-	Inside  string        `json:"inside"`
-	Outside string        `json:"outside"`
-	Routes  []Route       `json:"routes,omitempty"`
-	PCI     []string      `json:"pci,omitempty"`
-	Mirror  bool          `json:"mirror,omitempty"`
-	HA      bool          `json:"ha,omitempty"`
-	Policy  policy.Config `json:"policy"`
+	Inline  *InlineHardware `json:"inline,omitempty"`
+	Engine  string          `json:"engine"`
+	CPU     int             `json:"cpu"`
+	Inside  string          `json:"inside"`
+	Outside string          `json:"outside"`
+	Routes  []Route         `json:"routes,omitempty"`
+	PCI     []string        `json:"pci,omitempty"`
+	Mirror  bool            `json:"mirror,omitempty"`
+	HA      bool            `json:"ha,omitempty"`
+	Policy  policy.Config   `json:"policy"`
 }
 type Route struct {
 	Prefix string `json:"prefix"`
 	Via    string `json:"via"`
 }
 type Plan struct {
+	Bindings   []ACLStep `json:",omitempty"`
+	Activate   []string  `json:",omitempty"`
 	Startup    string    `json:"startup"`
 	Interfaces []string  `json:"interfaces"`
 	Commands   []string  `json:"commands"`

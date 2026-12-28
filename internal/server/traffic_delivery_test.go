@@ -42,6 +42,13 @@ func deliveryWithStatus(t *testing.T, insert, batch, ack http.HandlerFunc, statu
 	mux.HandleFunc("GET /v1/traffic/status", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, 200, status)
 	})
+	mux.HandleFunc("GET /v1/traffic/segments", func(w http.ResponseWriter, r *http.Request) {
+		var segments []traffic.AuditSegment
+		if r.URL.Query().Get("before") != "1" {
+			segments = append(segments, traffic.AuditSegment{ID: 5, Run: strings.Repeat("c", 32), Window: traffic.AuditWindow{First: 1, Last: 2, Original: 1, Reply: 1, MinMS: 10, MaxMS: 15, ReplySum: 2}})
+		}
+		respond(w, 200, segments)
+	})
 	mux.HandleFunc("GET /v1/traffic/batch", batch)
 	mux.HandleFunc("POST /v1/traffic/ack", ack)
 	agent := &http.Server{Handler: mux}
@@ -217,5 +224,29 @@ func TestTrafficAuditCheck(t *testing.T) {
 				t.Fatal(err, w.Body.String())
 			}
 		})
+	}
+}
+
+func TestArchivedAuditCheck(t *testing.T) {
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("param_prefix") != strings.Repeat("c", 32)+"-p-" {
+			t.Error("wrong run")
+		}
+		io.WriteString(w, `{"rows":2,"ids":2,"original":1,"reply":1,"reply_sum":2}`)
+	}
+	noCall := func(http.ResponseWriter, *http.Request) { t.Error("unexpected request") }
+	s := deliveryWithStatus(t, handler, noCall, noCall, traffic.Status{Run: strings.Repeat("e", 32)})
+	for _, tc := range []struct {
+		q      string
+		code   int
+		expect string
+	}{
+		{"before=0", 200, `"id":5`}, {"segment=5", 200, `"matched":true`}, {"segment=6", 404, ""}, {"segment=0", 400, ""}, {"before=-4", 400, ""},
+	} {
+		w := httptest.NewRecorder()
+		s.trafficAuditCheck(w, httptest.NewRequest("GET", "/api/v1/traffic/audit-check?"+tc.q, nil))
+		if w.Code != tc.code || !strings.Contains(w.Body.String(), tc.expect) {
+			t.Fatal(tc, w.Code, w.Body.String())
+		}
 	}
 }

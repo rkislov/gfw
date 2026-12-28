@@ -113,6 +113,10 @@ if [ "$1" = dpdk ];then
  done
  test "$ready" = 4 || { ctl show hardware-interfaces; exit 1; }
 fi
+if [ "${GFW_MULTI_WORKER:-0}" = 1 ]; then
+ ctl show threads | tee /tmp/threads
+ grep -q 'vpp_wk_1' /tmp/threads
+fi
 ctl show mode
 echo 'VPP startup counters'
 ctl show errors

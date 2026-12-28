@@ -8,6 +8,11 @@ import (
 
 // Samples live in the agent, so a newly opened page includes recent bursts.
 type QueuePoint struct {
+	Original  int64 `json:"original"`
+	Reply     int64 `json:"reply"`
+	Egress    int64 `json:"egress"`
+	Rejected  int64 `json:"rejected"`
+	Drops     int64 `json:"drops"`
 	At        int64 `json:"at_ms"`
 	Input     int64 `json:"input"`
 	Delivered int64 `json:"delivered"`
@@ -33,6 +38,7 @@ func (c *Collector) recordHistory(ctx context.Context) {
 	prev := c.rates.started
 	var received, acked, losses uint64
 	var baseline bool
+	var audit AuditStats
 	for {
 		select {
 		case <-ctx.Done():
@@ -48,12 +54,17 @@ func (c *Collector) recordHistory(ctx context.Context) {
 			continue
 		}
 		now := time.Now()
-		incoming := s.ConntrackReceived + s.NFLOGReceived
+		incoming := s.ConntrackReceived + s.NFLOGReceived + s.Audit.Committed + s.Audit.VPPEgress
 		confirmed := c.confirmed.Load()
 		lost := s.Lost + s.Evicted
 		if baseline {
 			rate := func(n uint64) int64 { return int64(float64(n)/now.Sub(prev).Seconds() + 0.5) }
 			p := QueuePoint{At: now.UnixMilli(), Input: rate(incoming - received), Delivered: rate(confirmed - acked), Depth: int64(s.Queued) + s.Buffered, Losses: int64(lost - losses)}
+			p.Original = rate(s.Audit.Original - audit.Original)
+			p.Reply = rate(s.Audit.Reply - audit.Reply)
+			p.Egress = rate(s.Audit.VPPEgress - audit.VPPEgress)
+			p.Rejected = int64(s.Audit.Rejected - audit.Rejected)
+			p.Drops = int64(s.Audit.KernelDrops - audit.KernelDrops)
 			if s.Oldest > 0 {
 				p.Age = max(0, p.At-s.Oldest)
 			}
@@ -65,6 +76,7 @@ func (c *Collector) recordHistory(ctx context.Context) {
 			h.points = append(h.points, p)
 			h.mu.Unlock()
 		}
+		audit = s.Audit
 		prev, received, acked, losses, baseline = now, incoming, confirmed, lost, true
 	}
 }

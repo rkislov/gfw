@@ -19,13 +19,15 @@ if ACL:
     SCALE = ACL - 1
 COUNT = 20000
 WINDOW = 32
+# IP lengths including the 20-byte IPv4 and 8-byte UDP headers.
+SIZES = (64, 128, 512, 1500) if os.getenv("GFW_PACKET_MIX") == "1" else (540,)
 PAYLOAD = bytes(range(256)) * 4096
 WAN = "198.51.100.2"
 
 
 def datagram(n, response=False):
     if not DNS:
-        return n.to_bytes(512, "big")
+        return n.to_bytes(SIZES[n % len(SIZES)] - 28, "big")
 
     def pack(*args):
         return struct.pack("!" + "H" * len(args), *args)
@@ -126,6 +128,7 @@ def client():
                 pending.remove(number(reply, True))
         for sender in sockets:
             sender.close()
+        print("IPv4 sizes", SIZES if not DNS else (540,))
         print("echoes", COUNT, "elapsed_s", round(time.monotonic() - start, 3))
 
     with socket.create_connection((WAN, 8443), timeout=6) as conn:
@@ -224,6 +227,17 @@ def verify():
     actual = {(r["kind"],r["direction"],r["rule"],r["action"]): int(r["n"]) for r in rows}
     print("ClickHouse", actual)
     assert int(query("SELECT count() AS n FROM gfw_traffic_v1 WHERE kind='l7' AND rule='web' AND action='drop'")[0]["n"]) == 1
+    # In this topology Masquerade runs after FORWARD. Every observed tuple
+    # must therefore have a firewall result on the same side of the NAT.
+    gaps = query("""SELECT count() AS mismatches FROM (
+        SELECT src,dst,sport,dport,proto,direction='reply' AS reverse,
+               countIf(kind='packet') AS observed, countIf(kind='rule') AS decisions
+        FROM gfw_traffic_v1
+        WHERE kind='packet' OR (kind='rule' AND direction IN ('forward','reply'))
+        GROUP BY src,dst,sport,dport,proto,reverse
+        HAVING observed != decisions)""")
+    print("Firewall tuple mismatches", gaps)
+    assert int(gaps[0]["mismatches"]) == 0
     sequence = query("""SELECT count() AS n, uniqExact(event_id) AS ids,
         min(toUInt64(splitByString('-p-',event_id)[2])) AS first_id,
         max(toUInt64(splitByString('-p-',event_id)[2])) AS last_id

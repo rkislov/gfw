@@ -84,7 +84,7 @@ type ACLStep struct {
 // WithACLs compiles both egress legs or returns no usable plan.
 func (p InlinePlan) WithACLs(wan, lan *PortACL) (InlinePlan, error) {
 	if p.NFT == "" || len(p.Egress) != 0 || strings.Contains(p.NFT, "table inet audit_acl ") ||
-		wan == nil || lan == nil || len(wan.ordered) == 0 || len(lan.ordered) == 0 {
+		wan == nil || lan == nil || wan.count() == 0 || lan.count() == 0 {
 		return InlinePlan{}, fmt.Errorf("требуется новый план с аудитом и обе ACL")
 	}
 	if p.Startup == "" {
@@ -101,7 +101,7 @@ func (p InlinePlan) WithACLs(wan, lan *PortACL) (InlinePlan, error) {
 			}
 			p.NFT += body
 		} else {
-			p.Egress = append(p.Egress, ACLStep{Side: side, Index: i, Count: len(acl.ordered) + 3, Create: acl.VPP(), Attach: fmt.Sprintf("set acl-plugin interface host-%sf input acl %d", side, i)})
+			p.Egress = append(p.Egress, ACLStep{Side: side, Index: i, Count: acl.count(), Create: acl.VPP(), Attach: fmt.Sprintf("set acl-plugin interface host-%sf input acl %d", side, i)})
 		}
 	}
 	return p, nil

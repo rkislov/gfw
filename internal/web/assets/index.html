@@ -322,9 +322,9 @@
             <div id="dp-counters" class="table-wrap"></div>
             <div id="dp-plot"></div>
             <details class="mt-4"><summary>Подготовить профиль</summary>
-              <p class="text-sm my-3">Загрузите отдельную политику транзита GFW в формате JSON. Разрешены только поддерживаемые правила IPv4. Пример разрешает ICMP из fast0 в fast1. Проверьте команды и сохраните файл на шлюзе от имени root в /etc/gfw/dataplane.json. Подготовьте порты в пространстве gfw-fast.</p>
+              <p class="text-sm my-3">Для автономного режима загрузите отдельную политику транзита GFW в формате JSON. Разрешены только поддерживаемые правила IPv4. Пример разрешает ICMP из fast0 в fast1. Проверьте команды и сохраните файл на шлюзе от имени root в /etc/gfw/dataplane.json. Подготовьте порты в пространстве gfw-fast.</p>
               <div class="grid md:grid-cols-3 gap-3">
-                <label>Движок<select id="dp-mode"><option value="af-xdp">AF_XDP</option><option value="af-packet">AF_PACKET</option><option value="dpdk">DPDK · VFIO</option><option value="dpdk-null">DPDK · тест без трафика</option></select></label>
+                <label>Движок<select id="dp-mode"><option value="af-xdp">AF_XDP</option><option value="af-packet">AF_PACKET</option><option value="dpdk-inline">DPDK · Linux и строгий аудит</option><option value="dpdk">DPDK · VFIO</option><option value="dpdk-null">DPDK · тест без трафика</option></select></label>
                 <label>CPU VPP<input id="dp-cpu" type="number" min="0" max="4095" value="0"></label>
                 <label id="dp-pci-box" hidden>Два PCI BDF через пробел<input id="dp-pci" placeholder="0000:01:00.0 0000:02:00.0"></label>
                 <label>Внутренний порт fast0<input id="dp-in" value="192.0.2.1/24"></label>
@@ -339,6 +339,16 @@
                   <label>Порт fast0<select id="dp-dev0"></select></label>
                   <label>Порт fast1<select id="dp-dev1"></select></label>
                   <button type="button" class="control" id="dp-assign">Подставить пару PCI</button>
+                </div>
+              </fieldset>
+              <fieldset hidden id="dp-inline" class="my-3 space-y-2">
+                <legend>Строгий аудит обоих направлений</legend>
+                <p class="text-sm">Основные правила, маршруты и NAT остаются в Linux. Здесь задаются дополнительные выходные ACL после NAT. Пример пропускает только ICMP между двумя тестовыми сетями. Остальной IP-трафик будет заблокирован.</p>
+                <p class="text-sm">До начала пробы нужны два выделенных порта VFIO, пары fast0 ↔ lan0 и fast1 ↔ wan0, резерв CPU панели, обработчик VPP и строгий аудит в МСЭ. Проверка JSON не проверяет оборудование.</p>
+                <label>Рабочие CPU VPP через пробел<input id="dp-workers" value="2 3"></label>
+                <div class="grid md:grid-cols-2 gap-3">
+                  <label>Выход в LAN · JSON<textarea id="dp-lan" rows="10" spellcheck="false"></textarea></label>
+                  <label>Выход в WAN · JSON<textarea id="dp-wan" rows="10" spellcheck="false"></textarea></label>
                 </div>
               </fieldset>
               <label>Маршруты · сеть и шлюз по одному на строку<textarea id="dp-routes" rows="2" placeholder="0.0.0.0/0 198.51.100.2"></textarea></label>
@@ -1603,6 +1613,16 @@
       <button type="button" class="control" id="traffic-check-audit">Сверить пакеты с ClickHouse</button>
       <span class="text-xs text-slate-600">До 262 144 последних записей транзита. Выход VPP учитывается отдельно.</span>
     </div>
+    <details class="mt-3">
+      <summary>Сохранённые диапазоны пакетов</summary>
+      <p class="mt-2 text-xs text-slate-600">До 8 192 диапазонов, включая предыдущие запуски агента. После удаления строк по сроку хранения сверка покажет расхождение. Результаты сохраняются в журнале действий.</p>
+      <div class="mt-2 flex flex-wrap items-center gap-2">
+        <button type="button" class="control" id="audit-latest">Загрузить последние</button>
+        <select class="control max-w-full" id="audit-segment" aria-label="Диапазон для сверки"></select>
+        <button type="button" disabled class="control" id="audit-older">Предыдущие</button>
+        <button type="button" disabled class="control" id="audit-verify">Сверить диапазон</button>
+      </div>
+    </details>
     <p id="traffic-check-result" role="status" class="mt-2 text-sm"></p>
     <p id="traffic-health-error" role="alert" class="mt-2 text-sm text-red-700"></p>
     <details class="mt-4 border-t border-slate-200 pt-4">
@@ -1612,7 +1632,7 @@
         <label>Диск очереди, МиБ<input name="disk_mib" type="number" min="64" max="32768" required></label>
         <button class="control" disabled>Сохранить лимиты</button>
       </form>
-      <p class="text-xs text-slate-500">От 10 000 до 10 000 000 событий и от 64 до 32 768 МиБ. Действует первый достигнутый лимит. При длительном переполнении вытесняются старейшие события. База повторно использует свободные страницы. Для временного журнала SQLite нужно дополнительное место.</p>
+      <p class="text-xs text-slate-500">От 10 000 до 10 000 000 событий и от 64 до 32 768 МиБ. Действует первый достигнутый лимит. При переполнении строгий аудит останавливает транзит. Защищённые пакеты сохраняются до подтверждения. Остальные события могут вытесняться. База повторно использует свободные страницы. Для временного журнала SQLite нужно дополнительное место.</p>
       <p id="queue-note" role="status"></p>
       <form class="delivery-form" id="retention-form">
         <label>Соединения, дней<input name="flow_days" type="number" min="1" max="365" required></label>

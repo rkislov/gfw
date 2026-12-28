@@ -1,6 +1,7 @@
 package bench
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"testing"
@@ -37,7 +38,7 @@ func TestAuditRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 	} else {
-		b, err := c.PeekBulk(ctx, traffic.BulkSize)
+		b, err := c.ExportBulk(ctx)
 		if err != nil || b.Count != 20000 {
 			t.Fatal(err, b.Count)
 		}
@@ -50,8 +51,20 @@ func TestAuditRecovery(t *testing.T) {
 		}
 		// Simulate a lost ACK and a fresh exporter without in-memory checkpoints.
 		replay := traffic.Connect(traffic.Destination{URL: "http://127.0.0.1:8123", Database: "recovery", User: "default"})
-		if err = replay.InsertParallel(ctx, b); err != nil {
+		retry, err := c.ExportBulk(ctx)
+		if err != nil || retry.Cursor != b.Cursor || !bytes.Equal(retry.Body, b.Body) {
+			t.Fatal("export boundary moved", err)
+		}
+		if err = replay.InsertParallel(ctx, retry); err != nil {
 			t.Fatal(err)
+		}
+		segments, err := c.AuditSegments(ctx, 0)
+		if err != nil || len(segments) != 1 {
+			t.Fatal(segments, err)
+		}
+		check, err := db.CheckAudit(ctx, segments[0].Run, segments[0].Window)
+		if err != nil || !check.Matched || check.Unique != 20000 {
+			t.Fatal(check, err)
 		}
 		if err = c.Ack(ctx, b.Cursor); err != nil {
 			t.Fatal(err)

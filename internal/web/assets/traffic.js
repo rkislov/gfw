@@ -51,6 +51,8 @@ function renderQueueCharts(points) {
   const x=p=>Math.max(0,(p.at_ms-start)*400/119000);
   for(const [title,unit,series] of [
     ['Скорость доставки','соб./с',[['input','Вход','#087d76'],['delivered','ClickHouse','#3565bf']]],
+    ['Запись пакетов на диск','пак./с',[['original','Прямые','#087d76'],['reply','Ответные','#3565bf'],['egress','Выход VPP','#9952ac']]],
+    ['Отказы аудита за интервал','пак.',[['rejected','Отклонено','#b72d51'],['drops','Потери NFQUEUE','#9e5a10']]],
     ['Очередь','соб.',[['depth','На диске и в памяти','#087d76']]],
     ['Возраст старейшего события','с',[['age_ms','На диске','#9e5a10']]],
     ['Потери и вытеснения','соб.',[['losses','За интервал','#b72d51']]]
@@ -58,7 +60,7 @@ function renderQueueCharts(points) {
     const card=node('div','','queue-plot');
     const chart=svgNode('svg',{viewBox:'0 0 400 72',preserveAspectRatio:'none','aria-hidden':'true'});
     const legend=node('div','','queue-legend');
-    const yValue=(p,k)=>k==='age_ms'?p[k]/1000:p[k];
+    const yValue=(p,k)=>k==='age_ms'?p[k]/1000:(p[k]??0);
     const peak=Math.max(0,...points.flatMap(p=>series.map(([k])=>yValue(p,k))));
     const fmt=v=>trafficNumber(Math.round(v*100)/100);
     const head=node('div','','queue-plot-heading');
@@ -209,6 +211,7 @@ async function refreshTraffic() {
     void renderDelivery(state,session,seq);
     if (!state.agent_error) {
       parts.push(`conntrack ${agent.conntrack ? 'активен' : 'неактивен'}`, `NFLOG ${agent.nflog ? 'активен' : 'неактивен'}`);
+      if (agent.conntrack_loss || agent.nflog_loss) parts.push('Сигналы потерь conntrack / NFLOG '+trafficNumber(agent.conntrack_loss)+' / '+trafficNumber(agent.nflog_loss));
       if (agent.audit) {
         const a = agent.audit;
         parts.push('Обработчик аудита ' + (a.ready ? 'готов' : 'недоступен'),
@@ -721,18 +724,37 @@ $('connections-all').addEventListener('change',event=>{
  $('connections-delete').disabled=!$('connections-rows').querySelector('input:checked');
 });
 
-$('traffic-check-audit').onclick=async function(){
+const auditSelect=$('audit-segment');
+let auditBefore=0;
+async function auditSegments(before){
+  const out=$('traffic-check-result');
+  for(const id of ['audit-latest','audit-older','audit-verify']) $(id).disabled=true;
+  try {
+    const {segments}=await api('/traffic/audit-check?before='+before);
+    if(!segments.length){out.textContent='Более ранних диапазонов нет';return;}
+    auditSelect.replaceChildren(...segments.map(({id,run,window:w})=>
+      new Option(new Date(w.min_ms).toLocaleString('ru-RU')+' · '+run.slice(0,8)+' · № '+w.first+'–'+w.last,id)));
+    auditBefore=segments.at(-1).id;
+    $('audit-older').disabled=segments.length<32;
+    out.textContent='';
+  } catch(e) {out.textContent=e.message;}
+  finally {$('audit-latest').disabled=false;$('audit-verify').disabled=!auditSelect.value;}
+}
+$('audit-latest').onclick=()=>auditSegments(0);
+$('audit-older').onclick=()=>auditSegments(auditBefore);
+$('traffic-check-audit').onclick=$('audit-verify').onclick=async function(){
   const out=$('traffic-check-result');
   this.disabled=true;
   out.textContent='Сверяем журнал агента и ClickHouse…';
   try {
-    const {result:r,audit:a,queued}=await api('/traffic/audit-check');
+    const {result:r,audit:a,queued}=await api('/traffic/audit-check'+(this.id==='audit-verify'?'?segment='+auditSelect.value:''));
     const w=r.window;
     const label=r.matched?'Диапазон совпадает':queued?'Есть расхождение, очередь ещё обрабатывается':'Есть расхождение';
     out.textContent=[label,'№ '+w.first+'–'+w.last,
       'Прямые '+trafficNumber(r.original)+' из '+trafficNumber(w.original),
       'Ответные '+trafficNumber(r.reply)+' из '+trafficNumber(w.reply),
       'Уникальные ID '+trafficNumber(r.ids)+' из '+trafficNumber(r.rows)+' строк',
+      'Отсутствует '+trafficNumber(r.missing)+', повторов '+trafficNumber(r.duplicates),
       'С запуска агента · отклонено '+trafficNumber(a.rejected)+', потери NFQUEUE '+trafficNumber(a.kernel_drops)+', ошибки '+trafficNumber(a.errors)].join(' · ');
   } catch(e) {out.textContent=e.message;}
   finally {this.disabled=false;}

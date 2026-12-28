@@ -28,10 +28,15 @@ func TestAuditLoad(t *testing.T) {
 	if err := db.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
+	width := 2048
+	if os.Getenv("GFW_AUDIT_BATCH") == "256" {
+		width = 256
+	}
+	t.Logf("events per WAL commit: %d", width)
 	for _, rate := range []int{1, 10} {
 		const length = 1500
 		// About two seconds per target. Never catch up by dropping rows.
-		total := (rate * 2_000_000_000 / (length * 8)) / 256 * 256
+		total := (rate * 2_000_000_000 / (length * 8)) / width * width
 		uploaded := make(chan error, 1)
 		op, stop := context.WithCancel(ctx)
 		start := time.Now()
@@ -39,7 +44,7 @@ func TestAuditLoad(t *testing.T) {
 			uploaded <- drainRate(op, c, db, total)
 		}()
 		var peak int
-		var block [256]Event
+		block := make([]Event, width)
 		bytes, one := uint64(length), uint64(1)
 		for n := 0; n < total; n += len(block) {
 			at := time.Now().UnixMilli()
@@ -94,6 +99,22 @@ func TestAuditLoad(t *testing.T) {
 	if e != nil || string(raw) != fmt.Sprintf("%d\t%d\t%d\t%d\t1\t%d\n", s.Committed, s.Committed, s.Original, s.Reply, s.Committed) {
 		t.Fatal(e, string(raw), s)
 	}
+	segments, err := c.AuditSegments(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var verified uint64
+	for _, seg := range segments {
+		check, err := db.CheckAudit(ctx, seg.Run, seg.Window)
+		if err != nil || !check.Matched {
+			t.Fatal(check, err)
+		}
+		verified += check.Unique
+	}
+	if verified != s.Committed {
+		t.Fatal(verified, s.Committed)
+	}
+	t.Logf("verified %d durable segments", len(segments))
 	t.Logf("verified rows, IDs, original, reply, first, last: %s", raw)
 }
 func drainRate(ctx context.Context, c *Collector, db *ClickHouse, total int) error {
@@ -104,11 +125,22 @@ func drainRate(ctx context.Context, c *Collector, db *ClickHouse, total int) err
 	case <-time.After(500 * time.Millisecond):
 	}
 	for total > 0 {
-		b, err := c.PeekBulk(ctx, BulkSize)
+		// Wait before sealing the flight. Its size must not change after selection.
+		if total > 8192 {
+			st, err := c.Status(ctx)
+			if err != nil {
+				return err
+			}
+			if st.Queued < 8192 {
+				time.Sleep(5 * time.Millisecond)
+				continue
+			}
+		}
+		b, err := c.ExportBulk(ctx)
 		if err != nil {
 			return err
 		}
-		if b.Count == 0 || b.Count < 8192 && b.Count < total {
+		if b.Count == 0 {
 			time.Sleep(10 * time.Millisecond)
 			continue
 		}

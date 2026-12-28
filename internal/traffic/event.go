@@ -52,6 +52,8 @@ type Batch struct {
 }
 
 type Status struct {
+	ConntrackLoss       uint64       `json:"conntrack_loss"`
+	NFLOGLoss           uint64       `json:"nflog_loss"`
 	AuditWindow         AuditWindow  `json:"audit_window"`
 	Audit               AuditStats   `json:"audit"`
 	History             []QueuePoint `json:"history,omitempty"`

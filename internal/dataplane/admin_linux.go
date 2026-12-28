@@ -33,6 +33,9 @@ func View() Inventory {
 	if e == nil {
 		e = a.CheckCPU(c.CPU)
 	}
+	if e == nil && c.Inline != nil {
+		e = a.checkFabric(c)
+	}
 	if e != nil {
 		a.Note = e.Error()
 		return a

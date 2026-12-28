@@ -1,0 +1,141 @@
+package dataplane
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/rkislov/gfw/internal/policy"
+	"github.com/rkislov/gfw/internal/traffic"
+)
+
+func TestStrictFabricHook(t *testing.T) {
+	raw := `{"nftables":[{"chain":{"name":"packet_audit","type":"filter","hook":"forward","prio":-5,"policy":"drop"}},{"rule":{"chain":"packet_audit","expr":[{"counter":{}},{"queue":{"num":43150}}]}}]}`
+	if !strictHook([]byte(raw)) {
+		t.Fatal(raw)
+	}
+	for _, bad := range []string{strings.Replace(raw, "43150", "43150,\"flags\":[\"bypass\"]", 1), strings.Replace(raw, "-5", "0", 1), strings.Replace(raw, "drop", "accept", 1)} {
+		if strictHook([]byte(bad)) {
+			t.Fatal("failed open", bad)
+		}
+	}
+}
+
+// Runs only in the isolated L2 topology created by fabric.sh.
+func TestFabricParity(t *testing.T) {
+	if os.Getenv("GFW_FABRIC_TEST") != "isolated" || os.Getpid() != 1 {
+		t.Skip("requires fabric.sh")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
+	run := func(command string, args ...string) string {
+		c := exec.CommandContext(ctx, command, args...)
+		out, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s %v %v %s", command, args, err, out)
+		}
+		return string(out)
+	}
+	rules := EgressRules{
+		Addresses: []policy.AddressGroup{{ID: "nets", Name: "nets", Family: "ipv4", Networks: []string{"192.0.2.0/25", "192.0.2.128/25"}}},
+		Services:  []policy.ServiceGroup{{ID: "pair", Name: "pair", Protocol: "tcp_udp", Ports: []string{"8000-8001"}}},
+	}
+	for _, family := range []string{"ipv4", "ipv6"} {
+		base := policy.Rule{Family: family, Enabled: true, LogRequired: true, Action: "accept", Chain: "forward"}
+		reject := base
+		reject.ID = family + "deny"
+		reject.Name = reject.ID
+		reject.Protocol = "udp"
+		reject.DestinationPort = 8001
+		reject.Action = "drop"
+		allow := base
+		allow.ID = family + "allow"
+		allow.Name = allow.ID
+		allow.Protocol = "any"
+		allow.Service = "pair"
+		icmp := base
+		icmp.ID = family + "ping"
+		icmp.Name = icmp.ID
+		icmp.Protocol = "icmp"
+		if family == "ipv4" {
+			allow.SourceGroup = "nets"
+			allow.Destination = "192.0.2.128/25"
+		} else {
+			icmp.Protocol = "icmpv6"
+			allow.Destination = "2001:db8:1::/48"
+		}
+		allow.DestinationInvert = true
+		rules.Rules = append(rules.Rules, reject, allow, icmp)
+	}
+	acl, err := CompileEgress(rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nft, err := acl.NFT("eth0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, data string) {
+		if err := os.WriteFile(name, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("/tmp/check.nft", "table inet audit_acl { chain denied { counter drop; }\n chain leg { type filter hook postrouting priority 110; policy accept; }\n}\n"+nft)
+	run("bash", "/lab/fabric.sh", "inside")
+	c, err := traffic.Open("/tmp/spool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetAuditReady(true)
+	stop, err := c.ServeVPP("/run/gfw-agent/vpp-audit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	vpp := exec.CommandContext(ctx, "vpp", "-c", "/tmp/vpp.conf")
+	vpp.Stderr = os.Stderr
+	if err = vpp.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { vpp.Process.Kill(); vpp.Wait() }()
+	for i := 0; i < 100; i++ {
+		if _, e := os.Stat(Socket); e == nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	ctlOK := func(line, want string) {
+		out, e := ctl(ctx, line)
+		if e != nil || out != want {
+			t.Fatal(line, out, e)
+		}
+	}
+	for _, side := range []string{"fast0", "fast1"} {
+		ctlOK("create host-interface name "+side+" v2 rx-size 2048 rx-per-block 8192", "host-"+side)
+	}
+	ctlOK("set interface l2 xconnect host-fast0 host-fast1", "")
+	ctlOK("set interface l2 xconnect host-fast1 host-fast0", "")
+	ctlOK("gfw audit host-fast1 host-fast0", "GFW audit enabled")
+	plan := Plan{Activate: []string{"set interface state host-fast0 up", "set interface state host-fast1 up"}}
+	check := func(stage string) {
+		t.Log(stage, run("ip", "netns", "exec", "a", "python3", "-I", "/lab/fabric.py", "check"))
+	}
+	if err = attachFabric(ctx, plan); err != nil {
+		t.Fatal(err)
+	}
+	check("nftables")
+	run("ip", "netns", "exec", "a", "nft", "delete", "table", "inet", "audit_acl")
+	ctlOK("set interface state host-fast0 down", "")
+	plan.Bindings = []ACLStep{{Side: "host-fast0", Create: acl.VPP(), Count: acl.count(), Attach: "set acl-plugin interface host-fast0 input acl 0"}}
+	if err = attachFabric(ctx, plan); err != nil {
+		t.Fatal(err)
+	}
+	check("VPP")
+	if st := c.PacketAuditStats(); st.VPPEgress == 0 || st.VPPErrors != 0 {
+		t.Fatal(st)
+	}
+}

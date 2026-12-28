@@ -113,6 +113,11 @@ func Serve(ctx context.Context, c Config, lease func() bool, ttl time.Duration) 
 						confirmed = true
 					}
 				}
+				if c.Inline != nil {
+					if err := fabricGuard(ctx); err != nil {
+						return err
+					}
+				}
 				line, e := ctl(ctx, "show interface")
 				if e != nil {
 					return e

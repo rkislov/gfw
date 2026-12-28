@@ -112,10 +112,20 @@ const performanceView = (() => {
   $('dp-policy').value=JSON.stringify({'stateful': true, 'default_input': 'drop', 'default_forward': 'drop', 'zones': [{'id': 'lan', 'name': 'LAN', 'kind': 'lan', 'interfaces': ['fast0']}, {'id': 'wan', 'name': 'WAN', 'kind': 'wan', 'interfaces': ['fast1']}], 'rules': [{'id': 'ping', 'name': 'Probe', 'enabled': true, 'family': 'ipv4', 'chain': 'forward', 'protocol': 'icmp', 'source_zone': 'lan', 'destination_zone': 'wan', 'action': 'accept', 'log_mode': 'off'}]},null,2);
   $('dp-policy').defaultValue=$('dp-policy').value;
   const dpProfile=$('dp-mode').closest('details');
+  const egressExample=(id,source,destination)=>JSON.stringify({rules:[{
+    id,name:'ICMP '+id,enabled:true,family:'ipv4',chain:'forward',protocol:'icmp',
+    source,destination,action:'accept',log_required:true
+  }]},null,2);
+  $('dp-lan').defaultValue=egressExample('lan','198.51.100.0/24','192.0.2.0/24');
+  $('dp-wan').defaultValue=egressExample('wan','192.0.2.0/24','198.51.100.0/24');
   dpProfile.oninput=()=>{
     $('dp-save').disabled=true;dpJSON='';
     $('dp-plan').textContent='';
-    $('dp-adapters').hidden=$('dp-pci-box').hidden=$('dp-mode').value!=='dpdk';
+    const inline=$('dp-mode').value==='dpdk-inline';
+    $('dp-inline').hidden=!inline;
+    for(const id of ['dp-in','dp-out','dp-routes','dp-policy','dp-mirror']) $(id).closest('label').hidden=inline;
+    $('dp-copy').closest('fieldset').hidden=inline;
+    $('dp-adapters').hidden=$('dp-pci-box').hidden=!inline&&$('dp-mode').value!=='dpdk';
   };
   const dpDevices=[$('dp-dev0'),$('dp-dev1')];
   function renderAdapters(adapters){
@@ -167,14 +177,22 @@ const performanceView = (() => {
   $('logout').addEventListener('click',()=>{
     dpProfile.oninput();
     $('dp-policy').value=$('dp-policy').defaultValue;
+    for(const id of ['dp-lan','dp-wan','dp-workers']) $(id).value=$(id).defaultValue;
     dpZones.forEach(el=>el.replaceChildren());
   });
   $('dp-check').onclick=async()=>{
     dpProfile.oninput();
     const text=k=>$('dp-'+k).value.trim();
     try{
-      const payload=JSON.stringify({engine:text('mode'),cpu:Number(text('cpu')),inside:text('in'),outside:text('out'),
-        pci:text('mode')==='dpdk'?text('pci').split(/\s+/):[],ha:$('dp-ha').checked,mirror:$('dp-mirror').checked,
+      const common={engine:text('mode'),cpu:Number(text('cpu')),ha:$('dp-ha').checked};
+      const inline=common.engine==='dpdk-inline';
+      if(inline&&!/^\d+(?:\s+\d+)*$/.test(text('workers')))throw new Error('Укажите номера рабочих CPU через пробел.');
+      const payload=JSON.stringify(inline?{
+        ...common,pci:text('pci').split(/\s+/),
+        policy:{stateful:true,packet_audit:true,default_input:'drop',default_forward:'drop',zones:JSON.parse($('dp-policy').defaultValue).zones.map(z=>({...z,interfaces:[]})),rules:[]},
+        inline:{workers:text('workers').split(/\s+/).map(Number),lan:JSON.parse(text('lan')),wan:JSON.parse(text('wan'))}
+      }:{...common,inside:text('in'),outside:text('out'),
+        pci:text('mode')==='dpdk'?text('pci').split(/\s+/):[],mirror:$('dp-mirror').checked,
         routes:text('routes').split('\n').filter(Boolean).map(row=>{
           const parts=row.trim().split(/\s+/);
           if(parts.length!==2)throw new Error('В каждой строке маршрута укажите сеть и шлюз.');
@@ -183,7 +201,8 @@ const performanceView = (() => {
       dpJSON=payload;
       const plan=await api('/sysctl/dataplane/preview',{method:'POST',body:payload});
       if(dpJSON!==payload)return;
-      $('dp-plan').textContent=[plan.startup,...(plan.interfaces||[]),...plan.commands].join('\n');
+      $('dp-plan').textContent=[plan.startup,...(plan.interfaces||[]),...plan.commands,
+        ...(plan.Bindings||[]).flatMap(b=>[b.Create,b.Attach]),...(plan.Activate||[])].join('\n');
       $('dp-save').disabled=false;
     }catch(e){$('dp-plan').textContent=e.message;}
   };

@@ -47,7 +47,7 @@ for path in ${GFW_AUDIT_PATHS:-linux vpp dpdk};do
  docker exec "$db" clickhouse-client -q 'SELECT version()'
  docker run --rm --network "container:$db" "${limits[@]}" -e GFW_AUDIT_PROFILE="$profile" -e GFW_ACL_SIZE="$size" \
    --cap-add=NET_ADMIN --cap-add=SYS_ADMIN --cap-add=NET_RAW \
-   -e GFW_AUDIT_LAB=isolated -v "$lab:/lab:ro" \
+   -e GFW_PACKET_MIX="${GFW_PACKET_MIX:-0}" -e GFW_MULTI_WORKER="${GFW_MULTI_WORKER:-0}" -e GFW_AUDIT_LAB=isolated -v "$lab:/lab:ro" \
    --entrypoint /bin/bash "$image" /lab/audit.sh "$path"
  docker stop -t 2 "$db" >/dev/null
  db=
