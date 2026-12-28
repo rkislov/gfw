@@ -310,6 +310,10 @@ func (m *manager) restore(source, actor, password string, seconds int) (func(), 
 	if err != nil {
 		return nil, err
 	}
+	// Check destinations while the running configuration is still available.
+	if err = m.restoreSpace(target, space); err != nil {
+		return nil, err
+	}
 	p := Pending{ID: id(), Source: source, Phase: "stopping", Deadline: m.now().Add(10 * time.Second)}
 	s := m.state
 	s.Pending = &p
@@ -332,6 +336,32 @@ func (m *manager) restore(source, actor, password string, seconds int) (func(), 
 		}
 	}, nil
 }
+
+// This is an early lower bound. After capture, activate checks the exact
+// size of the undo archive as well. The backup may be on a separate mount.
+func (m *manager) restoreSpace(target files, check func(string, int) error) error {
+	sizes := map[string]int{m.dir: 0}
+	for name, data := range target {
+		area, _, _ := strings.Cut(name, "/")
+		if area == "plugins" {
+			area = strings.TrimSuffix(strings.TrimPrefix(name, "plugins/"), ".json")
+		}
+		dir := m.layout.dirs[area]
+		if area == "panel" && dir == "" {
+			dir = panelDir
+		}
+		if dir != "" {
+			sizes[dir] += len(data)
+		}
+	}
+	for dir, n := range sizes {
+		if err := check(dir, n); err != nil {
+			return fmt.Errorf("проверка места перед восстановлением: %w", err)
+		}
+	}
+	return nil
+}
+
 func (m *manager) activate(target files, seconds int) error {
 	if err := m.services("stop"); err != nil {
 		return err

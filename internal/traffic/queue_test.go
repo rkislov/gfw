@@ -3,6 +3,7 @@ package traffic
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -128,5 +129,35 @@ func TestSparseSpoolRoundTrip(t *testing.T) {
 	b, err := c.Peek(t.Context())
 	if err != nil || !reflect.DeepEqual(b.Events, events) {
 		t.Fatal(b, err)
+	}
+}
+
+// Exercise SQLITE_FULL without filling the machine's filesystem.
+func TestWriterResumesAfterFull(t *testing.T) {
+	c, _ := testSpool(t)
+	var pages int
+	if err := c.db.QueryRow("PRAGMA page_count").Scan(&pages); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.db.Exec(fmt.Sprintf("PRAGMA max_page_count=%d", pages)); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 512 {
+		c.enqueue(Event{At: int64(i + 1), Kind: "rule", Rule: strings.Repeat("x", 1024)})
+	}
+	until := time.Now().Add(5 * time.Second)
+	for c.retries.Load() == 0 && time.Now().Before(until) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	s, err := c.Status(t.Context())
+	if err != nil || s.WriteRetries == 0 || s.Lost != 0 || s.Queued != 0 || !strings.Contains(s.Error, "SQLite") {
+		t.Fatal(s, err)
+	}
+	if _, err = c.db.Exec("PRAGMA max_page_count=100000"); err != nil {
+		t.Fatal(err)
+	}
+	s = waitFlush(t, c)
+	if s.Error != "" || s.Queued != 512 || s.Lost != 0 || s.Evicted != 0 || s.Oldest != 1 {
+		t.Fatal(s)
 	}
 }

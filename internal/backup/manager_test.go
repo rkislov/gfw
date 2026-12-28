@@ -343,3 +343,23 @@ func TestJournalRestoreVersions(t *testing.T) {
 		}
 	}
 }
+
+func TestRestoreSpaceBeforeStop(t *testing.T) {
+	m := fixture(t)
+	m.layout.dirs["nginx"] = "nginx"
+	for _, dir := range []string{"nginx", m.dir, m.layout.dirs["panel"], m.layout.dirs["agent"], m.layout.dirs["etc"]} {
+		full := errors.New("full")
+		err := m.restoreSpace(files{"panel/a": {1}, "agent/a": {2}, "etc/a": {3}, "plugins/nginx.json": {4}}, func(path string, n int) error {
+			if path == dir {
+				if dir != m.dir && n != 1 {
+					t.Fatal(path, n)
+				}
+				return full
+			}
+			return nil
+		})
+		if !errors.Is(err, full) {
+			t.Fatal(dir, err)
+		}
+	}
+}
