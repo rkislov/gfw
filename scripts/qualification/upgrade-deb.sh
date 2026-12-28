@@ -4,7 +4,7 @@ set -eu
 cd "$(dirname "$0")/../.."
 image=${GFW_UPGRADE_IMAGE:-gfw-upgrade39}
 arch=$(docker image inspect "$image" --format '{{.Architecture}}')
-to=${GFW_TARGET_VERSION:-0.22.7-dev.106}
+to=${GFW_TARGET_VERSION:-0.22.7}
 deb(){
     printf '%s/gfw_%s-1.ubuntu26.04_%s.deb' "$1" "$2" "$arch"
 }
@@ -30,7 +30,7 @@ with lab["controller"](lab["DATA"],sys.argv[1]) as headers:
 print("PASS clean installation and password warning")
 PY
 ' sh "$to"
-for from in 0.22.6 0.22.7-dev.100; do
+for from in 0.22.6 0.22.7-dev.100 0.22.7-dev.106; do
     old=$(deb "$PWD/dist/v$from" "$from")
     if [ ! -s "$old" ]; then old=$(deb "$PWD/dist" "$from"); fi
     test -s "$old"
