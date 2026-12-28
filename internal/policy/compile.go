@@ -118,7 +118,12 @@ func emitSets(b *strings.Builder, c Config) {
 		}
 		fmt.Fprintf(b, "  set %s {\n    type %s\n    flags interval\n    elements = { ", symbol("addr", g.ID), typ)
 		var buf [64]byte
-		for i, p := range mergedPrefixes(g) {
+		nets := mergedPrefixes(g)
+		// Reserve space only for prefixes retained after overlap removal.
+		if len(nets) >= 4096 && b.Cap()-b.Len() < len(nets)*16 {
+			b.Grow(len(nets) * 20)
+		}
+		for i, p := range nets {
 			if i != 0 {
 				b.WriteString(", ")
 			}

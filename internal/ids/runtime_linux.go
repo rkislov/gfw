@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/rkislov/gfw/internal/tuning"
 	"golang.org/x/sys/unix"
 
 	"github.com/rkislov/gfw/internal/inspection"
@@ -339,7 +340,7 @@ outputs:
 	}
 	threads := max(1, c.CaptureThreads)
 	if c.CaptureThreads == -1 {
-		threads = max(1, min(4, (runtime.GOMAXPROCS(0)-1)/max(1, len(c.Interfaces))))
+		threads = max(1, min(4, tuning.CurrentCPUs().WorkerBudget(runtime.GOMAXPROCS(0))/max(1, len(c.Interfaces))))
 	}
 	b.WriteString("af-packet:\n")
 	for i, name := range c.Interfaces {

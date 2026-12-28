@@ -94,6 +94,12 @@ func (f *Filter) Validate(kind string) error {
 					return errors.New("Security Feed: упакованный список IP превышает 4 МиБ")
 				}
 				// Validate canonical CIDRs without allocating a new string per prefix.
+				// A parsed IPv4 host with literal /32 already has canonical spelling.
+				if ip, host := strings.CutSuffix(v, "/32"); host {
+					if addr, e := netip.ParseAddr(ip); e == nil && addr.Is4() {
+						continue
+					}
+				}
 				p, err := netip.ParsePrefix(v)
 				if err != nil || p.Bits() == 0 || p.Addr().Is4In6() || p != p.Masked() || string(p.AppendTo(buf[:0])) != v {
 					return fmt.Errorf("Security Feed: некорректная запись %q", v)

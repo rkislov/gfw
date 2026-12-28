@@ -74,3 +74,13 @@ func TestHostGroupOrder(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkHTTPHost(b *testing.B) {
+	packet := []byte("GET /index HTTP/1.1\r\nHost: www.example.org:443\r\nAccept: */*\r\nCookie: abc\r\n\r\n")
+	b.ReportAllocs()
+	for b.Loop() {
+		if v, _ := visibleHost(packet); v != "www.example.org" {
+			b.Fatal(v)
+		}
+	}
+}

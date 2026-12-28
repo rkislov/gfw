@@ -21,3 +21,12 @@ func (a *CPUAllocation) CheckPanel() {
 		}
 	}
 }
+
+// WorkerBudget counts the panel reservation only when the process has not
+// already been pinned to the worker CPUs. Respect the runtime quota too.
+func (a CPUAllocation) WorkerBudget(quota int) int {
+	if a.Active {
+		return max(1, min(quota, len(a.Workers)))
+	}
+	return max(1, quota-1)
+}

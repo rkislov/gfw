@@ -86,10 +86,7 @@ func Open(c *traffic.Collector) (*Engine, error) {
 	// Respect a smaller cpuset after the panel reservation. Do not
 	// subtract the panel twice if the process is already pinned.
 	cpus := tuning.CurrentCPUs()
-	workers := runtime.GOMAXPROCS(0) - 1
-	if cpus.Active {
-		workers = min(runtime.GOMAXPROCS(0), len(cpus.Workers))
-	}
+	workers := cpus.WorkerBudget(runtime.GOMAXPROCS(0))
 	for range max(1, min(8, workers)) {
 		w, err := start()
 		if err != nil {

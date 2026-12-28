@@ -14,7 +14,7 @@ func dnsHost(value string) string {
 	if len(value) > 253 || !strings.Contains(value, ".") || strings.Trim(value, "0123456789.") == "" {
 		return ""
 	}
-	for _, s := range strings.Split(value, ".") {
+	for s := range strings.SplitSeq(value, ".") {
 		if len(s) == 0 || len(s) > 63 || s[0] == '-' || s[len(s)-1] == '-' {
 			return ""
 		}
@@ -84,24 +84,25 @@ func visibleHost(b []byte) (string, bool) {
 	if end < 0 {
 		return "", len(b) < maxHello
 	}
-	lines := strings.Split(string(b[:end]), "\r\n")
-	request := strings.Split(lines[0], " ")
-	if len(request) != 3 || !strings.HasPrefix(request[2], "HTTP/1.") || !strings.HasPrefix(request[1], "/") {
+	request, headers, _ := bytes.Cut(b[:end], []byte("\r\n"))
+	_, rest, _ := bytes.Cut(request, []byte(" "))
+	path, version, ok := bytes.Cut(rest, []byte(" "))
+	if !ok || bytes.ContainsRune(version, ' ') || !bytes.HasPrefix(version, []byte("HTTP/1.")) || !bytes.HasPrefix(path, []byte("/")) {
 		return "", false
 	}
 	host := ""
-	for _, line := range lines[1:] {
-		k, v, ok := strings.Cut(line, ":")
-		if !ok || strings.TrimSpace(k) != k {
+	for line := range bytes.SplitSeq(headers, []byte("\r\n")) {
+		k, v, ok := bytes.Cut(line, []byte(":"))
+		if !ok || len(bytes.TrimSpace(k)) != len(k) {
 			return "", false
 		}
-		if !strings.EqualFold(k, "host") {
+		if !bytes.EqualFold(k, []byte("host")) {
 			continue
 		}
 		if host != "" {
 			return "", false
 		}
-		h, port, hasPort := strings.Cut(strings.Trim(v, " \t"), ":")
+		h, port, hasPort := strings.Cut(string(bytes.Trim(v, " \t")), ":")
 		if hasPort {
 			if _, err := strconv.ParseUint(port, 10, 16); err != nil {
 				return "", false
