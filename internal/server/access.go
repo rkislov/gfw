@@ -133,3 +133,12 @@ func (s *Server) revokeSession(w http.ResponseWriter, r *http.Request) {
 	}
 	respond(w, 200, map[string]bool{"ok": true})
 }
+
+// New portal operations require explicit review before delegation.
+func personalOperation(r *http.Request) bool {
+	switch r.Method + " " + r.URL.Path {
+	case "GET /api/v1/auth/me", "POST /api/v1/auth/logout", "GET /api/v1/portal", "POST /api/v1/portal/export", "POST /api/v1/portal/totp/begin", "POST /api/v1/portal/totp/confirm":
+		return true
+	}
+	return false
+}

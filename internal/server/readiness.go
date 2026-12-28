@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -96,6 +98,17 @@ func (s *Server) readiness(w http.ResponseWriter, r *http.Request) {
 	add("db", "SQLite · конфигурация", s.Store.QuickCheck(ctx))
 	add("identity", "SQLite · учётные записи", s.identity != nil && s.identity.QuickCheck(ctx))
 	checks = append(checks, monitor.Probe("credentials", "Защита токена и базы учётных записей", true, privateCredentials(s.dataDir), "Только обычные файлы без доступа для группы и остальных пользователей"))
+	if s.identity != nil {
+		admin, e := s.identity.User(ctx, "admin")
+		checks = append(checks, monitor.Probe("admin-password", "Пароль администратора", true, e == nil && (admin.Disabled || !admin.DefaultPassword), "Замените заводской пароль или отключите заводскую учётную запись"))
+	}
+	if r.TLS != nil {
+		var pair *tls.Certificate
+		if s.PKI != nil {
+			pair, _ = s.PKI.GetCertificate(nil)
+		}
+		checks = append(checks, panelCertificate(pair, time.Now()))
+	}
 	snap, err := s.Store.Read(ctx)
 	add("policy", "Правила и ссылки на объекты", err == nil && policy.Validate(snap.Config) == nil)
 	if s.AgentSocket != "" && err == nil {
@@ -121,7 +134,7 @@ func (s *Server) readiness(w http.ResponseWriter, r *http.Request) {
 	add("network", "Сеть и зависимости интерфейсов", err == nil && netconfig.Validate(network.Config) == nil)
 	checks = append(checks, dependencyChecks(snap.Config, network.Config)...)
 	installed, err := s.Store.Installed(ctx)
-	add("plugins", "Установленные плагины и зависимости", err == nil && plugins.CheckDependencies(installed) == nil)
+	add("plugins", "Установленные плагины и зависимости", err == nil && validPlugins(installed))
 	checks = append(checks, s.archiveCheck(ctx))
 	var checked time.Time
 	if s.monitor != nil {
@@ -173,4 +186,43 @@ func dependencyChecks(p policy.Config, n netconfig.Config) []monitor.Check {
 		out = append(out, monitor.Probe("portal", "Сети портала доступа", true, len(portalNetworks()) > 0, "Для групп МСЭ задайте GFW_PORTAL_NETWORKS в настройках панели"))
 	}
 	return out
+}
+
+func validPlugins(list []plugins.Manifest) bool {
+	seen := make(map[string]bool, len(list))
+	for _, m := range list {
+		if seen[m.ID] || m.Validate() != nil {
+			return false
+		}
+		seen[m.ID] = true
+	}
+	return plugins.CheckDependencies(list) == nil
+}
+
+func panelCertificate(pair *tls.Certificate, now time.Time) monitor.Check {
+	c := monitor.Probe("admin-tls", "Сертификат HTTPS панели", true, false, "Не удалось проверить действующий сертификат")
+	if pair == nil {
+		return c
+	}
+	leaf := pair.Leaf
+	if leaf == nil && len(pair.Certificate) > 0 {
+		leaf, _ = x509.ParseCertificate(pair.Certificate[0])
+	}
+	if leaf == nil {
+		return c
+	}
+	switch {
+	case now.Before(leaf.NotBefore):
+		c.Detail = "Срок действия ещё не начался. Проверьте часы шлюза"
+	case !now.Before(leaf.NotAfter):
+		c.Detail = "Срок действия истёк"
+	default:
+		c.Detail = "Действует до " + leaf.NotAfter.UTC().Format("02.01.2006 15:04 UTC")
+		if leaf.NotAfter.Sub(now) <= 14*24*time.Hour {
+			c.Detail += " · обновите в ближайшие 14 дней до истечения срока"
+		} else {
+			c.State = "ok"
+		}
+	}
+	return c
 }

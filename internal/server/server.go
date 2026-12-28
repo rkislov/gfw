@@ -311,7 +311,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 			fail(w, 429, "слишком много попыток входа")
 			return
 		}
-		if subtle.ConstantTimeCompare([]byte(in.Token), []byte(s.Token)) != 1 {
+		if s.Token == "" || subtle.ConstantTimeCompare([]byte(in.Token), []byte(s.Token)) != 1 {
 			fail(w, 401, "неверный ключ администратора")
 			return
 		}
@@ -337,7 +337,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) authorize(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") && subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(auth, "Bearer ")), []byte(s.Token)) == 1 {
+		if auth := r.Header.Get("Authorization"); s.Token != "" && strings.HasPrefix(auth, "Bearer ") && subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(auth, "Bearer ")), []byte(s.Token)) == 1 {
 			next.ServeHTTP(w, withIdentity(r, identity.User{Name: "admin", Role: "admin"}))
 			return
 		}
@@ -382,8 +382,7 @@ func (s *Server) authorize(next http.Handler) http.Handler {
 			}
 			u = current
 		}
-		if u.Role != "admin" && r.URL.Path != "/api/v1/auth/me" && r.URL.Path != "/api/v1/auth/logout" &&
-			r.URL.Path != "/api/v1/portal" && !strings.HasPrefix(r.URL.Path, "/api/v1/portal/") && !s.delegated(r, u) {
+		if u.Role != "admin" && !personalOperation(r) && !s.delegated(r, u) {
 			fail(w, 403, "требуется роль администратора")
 			return
 		}

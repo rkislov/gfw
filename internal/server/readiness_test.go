@@ -1,8 +1,13 @@
 package server
 
 import (
+	"crypto/tls"
+	"crypto/x509"
+	"github.com/rkislov/gfw/internal/plugins"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -58,5 +63,47 @@ func TestArchiveDeadline(t *testing.T) {
 	view.Entries[0].Created = now.Add(time.Hour)
 	if archiveStatus(view, now).State != "error" {
 		t.Fatal("timestamp from future")
+	}
+}
+
+func TestPanelCertificateWindow(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		start, end time.Duration
+		ok         bool
+	}{{-time.Hour, 0, false}, {time.Hour, 500 * time.Hour, false}, {-time.Hour, 14 * 24 * time.Hour, false}, {-time.Hour, 15 * 24 * time.Hour, true}} {
+		pair := &tls.Certificate{Leaf: &x509.Certificate{NotBefore: now.Add(tc.start), NotAfter: now.Add(tc.end), DNSNames: []string{"private.example"}}}
+		c := panelCertificate(pair, now)
+		if (c.State == "ok") != tc.ok || strings.Contains(c.Detail, "private.example") {
+			t.Fatal(c)
+		}
+	}
+	if panelCertificate(nil, now).State == "ok" {
+		t.Fatal("missing certificate")
+	}
+}
+
+func TestAdminBoundary(t *testing.T) {
+	s, h := setup(t)
+	s.Token = ""
+	if w := request(h, "POST", "/api/v1/auth/login", "{}", nil); w.Code == 200 {
+		t.Fatal("empty token")
+	}
+	if w := request(h, "GET", "/api/v1/config", "", map[string]string{"Authorization": "Bearer "}); w.Code == 200 {
+		t.Fatal("empty bearer")
+	}
+	for _, op := range []string{"GET /portal", "POST /portal/export", "POST /portal/admin", "GET /portal/export", "GET /plugins"} {
+		method, path, _ := strings.Cut(op, " ")
+		if personalOperation(httptest.NewRequest(method, "/api/v1"+path, nil)) != (op == "GET /portal" || op == "POST /portal/export") {
+			t.Fatal(op)
+		}
+	}
+	m := plugins.Manifest{ID: "test", Name: "test", API: 1, Version: 1, Kind: "traffic", Options: map[string]string{"action": "drop"}}
+	if !validPlugins([]plugins.Manifest{m}) || validPlugins([]plugins.Manifest{m, m}) {
+		t.Fatal("manifest identity")
+	}
+	m.Kind = "unknown"
+	if validPlugins([]plugins.Manifest{m}) {
+		t.Fatal("unexpected kind")
 	}
 }
