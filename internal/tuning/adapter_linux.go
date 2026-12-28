@@ -102,8 +102,8 @@ func writeKnob(n, k, value string) error {
 	}
 	if path := knobPath(n, k); path != "" {
 		if m := irqKey.FindStringSubmatch(k); len(m) > 0 {
-			if _, e := os.Stat("/sys/class/net/" + n + "/device/msi_irqs/" + m[1]); e != nil {
-				return e
+			if !validVector(n, m[1]) {
+				return errors.New("вектор IRQ больше не принадлежит очереди адаптера")
 			}
 		}
 		return os.WriteFile(path, []byte(value+"\n"), 0)
@@ -271,6 +271,9 @@ func inventory(r Request, g Guard) ([]Adapter, error) {
 				a.Notes = append(a.Notes, "Таблица RSS недоступна или настроена вручную.")
 			}
 		}
+		if slices.Contains(g.XDP, n) || a.Profile == "xdp" {
+			a.Notes = append(a.Notes, "XDP выполняется на приёмной очереди до RPS. Для активного XDP сохраняется текущая таблица RSS.")
+		}
 		a.steer(base, ids, r.Steering && safe)
 		a.seal()
 		aa = append(aa, a)
@@ -370,7 +373,11 @@ func (a *Adapter) steer(base string, ids []int, enable bool) {
 		}
 	}
 	// Only unambiguous per-device MSI-X data vectors are candidates.
-	entries, _ := os.ReadDir(base + "/device/msi_irqs")
+	dir, virt := vectorDir(base)
+	if dir == "" {
+		return
+	}
+	entries, _ := os.ReadDir(dir)
 	if len(entries) == 0 {
 		return
 	}
@@ -385,14 +392,18 @@ func (a *Adapter) steer(base string, ids []int, enable bool) {
 	if balancer {
 		a.Notes = append(a.Notes, "Привязкой IRQ управляет irqbalance.")
 	}
-	i := 0
+	mapped := 0
 	for _, d := range entries {
 		v := sys("/sys/kernel/irq/" + d.Name() + "/actions")
-		if !strings.HasPrefix(v, a.Name+"-") || strings.Contains(v, ",") || !strings.Contains(strings.ToLower(v), "x") {
+		queue, ok := vectorQueue(a.Name, virt, v, a.RX, a.TX)
+		if !ok {
 			continue
 		}
-		add("irq/"+d.Name(), strconv.Itoa(ids[i%len(ids)]), !balancer)
-		i++
+		add("irq/"+d.Name(), strconv.Itoa(ids[queue%len(ids)]), !balancer)
+		mapped++
+	}
+	if mapped > 0 {
+		a.Notes = append(a.Notes, fmt.Sprintf("MSI-X · %d векторов. RX и TX одной очереди назначаются на один рабочий CPU по номеру очереди.", mapped))
 	}
 	if enable {
 		a.Notes = append(a.Notes, "Расчёт исключает резерв панели. Недоступные для записи параметры остаются под управлением Linux.")

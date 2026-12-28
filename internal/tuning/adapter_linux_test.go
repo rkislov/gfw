@@ -104,3 +104,12 @@ func TestIsolatedVeth(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestMSIXMapping(t *testing.T) {
+	for action, want := range map[string]int{"eth0-TxRx-10": 10, "eth0-rx-0": 0, "virtio2-input.2": 2, "virtio2-output.2": 2, "eth0-TX-11": 11, "virtio2-config": -1, "virtio3-input.1": -1, "eth0-misc-x": -1, "eth0-tx-1,eth0-rx-1": -1, "eth0-rx-12": -1} {
+		got, ok := vectorQueue("eth0", "virtio2", action, 12, 12)
+		if ok != (want >= 0) || ok && got != want {
+			t.Fatal(action, got, ok)
+		}
+	}
+}
