@@ -139,26 +139,45 @@ const performanceView = (() => {
     const a=node('a');a.href=URL.createObjectURL(new Blob([dpJSON],{type:'application/json'}));
     a.download='dataplane.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
   };
+  function transitCount(bytes,packets){
+    const value=dataUnits.bytes(bytes);
+    value.append(' · '+packets.toLocaleString('ru')+' пак.');
+    return value;
+  }
   function transitGraph(history,started){
     const box=$('dp-plot');box.replaceChildren();
-    const samples=history.map(x=>x.transit).filter(v=>v?.Started===started);
+    const samples=history.map(x=>x.transit).filter(v=>v?.Started===started&&v.Ports?.length===2);
     const points=[];
     for(let i=1;i<samples.length;i++){
       const a=samples[i-1],b=samples[i],ms=b.At-a.At;
-      if(ms<=0||ms>6000)continue;
-      points.push([b.At,...b.Ports.map((p,j)=>Math.max(0,p.RX-a.Ports[j].RX)*1000/ms)]);
+      if(ms<=0||ms>6000||b.Ports.some((p,j)=>p.RX<a.Ports[j].RX))continue;
+      points.push([b.At,...b.Ports.map((p,j)=>(p.RX-a.Ports[j].RX)*1000/ms)]);
     }
-    if(!points.length)return;
-    const end=points.at(-1)[0],peak=Math.max(1,...points.flatMap(p=>p.slice(1)));
+    if(!points.length){box.textContent='Ожидаем данные для расчёта скорости…';return;}
+    const end=samples.at(-1).At,peak=Math.max(...points.flatMap(p=>p.slice(1)));
+    const rate=v=>v.toLocaleString('ru',{maximumFractionDigits:1})+' пак/с';
+    const legend=node('div','','flex gap-4 flex-wrap text-sm mt-4');
     const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
     svg.setAttribute('viewBox','0 0 640 90');svg.setAttribute('width','100%');
     svg.setAttribute('role','img');svg.setAttribute('aria-label','Входящие пакеты VPP за две минуты');
-    for(const [index,color] of ['#087f75','#d97706'].entries()){
+    const draw=(d,color,width)=>{
       const path=document.createElementNS(svg.namespaceURI,'path');
-      path.setAttribute('d',points.map(([t,...v],j)=>(!j||t-points[j-1][0]>6000?'M':'L')+(638-(end-t)*636/120000)+' '+(87-v[index]*83/peak)).join(' '));
-      path.setAttribute('stroke',color);path.setAttribute('stroke-width','2');path.setAttribute('fill','none');svg.append(path);
+      path.setAttribute('d',d);path.setAttribute('stroke',color);path.setAttribute('stroke-width',width);
+      path.setAttribute('vector-effect','non-scaling-stroke');path.setAttribute('fill','none');svg.append(path);
+    };
+    draw('M2 4H638 M2 45.5H638 M2 87H638','#cbd5e1',1);
+    const latest=points.at(-1);
+    for(const [index,color] of ['#087f75','#d97706'].entries()){
+      const label=node('span');
+      const marker=node('span','● ');marker.style.color=color;
+      label.append(marker,'fast'+index+' ↓ '+(latest[0]===end?rate(latest[index+1]):'—'));
+      legend.append(label);
+      draw(points.map(([t,...v],j)=>(!j||t-points[j-1][0]>6000?'M':'L')+(638-(end-t)*636/120000)+' '+(87-v[index]*83/Math.max(1,peak))).join(' '),color,2);
     }
-    box.append(node('p','Входящие пакеты за 2 мин · fast0 бирюзовый · fast1 оранжевый · пик '+peak.toLocaleString('ru',{maximumFractionDigits:1})+' пак/с','text-sm mt-4'),svg);
+    legend.append(node('span','Пик за 2 мин · '+rate(peak)));
+    const labels=node('div','','flex justify-between text-xs');
+    labels.append(node('span','−2 мин'),node('span','−1 мин'),node('span','Сейчас'));
+    box.append(legend,svg,labels);
   }
   async function dataplane(){
     if(dpBusy||$('page-accelerators').hidden||!$('login').hidden||!isAdmin())return;
@@ -177,7 +196,7 @@ const performanceView = (() => {
       grid($('dp-ports'),['Порт','Драйвер','PCI','NUMA','IOMMU','RX / TX','SR-IOV'],(a.Ports||[]).map(p=>[p.Name,p.Driver||'—',p.PCI||'—',p.NUMA==='-1'?'—':p.NUMA||'—',p.IOMMU||'—',p.RX+' / '+p.TX,p.MaxVFs?p.VFs+' / '+p.MaxVFs:'—']));
       grid($('dp-numa'),['NUMA','CPU','Свободно 2 МиБ','Свободно 1 ГиБ'],(a.Nodes||[]).map(n=>[n.Name,n.CPUs,n.Free2M,n.Free1G]));
       if(v){
-        grid($('dp-counters'),['Порт','Принято','Передано','Отброшено'],v.Ports.map(p=>[p.Name,dataUnits.bytes(p.RXBytes)+' · '+p.RX+' пак.',dataUnits.bytes(p.TXBytes)+' · '+p.TX+' пак.',p.Drops]));
+        grid($('dp-counters'),['Порт','Принято','Передано','Отброшено'],v.Ports.map(p=>[p.Name,transitCount(p.RXBytes,p.RX),transitCount(p.TXBytes,p.TX),p.Drops]));
         try{transitGraph((await api('/metrics/history')).samples,v.Started);}
         catch{$('dp-plot').textContent='История скоростей пока недоступна.';}
       }else{$('dp-plot').replaceChildren();$('dp-counters').replaceChildren();}

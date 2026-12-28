@@ -2,8 +2,9 @@ package dataplane
 
 import (
 	"fmt"
-	"github.com/rkislov/gfw/internal/feed"
 	"net/netip"
+
+	"github.com/rkislov/gfw/internal/feed"
 )
 
 // Subtract exceptions rather than adding an early permit that would

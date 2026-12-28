@@ -1,10 +1,11 @@
 package traffic
 
 import (
-	"github.com/rkislov/gfw/internal/metrics"
 	"os"
 	"testing"
 	"time"
+
+	"github.com/rkislov/gfw/internal/metrics"
 )
 
 func TestTransitStore(t *testing.T) {

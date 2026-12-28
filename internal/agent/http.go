@@ -4,12 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/rkislov/gfw/internal/dataplane"
 	"io"
 	"net/http"
 	"strconv"
 	"time"
 
+	"github.com/rkislov/gfw/internal/dataplane"
 	"github.com/rkislov/gfw/internal/ids"
 	"github.com/rkislov/gfw/internal/ipsec"
 	"github.com/rkislov/gfw/internal/l7"

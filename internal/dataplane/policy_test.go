@@ -1,10 +1,11 @@
 package dataplane
 
 import (
-	"github.com/rkislov/gfw/internal/feed"
-	"github.com/rkislov/gfw/internal/policy"
 	"strings"
 	"testing"
+
+	"github.com/rkislov/gfw/internal/feed"
+	"github.com/rkislov/gfw/internal/policy"
 )
 
 func transit() Config {

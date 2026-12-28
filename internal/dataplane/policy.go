@@ -70,7 +70,7 @@ func Compile(c Config) (Plan, error) {
 		if !n.Enabled {
 			continue
 		}
-		if nat || !fw.Stateful || !side(n.SourceZone, 0) || !side(n.DestinationZone, 1) || n.Protocol != "any" || n.Source != "" || n.Destination != "" || n.DestinationPort != 0 || n.Type != "snat" && n.Type != "masquerade" {
+		if nat || n.TranslatedPort != 0 || n.Hairpin || n.AllowForward || !fw.Stateful || !side(n.SourceZone, 0) || !side(n.DestinationZone, 1) || n.Protocol != "any" || n.Source != "" || n.Destination != "" || n.DestinationPort != 0 || n.Type != "snat" && n.Type != "masquerade" {
 			return Plan{}, fmt.Errorf("NAT %s: поддерживается одно общее правило SNAT или Masquerade fast0 → fast1", n.ID)
 		}
 		nat = true
@@ -80,8 +80,8 @@ func Compile(c Config) (Plan, error) {
 			p.Commands = append(p.Commands, "nat44 add interface address "+p.Ports[1])
 		} else {
 			addr, err := netip.ParseAddr(n.TranslatedAddress)
-			if err != nil || !validIP(addr) {
-				return Plan{}, fmt.Errorf("неверный адрес SNAT")
+			if err != nil || !validIP(addr) || !usable(pair[1], addr) || addr == pair[1].Addr() {
+				return Plan{}, fmt.Errorf("нужен отдельный адрес SNAT в сети fast1")
 			}
 			guard = append(guard, "permit src "+any4+" dst "+addr.String()+"/32")
 			p.Commands = append(p.Commands, "nat44 add address "+addr.String())
@@ -141,7 +141,11 @@ func Compile(c Config) (Plan, error) {
 		}
 		p.Commands = append(p.Commands, line, fmt.Sprintf("set acl-plugin interface %s %s acl %d", p.Ports[0], []string{"input", "output"}[i], i))
 	}
-	p.Commands = append(p.Commands, "set acl-plugin acl "+strings.Join(append(guard, deny), ", "), "set acl-plugin interface "+p.Ports[1]+" input acl 2")
+	outsideACL := "set acl-plugin acl " + strings.Join(append(guard, deny), ", ")
+	if len(outsideACL) > 8192 {
+		return Plan{}, fmt.Errorf("список внутренних сетей превышает размер ACL VPP")
+	}
+	p.Commands = append(p.Commands, outsideACL, "set acl-plugin interface "+p.Ports[1]+" input acl 2")
 	if c.Mirror {
 		p.Commands = append(p.Commands, "create host-interface name fastmon", "set interface state host-fastmon up", "set interface span "+p.Ports[0]+" destination host-fastmon both")
 	}

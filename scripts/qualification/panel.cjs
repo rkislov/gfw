@@ -789,18 +789,22 @@ assert.equal(await p.isEnabled('#nic-apply'),false);
 const manualPlan=p.waitForRequest(r=>r.url().endsWith('/sysctl/adapters/plan')&&r.postDataJSON().cpus==='1,3');
 await click('#nic-plan');
 assert.equal((await manualPlan).postDataJSON().steering,true);
-await p.route('**/api/v1/metrics/history',r=>r.fulfill({json:{samples:[0,1,2].map(i=>({transit:{Started:10,At:1000+i*2000,Ports:[{RX:i*200},{RX:i*50}]}}))}}));
+await p.route('**/api/v1/metrics/history',r=>r.fulfill({json:{samples:Array.from({length:61},(_,i)=>({transit:{Started:10,At:1000+i*2000,Ports:[{RX:i*200+Math.round(Math.sin(i)*65)},{RX:i*50+Math.round(Math.sin(i*.65)*32)}]}}))}}));
 await p.route('**/api/v1/sysctl/dataplane',r=>r.fulfill({json:{
  VPP:true,DPDK:true,VFIO:true,XDPPlugin:true,DPDKPlugin:true,CPU:{active:true,panel:[3],workers:[0,1,2]},
  HugeFree:100,HugeTotal:128,PageKB:2048,Nodes:[{Name:'node0',CPUs:'0-3',Free2M:100,Free1G:0}],
  Ports:[{Name:'eth0',Driver:'virtio_net',PCI:'0000:01:00.0',NUMA:'0',IOMMU:'1',RX:4,TX:4,MaxVFs:0}],
- Trial:'test',Live:{Engine:'af-xdp',Confirmed:false,Started:10,Ports:[{Name:'gfw0',RX:122,TX:32,RXBytes:59372,TXBytes:14578,Drops:1}]}
+ Trial:'test',Live:{Engine:'af-xdp',Confirmed:false,Started:10,Ports:[{Name:'gfw0',RX:122,TX:32,RXBytes:59372,TXBytes:14578,Drops:1},{Name:"gfw1",RX:32,TX:121,RXBytes:14578,TXBytes:59372,Drops:0}]}
 }}));
 await go('accelerators');await click('#hw-run');
 await p.waitForSelector('#hw-rates tbody tr');
 await p.waitForSelector('#dp-counters tbody tr');
 await p.waitForSelector('#dp-plot svg');
 assert(await p.isVisible('#dp-confirm'));
+assert.match(await p.innerText('#dp-counters'),/КиБ/);
+assert.doesNotMatch(await p.innerText('#dp-counters'),/\[object/);
+assert.equal(await p.locator('#dp-plot path[d*="NaN"]').count(),0);
+await p.locator('#page-accelerators').evaluate(el=>window.scrollBy(0,el.getBoundingClientRect().top-135));
 await shot('accelerators');
 await p.unroute('**/api/v1/metrics/history');
 await click('#dp-mode >> xpath=ancestor::details/summary');

@@ -61,12 +61,21 @@ func checkLinks(ctx context.Context, c Config) error {
 			}
 		}
 	}
-	if c.Engine != "af-xdp" && c.Engine != "af-packet" {
-		return nil
+	var names []string
+	if c.Engine == "af-xdp" || c.Engine == "af-packet" {
+		names = append(names, "fast0", "fast1")
 	}
-	for _, name := range []string{"fast0", "fast1"} {
-		b, e := exec.CommandContext(ctx, "/usr/sbin/ip", "-n", Namespace, "-j", "address", "show", "dev", name).Output()
+	if c.Mirror {
+		names = append(names, "fastmon", "fastids")
+	}
+	for _, name := range names {
+		b, e := exec.CommandContext(ctx, "/usr/sbin/ip", "-n", Namespace, "-j", "-d", "address", "show", "dev", name).Output()
 		var links []struct {
+			Link  string
+			NetNS *int `json:"link_netnsid"`
+			Info  struct {
+				Kind string `json:"info_kind"`
+			} `json:"linkinfo"`
 			Flags     []string
 			Master    string
 			XDP       json.RawMessage
@@ -74,6 +83,12 @@ func checkLinks(ctx context.Context, c Config) error {
 		}
 		if e != nil || json.Unmarshal(b, &links) != nil || len(links) != 1 || links[0].Master != "" || len(links[0].XDP) > 0 {
 			return fmt.Errorf("%s отсутствует, занят или уже использует XDP", name)
+		}
+		if peer := (map[string]string{"fastmon": "fastids", "fastids": "fastmon"})[name]; peer != "" {
+			l := links[0]
+			if l.NetNS != nil || l.Info.Kind != "veth" || l.Link != peer {
+				return errors.New("для зеркала нужна отдельная пара veth fastmon и fastids внутри gfw-fast")
+			}
 		}
 		up := false
 		for _, f := range links[0].Flags {

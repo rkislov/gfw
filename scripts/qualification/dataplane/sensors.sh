@@ -2,6 +2,8 @@
 # Only inside a throwaway Linux lab, after setup.sh. The profile uses CPU 0.
 set -eu
 [ "${GFW_FAST_LAB:-}" = 1 ] || exit 2
+test -f /run/gfw-fast-lab
+test ! -e /run/gfw-fast/active
 agent=${1:-/usr/sbin/gfw-agent}
 profile=$(dirname "$0")/profile.json
 tmp=$(mktemp -d)

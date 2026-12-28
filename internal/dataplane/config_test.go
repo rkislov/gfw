@@ -1,9 +1,10 @@
 package dataplane
 
 import (
-	"github.com/rkislov/gfw/internal/policy"
 	"strings"
 	"testing"
+
+	"github.com/rkislov/gfw/internal/policy"
 )
 
 func sample() Config {
@@ -38,5 +39,41 @@ func TestDedicatedPCI(t *testing.T) {
 	p, e := c.ports()
 	if e != nil || !strings.Contains(p.Startup, "name gfw1") {
 		t.Fatal(p, e)
+	}
+}
+
+func TestUsableHosts(t *testing.T) {
+	for _, host := range []string{"192.0.2.255/24", "192.0.2.3/30"} {
+		c := sample()
+		c.Inside = host
+		if _, e := links(c); e == nil {
+			t.Fatal(host)
+		}
+	}
+	c := sample()
+	c.Inside = "192.0.2.0/31"
+	c.Routes = []Route{{"203.0.113.0/24", "192.0.2.1"}}
+	if e := c.routes(&Plan{}); e != nil {
+		t.Fatal(e)
+	}
+	c.Routes[0].Via = "198.51.100.255"
+	if c.routes(&Plan{}) == nil {
+		t.Fatal("broadcast gateway")
+	}
+}
+
+func TestRouteGuard(t *testing.T) {
+	c := sample()
+	lan := Route{"10.0.0.0/8", "192.0.2.2"}
+	wan := Route{"10.1.0.0/16", "198.51.100.2"}
+	for _, routes := range [][]Route{{lan, wan}, {wan, lan}, {{"198.51.0.0/16", lan.Via}}} {
+		c.Routes = routes
+		if c.routes(&Plan{}) == nil {
+			t.Fatal(routes)
+		}
+	}
+	c.Routes = []Route{lan, {any4, wan.Via}}
+	if e := c.routes(&Plan{}); e != nil {
+		t.Fatal(e)
 	}
 }

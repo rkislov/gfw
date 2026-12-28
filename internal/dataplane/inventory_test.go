@@ -1,10 +1,11 @@
 package dataplane
 
 import (
-	"github.com/rkislov/gfw/internal/tuning"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/rkislov/gfw/internal/tuning"
 )
 
 func TestInventory(t *testing.T) {

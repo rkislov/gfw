@@ -1,11 +1,11 @@
 package server
 
 import (
-	"github.com/rkislov/gfw/internal/dataplane"
 	"net/http"
 	"net/url"
 
 	"github.com/rkislov/gfw/internal/agentclient"
+	"github.com/rkislov/gfw/internal/dataplane"
 	"github.com/rkislov/gfw/internal/tuning"
 )
 

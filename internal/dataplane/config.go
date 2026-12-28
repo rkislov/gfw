@@ -3,9 +3,10 @@ package dataplane
 import (
 	"errors"
 	"fmt"
-	"github.com/rkislov/gfw/internal/policy"
 	"net/netip"
 	"strings"
+
+	"github.com/rkislov/gfw/internal/policy"
 )
 
 const Dir = "/run/gfw-fast"
@@ -37,11 +38,16 @@ type Plan struct {
 }
 
 func validIP(ip netip.Addr) bool { return ip.Is4() && ip.IsGlobalUnicast() && !ip.IsLoopback() }
+
+// Both addresses of a point-to-point /31 are usable.
+func usable(p netip.Prefix, a netip.Addr) bool {
+	return p.Contains(a) && (p.Bits() == 31 || (p.Masked().Addr() != a && p.Contains(a.Next())))
+}
 func links(c Config) ([2]netip.Prefix, error) {
 	var result [2]netip.Prefix
 	for i, s := range []string{c.Inside, c.Outside} {
 		p, e := netip.ParsePrefix(s)
-		if e != nil || !validIP(p.Addr()) || p.Bits() == 0 || p.Bits() > 31 || p.Bits() < 31 && p.Masked().Addr() == p.Addr() {
+		if e != nil || !validIP(p.Addr()) || p.Bits() == 0 || p.Bits() > 31 || !usable(p, p.Addr()) {
 			return result, fmt.Errorf("порт fast%d: укажите адрес IPv4 с префиксом", i)
 		}
 		result[i] = p
@@ -107,21 +113,32 @@ func (c Config) routes(p *Plan) error {
 	if len(c.Routes) > 256 {
 		return errors.New("слишком много маршрутов")
 	}
-	seen := map[netip.Prefix]bool{}
+	seen := map[netip.Prefix]int{}
 	for _, r := range c.Routes {
 		dst, e := netip.ParsePrefix(r.Prefix)
 		via, err := netip.ParseAddr(r.Via)
-		if e != nil || err != nil || !dst.Addr().Is4() || dst != dst.Masked() || !validIP(via) || seen[dst] {
+		if _, exists := seen[dst]; e != nil || err != nil || !dst.Addr().Is4() || dst != dst.Masked() || !validIP(via) || exists {
 			return errors.New("нужны уникальная сеть IPv4 и адрес следующего узла")
 		}
-		seen[dst] = true
+
 		i := 0
 		if pair[1].Contains(via) {
 			i = 1
 		}
-		if !pair[i].Contains(via) || pair[i].Addr() == via {
+		if !usable(pair[i], via) || pair[i].Addr() == via {
 			return errors.New("недоступный следующий узел")
 		}
+		// Do not permit a more specific outside route within the
+		// inside ACL. It would allow a hairpin on fast1.
+		if i == 0 && dst.Overlaps(pair[1]) {
+			return errors.New("внутренний маршрут охватывает внешнюю сеть")
+		}
+		for other, side := range seen {
+			if i != side && dst.Overlaps(other) && ((i == 0 && dst.Bits() < other.Bits()) || (side == 0 && other.Bits() < dst.Bits())) {
+				return errors.New("внешний маршрут вложен во внутреннюю сеть")
+			}
+		}
+		seen[dst] = i
 		for _, local := range pair {
 			if local.Contains(dst.Addr()) && dst.Bits() >= local.Bits() {
 				return errors.New("маршрут перекрывает локальную сеть")
