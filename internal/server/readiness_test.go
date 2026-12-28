@@ -3,7 +3,6 @@ package server
 import (
 	"crypto/tls"
 	"crypto/x509"
-	"github.com/rkislov/gfw/internal/plugins"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/rkislov/gfw/internal/backup"
+	"github.com/rkislov/gfw/internal/plugins"
 )
 
 func TestCredentialsPermissions(t *testing.T) {

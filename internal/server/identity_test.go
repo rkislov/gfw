@@ -86,6 +86,16 @@ func TestOperatorRoleAndRevoke(t *testing.T) {
 	if w := request(h, "PUT", roles, `{"name":"Аналитики","rights":["security","readiness"],"members":["alice"]}`, admin); w.Code != 200 {
 		t.Fatal(w.Body)
 	}
+	// A readiness report never implies access to the underlying administration APIs.
+	for _, op := range []struct{ method, path string }{
+		{"GET", "/plugins"}, {"PUT", "/plugins/source"}, {"POST", "/plugins/refresh"},
+		{"GET", "/pki/https"}, {"POST", "/pki/https/ca"}, {"GET", "/updates/state"},
+		{"GET", "/updates/plugins"}, {"POST", "/access/sessions/revoke"},
+	} {
+		if w := request(h, op.method, "/api/v1"+op.path, "{}", user); w.Code != 403 {
+			t.Fatal(op, w.Code)
+		}
+	}
 	for _, path := range []string{"/security/events", "/readiness", "/xdp/state"} {
 		w := request(h, "GET", "/api/v1"+path, "", user)
 		if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" {
