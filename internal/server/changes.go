@@ -63,6 +63,9 @@ func (s *Server) apply(w http.ResponseWriter, r *http.Request) {
 		fail(w, 412, "ревизия черновика изменилась; обновите данные")
 		return
 	}
+	if snap.Config.PacketAudit && s.trafficClient(w) == nil {
+		return
+	}
 	if snap.Config.HasHTTPS() && !s.https.ready() {
 		fail(w, 422, "Сначала включите прозрачную инспекцию в настройках HTTPS")
 		return

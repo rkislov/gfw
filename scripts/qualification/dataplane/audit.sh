@@ -33,6 +33,41 @@ for side in lan wan;do
  ip link set "${side}0" up
 done
 export GFW_PATH="$1"
+if [ "$1" = linux ];then
+ nft -f - <<'NFT'
+table inet fault_lab {
+ counter attempts {}
+ counter passed {}
+ chain check {
+  type filter hook forward priority -5; policy accept;
+  udp dport 9999 counter name attempts queue to 43150
+ }
+ chain verify {
+  type filter hook forward priority 0; policy accept;
+  udp dport 9999 counter name passed drop
+ }
+}
+NFT
+ send_probe(){ ip netns exec lan python3 -I -c 'import socket; socket.socket(socket.AF_INET,socket.SOCK_DGRAM).sendto(b"probe",("198.51.100.2",9999))'; }
+ wait_ready(){ for i in {1..200};do [ ! -f "/tmp/$1" ] || return 0;kill -0 "$worker"; sleep .05;done;return 1; }
+ GFW_PHASE=fill /lab/audit.test -test.run '^TestAuditRecovery$' -test.v & worker=$!
+ wait_ready fill
+ send_probe
+ wait_ready rejected
+ kill -KILL "$worker"
+ wait "$worker" || test $? = 137
+ send_probe
+ nft list counter inet fault_lab passed |grep 'packets 0 '
+ python3 -I -c 'import urllib.request;urllib.request.urlopen("http://127.0.0.1:8123/",b"CREATE DATABASE recovery").read()'
+ GFW_PHASE=replay /lab/audit.test -test.run '^TestAuditRecovery$' -test.v & worker=$!
+ wait_ready replay
+ send_probe
+ wait "$worker"
+ nft list counter inet fault_lab attempts |grep 'packets 3 '
+ nft list counter inet fault_lab passed |grep 'packets 1 '
+ python3 -I -c 'import urllib.request; assert urllib.request.urlopen("http://127.0.0.1:8123/",b"SELECT count(),uniqExact(event_id) FROM recovery.gfw_traffic_v1").read().split()==[b"20000",b"20000"]'
+ nft delete table inet fault_lab
+fi
 /lab/audit.test -test.run '^TestInlineAudit$' -test.v >/tmp/collector.log 2>&1 & collector=$!
 trap 'cat /tmp/collector.log; tail -n 6 /tmp/ioc.log /tmp/ips.log /tmp/ioc/fast.log 2>/dev/null || true' EXIT
 for i in {1..300};do [ ! -s /tmp/ready ] || break;kill -0 "$collector";sleep .05;done
@@ -45,8 +80,19 @@ while read -r -a command; do
  result=$(ctl "${command[@]}")
  if [ -n "$result" ]; then echo "$result";fi
 done </tmp/vpp.cli
-if [ "$1" = dpdk ];then sleep 2;ctl show memif |grep 'flags';fi
+if [ "$1" = dpdk ];then
+ # A connected memif socket does not mean the DPDK PMD has carrier yet.
+ for i in {1..100};do
+  ready=$(ctl show hardware-interfaces |awk '/^Ethernet[0-3] +[0-9]+ +up / {n++} END{print n+0}')
+  [ "$ready" != 4 ] || break
+  sleep .1
+ done
+ test "$ready" = 4 || { ctl show hardware-interfaces; exit 1; }
+fi
 ctl show mode
+echo 'VPP startup counters'
+ctl show errors
+
 fi
 read -r queue filequeue </tmp/ready
 echo 'drop udp any any -> any 9002 (msg:"GFW audit marker"; content:"audit-deny"; sid:1002001; rev:1;)' >/tmp/test.rules
@@ -59,19 +105,28 @@ suricata -c /etc/suricata/suricata.yaml -q "$queue" -S /tmp/test.rules -l /tmp/i
 for i in {1..200};do grep -qw "$queue" /proc/net/netfilter/nfnetlink_queue && break;kill -0 "$ips";sleep .05;done
 grep -qw "$queue" /proc/net/netfilter/nfnetlink_queue
 nft -f /tmp/lab.nft
+if [ "$1" != linux ];then
+ while read -r -a command;do ctl "${command[@]}";done </tmp/activate.cli
+ ctl clear errors
+ ctl clear interfaces
+fi
 ip netns exec wan python3 -I -u /lab/audit.py server & server=$!
 for i in {1..50};do [ ! -f /tmp/listening ] || break;sleep .05;done
 ip netns exec lan python3 -I -u /lab/audit.py client
 wait "$server"
+if [ "$1" != linux ];then
+ kill -0 "$vpp"
+ echo 'VPP workload counters'
+ ctl show errors
+ ctl show interface |tee /tmp/vpp.work
+ if grep -Eq '(drops|tx-error|rx-error) +[1-9]' /tmp/vpp.work;then exit 1; fi
+fi
 # Close both traffic sources before draining the collector. A blocked HTTP
 # response can otherwise keep retransmitting after the measurement window.
 ip -n lan link set eth0 down
 ip -n wan link set eth0 down
 kill -0 "$ips"
-if [ "$1" != linux ];then
- kill -0 "$vpp"
- ctl show interface
-fi
+
 
 grep -q '1002001' /tmp/ips/fast.log
 sleep 1

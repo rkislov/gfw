@@ -29,15 +29,17 @@ type FlowExclusion struct {
 }
 
 type FlowState struct {
-	Available  bool            `json:"available"`
-	Configured bool            `json:"configured"`
-	Active     bool            `json:"active"`
-	Revision   int64           `json:"revision"`
-	Rules      int             `json:"rules"`
-	Interfaces []string        `json:"interfaces"`
-	Excluded   []FlowExclusion `json:"excluded"`
-	Reason     string          `json:"reason,omitempty"`
-	Counters   *FlowCounters   `json:"counters,omitempty"`
+	PacketAudit bool            `json:"packet_audit,omitempty"`
+	AuditReady  bool            `json:"audit_ready,omitempty"`
+	Available   bool            `json:"available"`
+	Configured  bool            `json:"configured"`
+	Active      bool            `json:"active"`
+	Revision    int64           `json:"revision"`
+	Rules       int             `json:"rules"`
+	Interfaces  []string        `json:"interfaces"`
+	Excluded    []FlowExclusion `json:"excluded"`
+	Reason      string          `json:"reason,omitempty"`
+	Counters    *FlowCounters   `json:"counters,omitempty"`
 }
 
 type flowRuntime struct {
@@ -221,6 +223,12 @@ func (m *Manager) FlowState() FlowState {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := m.flowRuntime.state
+	config := m.j.FirewallConfig
+	if p := m.j.Pending; p != nil && p.FirewallConfig != nil && p.Record.Status == "pending" {
+		config = p.FirewallConfig
+	}
+	out.PacketAudit = config != nil && config.PacketAudit
+	out.AuditReady = out.PacketAudit && m.traffic.AuditReady()
 	out.Available = m.flow != nil
 	if out.Interfaces == nil {
 		out.Interfaces = []string{}

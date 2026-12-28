@@ -95,7 +95,8 @@ func auditLoop(ctx context.Context, fd int, c *traffic.Collector) error {
 				}
 				return 0
 			}
-			e, ok := c.PacketObservation(a[10], a[11], number(a[12]) >= 3, number(a[5]), number(a[6]))
+			ctInfo := number(a[12])
+			e, ok := c.PacketObservation(a[10], a[11], ctInfo == 3 || ctInfo == 4, number(a[5]), number(a[6]))
 			if !ok || int(number(a[13])) > len(a[10]) {
 				c.AuditRejected()
 				if err := verdictQueue(fd, AuditQueue, id, false); err != nil {

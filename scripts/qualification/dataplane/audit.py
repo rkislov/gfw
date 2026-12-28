@@ -125,6 +125,12 @@ def verify():
     actual = {(r["kind"],r["direction"],r["rule"],r["action"]): int(r["n"]) for r in rows}
     print("ClickHouse", actual)
     assert int(query("SELECT count() AS n FROM gfw_traffic_v1 WHERE kind='l7' AND rule='web' AND action='drop'")[0]["n"]) == 1
+    sequence = query("""SELECT count() AS n, uniqExact(event_id) AS ids,
+        min(toUInt64(splitByString('-p-',event_id)[2])) AS first_id,
+        max(toUInt64(splitByString('-p-',event_id)[2])) AS last_id
+        FROM gfw_traffic_v1 WHERE kind='packet'""")[0]
+    assert int(sequence["first_id"]) == 1
+    assert int(sequence["last_id"]) == int(sequence["n"]) == int(sequence["ids"])
     assert actual == {("rule","forward","deny","drop"): 1,
                       ("rule","forward","echo","accept"): counts["echo"],
                       ("rule","forward","stream","accept"): counts["stream"],

@@ -39,9 +39,10 @@ func (m *Manager) syncL7(next *policy.Config, revision int64, keep bool) error {
 	return nil
 }
 
-func (m *Manager) StopL7() {
+func (m *Manager) StopQueues() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.closeAudit()
 	m.dpi.Close()
 }
 func (m *Manager) l7Status() *l7.Status {

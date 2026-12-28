@@ -25,9 +25,9 @@ import (
 	"github.com/rkislov/gfw/internal/agent"
 	"github.com/rkislov/gfw/internal/backup"
 	"github.com/rkislov/gfw/internal/capture"
+	"github.com/rkislov/gfw/internal/dataplane"
 	"github.com/rkislov/gfw/internal/ids"
 	"github.com/rkislov/gfw/internal/ipsec"
-	"github.com/rkislov/gfw/internal/l7"
 	"github.com/rkislov/gfw/internal/netconfig"
 	"github.com/rkislov/gfw/internal/openvpn"
 	"github.com/rkislov/gfw/internal/policy"
@@ -40,6 +40,30 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "inline-plan" {
+		if len(os.Args) != 3 {
+			log.Fatal("usage: gfw-agent inline-plan linux|vpp|dpdk < request.json")
+		}
+		var req struct {
+			Config   policy.Config `json:"config"`
+			Revision int64         `json:"revision"`
+			LAN      string        `json:"lan"`
+			Port     int           `json:"port"`
+		}
+		dec := json.NewDecoder(os.Stdin)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			log.Fatal(err)
+		}
+		plan, err := dataplane.CompileInline(os.Args[2], req.Config, policy.Safety{LANInterface: req.LAN, ManagementPort: req.Port}, req.Revision)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err = json.NewEncoder(os.Stdout).Encode(plan); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "ha-lease" {
 		if !netconfig.HasLease() {
 			os.Exit(1)
@@ -285,16 +309,12 @@ func run() error {
 				manager.SetTraffic(collector)
 				defer func() {
 					// Also stop NFQUEUE on startup failures before closing its event sink.
-					manager.StopL7()
+					manager.StopQueues()
 					if err := collector.Close(); err != nil {
 						slog.Error("traffic collector shutdown", "error", err)
 					}
 				}()
-				if stopAudit, err := l7.StartAudit(collector); err != nil {
-					slog.Warn("packet audit unavailable", "error", err)
-				} else {
-					defer stopAudit()
-				}
+
 			}
 		}
 		if *captureEnabled {

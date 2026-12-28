@@ -17,7 +17,7 @@ trap cleanup EXIT
 q=scripts/qualification/dataplane
 cp "$q/audit.sh" "$q/audit.py" "$lab"
 GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go test -c -o "$lab/audit.test" "./$q"
-for path in linux vpp dpdk;do
+for path in ${GFW_AUDIT_PATHS:-linux vpp dpdk};do
  echo "path=$path"
  db=$(docker run --network none --sysctl net.ipv4.ip_forward=1 -d --rm "$dbimage")
  for i in {1..50};do

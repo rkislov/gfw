@@ -131,6 +131,7 @@ type Manager struct {
 	xdpError     string
 	xdpRetry     time.Time
 	capture      *capture.Manager
+	stopAudit    func()
 	traffic      *traffic.Collector
 	ips          Backend
 	ipsConfirmed *Snapshot
@@ -198,7 +199,7 @@ func NewManager(dir string, b Backend, safety policy.Safety) (*Manager, error) {
 	}
 	return m, nil
 }
-func (m *Manager) Close() error { m.dpi.Close(); return m.disk.close() }
+func (m *Manager) Close() error { m.StopQueues(); return m.disk.close() }
 func (m *Manager) State() State {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -222,8 +223,8 @@ func (m *Manager) plan(c policy.Config, revision int64) (Plan, error) {
 	}
 	var text string
 	var err error
-	if c.PacketAudit && !m.traffic.AuditReady() {
-		return Plan{}, errors.New("для покадрового аудита нужен активный обработчик NFQUEUE")
+	if c.PacketAudit && m.traffic == nil {
+		return Plan{}, errors.New("для аудита пакетов нужен сборщик трафика")
 	}
 	if m.traffic != nil {
 		text, err = policy.CompileLogged(c, m.safety, revision)
@@ -349,6 +350,11 @@ func (m *Manager) apply(req ApplyRequest) (Record, error) {
 	plan, err := m.plan(req.Config, req.Revision)
 	if err != nil {
 		return Record{}, err
+	}
+	if req.Config.PacketAudit {
+		if err := m.ensureAudit(); err != nil {
+			return Record{}, err
+		}
 	}
 	m.banSync = false
 	previous, err := m.backend.Snapshot()
@@ -781,6 +787,7 @@ func (m *Manager) Recover() error {
 	}
 	// A missing optional classifier must never prevent restoring the firewall.
 	// Queues are fail-closed. Tick retries after the dependencies are restored.
+	_ = m.maintainAudit()
 	_ = m.syncL7(nil, 0, false)
 	// Restore the confirmed filter before opening any VPN/service listeners.
 	// nft iifname/oifname rules are safe even before network interfaces return.
@@ -896,7 +903,7 @@ func (m *Manager) Tick() error {
 		_, err := m.rollback("confirmation timeout or recovery retry")
 		return err
 	}
-	result := errors.Join(m.maintainL7(), m.adapters.Expire(m.now(), false), m.maintainQuarantine(), m.maintainSchedules(), m.maintainXDP(), m.maintainFlow(), m.maintainMultiWAN())
+	result := errors.Join(m.maintainAudit(), m.maintainL7(), m.adapters.Expire(m.now(), false), m.maintainQuarantine(), m.maintainSchedules(), m.maintainXDP(), m.maintainFlow(), m.maintainMultiWAN())
 	if m.openvpn != nil {
 		result = errors.Join(result, m.openvpn.Maintain(m.openVPNActive()))
 	}
@@ -909,7 +916,7 @@ func (m *Manager) Shutdown() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.stopping = true
-	defer func() { m.dpi.Close() }()
+	defer func() { m.dpi.Close(); m.closeAudit() }()
 	var err error
 	if m.j.Pending != nil {
 		_, err = m.rollback("agent shutdown: unconfirmed change")

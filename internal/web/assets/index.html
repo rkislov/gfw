@@ -1088,11 +1088,11 @@
         </section>
         <section id="page-flow" class="page" hidden>
 <details id="flow-section" class="mt-5 rounded-xl border border-slate-200 bg-white p-5" open>
-  <summary class="cursor-pointer text-lg font-semibold">Ускорение транзита TCP/UDP</summary>
+  <summary class="cursor-pointer text-lg font-semibold">Аудит пакетов и ускорение транзита</summary>
   <p class="mt-2 text-sm text-slate-600">Выберите порты и включите ускорение в нужных разрешающих правилах. Трафик IPS и правил с обязательным журналированием идёт обычным путём.</p>
   <form id="flow-form" class="mt-4 space-y-4">
     <label class="flex items-center gap-3"><input type="checkbox" name="packet_audit" class="m-0 size-4 w-4">Аудит каждого транзитного пакета в обе стороны</label>
-    <p class="text-sm text-slate-600">Запись на диск до фильтрации увеличивает задержку. Если очередь заполнена или агент остановлен, транзит блокируется. Отключите flowtable и выберите полный журнал для всех правил транзита.</p>
+    <p class="text-sm text-slate-600">Запись на диск до фильтрации увеличивает задержку. Если очередь заполнена или агент остановлен, транзит блокируется. Отключите flowtable и выберите полный журнал для всех правил транзита. При внесении в черновик отметки ускорения с правил будут сняты.</p>
     <label class="flex items-center gap-3"><input type="checkbox" name="enabled" class="m-0 size-4 w-4">Включить программное ускорение</label>
     <fieldset id="flow-ports" disabled><legend class="text-sm font-medium">Транзитные интерфейсы</legend><div id="flow-interfaces" class="mt-2 flex flex-wrap gap-3"></div></fieldset>
     <details><summary>Ускорение по правилам</summary>

@@ -18,11 +18,11 @@ type parallelWriter struct {
 }
 
 func (c *ClickHouse) InsertParallel(ctx context.Context, b Bulk) error {
+	if b.Count < 1 || b.Count > BulkSize || len(b.Body) > BulkBytes {
+		return errRow
+	}
 	if b.Count < 2*partRows {
 		return c.InsertBulk(ctx, b)
-	}
-	if b.Count > BulkSize || len(b.Body) > BulkBytes {
-		return errRow
 	}
 	w := &c.parallel
 	w.mu.Lock()

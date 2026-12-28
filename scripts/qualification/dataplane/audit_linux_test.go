@@ -60,7 +60,7 @@ func TestInlineAudit(t *testing.T) {
 		t.Fatal(err)
 	}
 	fw := plan.NFT
-	for name, body := range map[string]string{"audit.conf": plan.Startup, "vpp.cli": strings.Join(plan.Commands, "\n") + "\n"} {
+	for name, body := range map[string]string{"audit.conf": plan.Startup, "activate.cli": strings.Join(plan.Activate, "\n") + "\n", "vpp.cli": strings.Join(plan.Commands, "\n") + "\n"} {
 		if err := os.WriteFile("/tmp/"+name, []byte(body), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -127,12 +127,12 @@ table inet lab_ips {
 			}
 			ready = true
 		}
-		batch, e := col.Peek(ctx)
+		batch, e := col.PeekBulk(ctx, traffic.BulkSize)
 		if e != nil {
 			t.Fatal(e)
 		}
-		if len(batch.Events) > 0 {
-			if e = db.Insert(ctx, batch); e != nil {
+		if batch.Count > 0 {
+			if e = db.InsertParallel(ctx, batch); e != nil {
 				t.Fatal(e)
 			}
 			if e = col.Ack(ctx, batch.Cursor); e != nil {

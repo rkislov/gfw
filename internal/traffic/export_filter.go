@@ -55,7 +55,7 @@ func (f ExportFilter) Compile() (func(Event) bool, error) {
 	return func(e Event) bool {
 		if e.Kind == "rule" {
 			if !slices.Contains(f.NFLOG, e.Action) || f.Rule != "" && e.Rule != f.Rule ||
-				f.Direction != "" && e.Direction != f.Direction {
+				f.Direction != "" && e.Direction != f.Direction && !(f.Direction == "forward" && e.Direction == "reply") {
 				return false
 			}
 		} else if !slices.Contains(f.Conntrack, e.Kind) {

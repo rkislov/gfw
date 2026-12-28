@@ -46,7 +46,7 @@ function renderFlowDraft() {
   });
   $('flow-rules').replaceChildren(...(rows.length ? rows : [node('p', 'Нет правил транзита.')]));
   const rules = config.rules.filter(rule => rule.enabled && rule.fast_path).length;
-  $('flow-draft').textContent = enabled ? `Выбрано ${selected.length} интерфейсов и ${rules} правил с ускорением.` : 'Ускорение в настройках выключено.';
+  $('flow-draft').textContent = config.packet_audit ? 'В конфигурации выбран аудит транзита в обе стороны.' : enabled ? `Выбрано ${selected.length} интерфейсов и ${rules} правил с ускорением.` : 'Ускорение в настройках выключено.';
 }
 
 flowForm.elements.enabled.addEventListener('change', () => { $('flow-ports').disabled = !flowForm.elements.enabled.checked; });
@@ -62,6 +62,14 @@ flowForm.addEventListener('submit', event => {
   if (enabled && flowForm.elements.packet_audit.checked) {
     $('flow-draft').textContent = 'Для аудита пакетов отключите ускорение.';
     return;
+  }
+  if (flowForm.elements.packet_audit.checked) {
+    const reduced = snapshot.config.rules.find(r => r.enabled && r.chain === 'forward' && r.log_mode);
+    if (reduced) {
+      $('flow-draft').textContent = 'Для правила «' + reduced.name + '» выберите журнал каждого пакета.';
+      return;
+    }
+    for (const box of $('flow-rules').querySelectorAll('input:enabled')) box.checked = false;
   }
   snapshot.config.packet_audit = flowForm.elements.packet_audit.checked || undefined;
   snapshot.config.flowtable = enabled ? {interfaces} : undefined;
@@ -80,7 +88,9 @@ async function refreshFlow() {
   try {
     const state = await api('/firewall/flow');
     if (session !== flowSession) return;
-    $('flow-status').textContent = state.active ? `Ускорение работает · ревизия ${state.revision} · ${state.interfaces.join(', ')}` :
+    $('flow-status').textContent = state.packet_audit ?
+      (state.audit_ready ? 'Аудит транзита включён · обработчик готов' : 'Обработчик аудита недоступен · транзит заблокирован') :
+      state.active ? `Ускорение работает · ревизия ${state.revision} · ${state.interfaces.join(', ')}` :
       state.configured ? 'Ускорение приостановлено' : state.available ? 'Ускорение выключено' : 'Нужен Linux-агент';
     $('flow-reason').textContent = state.reason || '';
     $('flow-excluded').replaceChildren(...state.excluded.map(port => node('li', `${port.interface} · ${port.reason}`)));

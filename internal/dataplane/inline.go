@@ -2,8 +2,9 @@ package dataplane
 
 import (
 	"fmt"
-	"github.com/rkislov/gfw/internal/policy"
 	"strings"
+
+	"github.com/rkislov/gfw/internal/policy"
 )
 
 // InlinePlan is for an isolated fabric namespace. Linux owns routing,
@@ -13,6 +14,7 @@ type InlinePlan struct {
 	NFT      string
 	Startup  string
 	Commands []string
+	Activate []string
 }
 
 func CompileInline(engine string, c policy.Config, s policy.Safety, rev int64) (InlinePlan, error) {
@@ -49,7 +51,8 @@ func CompileInline(engine string, c policy.Config, s policy.Safety, rev int64) (
 	}
 	for i, side := range []string{"lan", "wan"} {
 		for _, n := range []string{side + "p", side + "f"} {
-			p.Commands = append(p.Commands, "create host-interface name "+n, "set interface state host-"+n+" up")
+			p.Commands = append(p.Commands, "create host-interface name "+n)
+			p.Activate = append(p.Activate, "set interface state host-"+n+" up")
 		}
 		if engine == "dpdk" {
 			pair("host-"+side+"p", fmt.Sprintf("memif1/%d", 2*i))
