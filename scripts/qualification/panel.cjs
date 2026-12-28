@@ -341,6 +341,8 @@ await click('#review-policy');
 await p.waitForSelector('#review-table table');
 await fill('#review-table [type=search]','Дубликат');
 assert.match(await p.innerText('#review-table tbody'),/Дубликат/);
+await p.locator('#review-table').getByRole('button',{name:'Сбросить поиск'}).click();
+assert.equal(await p.inputValue('#review-table [type=search]'),'');
 for (const [k,v] of Object.entries({source:'192.0.2.1',destination:'198.51.100.1',incoming:'lan0',outgoing:'wan0'}))await fill('#policy-diagnose [name='+k+']',v);
 await click('#policy-diagnose button');
 await p.waitForSelector('#policy-diagnosis li');
@@ -350,7 +352,7 @@ await p.evaluate(()=>{
  c.nat=Array.from({length:3},(_,i)=>({id:'n'+i,enabled:true,name:'Интернет '+i,type:'masquerade',protocol:'any',source_zone:'lan',destination_zone:'wan'}));
  renderRules();
 });
-await go('nat');await click('#nat-list thead input');await click('#nat-list .list-tools button:nth-of-type(2)');
+await go('nat');await click('#nat-list thead input');await p.locator('#nat-list .list-tools').getByRole('button',{name:'Выключить',exact:true}).click();
 assert.ok(await p.evaluate(()=>snapshot.config.nat.every(x=>!x.enabled)));
 await p.route('**/api/v1/traffic/report?*',r=>r.fulfill({json:{data:[{label:'HTTPS',events:'8',volume:'32000',missing:'0'},{label:'DNS',events:'3',volume:'1200',missing:'0'}],totals:{events:'11',volume:'33200',missing:'0'}}}));
 await go('analytics');await p.selectOption('#report-form [name=mode]','l7');
@@ -369,6 +371,11 @@ await p.route('**/api/v1/security/events',r=>r.fulfill({json:{
 await p.route('**/api/v1/traffic/events?kind=l7&hours=*',r=>r.fulfill({json:[{at_ms:Date.now(),kind:'l7',application:'YouTube',action:'drop',src:'192.0.2.2'}]}));
 await go('security');await p.waitForSelector('#sec-list tbody button');
 assert.equal(await p.locator('#sec-timeline button').count(),24);
+await p.locator('#sec-timeline button').last().focus();
+await p.keyboard.press('Home');
+assert.equal(await p.locator('#sec-timeline button').first().getAttribute('tabindex'),'0');
+await p.keyboard.press('ArrowRight');
+assert.equal(await p.innerText('#sec-slice'),await p.locator('#sec-timeline button').nth(1).getAttribute('aria-label'));
 await p.selectOption('#sec-kind','nDPI');
 assert.match(await p.innerText('#sec-list'),/YouTube/);
 await p.selectOption('#sec-risk','3');
@@ -389,6 +396,7 @@ assert.doesNotMatch(await delegated.innerText(),/Полный доступ|об�
 await shot('access');
 await go('journal');await p.waitForSelector('#op-journal table');
 await go('readiness');await p.waitForSelector('#ready-checks table');await shot('readiness');
+assert.equal(await p.locator('#ready-summary strong').count(),3);
 await p.check('#ready-issues');
 assert.equal(await p.locator('#ready-checks .text-teal-700').count(),0);
 await p.uncheck('#ready-issues');
@@ -807,6 +815,11 @@ for (const key of ['overview','adapters','accelerators','tlsproxy','tlslog','fir
  await p.waitForTimeout(140);
  const width=await p.evaluate(()=>document.documentElement.scrollWidth);console.log(key,width);
  assert.equal(width,390,key);
+ if(key==='readiness'){
+   await p.waitForSelector('#ready-checks tbody td[data-label]');
+   assert(await p.locator('#ready-checks tbody tr').first().evaluate(row=>Array.from(row.cells).every(c=>c.offsetWidth>=row.offsetWidth-1)));
+   await shot('readiness-mobile');
+ }
  if(key==='access'){
    const cell=p.locator('#role-list tbody td[data-label="Роль"]').first();
    await cell.waitFor();

@@ -1553,7 +1553,7 @@
 </div>
 <div class="ops-grid">
  <div class="ops-card"><h2>События за выбранный период</h2>
- <div id="sec-timeline"></div>
+ <div id="sec-timeline" role="group" aria-label="События по интервалам. Стрелки влево и вправо меняют интервал"></div>
  <div class="flex justify-between text-xs"><span id="sec-start"></span><span id="sec-end"></span></div>
  <p class="text-sm" id="sec-slice" aria-live="polite"></p>
  <details class="text-sm"><summary>Как оценён приоритет</summary>Высокий — совпадение файлового IOC. Повышенный — сигнал Suricata, оповещение HTTPS или блокировка со связанным событием. Связь означает общий IP в пределах пяти минут. Остальные блокировки и сведения показаны отдельно. Каждый столбец показывает число записей в выборке и максимальный приоритет. Интервал XDP считается одной записью без привязки к IP.</details></div>
@@ -1577,7 +1577,7 @@
 <div class="ops-card" id="op-journal"></div>
 </section>
 <section id="page-readiness" class="page" hidden>
-<div class="ops-card"><div class="ops-tools"><h3>Проверка конфигурации</h3><label><input type="checkbox" id="ready-issues"> Только проблемы</label><button class="control" id="ready-export" disabled>Скачать отчёт</button></div><p role="status" id="ready-state"></p><div id="ready-checks"></div></div>
+<div class="ops-card"><div class="ops-tools"><h3>Проверка конфигурации</h3><label><input type="checkbox" id="ready-issues"> Только проблемы</label><button class="control" id="ready-export" disabled>Скачать отчёт</button></div><p role="status" id="ready-state"></p><div id="ready-summary" hidden></div><div id="ready-checks"></div></div>
 <div class="ops-card" id="ready-steps"><h3>Восстановление после сбоя</h3><ol class="list-decimal pl-5 space-y-2"><li>В разделе <a class="text-link" href="#backups">Резервные копии</a> скачайте текущую копию на другой носитель. Проверьте нужный архив кнопкой «Проверить».</li><li>Сверьте LAN, параметры агента и доступ к консоли. Выберите «Восстановить» и задайте время для проверки доступа.</li><li>Войдите с учётной записью из копии. Проверьте SSH и панель с WAN и LAN. Подтвердите результат до истечения таймера или дождитесь автоматического отката.</li></ol></div>
 </section>
 <section class="page" hidden id="page-proxy">

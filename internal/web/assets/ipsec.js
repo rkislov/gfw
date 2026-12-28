@@ -93,7 +93,7 @@ async function runIPsec(action) {
   try {
     await action();
   } catch (err) {
-    message(err.message);
+    message(err.message, true);
   } finally {
     ipsecBusy = false;
     ipsecButtons();

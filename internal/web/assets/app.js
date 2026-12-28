@@ -52,10 +52,13 @@ const titles = {
   audit: ['Аудит изменений', 'Административные события и отправка в SIEM.']
 };
 function node(tag, text, classes = '') { const n = document.createElement(tag); n.textContent = text; n.className = classes; return n; }
-function message(text) {
+function message(text, failed = false) {
   const note = document.querySelector('.module-dialog[open] .editor-note');
-  if (note) { note.textContent = text; return; }
-  $('message-text').textContent = text;
+  const target = note || $('message-text');
+  target.setAttribute('role', failed ? 'alert' : 'status');
+  (note || $('message')).classList.toggle('notice-error', failed);
+  target.textContent = failed ? 'Ошибка · ' + text : text;
+  if (note) return;
   $('message').hidden = false;
 }
 $('dismiss-message').addEventListener('click', () => { $('message').hidden = true; });
@@ -162,7 +165,7 @@ function vpnDisconnectButton(protocol, profileID, sessionID, user, reload) {
       });
       message(`Сеанс ${user} завершён.`);
     } catch (err) {
-      message(err.message);
+      message(err.message, true);
     } finally {
       await reload();
       button.disabled = false;
@@ -265,7 +268,7 @@ siemForm.addEventListener('submit', async event => {
     await refreshSIEM();
     message('Настройки SIEM сохранены.');
   } catch (err) {
-    message(err.message);
+    message(err.message, true);
   } finally {
     submit.disabled = false;
   }
@@ -277,7 +280,7 @@ $('siem-test').addEventListener('click', async event => {
     await api('/siem/test', { method: 'POST' });
     message('Тестовое CEF-событие отправлено. Проверьте приём в SIEM.');
   } catch (err) {
-    message(err.message);
+    message(err.message, true);
   } finally {
     button.disabled = siemDirty;
   }
@@ -324,7 +327,7 @@ async function refreshAudit() {
   try {
     renderAudit(await api('/audit'));
   } catch (err) {
-    message(err.message);
+    message(err.message, true);
   }
 }
 
@@ -361,7 +364,7 @@ async function refresh(initial=false) {
   if (location.hash === '#dnsblocks') void dnsBlocks.refresh();
   if (typeof refreshIPsec === 'function') void refreshIPsec();
   const account = currentAccount;
-  const [status, links, audit, config] = await Promise.all([api('/status'), api('/interfaces').catch(e => { message(e.message); return null; }), api('/audit'), dirty ? Promise.resolve(snapshot) : api('/config'),systemObjects.load()]);
+  const [status, links, audit, config] = await Promise.all([api('/status'), api('/interfaces').catch(e => { message(e.message, true); return null; }), api('/audit'), dirty ? Promise.resolve(snapshot) : api('/config'),systemObjects.load()]);
   if (account !== currentAccount || $('app').hidden) return;
   if (!dirty && !savingPolicy && (!snapshot || snapshot.revision <= config.revision)) snapshot = config;
   $('platform').textContent = status.os + ' / ' + status.arch;
@@ -420,8 +423,8 @@ $('login-form').addEventListener('submit', async e => {
   catch (err) { $('login-error').textContent = err.message; }
   finally { button.disabled = false; }
 });
-$('refresh').addEventListener('click', async e => { e.currentTarget.disabled = true; try { if (!$('page-netdiag').hidden) await netDiagnostics.refresh(); else await refresh(); } catch (err) { message(err.message); } finally { $('refresh').disabled = false; } });
-$('logout').addEventListener('click', async () => { try { await api('/auth/logout', { method: 'POST', body: '{}' }); csrf = ''; currentAccount = null; tableViews.clear(); ntpJournal.page(''); queueMonitor.page(''); trafficReports.page(''); netDiagnostics.reset(); backups.reset(); updates.reset(); resetSIEM(); if (typeof resetOverview === 'function') resetOverview(); $('message').hidden = true; resetPortal(); if (typeof resetFlow === 'function') resetFlow(); if (typeof resetXDP === 'function') resetXDP(); if (typeof resetCapture === 'function') resetCapture(); if (typeof resetTraffic === 'function') resetTraffic(); if(typeof resetLimits==='function')resetLimits(); if (typeof resetFeed === 'function') resetFeed(); if (typeof resetIDS === 'function') resetIDS(); if (typeof resetFESS === 'function') resetFESS(); snapshot = null; dirty = false; resetHits(); if (typeof resetNetwork === 'function') resetNetwork(); if (typeof resetServices === 'function') resetServices(); if (typeof resetPKI === 'function') resetPKI(); if (typeof resetWireGuard === 'function') resetWireGuard(); if (typeof resetOpenVPN === 'function') resetOpenVPN(); $('dirty').textContent = 'Нет несохранённых изменений'; $('login').hidden = false; $('app').hidden = true; } catch (err) { message(err.message); } });
+$('refresh').addEventListener('click', async e => { e.currentTarget.disabled = true; try { if (!$('page-netdiag').hidden) await netDiagnostics.refresh(); else await refresh(); } catch (err) { message(err.message, true); } finally { $('refresh').disabled = false; } });
+$('logout').addEventListener('click', async () => { try { await api('/auth/logout', { method: 'POST', body: '{}' }); csrf = ''; currentAccount = null; tableViews.clear(); ntpJournal.page(''); queueMonitor.page(''); trafficReports.page(''); netDiagnostics.reset(); backups.reset(); updates.reset(); resetSIEM(); if (typeof resetOverview === 'function') resetOverview(); $('message').hidden = true; resetPortal(); if (typeof resetFlow === 'function') resetFlow(); if (typeof resetXDP === 'function') resetXDP(); if (typeof resetCapture === 'function') resetCapture(); if (typeof resetTraffic === 'function') resetTraffic(); if(typeof resetLimits==='function')resetLimits(); if (typeof resetFeed === 'function') resetFeed(); if (typeof resetIDS === 'function') resetIDS(); if (typeof resetFESS === 'function') resetFESS(); snapshot = null; dirty = false; resetHits(); if (typeof resetNetwork === 'function') resetNetwork(); if (typeof resetServices === 'function') resetServices(); if (typeof resetPKI === 'function') resetPKI(); if (typeof resetWireGuard === 'function') resetWireGuard(); if (typeof resetOpenVPN === 'function') resetOpenVPN(); $('dirty').textContent = 'Нет несохранённых изменений'; $('login').hidden = false; $('app').hidden = true; } catch (err) { message(err.message, true); } });
 $('rule-form').addEventListener('submit', async e => {
   e.preventDefault(); const f = new FormData(e.target);
   const rule = Object.fromEntries(f); rule.id = rule.id || crypto.randomUUID(); rule.source = rule.source || ''; rule.destination = rule.destination || ''; rule.protocol = rule.service ? 'any' : (rule.protocol || 'any'); rule.destination_port = rule.service ? 0 : Number(rule.destination_port || 0);
@@ -482,10 +485,10 @@ $('preview').addEventListener('click', async () => {
   const version = editVersion, account = currentAccount;
   try { const plan = await api('/changes/plan', { method: 'POST', body: JSON.stringify(snapshot.config) }); if (version !== editVersion || currentAccount !== account || $('app').hidden || $('policy-bar').hidden) return; $('nftables').textContent = [plan.nftables, plan.flow_nftables].filter(Boolean).join('\n'); $('warnings').replaceChildren(...plan.warnings.map(x => node('li', x))); $('plan-result').textContent = plan.kernel_validated ? 'Проверка nftables пройдена.' : 'Предпросмотр без проверки ядром Linux.';
     $('preview-section').showModal(); }
-  catch (err) { message(err.message); }
+  catch (err) { message(err.message, true); }
 });
 window.addEventListener('beforeunload', e => { if (dirty || (typeof networkDirty !== 'undefined' && networkDirty)) { e.preventDefault(); e.returnValue = ''; } });
-window.addEventListener('DOMContentLoaded', () => enter().catch(err => { if (!$('app').hidden) message(err.message); }));
+window.addEventListener('DOMContentLoaded', () => enter().catch(err => { if (!$('app').hidden) message(err.message, true); }));
 
 const changeLabels = {applying: 'Применение', pending: 'Ожидается подтверждение', confirmed: 'Подтверждено', rolled_back: 'Выполнен откат', rolling_back: 'Выполняется откат', rollback_failed: 'Ошибка отката — агент повторяет попытку'};
 function updateApplyButtons() {
@@ -561,7 +564,7 @@ async function applyPolicy(reload) {
   if (dirty) { message('Сначала сохраните черновик.'); return; }
   ++policyPoll; changeBusy = true; updateApplyButtons();
   try { await api('/changes/apply', {method: 'POST', body: JSON.stringify({id: crypto.randomUUID(), revision: snapshot.revision, timeout_seconds: timeout})}); $('message').hidden = true; }
-  catch (err) { message(err.message); }
+  catch (err) { message(err.message, true); }
   finally { changeBusy = false; await pollChanges(); }
 }
 for (const [button, action] of [['confirm-change', 'confirm'], ['rollback-change', 'rollback']]) {
@@ -569,7 +572,7 @@ for (const [button, action] of [['confirm-change', 'confirm'], ['rollback-change
     const id = firewallState?.pending?.id; if (!id) return;
     ++policyPoll; changeBusy = true; updateApplyButtons();
     try { await api(`/changes/${encodeURIComponent(id)}/${action}`, {method: 'POST', body: '{}'}); message(action === 'confirm' ? 'Правила подтверждены и будут восстановлены после перезагрузки Linux.' : 'Предыдущие правила восстановлены.'); }
-    catch (err) { message(err.message); }
+    catch (err) { message(err.message, true); }
     finally { changeBusy = false; await pollChanges(); }
   });
 }

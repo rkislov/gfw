@@ -100,7 +100,14 @@ func (s *Server) readiness(w http.ResponseWriter, r *http.Request) {
 	checks = append(checks, monitor.Probe("credentials", "Защита токена и базы учётных записей", true, privateCredentials(s.dataDir), "Только обычные файлы без доступа для группы и остальных пользователей"))
 	if s.identity != nil {
 		admin, e := s.identity.User(ctx, "admin")
-		checks = append(checks, monitor.Probe("admin-password", "Пароль администратора", true, e == nil && (admin.Disabled || !admin.DefaultPassword), "Замените заводской пароль или отключите заводскую учётную запись"))
+		healthy := e == nil && (admin.Disabled || !admin.DefaultPassword)
+		detail := "Заводской пароль не используется"
+		if e != nil {
+			detail = "Не удалось проверить учётную запись"
+		} else if !healthy {
+			detail = "Замените заводской пароль или отключите заводскую учётную запись"
+		}
+		checks = append(checks, monitor.Probe("admin-password", "Пароль администратора", true, healthy, detail))
 	}
 	if r.TLS != nil {
 		var pair *tls.Certificate

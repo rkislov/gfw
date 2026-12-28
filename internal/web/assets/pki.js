@@ -4,7 +4,7 @@ const pkiSplit=s=>String(s||'').split(/[\s,]+/).filter(Boolean);
 const pkiDate=s=>new Date(s).toLocaleDateString();
 const pkiKind={inspection:'CA проверки HTTPS',ca:'Локальный CA',local:'Локальный сертификат',imported:'Импорт PEM',acme:'ACME'};
 function pkiButton(label,action,disabled=false){const b=node('button',label,'text-xs text-teal-800 disabled:opacity-40');b.disabled=disabled;b.addEventListener('click',()=>pkiRun(action));return b;}
-async function pkiRun(fn){if(pkiBusy)return;pkiBusy=true;const controls=[...$('page-pki').querySelectorAll('button,input,select,textarea')].map(el=>[el,el.disabled]);for(const[el]of controls)el.disabled=true;try{await fn();}catch(e){message(e.message);}finally{for(const[el,disabled]of controls)if(el.isConnected)el.disabled=disabled;pkiBusy=false;await refreshPKI();}}
+async function pkiRun(fn){if(pkiBusy)return;pkiBusy=true;const controls=[...$('page-pki').querySelectorAll('button,input,select,textarea')].map(el=>[el,el.disabled]);for(const[el]of controls)el.disabled=true;try{await fn();}catch(e){message(e.message, true);}finally{for(const[el,disabled]of controls)if(el.isConnected)el.disabled=disabled;pkiBusy=false;await refreshPKI();}}
 async function pkiDownload(id,type){const response=await fetch(`/api/v1/pki/certificates/${encodeURIComponent(id)}/${type}`,{credentials:'same-origin'});if(!response.ok){const e=await response.json();throw new Error(e.error||'Не удалось скачать файл');}const url=URL.createObjectURL(await response.blob()),a=document.createElement('a');a.href=url;a.download=type==='crl'?`gfw-${id}.crl.pem`:`gfw-${id}.pem`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
 $('acme-provider').onchange=e=>{
   const field=$('pki-acme-form').elements.directory_url;

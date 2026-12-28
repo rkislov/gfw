@@ -8,7 +8,7 @@ function ovpnControls(){
  for(const el of $('ovpn-profiles').querySelectorAll('[data-export]'))el.disabled=ovpnBusy||!$('ovpn-secret-consent').checked||el.dataset.export!=='ready';
 }
 function ovpnAction(text,fn){const b=node('button',text,'text-sm text-teal-800 disabled:opacity-40');b.type='button';b.addEventListener('click',()=>ovpnRun(fn));return b;}
-async function ovpnRun(fn){if(ovpnBusy)return;ovpnBusy=true;ovpnControls();try{await fn();}catch(e){message(e.message);}finally{ovpnBusy=false;ovpnControls();}}
+async function ovpnRun(fn){if(ovpnBusy)return;ovpnBusy=true;ovpnControls();try{await fn();}catch(e){message(e.message, true);}finally{ovpnBusy=false;ovpnControls();}}
 function ovpnCertificateOptions(){
  const f=$('ovpn-form');
  for(const[name,usage]of [['server_certificate_id','server'],['client_certificate_id','client']]){

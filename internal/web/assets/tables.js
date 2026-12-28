@@ -99,7 +99,11 @@ function policyTable(target,headers,rows,empty,batch=null){
   const range=node('span','','list-range');
   range.setAttribute('role','status');
   const paging=node('div','','list-pages');
+  back.type=forward.type='button';
   paging.append(range,size,back,forward);
+  const resetSearch=node('button','Сбросить поиск','control');
+  resetSearch.type='button';
+  resetSearch.onclick=()=>{search.value='';search.oninput();search.focus();};
   const table=node('table','','grid-table'),head=table.createTHead().insertRow(),body=table.createTBody();
   const selectable=batch && rows.length>0;
   const chosen=new Set(),actions=[];
@@ -119,7 +123,7 @@ function policyTable(target,headers,rows,empty,batch=null){
   const selection=node('span','','list-range');
   const choose=node('button','','control select-filtered'),clear=node('button','Снять выбор','control clear-selection');
   choose.type=clear.type='button';
-  tools.append(search,...actions,selection,choose,clear,paging);
+  tools.append(search,resetSearch,...actions,selection,choose,clear,paging);
   for(const btn of [back,forward])btn.type='button';
   if(headers.length>=3){
     table.classList.add('responsive-records');
@@ -144,6 +148,7 @@ function policyTable(target,headers,rows,empty,batch=null){
   function draw(){
     body.replaceChildren();
     const q=view.query.trim().toLocaleLowerCase('ru');
+    resetSearch.hidden=!view.query;
     filtered=q?values.filter(({row})=>row.some(v=>String(v?.textContent??v).toLocaleLowerCase('ru').includes(q))):values;
     view.index=Math.min(view.index,Math.max(0,Math.ceil(filtered.length/view.size)-1));
     const offset=view.index*view.size;

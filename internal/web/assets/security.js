@@ -46,7 +46,18 @@ const securityView=(()=>{
     $('sec-timeline').replaceChildren(...bins.map((b,i)=>{
       const label=time(end-(24-i)*step)+' – '+time(end-(23-i)*step)+' · '+b.count+' событий'+(b.count?' · '+levels[b.risk]:'');
       const bar=action('',()=>{caption.textContent=label;});
-      bar.onfocus=bar.onmouseenter=bar.onclick;
+      bar.tabIndex=i===bins.length-1?0:-1;
+      bar.onfocus=()=>{
+        for(const other of bar.parentElement.children)other.tabIndex=other===bar?0:-1;
+        caption.textContent=label;
+      };
+      bar.onmouseenter=bar.onclick;
+      bar.onkeydown=e=>{
+        const target={ArrowLeft:i-1,ArrowRight:i+1,Home:0,End:bins.length-1}[e.key];
+        if(!Number.isInteger(target))return;
+        e.preventDefault();
+        bar.parentElement.children[Math.max(0,Math.min(target,bins.length-1))].focus();
+      };
       bar.title=label;bar.setAttribute('aria-label',label);
       const fill=node('span','','risk-'+b.risk);
       fill.style.height=(b.count?Math.max(6,100*b.count/peak):2)+'%';

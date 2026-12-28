@@ -698,7 +698,7 @@ $('connections-delete').addEventListener('click',async()=>{
   const result=await api('/connections/delete',{method:'POST',body:JSON.stringify({ids})});
   if(generation!==connectionsGeneration)return;
   message('Состояния conntrack: удалено '+result.deleted+', уже отсутствует '+result.missing+', защищено '+result.protected+', ошибок '+result.failed+'.');
- }catch(error){if(generation===connectionsGeneration)message(error.message);}
+ }catch(error){if(generation===connectionsGeneration)message(error.message, true);}
  finally {connectionsBusy=false;if(generation===connectionsGeneration)await loadConnections();}
 });
 

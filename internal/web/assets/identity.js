@@ -14,7 +14,7 @@ function setVPNMethod(form, auth) {
   form.elements.auth_totp.checked = auth?.totp ?? false;
 }
 
-function submitIdentityForm(id, handler, onError = e => message(e.message)) {
+function submitIdentityForm(id, handler, onError = e => message(e.message, true)) {
   $(id).addEventListener('submit', async e => {
     e.preventDefault();
     const form = e.currentTarget;
@@ -88,14 +88,14 @@ async function refreshPortal() {
       button.addEventListener('click', async () => {
         button.disabled = true;
         try { await downloadPortalProfile(p); }
-        catch (e) { message(e.message); }
+        catch (e) { message(e.message, true); }
         finally { button.disabled = false; }
       });
       row.append(button);
       list.append(row);
     }
     if (!profiles.length) list.append(node('p', 'Администратор ещё не назначил VPN-профили.', 'py-3 text-sm text-slate-600'));
-  } catch (e) { message(e.message); }
+  } catch (e) { message(e.message, true); }
 }
 
 submitIdentityForm('portal-totp-start', async (form, data) => {
@@ -163,7 +163,7 @@ async function refreshIdentityUsers() {
     identityFill($('identity-ldap'), ldap);
     identityFill($('identity-radius'), radius);
     void refreshGrantOptions();
-  } catch (e) { message(e.message); }
+  } catch (e) { message(e.message, true); }
 }
 
 async function refreshGrantOptions() {
