@@ -66,7 +66,8 @@ const ddl = `CREATE TABLE IF NOT EXISTS gfw_traffic_v1 (
 ) ENGINE=ReplacingMergeTree
 PARTITION BY toYYYYMM(toDateTime(intDiv(at_ms,1000)))
 ORDER BY (at_ms,event_id)
-TTL toDateTime(intDiv(at_ms,1000)) + toIntervalDay(if(kind='rule',90,30))`
+TTL toDateTime(intDiv(at_ms,1000)) + toIntervalDay(if(kind='rule',90,30))
+SETTINGS non_replicated_deduplication_window=1024`
 
 func (c *ClickHouse) request(ctx context.Context, query string, data io.Reader, params url.Values) ([]byte, error) {
 	return c.requestLimited(ctx, query, data, params, 2<<20)

@@ -64,6 +64,7 @@ func (s *Server) EnableTraffic(dir string) error {
 
 func (s *Server) trafficRoutes(api *http.ServeMux) {
 	api.HandleFunc("GET /api/v1/traffic/status", s.trafficStatus)
+	api.HandleFunc("GET /api/v1/traffic/audit-check", s.trafficAuditCheck)
 	for _, method := range []string{"GET", "PUT", "POST"} {
 		api.HandleFunc(method+" /api/v1/traffic/geoip", s.geoIP)
 	}
@@ -481,4 +482,28 @@ func (s *Server) trafficReport(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	respond(w, 200, v)
+}
+
+func (s *Server) trafficAuditCheck(w http.ResponseWriter, r *http.Request) {
+	c := s.trafficClient(w)
+	if c == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 9*time.Second)
+	defer cancel()
+	var st traffic.Status
+	if s.AgentSocket == "" || agentclient.Call(ctx, s.AgentSocket, "GET", "/v1/traffic/status", nil, &st) != nil {
+		fail(w, 503, "Коллектор агента недоступен")
+		return
+	}
+	if st.AuditWindow.First == 0 {
+		fail(w, 409, "После запуска агента ещё нет записанных транзитных пакетов")
+		return
+	}
+	check, err := c.CheckAudit(ctx, st.Run, st.AuditWindow)
+	if err != nil {
+		fail(w, 503, "Не удалось сверить диапазон с ClickHouse")
+		return
+	}
+	respond(w, 200, map[string]any{"result": check, "audit": st.Audit, "queued": st.Queued})
 }

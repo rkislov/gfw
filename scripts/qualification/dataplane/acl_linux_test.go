@@ -16,7 +16,7 @@ import (
 // must see even those probes which are dropped later by the egress ACL.
 func prepareACL(t *testing.T, plan *dataplane.InlinePlan) func(*traffic.Event) {
 	n, err := strconv.Atoi(os.Getenv("GFW_ACL_SIZE"))
-	if err != nil || n != 2000 && n != 10000 && n != 50000 {
+	if err != nil || n != 2000 && n != 10000 && n != 50000 && n != 100000 {
 		t.Fatal("ACL size")
 	}
 	write := func(name, body string) {
@@ -37,7 +37,10 @@ func prepareACL(t *testing.T, plan *dataplane.InlinePlan) func(*traffic.Event) {
 				if j%32 == 31 {
 					op = "accept"
 				}
-				rules = append(rules, policy.Rule{ID: fmt.Sprintf("acl%05d", j), Enabled: true, LogRequired: true, Chain: "forward", Family: "ipv4", Protocol: "udp", Source: src, Destination: dst, DestinationPort: 10000 + j, Action: op})
+				rules = append(rules, policy.Rule{ID: fmt.Sprintf("acl%05d", j), Enabled: true, LogRequired: true, Chain: "forward", Family: "ipv4", Protocol: "udp", Source: src, Destination: dst, DestinationPort: 10000 + j%50000, Action: op})
+				if j >= 50000 {
+					rules[j].Destination = "198.51.100.3/32"
+				}
 			}
 		}
 		rules = append(rules, policy.Rule{ID: "pass-" + side, Enabled: true, LogRequired: true, Chain: "forward", Family: "ipv4", Protocol: "udp", Source: src, Destination: dst, Action: "accept"})
@@ -61,6 +64,9 @@ func prepareACL(t *testing.T, plan *dataplane.InlinePlan) func(*traffic.Event) {
 		}
 		src, dst := netip.MustParseAddr("198.51.100.1"), netip.MustParseAddr("198.51.100.2")
 		leg := 0
+		if e.Destination == "198.51.100.3" {
+			dst = netip.MustParseAddr(e.Destination)
+		}
 		if e.Direction == "reply" {
 			src, dst = dst, netip.MustParseAddr("192.0.2.2")
 			leg = 1

@@ -85,10 +85,10 @@ func configureQueue(fd int, queue uint16) error {
 	}
 	return nil
 }
-func verdict(fd int, id uint32, pass bool, qos ...uint16) error {
-	return verdictQueue(fd, Queue, id, pass, qos...)
+func verdict(fd int, id uint32, pass bool, marks ...uint32) error {
+	return verdictQueue(fd, Queue, id, pass, marks...)
 }
-func verdictQueue(fd int, queue uint16, id uint32, pass bool, qos ...uint16) error {
+func verdictQueue(fd int, queue uint16, id uint32, pass bool, marks ...uint32) error {
 	var body [8]byte
 	if pass {
 		body[3] = 1
@@ -100,9 +100,9 @@ func verdictQueue(fd int, queue uint16, id uint32, pass bool, qos ...uint16) err
 	native.PutUint16(msg[6:], unix.NLM_F_REQUEST)
 	network.PutUint16(msg[18:], queue)
 	msg = attr(msg, 2, body[:])
-	if pass && len(qos) > 0 && qos[0] != 0 {
+	if pass && len(marks) > 0 && marks[0] != 0 {
 		var mark [4]byte
-		network.PutUint32(mark[:], 0x4c370000|uint32(qos[0]))
+		network.PutUint32(mark[:], marks[0])
 		msg = attr(msg, 3, mark[:])
 	}
 	return send(fd, msg)

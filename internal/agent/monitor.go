@@ -104,6 +104,9 @@ func (m *Manager) monitorState() MonitorState {
 		detail := "Обработчик недоступен. Транзит закрыт"
 		if m.traffic != nil {
 			a := m.traffic.PacketAuditStats()
+			if a.VPPEgress != 0 || a.VPPErrors != 0 {
+				s.Checks = append(s.Checks, monitor.Loss("audit-vpp", "Ошибки записи на выходе VPP", a.VPPErrors))
+			}
 			if ready {
 				detail = fmt.Sprintf("На диске за время работы · %d прямых и %d ответных", a.Original, a.Reply)
 			}

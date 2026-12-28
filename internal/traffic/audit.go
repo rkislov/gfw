@@ -9,6 +9,8 @@ import (
 // Audit rows bypass the best-effort ingress ring. Only a committed block
 // authorises the kernel to continue to the firewall.
 type AuditStats struct {
+	VPPEgress   uint64 `json:"vpp_egress"`
+	VPPErrors   uint64 `json:"vpp_errors"`
 	Original    uint64 `json:"original"`
 	Reply       uint64 `json:"reply"`
 	Batches     uint64 `json:"batches"`
@@ -19,6 +21,8 @@ type AuditStats struct {
 	KernelDrops uint64 `json:"kernel_drops"`
 }
 type auditState struct {
+	ledger                                     auditLedger
+	vppSerial, vppCommitted, vppErrors         atomic.Uint64
 	original, reply, batches                   atomic.Uint64
 	ready                                      atomic.Bool
 	serial, committed, rejected, errors, drops atomic.Uint64
@@ -31,7 +35,7 @@ func (c *Collector) AuditRejected()           { c.audit.rejected.Add(1) }
 func (c *Collector) AuditDrops(n uint64)      { c.audit.drops.Add(n) }
 func (c *Collector) PacketAuditStats() AuditStats {
 	a := &c.audit
-	return AuditStats{Ready: a.ready.Load(), Committed: a.committed.Load(), Rejected: a.rejected.Load(), Errors: a.errors.Load(), KernelDrops: a.drops.Load(), Original: a.original.Load(), Reply: a.reply.Load(), Batches: a.batches.Load()}
+	return AuditStats{VPPEgress: a.vppCommitted.Load(), VPPErrors: a.vppErrors.Load(), Ready: a.ready.Load(), Committed: a.committed.Load(), Rejected: a.rejected.Load(), Errors: a.errors.Load(), KernelDrops: a.drops.Load(), Original: a.original.Load(), Reply: a.reply.Load(), Batches: a.batches.Load()}
 }
 func (c *Collector) CommitPackets(ctx context.Context, batch []Event) error {
 	if len(batch) == 0 {
@@ -55,6 +59,7 @@ func (c *Collector) CommitPackets(ctx context.Context, batch []Event) error {
 		c.audit.rejected.Add(uint64(len(batch)))
 		return err
 	}
+	c.audit.ledger.record(last, batch)
 	c.audit.original.Add(original)
 	c.audit.reply.Add(reply)
 	c.audit.batches.Add(1)

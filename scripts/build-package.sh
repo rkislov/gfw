@@ -2,7 +2,7 @@
 set -eu
 cd "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 gfw_arch=${GFW_PACKAGE_ARCH:-$(go env GOARCH)}
-gfw_version=${GFW_PACKAGE_VERSION:-0.22.7-dev.118}
+gfw_version=${GFW_PACKAGE_VERSION:-0.22.7-dev.124}
 gfw_build=${GFW_PACKAGE_RELEASE:-1}
 case "$gfw_build" in ''|0*|*[!0-9]*) echo 'Invalid package release' >&2; exit 1;; esac
 gfw_target=${1:-altp10}
@@ -88,6 +88,10 @@ for integration in dpdk vpp qemu-guest-agent open-vm-tools nut ndpi frr sd-wan; 
     esac
     sed -e "s/__GFW_ARCH__/$gfw_arch/g" -e "s/__GFW_VERSION__/$gfw_version/g" -e "s/__GFW_RELEASE__/$gfw_release/g" \
         -e "s/__ID__/$integration/g" -e "s/__DEPENDENCY__/$dependency/g" deploy/integrations/nfpm.yaml > "$gfw_stage/$integration.yaml"
+    if [ "$integration" = vpp ]; then
+        # Ship source, never silently load a node built for a different VPP ABI.
+        printf '  - src: ./deploy/vpp/gfw_audit.c\n    dst: /usr/share/gfw/integrations/vpp/gfw_audit.c\n' >> "$gfw_stage/$integration.yaml"
+    fi
     if [ "$integration" = sd-wan ]; then
         printf '  - src: ./deploy/integrations/sd-wan.json\n    dst: /usr/share/gfw/integrations/sd-wan/profiles.json\n' >> "$gfw_stage/$integration.yaml"
     fi

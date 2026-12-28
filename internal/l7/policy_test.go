@@ -27,3 +27,18 @@ func TestDecisions(t *testing.T) {
 		t.Fatal("empty limit")
 	}
 }
+
+func TestLearnMark(t *testing.T) {
+	p := Policy{Unknown: "log", Groups: []Group{{Name: "video", Apps: []string{"YouTube"}, Action: "allow", QoS: 42, SDWAN: true}}}
+	d := prepare(Binding{Policy: &p})
+	if got := d.decide(Class{App: "YouTube"}).packetMark(); got != 0x4c38002a {
+		t.Fatal(got)
+	}
+	if got := d.decide(Class{App: "Unknown"}).packetMark(); got != 0 {
+		t.Fatal(got)
+	}
+	p.Groups[0].SDWAN = false
+	if got := d.decide(Class{App: "YouTube"}).packetMark(); got != 0x4c37002a {
+		t.Fatal(got)
+	}
+}

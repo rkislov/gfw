@@ -100,7 +100,7 @@ def client():
         s.sendto(b"deny", (WAN, 9001))
         s.sendto(b"audit-deny", (WAN, 9002))
         for idx in range(SCALE):
-            s.sendto(b"blocked-rule-probe", (WAN, 10000 + idx))
+            s.sendto(b"blocked-rule-probe", (WAN if idx < 50000 else "198.51.100.3", 10000 + idx % 50000))
             if idx % 16 == 15:
                 time.sleep(.007)
         sockets = []
@@ -160,6 +160,7 @@ def verify():
         if "comment" in rule:
             counts[rule["comment"]] = next(x["counter"]["packets"] for x in rule["expr"] if "counter" in x)
     print("independent counters", counts)
+    assert counts["default_syn"] == 1 and counts["sdwan_syn"] == 2, "SD-WAN selection"
     assert counts["echo"] == COUNT + 1 and counts["denied"] == 1
     assert counts["stream"] > 0 and counts["replies"] > COUNT
     assert counts["inspected"] == counts["stream"] + counts["echo"] + (SCALE if ACL else 0) + counts["replies"] - counts["web_replies"]
@@ -169,20 +170,22 @@ def verify():
         with urllib.request.urlopen("http://127.0.0.1:8123/", (sql+" FORMAT JSONEachRow").encode(), timeout=6) as response:
             return [json.loads(line) for line in response]
     if ACL:
-        expected = set(range(10031, 10000 + SCALE, 32))
+        expected = set(range(31, SCALE, 32))
         sink = json.loads(subprocess.check_output(["ip", "netns", "exec", "wan", "nft", "-j", "list", "table", "inet", "sink"]))
         received = set()
         packets = 0
         for item in sink["nftables"]:
             for v in item.get("set", {}).get("elem", []):
-                received.add(v if isinstance(v, int) else v["elem"]["val"])
+                addr, port = (v["elem"]["val"] if "elem" in v else v)["concat"]
+                assert addr in (WAN, "198.51.100.3")
+                received.add((50000 if addr != WAN else 0) + port - 10000)
             for expr in item.get("rule", {}).get("expr", []):
                 if "counter" in expr:
                     packets += expr["counter"]["packets"]
         print("ACL receiver", packets, "expected", len(expected), "mismatch", sorted(received ^ expected)[:10])
         assert packets == len(expected) and received == expected
-        result = query("""SELECT count() AS n, uniqExact(dport) AS ports,
-          countIf(rule!=concat('acl',leftPad(toString(dport-10000),5,'0'))) AS wrong
+        result = query("""SELECT count() AS n, uniqExact(dst,dport) AS ports,
+          countIf(rule!=concat('acl',leftPad(toString(dport-10000+if(dst='198.51.100.3',50000,0)),5,'0'))) AS wrong
           FROM gfw_traffic_v1 WHERE kind='packet' AND direction='original'
           AND proto=17 AND dport BETWEEN 10000 AND 59999""")[0]
         print("ACL coverage", result)
@@ -190,6 +193,19 @@ def verify():
         assert int(result["wrong"]) == 0
         assert int(query("""SELECT count() AS n FROM gfw_traffic_v1 WHERE kind='packet' AND proto=17 AND
          ((direction='reply' AND rule='pass-lan') OR (direction='original' AND rule='pass-wan' AND dport<10000))""")[0]["n"]) == 2*COUNT+2
+    if os.environ["GFW_PATH"] != "linux":
+        # Post-ACL, post-NAT VPP output. Ignore local IPv6 control traffic.
+        output = query("""SELECT direction, count() AS n, uniqExact(event_id) AS ids,
+            countIf((direction='wan' AND (src!='198.51.100.1' OR dst NOT IN ('198.51.100.2','198.51.100.3'))) OR
+                    (direction='lan' AND (dst!='192.0.2.2' OR src!='198.51.100.2'))) AS wrong,
+            countIf(proto=17 AND direction='wan' AND dport IN (9001,9002)) AS forbidden
+            FROM gfw_traffic_v1 WHERE kind='vpp' AND action='egress' AND proto IN (6,17)
+            GROUP BY direction""")
+        print("VPP egress", output)
+        assert all(r["n"] == r["ids"] and not int(r["wrong"]) and not int(r["forbidden"]) for r in output)
+        dropped = SCALE-SCALE//32 if ACL else 0
+        assert {r["direction"]: int(r["n"]) for r in output} == {
+            "wan": counts["tx_wan"]-dropped, "lan": counts["tx_lan"]}
     rows = query("""SELECT kind, direction, if(kind='packet','',rule) AS matched,action,count() AS n,uniqExact(event_id) AS ids
              FROM gfw_traffic_v1 WHERE kind='packet' OR (kind='rule' AND direction IN ('forward','reply'))
              GROUP BY kind,direction,matched,action""")

@@ -1583,6 +1583,11 @@
     <div id="queue-history" aria-label="Динамика очереди за две минуты"></div>
     <p id="delivery-warning" role="alert" class="text-sm text-red-700"></p>
     <p id="traffic-status" role="status" class="mt-3 text-sm text-slate-600"></p>
+    <div class="mt-3 flex flex-wrap items-center gap-3">
+      <button type="button" class="control" id="traffic-check-audit">Сверить пакеты с ClickHouse</button>
+      <span class="text-xs text-slate-600">До 262 144 последних записей транзита. Выход VPP учитывается отдельно.</span>
+    </div>
+    <p id="traffic-check-result" role="status" class="mt-2 text-sm"></p>
     <p id="traffic-health-error" role="alert" class="mt-2 text-sm text-red-700"></p>
     <details class="mt-4 border-t border-slate-200 pt-4">
       <summary>Очередь и хранение</summary>

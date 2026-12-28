@@ -32,6 +32,7 @@ for side in lan wan;do
  ip addr add "$net.1/24" dev "${side}0"
  ip link set "${side}0" up
 done
+if [ "${GFW_ACL_SIZE:-}" = 100000 ];then ip -n wan addr add 198.51.100.3/32 dev eth0;fi
 export GFW_PATH="$1"
 if [ "$1" = linux ];then
  nft -f - <<'NFT'
@@ -70,6 +71,10 @@ NFT
 fi
 /lab/audit.test -test.run '^TestInlineAudit$' -test.v >/tmp/collector.log 2>&1 & collector=$!
 dump_failure(){
+ nft list chain inet gfw route_select || true
+ nft list chain inet gfw sdwan_learn || true
+ nft list table inet gfw |grep -A6 "set sdwan_" || true
+ grep "sdwan" /tmp/lab.nft || true
  nft list table inet lab_ips || true
  ip -n wan -s link show eth0 || true
  ip -n lan -s link show eth0 || true
@@ -85,6 +90,7 @@ PYTHON
 trap 'if [ "$?" -ne 0 ];then dump_failure;fi; cat /tmp/collector.log; tail -n 6 /tmp/ioc.log /tmp/ips.log /tmp/ioc/fast.log 2>/dev/null || true' EXIT
 for i in {1..300};do [ ! -s /tmp/ready ] || break;kill -0 "$collector";sleep .05;done
 if [ "$1" != linux ];then
+cp /lab/gfw_audit_plugin.so "$(dirname "$(find /usr/lib -name acl_plugin.so -print -quit)")/gfw_audit_plugin.so"
 ip netns exec fabric vpp -c /tmp/audit.conf >/tmp/vpp.log 2>&1 & vpp=$!
 ctl(){ vppctl -s /tmp/audit.sock "$@"; }
 for i in {1..100};do [ ! -S /tmp/audit.sock ] || break;sleep .05;done
@@ -92,7 +98,12 @@ test -S /tmp/audit.sock || { tail /tmp/vpp.log;exit 1; }
 while read -r -a command; do
  result=$(ctl "${command[@]}")
  if [ -n "$result" ]; then echo "$result";fi
+ if [ "${command[0]}" = gfw ];then
+   test "$(echo "$result"|tr -d '\r')" = "GFW audit enabled"
+   touch /tmp/attached
+ fi
 done </tmp/vpp.cli
+test -f /tmp/attached
 if [ "$1" = dpdk ];then
  # A connected memif socket does not mean the DPDK PMD has carrier yet.
  for i in {1..100};do
@@ -133,15 +144,17 @@ if [ -f /lab/all.rules.gz ];then
   grep -F " $((total+1)) rules successfully loaded, 0 rules failed, 0 rules skipped" "$log"
  done
 fi
+ip route add 198.51.100.0/24 dev wan0 table 125
+ip rule add pref 125 fwmark "$(cat /tmp/sdwan.mark)" table 125
 nft -f /tmp/lab.nft
 if [ -n "${GFW_ACL_SIZE:-}" ];then
  # A set at the receiver observes exactly which ports actually arrived,
  # without ICMP responses or userspace capture buffer loss.
  ip netns exec wan nft -f - <<'SINK'
 table inet sink {
- set seen { type inet_service; flags dynamic; size 65536; }
+ set seen { type ipv4_addr . inet_service; flags dynamic; size 65536; }
  chain measure { type filter hook input priority -10; policy accept;
-   udp dport 10000-59999 add @seen { udp dport } counter drop
+   udp dport 10000-59999 add @seen { ip daddr . udp dport } counter drop
  }
 }
 SINK

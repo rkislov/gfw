@@ -16,6 +16,7 @@ type Policy struct {
 	Unknown string   `json:"unknown"`
 }
 type Group struct {
+	SDWAN        bool     `json:"sd_wan,omitempty"`
 	QoS          uint16   `json:"qos,omitempty"`
 	HostSuffixes []string `json:"host_suffixes,omitempty"`
 	Name         string   `json:"name"`
@@ -54,6 +55,9 @@ func (p Policy) Validate() error {
 			return errors.New("L7: задайте уникальное имя группы до 128 байт")
 		}
 		names[g.Name] = true
+		if g.Action == "drop" && g.SDWAN {
+			return errors.New("L7: блокировка не использует SD-WAN")
+		}
 		if g.Action == "drop" && g.QoS != 0 {
 			return errors.New("L7: блокировка не использует QoS")
 		}
@@ -123,6 +127,7 @@ type decision struct {
 	action, name string
 	bucket       *bucket
 	qos          uint16
+	learn        bool
 }
 
 func (d *dispatch) decide(c Class) decision {
@@ -139,7 +144,7 @@ func (d *dispatch) decideHost(c *Class, host string) decision {
 						c.Master = c.App
 					}
 					c.App = g.Apps[0]
-					return decision{g.Action, g.Name, &d.limits[i], g.QoS}
+					return decision{g.Action, g.Name, &d.limits[i], g.QoS, g.SDWAN}
 				}
 			}
 			continue
@@ -148,7 +153,7 @@ func (d *dispatch) decideHost(c *Class, host string) decision {
 			continue
 		}
 		if matches(g.Apps, c.App) || matches(g.Apps, c.Master) || matches(g.Categories, c.Category) {
-			return decision{g.Action, g.Name, &d.limits[i], g.QoS}
+			return decision{g.Action, g.Name, &d.limits[i], g.QoS, g.SDWAN}
 		}
 	}
 	if c.App == "Unknown" {
@@ -201,4 +206,30 @@ func (b *bucket) take(n int, t time.Time) bool {
 	}
 	b.tokens -= float64(n)
 	return true
+}
+
+func (p *Policy) UsesSDWAN() bool {
+	if p != nil {
+		for _, g := range p.Groups {
+			if g.SDWAN {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// The temporary learn mark is consumed after IPS and before SNAT.
+// Preserve a configured QoS class in the low bits.
+func (d decision) packetMark() uint32 {
+	if d.action == "drop" {
+		return 0
+	}
+	if d.learn {
+		return 0x4c380000 | uint32(d.qos)
+	}
+	if d.qos != 0 {
+		return 0x4c370000 | uint32(d.qos)
+	}
+	return 0
 }

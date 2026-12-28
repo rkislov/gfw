@@ -393,6 +393,7 @@ func validateNetworkZones(c netconfig.Config, zones *policy.Config) error {
 		}
 	} else {
 		targets := map[string]bool{}
+		sdTargets := map[string]bool{}
 		marks := map[uint32]string{}
 		add := func(key string, f int) error {
 			tag := policy.GatewayMark(key)
@@ -409,12 +410,16 @@ func validateNetworkZones(c netconfig.Config, zones *policy.Config) error {
 			}
 		}
 		for _, g := range m.Groups {
+			sdTargets["group:"+g.Name] = g.SDWAN != nil
 			if err := add("group:"+g.Name, g.Family); err != nil {
 				return err
 			}
 		}
 		if zones != nil {
 			for _, r := range zones.Rules {
+				if r.L7.UsesSDWAN() && !sdTargets[r.Gateway] {
+					return fmt.Errorf("правило %s: выберите группу с активной стратегией SD-WAN", r.Name)
+				}
 				if r.Gateway != "" && !targets[r.Family+"/"+r.Gateway] {
 					return fmt.Errorf("правило %s: выберите действующий шлюз или группу %s", r.Name, r.Family)
 				}

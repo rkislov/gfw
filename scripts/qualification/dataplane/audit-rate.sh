@@ -1,0 +1,19 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/../../.."
+dir=$(mktemp -d)
+db=
+cleanup(){
+ if [ -n "$db" ];then docker stop -t 2 "$db" >/dev/null || true;fi
+ rm -rf "$dir"
+}
+trap cleanup EXIT
+image=clickhouse/clickhouse-server:25.8
+arch=$(docker image inspect "$image" --format '{{.Architecture}}')
+GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go test -tags gfwload -c -o "$dir/audit.test" ./internal/traffic
+db=$(docker run --network none --cpus=4 --memory=3g -v "$dir:/lab:ro" -d --rm "$image")
+for i in {1..50};do
+ if docker exec "$db" clickhouse-client -q 'SELECT version()' 2>/dev/null;then break;fi
+ sleep .3
+done
+docker exec -e GFW_AUDIT_RATE=isolated "$db" /lab/audit.test -test.run '^TestAuditLoad$' -test.v

@@ -19,8 +19,8 @@ profile=${GFW_AUDIT_PROFILE:-smoke}
 size=${GFW_ACL_SIZE:-}
 case "$size" in
  "") ;;
- 2000|10000|50000) test "$profile" != smoke || exit 2 ;;
- *) echo "Use GFW_ACL_SIZE=2000, 10000 or 50000" >&2;exit 2 ;;
+ 2000|10000|50000|100000) test "$profile" != smoke || exit 2 ;;
+ *) echo "Use GFW_ACL_SIZE=2000, 10000, 50000 or 100000" >&2;exit 2 ;;
 esac
 limits=(--cpus=3 --memory=1g)
 case "$profile" in
@@ -36,6 +36,9 @@ cp "$q/audit.sh" "$q/audit.py" "$lab"
 GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go test -c -o "$lab/audit.test" "./$q"
 for path in ${GFW_AUDIT_PATHS:-linux vpp dpdk};do
  echo "path=$path"
+ if [ "$path" != linux ];then
+   cp "${GFW_VPP_AUDIT_PLUGIN:?Set GFW_VPP_AUDIT_PLUGIN to the built VPP module}" "$lab/gfw_audit_plugin.so"
+ fi
  db=$(docker run --network none --sysctl net.ipv4.ip_forward=1 -d --rm "$dbimage")
  for i in {1..50};do
   if docker exec "$db" clickhouse-client -q 'SELECT 1' >/dev/null 2>&1;then break;fi

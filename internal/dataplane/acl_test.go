@@ -54,9 +54,13 @@ func TestPortACLRejectWholeList(t *testing.T) {
 	}
 }
 func TestPortACLScale(t *testing.T) {
-	rules := make([]policy.Rule, 50000)
+	rules := make([]policy.Rule, 100000)
 	for i := range rules {
-		rules[i] = aclRule(fmt.Sprint(i), 10000+i, "drop")
+		rules[i] = aclRule(fmt.Sprint(i), 10000+i%50000, "drop")
+		if i >= 50000 {
+			rules[i].Destination = "198.51.100.2/32"
+			rules[i].Action = "accept"
+		}
 	}
 	a, err := CompilePortACL(rules)
 	if err != nil {
@@ -64,6 +68,12 @@ func TestPortACLScale(t *testing.T) {
 	}
 	if id, op := a.Lookup(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("198.51.100.1"), 59999); id != "49999" || op != "drop" {
 		t.Fatal(id, op)
+	}
+	for i, r := range rules {
+		id, op := a.Lookup(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr(strings.TrimSuffix(r.Destination, "/32")), uint16(r.DestinationPort))
+		if id != r.ID || op != r.Action {
+			t.Fatal(i, id, op)
+		}
 	}
 	if _, err := CompilePortACL(append(rules, aclRule("extra", 0, "accept"))); err == nil {
 		t.Fatal("oversized ACL")

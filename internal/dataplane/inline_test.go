@@ -20,8 +20,11 @@ func TestInlineParity(t *testing.T) {
 		if err != nil || b.NFT != a.NFT || !strings.Contains(b.NFT, "priority -5; policy drop;") || strings.Contains(b.NFT, "bypass") {
 			t.Fatal(mode, err, b.NFT)
 		}
+		if strings.Count(strings.Join(b.Commands, "\n"), " v2 rx-size 2048 rx-per-block 8192") != 4 {
+			t.Fatalf("%s: expected one durable-audit RX ring per leg", mode)
+		}
 		for _, cmd := range b.Commands {
-			if strings.Contains(cmd, "lan") && strings.Contains(cmd, "wan") {
+			if cmd != "gfw audit host-wanp host-lanp" && strings.Contains(cmd, "lan") && strings.Contains(cmd, "wan") {
 				t.Fatal(cmd)
 			}
 		}

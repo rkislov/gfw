@@ -336,7 +336,13 @@ func run() error {
 						slog.Error("traffic collector shutdown", "error", err)
 					}
 				}()
-
+				if os.Getenv("GFW_VPP_AUDIT") == "1" {
+					stop, err := collector.ServeVPP("/run/gfw-agent/vpp-audit")
+					if err != nil {
+						return err
+					}
+					defer stop()
+				}
 			}
 		}
 		if *captureEnabled {

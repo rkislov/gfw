@@ -48,6 +48,11 @@ func TestAuditRecovery(t *testing.T) {
 		if err = db.InsertParallel(ctx, b); err != nil {
 			t.Fatal(err)
 		}
+		// Simulate a lost ACK and a fresh exporter without in-memory checkpoints.
+		replay := traffic.Connect(traffic.Destination{URL: "http://127.0.0.1:8123", Database: "recovery", User: "default"})
+		if err = replay.InsertParallel(ctx, b); err != nil {
+			t.Fatal(err)
+		}
 		if err = c.Ack(ctx, b.Cursor); err != nil {
 			t.Fatal(err)
 		}

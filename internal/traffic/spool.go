@@ -359,9 +359,39 @@ func (c *Collector) appendBatch(ctx context.Context, batch []Event, protect bool
 
 var errDiskLimit = errors.New("traffic queue disk limit exceeded")
 
+type walBlock struct {
+	data  []byte
+	count int
+	at    int64
+}
+
+// Encode protected rows and seal their checksums before acquiring SQLite's
+// single writer. Limit each block so readers can ACK a bounded prefix.
+func encodeBlocks(batch []Event) []walBlock {
+	blocks := make([]walBlock, 0, (len(batch)+511)/512)
+	for len(batch) > 0 {
+		n := min(len(batch), 512)
+		data := make([]byte, blockHeader, blockHeader+n*320)
+		for i := range n {
+			if i == n-1 {
+				binary.LittleEndian.PutUint32(data[5:], uint32(len(data)-blockHeader))
+			}
+			data = appendRow(data, &batch[i])
+		}
+		sealBlock(data)
+		blocks = append(blocks, walBlock{data, n, batch[0].At})
+		batch = batch[n:]
+	}
+	return blocks
+}
+
 func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, trim int) error {
 	written := len(batch)
-	audit := batch[0].Kind == "packet"
+	audit := batch[0].Kind == "packet" || batch[0].Kind == "vpp"
+	var blocks []walBlock
+	if audit {
+		blocks = encodeBlocks(batch)
+	}
 	var payloadBytes int64
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -414,25 +444,15 @@ func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, 
 			last += int64(cut - depth)
 		}
 	}
-	// ExecContext consumes the block before returning. Reuse its capacity
-	// within this transaction only, retaining no payload after the write.
-	data := make([]byte, blockHeader, blockHeader+min(len(batch), 512)*320)
-	for len(batch) > 0 {
-		n := min(len(batch), 512)
-		data = data[:blockHeader]
-		for i := range n {
-			if i == n-1 {
-				binary.LittleEndian.PutUint32(data[5:], uint32(len(data)-blockHeader))
-			}
-			data = appendRow(data, &batch[i])
-		}
-		sealBlock(data)
-		payloadBytes += int64(len(data))
-		last += int64(n)
-		if _, err = tx.ExecContext(ctx, "INSERT INTO spool(seq,at,body,n) VALUES(?,?,?,?)", last, batch[0].At, data, n); err != nil {
+	if !audit {
+		blocks = encodeBlocks(batch)
+	}
+	for _, block := range blocks {
+		payloadBytes += int64(len(block.data))
+		last += int64(block.count)
+		if _, err = tx.ExecContext(ctx, "INSERT INTO spool(seq,at,body,n) VALUES(?,?,?,?)", last, block.at, block.data, block.count); err != nil {
 			return err
 		}
-		batch = batch[n:]
 	}
 	if audit {
 		if _, err = tx.ExecContext(ctx, "INSERT OR REPLACE INTO audit_checkpoint VALUES(1,?)", last); err != nil {
@@ -646,8 +666,8 @@ func (c *Collector) Status(ctx context.Context) (Status, error) {
 	c.mu.Unlock()
 	acct, _ := os.ReadFile("/proc/sys/net/netfilter/nf_conntrack_acct")
 	s := Status{
-		Audit: c.PacketAuditStats(),
-		Run:   c.run, ConntrackReceived: ct, NFLOGReceived: nf,
+		Audit: c.PacketAuditStats(), AuditWindow: c.audit.ledger.snapshot(),
+		Run: c.run, ConntrackReceived: ct, NFLOGReceived: nf,
 		Buffered: buffered, BufferPeak: peak, BufferOverflow: overflow,
 		BufferLimit: cap(c.queue) + burstBatch + 2*natWindowLimit + 2*closeWindowLimit, WriteRetries: c.retries.Load(),
 		NFLOGInvalid: c.nflogInvalid.Load(), Conntrack: c.conntrack.Load(), NFLOG: c.nflog.Load(),

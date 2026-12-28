@@ -2,8 +2,8 @@
 
 const trafficConfigForm = $('traffic-config');
 const trafficSearchForm = $('traffic-search');
-const trafficKinds = {packet:'Пакет до фильтрации',l7:'Приложение L7',new: 'Открытие', update: 'Обновление', destroy: 'Закрытие', rule: 'Срабатывание правила', snapshot: 'Активное соединение'};
-const trafficActions = {accept: 'Разрешено', drop: 'Отброшено', reject: 'Отклонено'};
+const trafficKinds = {vpp:'Выход VPP',packet:'Пакет до фильтрации',l7:'Приложение L7',new: 'Открытие', update: 'Обновление', destroy: 'Закрытие', rule: 'Срабатывание правила', snapshot: 'Активное соединение'};
+const trafficActions = {egress:'На выходе VPP',accept: 'Разрешено', drop: 'Отброшено', reject: 'Отклонено'};
 const natActions = {snat:'SNAT',dnat:'DNAT',masquerade:'Masquerade'};
 const trafficProtocols = {1: 'ICMP', 6: 'TCP', 17: 'UDP', 50: 'ESP', 58: 'ICMPv6', 132: 'SCTP'};
 const trafficSystemRules = {'@default': 'Блокировка по умолчанию', '@invalid': 'Некорректное состояние'};
@@ -218,6 +218,9 @@ async function refreshTraffic() {
           'Отклонено при записи ' + trafficNumber(a.rejected),
           'Потери NFQUEUE аудита ' + trafficNumber(a.kernel_drops),
           'Ошибки аудита ' + trafficNumber(a.errors));
+        if (a.vpp_egress || a.vpp_errors) parts.push(
+          'На выходе VPP ' + trafficNumber(a.vpp_egress) + ' (отдельный счётчик)',
+          'Ошибки записи VPP ' + trafficNumber(a.vpp_errors));
       }
       if (agent.nflog && !agent.nflog_conntrack) parts.push('NFLOG передаёт адреса и порты');
       parts.push(`Учёт пакетов и байтов ${agent.accounting ? 'включён' : 'выключен'}`);
@@ -717,3 +720,20 @@ $('connections-all').addEventListener('change',event=>{
  for(const checkbox of $('connections-rows').querySelectorAll('input:not(:disabled)'))checkbox.checked=event.target.checked;
  $('connections-delete').disabled=!$('connections-rows').querySelector('input:checked');
 });
+
+$('traffic-check-audit').onclick=async function(){
+  const out=$('traffic-check-result');
+  this.disabled=true;
+  out.textContent='Сверяем журнал агента и ClickHouse…';
+  try {
+    const {result:r,audit:a,queued}=await api('/traffic/audit-check');
+    const w=r.window;
+    const label=r.matched?'Диапазон совпадает':queued?'Есть расхождение, очередь ещё обрабатывается':'Есть расхождение';
+    out.textContent=[label,'№ '+w.first+'–'+w.last,
+      'Прямые '+trafficNumber(r.original)+' из '+trafficNumber(w.original),
+      'Ответные '+trafficNumber(r.reply)+' из '+trafficNumber(w.reply),
+      'Уникальные ID '+trafficNumber(r.ids)+' из '+trafficNumber(r.rows)+' строк',
+      'С запуска агента · отклонено '+trafficNumber(a.rejected)+', потери NFQUEUE '+trafficNumber(a.kernel_drops)+', ошибки '+trafficNumber(a.errors)].join(' · ');
+  } catch(e) {out.textContent=e.message;}
+  finally {this.disabled=false;}
+};

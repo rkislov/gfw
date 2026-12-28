@@ -18,6 +18,11 @@ import (
 
 func deliveryServer(t *testing.T, insert, batch, ack http.HandlerFunc) *Server {
 	t.Helper()
+	return deliveryWithStatus(t, insert, batch, ack, traffic.Status{Run: "test", Conntrack: true, NFLOG: true})
+}
+
+func deliveryWithStatus(t *testing.T, insert, batch, ack http.HandlerFunc, status traffic.Status) *Server {
+	t.Helper()
 	s := etServer(t)
 	ch := httptest.NewServer(insert)
 	t.Cleanup(ch.Close)
@@ -35,7 +40,7 @@ func deliveryServer(t *testing.T, insert, batch, ack http.HandlerFunc) *Server {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/traffic/status", func(w http.ResponseWriter, r *http.Request) {
-		respond(w, 200, traffic.Status{Run: "test", Conntrack: true, NFLOG: true})
+		respond(w, 200, status)
 	})
 	mux.HandleFunc("GET /v1/traffic/batch", batch)
 	mux.HandleFunc("POST /v1/traffic/ack", ack)
@@ -157,6 +162,59 @@ func TestTrafficAckRecovery(t *testing.T) {
 			s.AgentSocket = filepath.Join(filepath.Dir(s.AgentSocket), "missing")
 			if pollDelivery(t, s).AgentError == "" {
 				t.Fatal("missing agent not reported")
+			}
+		})
+	}
+}
+
+func TestTrafficAuditCheck(t *testing.T) {
+	run := strings.Repeat("c", 32)
+	noWrite := func(w http.ResponseWriter, r *http.Request) {
+		t.Error("audit check attempted delivery")
+		w.WriteHeader(500)
+	}
+	for _, tc := range []struct {
+		name  string
+		body  string
+		code  int
+		match bool
+	}{
+		{"empty", "", 409, false},
+		{"unavailable", "", 503, false},
+		{"match", `{"rows":3,"ids":3,"original":2,"reply":1}`, 200, true},
+		{"duplicate", `{"rows":3,"ids":2,"original":2,"reply":1}`, 200, false},
+		{"missing-reply", `{"rows":2,"ids":2,"original":2,"reply":0}`, 200, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := traffic.Status{Run: run, Queued: 5, Audit: traffic.AuditStats{Rejected: 1}}
+			if tc.name != "empty" {
+				st.AuditWindow = traffic.AuditWindow{First: 12, Last: 14, Original: 2, Reply: 1, MinMS: 1, MaxMS: 5}
+			}
+			s := deliveryWithStatus(t, func(w http.ResponseWriter, r *http.Request) {
+				if tc.name == "empty" || r.URL.Query().Get("param_prefix") != run+"-p-" {
+					t.Error("invalid audit request")
+				}
+				if tc.name == "unavailable" {
+					http.Error(w, "internal db error", 500)
+					return
+				}
+				io.WriteString(w, tc.body)
+			}, noWrite, noWrite, st)
+			w := httptest.NewRecorder()
+			s.trafficAuditCheck(w, httptest.NewRequest("GET", "/api/v1/traffic/audit-check", nil))
+			if w.Code != tc.code || strings.Contains(w.Body.String(), "internal db error") {
+				t.Fatal(w.Code, w.Body.String())
+			}
+			if tc.code != 200 {
+				return
+			}
+			var got struct {
+				Result traffic.AuditCheck
+				Audit  traffic.AuditStats
+				Queued int
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got.Result.Matched != tc.match || got.Result.Window != st.AuditWindow || got.Queued != st.Queued || got.Audit.Rejected != 1 {
+				t.Fatal(err, w.Body.String())
 			}
 		})
 	}

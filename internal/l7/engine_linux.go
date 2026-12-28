@@ -59,7 +59,7 @@ type Engine struct {
 	packets, hits, denied, limited, faults, unknown, classified atomic.Uint64
 }
 type shard struct {
-	qos      uint16
+	mark     uint32
 	buffered int
 	*Engine
 	input  chan frame
@@ -125,11 +125,11 @@ func (e *Engine) Status() *Status {
 	}
 	return &Status{Running: !e.dead.Load() && !e.closed.Load(), Workers: len(e.workers), Packets: e.packets.Load(), Hits: e.hits.Load(), Denied: e.denied.Load(), Limited: e.limited.Load(), Errors: e.faults.Load(), Unknown: e.unknown.Load(), Classified: e.classified.Load()}
 }
-func (e *Engine) answer(id uint32, pass bool, qos ...uint16) {
+func (e *Engine) answer(id uint32, pass bool, mark ...uint32) {
 	if !pass {
 		e.denied.Add(1)
 	}
-	if err := verdict(e.fd, id, pass, qos...); err != nil {
+	if err := verdict(e.fd, id, pass, mark...); err != nil {
 		e.faults.Add(1)
 	}
 }
@@ -199,12 +199,12 @@ func (s *shard) run() {
 			}
 			ok := s.handle(f, (*table)[f.label], time.Now())
 			f.release()
-			s.answer(f.id, ok, s.qos)
+			s.answer(f.id, ok, s.mark)
 		}
 	}
 }
 func (s *shard) handle(f frame, d *dispatch, now time.Time) bool {
-	s.qos = 0
+	s.mark = 0
 	k := flowKey{f.label, f.event.FlowID}
 	el := s.cache[k]
 	if el != nil && now.Sub(el.Value.(*entry).last) > 2*time.Minute {
@@ -283,7 +283,7 @@ func (s *shard) handle(f frame, d *dispatch, now time.Time) bool {
 		}
 	}
 	if !f.marked {
-		s.qos = v.result.qos
+		s.mark = v.result.packetMark()
 	}
 	switch v.result.action {
 	case "drop":

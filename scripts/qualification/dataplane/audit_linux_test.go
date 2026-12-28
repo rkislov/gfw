@@ -38,9 +38,10 @@ func TestInlineAudit(t *testing.T) {
 	files := inspection.Profile{Signatures: "policy", Files: "drop"}
 	web := stream
 	web.ID, web.Name, web.DestinationPort, web.Inspection = "web", "HTTP", 8080, &files
+	web.Gateway, web.DestinationZone = "group:lab", ""
 	web.L7 = &l7.Policy{Unknown: "log", Groups: []l7.Group{
 		{Name: "Forbidden", Apps: []string{"TestSite"}, HostSuffixes: []string{"blocked.example"}, Action: "drop"},
-		{Name: "Web", Apps: []string{"HTTP"}, Action: "log"},
+		{Name: "Web", Apps: []string{"HTTP"}, Action: "log", SDWAN: true},
 	}}
 	native := os.Getenv("GFW_ACL_SIZE") != ""
 	profile := os.Getenv("GFW_AUDIT_PROFILE")
@@ -109,6 +110,8 @@ table inet lab_ips {
   iifname "lan0" oifname "wan0" udp dport {%d,9002} counter comment "echo"
   iifname "lan0" oifname "wan0" tcp dport 8443 counter comment "stream"
   iifname "lan0" oifname "wan0" tcp dport 8080 counter comment "web"
+  iifname "lan0" tcp dport 8080 tcp flags & (syn | ack) == syn meta mark 0x%08x counter comment "sdwan_syn"
+  iifname "lan0" tcp dport 8080 tcp flags & (syn | ack) == syn meta mark 0 counter comment "default_syn"
   iifname "wan0" oifname "lan0" tcp sport 8080 counter comment "web_replies"
   iifname "wan0" oifname "lan0" counter comment "replies"
  }
@@ -120,9 +123,11 @@ table inet lab_ips {
  chain passed {
   type filter hook forward priority 20; policy accept;
   counter comment "delivered"
+  oifname "wan0" counter comment "tx_wan"
+  oifname "lan0" counter comment "tx_lan"
  }
 }
-`, port, policy.InspectionMatch(prof), prof.Queue(), policy.InspectionMatch(files), files.Queue())
+`, port, policy.GatewayMark(web.Gateway), policy.InspectionMatch(prof), prof.Queue(), policy.InspectionMatch(files), files.Queue())
 	ctx, cancel := context.WithTimeout(context.Background(), deadline)
 	defer cancel()
 	col, err := traffic.Open(t.TempDir())
@@ -135,6 +140,13 @@ table inet lab_ips {
 		t.Fatal(err)
 	}
 	defer stop()
+	if plan.Startup != "" {
+		closeVPP, err := col.ServeVPP("/run/gfw-agent/vpp-audit")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeVPP()
+	}
 	dpi, err := l7.Open(col)
 	if err != nil {
 		t.Fatal(err)
@@ -151,10 +163,13 @@ table inet lab_ips {
 		if e != nil {
 			t.Fatal(e)
 		}
-		if st.Audit.Errors+st.Audit.KernelDrops+st.Audit.Rejected+st.Lost+st.Evicted+st.NFLOGInvalid+st.BufferOverflow != 0 {
+		if st.Audit.VPPErrors+st.Audit.Errors+st.Audit.KernelDrops+st.Audit.Rejected+st.Lost+st.Evicted+st.NFLOGInvalid+st.BufferOverflow != 0 {
 			t.Fatalf("collector loss %+v", st)
 		}
 		if !ready && st.NFLOG {
+			if e = os.WriteFile("/tmp/sdwan.mark", []byte(fmt.Sprintf("0x%08x", policy.GatewayMark(web.Gateway))), 0600); e != nil {
+				t.Fatal(e)
+			}
 			if e = os.WriteFile("/tmp/lab.nft", []byte(fw), 0600); e != nil {
 				t.Fatal(e)
 			}
@@ -177,6 +192,11 @@ table inet lab_ips {
 			continue
 		}
 		if _, e = os.Stat("/tmp/done"); e == nil && st.Buffered == 0 && st.Queued == 0 {
+			check, err := db.CheckAudit(ctx, st.Run, st.AuditWindow)
+			if err != nil || !check.Matched {
+				t.Fatalf("audit reconciliation %+v %v", check, err)
+			}
+			t.Logf("reconciled %d unique packet IDs", check.Unique)
 			t.Logf("audit %+v L7 %+v", st.Audit, dpi.Status())
 			if dpi.Status().Errors > 0 || dpi.Status().Denied == 0 || dpi.Status().Classified < 3 {
 				t.Fatal("L7 not enforced")

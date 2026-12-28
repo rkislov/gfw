@@ -36,6 +36,7 @@ function uiIcon(name) {
 }
 
 function directionIcon(kind) {
+  if (kind === 'wan' || kind === 'lan') return node('span','→ '+kind.toUpperCase());
   if (kind === 'original' || kind === 'reply') {
     const icon = directionIcon('forward');
     if (kind === 'reply') icon.style.transform = 'scaleX(-1)';

@@ -5,7 +5,7 @@ cd "$(dirname "$0")/../../.."
 out=${1:?Specify a new output directory}
 mkdir "$out"
 q=scripts/qualification/dataplane
-for size in 2000 10000 50000; do
+for size in 2000 10000 50000 100000; do
  for path in linux vpp dpdk; do
   echo "ACL=$size path=$path"
   GFW_ACL_SIZE="$size" GFW_AUDIT_PATHS="$path" GFW_AUDIT_PROFILE=udp \

@@ -451,7 +451,7 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 	}
 	emitLimits(&b, c, tag, revision)
 	emitScheduleSets(&b, c, time.Now())
-	emitGateways(&b, c)
+	emitGateways(&b, c, tag)
 	feedSets := emitFeedSets(&b, c.SecurityFeed)
 	for _, chain := range []string{"input", "forward", "output"} {
 		verdict := "drop"

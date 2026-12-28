@@ -3,7 +3,9 @@ package traffic
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"net/url"
 )
@@ -164,7 +166,11 @@ func (b *Bulk) SkipThrough(id string) error {
 }
 
 func (c *ClickHouse) InsertBulk(ctx context.Context, b Bulk) error {
-	body, err := c.request(ctx, "INSERT INTO "+table+" FORMAT RowBinary", bytes.NewReader(b.Body), url.Values{"async_insert": {"0"}})
+	// Same immutable RowBinary content gets the same retry token even
+	// after collector restart. The server window is finite. Keep event_id
+	// for re-batched or late retries and ReplacingMergeTree reconciliation.
+	sum := sha256.Sum256(b.Body)
+	body, err := c.request(ctx, "INSERT INTO "+table+" FORMAT RowBinary", bytes.NewReader(b.Body), url.Values{"async_insert": {"0"}, "insert_deduplication_token": {hex.EncodeToString(sum[:])}})
 	if err == nil && len(bytes.TrimSpace(body)) != 0 {
 		return errors.New("ClickHouse не подтвердил запись RowBinary")
 	}

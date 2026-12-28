@@ -35,7 +35,7 @@ func CompileInline(engine string, c policy.Config, s policy.Safety, rev int64) (
 	default:
 		return InlinePlan{}, fmt.Errorf("неизвестный режим транзита")
 	}
-	plugins := "plugin default { disable } plugin af_packet_plugin.so { enable }"
+	plugins := "plugin default { disable } plugin af_packet_plugin.so { enable } plugin gfw_audit_plugin.so { enable }"
 	var dpdk strings.Builder
 	if engine == "dpdk" {
 		plugins += " plugin dpdk_plugin.so { enable } plugin memif_plugin.so { enable }"
@@ -53,7 +53,10 @@ func CompileInline(engine string, c policy.Config, s policy.Safety, rev int64) (
 	}
 	for i, side := range []string{"lan", "wan"} {
 		for _, n := range []string{side + "p", side + "f"} {
-			p.Commands = append(p.Commands, "create host-interface name "+n)
+			// V3 retires partially filled blocks on a timer. When VPP waits
+			// for a durable ACK this can exhaust the block ring at low pps.
+			// V2 reuses individual slots. These veth legs use a 1500-byte MTU.
+			p.Commands = append(p.Commands, "create host-interface name "+n+" v2 rx-size 2048 rx-per-block 8192")
 			p.Activate = append(p.Activate, "set interface state host-"+n+" up")
 		}
 		if engine == "dpdk" {
@@ -64,6 +67,7 @@ func CompileInline(engine string, c policy.Config, s policy.Safety, rev int64) (
 			pair("host-"+side+"p", "host-"+side+"f")
 		}
 	}
+	p.Commands = append(p.Commands, "gfw audit host-wanp host-lanp")
 	return p, nil
 }
 

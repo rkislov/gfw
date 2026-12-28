@@ -52,6 +52,7 @@ type Batch struct {
 }
 
 type Status struct {
+	AuditWindow         AuditWindow  `json:"audit_window"`
 	Audit               AuditStats   `json:"audit"`
 	History             []QueuePoint `json:"history,omitempty"`
 	DiskMiB             int          `json:"disk_mib"`

@@ -1,0 +1,124 @@
+//go:build gfwload
+
+package traffic
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strconv"
+	"testing"
+	"time"
+)
+
+// This measures metadata delivery, not NIC throughput. Use a fresh offline
+// ClickHouse. No NFQUEUE, VPP, hardware or firewall is exercised here.
+func TestAuditLoad(t *testing.T) {
+	if os.Getenv("GFW_AUDIT_RATE") != "isolated" {
+		t.Skip("requires audit-rate.sh")
+	}
+	c, _, err := LoadFixture(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	db := Connect(Destination{URL: "http://127.0.0.1:8123", Database: "default", User: "default"})
+	if err := db.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, rate := range []int{1, 10} {
+		const length = 1500
+		// About two seconds per target. Never catch up by dropping rows.
+		total := (rate * 2_000_000_000 / (length * 8)) / 256 * 256
+		uploaded := make(chan error, 1)
+		op, stop := context.WithCancel(ctx)
+		start := time.Now()
+		go func() {
+			uploaded <- drainRate(op, c, db, total)
+		}()
+		var peak int
+		var block [256]Event
+		bytes, one := uint64(length), uint64(1)
+		for n := 0; n < total; n += len(block) {
+			at := time.Now().UnixMilli()
+			for i := range block {
+				e := Event{At: at, Direction: "original", Source: "192.0.2.1", Destination: "198.51.100.2", SourcePort: uint16(10000 + (n+i)/2%50000), DestinationPort: 443, Protocol: 6, FlowID: strconv.Itoa((n + i) / 2), Bytes: &bytes, Packets: &one}
+				if i%2 == 1 {
+					e.Source, e.Destination = e.Destination, e.Source
+					e.SourcePort, e.DestinationPort = e.DestinationPort, e.SourcePort
+					e.Direction = "reply"
+				}
+				block[i] = e
+			}
+			if err = c.CommitPackets(op, block[:]); err != nil {
+				stop()
+				<-uploaded
+				t.Fatal(err)
+			}
+			if n%16384 == 0 {
+				s, e := c.Status(op)
+				if e != nil {
+					stop()
+					<-uploaded
+					t.Fatal(e)
+				}
+				peak = max(peak, s.Queued)
+			}
+			deadline := start.Add(time.Duration(int64(n+len(block)) * length * 8 / int64(rate)))
+			if remaining := time.Until(deadline); remaining > 0 {
+				time.Sleep(remaining)
+			}
+		}
+		write := time.Since(start)
+		err = <-uploaded
+		stop()
+		if err != nil {
+			t.Fatal(err)
+		}
+		elapsed := time.Since(start)
+		s, e := c.Status(ctx)
+		if e != nil || s.Queued != 0 || s.Evicted != 0 || s.Audit.Rejected != 0 || s.Lost != 0 {
+			t.Fatal(s, e)
+		}
+		check, e := db.CheckAudit(ctx, s.Run, s.AuditWindow)
+		if e != nil || !check.Matched {
+			t.Fatal(check, e)
+		}
+		t.Logf("target=%d Gbps events=%d WAL=%.0f/s delivered=%.0f/s sampled_peak=%d drain=%v", rate, total, float64(total)/write.Seconds(), float64(total)/elapsed.Seconds(), peak, elapsed-write)
+	}
+	s := c.PacketAuditStats()
+	sql := "SELECT count(),uniqExact(event_id),countIf(direction='original'),countIf(direction='reply'),min(toUInt64(substring(event_id,36))),max(toUInt64(substring(event_id,36))) FROM gfw_traffic_v1 WHERE kind='packet'"
+	raw, e := db.request(ctx, sql, nil, nil)
+	if e != nil || string(raw) != fmt.Sprintf("%d\t%d\t%d\t%d\t1\t%d\n", s.Committed, s.Committed, s.Original, s.Reply, s.Committed) {
+		t.Fatal(e, string(raw), s)
+	}
+	t.Logf("verified rows, IDs, original, reply, first, last: %s", raw)
+}
+func drainRate(ctx context.Context, c *Collector, db *ClickHouse, total int) error {
+	// Include a half-second ClickHouse pause before starting each drain.
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(500 * time.Millisecond):
+	}
+	for total > 0 {
+		b, err := c.PeekBulk(ctx, BulkSize)
+		if err != nil {
+			return err
+		}
+		if b.Count == 0 || b.Count < 8192 && b.Count < total {
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		if err = db.InsertParallel(ctx, b); err != nil {
+			return err
+		}
+		if err = c.Ack(ctx, b.Cursor); err != nil {
+			return err
+		}
+		total -= b.Count
+	}
+	return nil
+}
