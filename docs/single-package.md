@@ -16,19 +16,21 @@ GFW_PACKAGE_ARCH=amd64 make deb-ubuntu-26.04
 # Для ARM64 задайте GFW_PACKAGE_ARCH=arm64.
 ```
 
-Если nfpm отсутствует в PATH, передайте абсолютный путь через `GFW_NFPM`. Версия по умолчанию — 0.22.7-dev.33; `GFW_PACKAGE_VERSION` позволяет задать следующую версию. Готовые файлы находятся в `dist/`. Сборки для разработки поставляются без подписи пакета.
+Если nfpm отсутствует в PATH, передайте абсолютный путь через `GFW_NFPM`. Версия по умолчанию — 0.22.7. `GFW_PACKAGE_VERSION` позволяет задать следующую версию. Готовые файлы находятся в `dist/`. Сборки для разработки поставляются без подписи пакета.
 
 ## Установка
+
+Скачайте [пакет 0.22.7](https://github.com/rkislov/gfw/releases/tag/v0.22.7), `SHA256SUMS` и `SHA256SUMS.sig`. До установки [проверьте подпись и контрольную сумму](updates.md). Примеры ниже приведены для x86-64. Для ARM64 выберите RPM с суффиксом `aarch64` или DEB с суффиксом `arm64`.
 
 На выделенном шлюзе с уже настроенным статическим LAN выполните одну команду установки для вашей системы, затем запустите `gfw-setup`:
 
 ```sh
 # ALT p10
-apt-get install ./gfw-0.22.6-1.altp10.x86_64.rpm
+apt-get install ./gfw-0.22.7-1.altp10.x86_64.rpm
 # ALT p11
-apt-get install ./gfw-0.22.6-1.altp11.x86_64.rpm
+apt-get install ./gfw-0.22.7-1.altp11.x86_64.rpm
 # Ubuntu 26.04
-apt install --no-install-recommends ./gfw_0.22.6-1.ubuntu26.04_amd64.deb
+apt install --no-install-recommends ./gfw_0.22.7-1.ubuntu26.04_amd64.deb
 
 # Первичная настройка на интерфейсе управления LAN
 gfw-setup br-lan
