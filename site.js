@@ -1,4 +1,5 @@
 const previews = {
+  ovpn124: ['Создание сервера или клиента OpenVPN Site-to-Site в GFW dev.124', 'На центральной площадке закрепите адрес и сети филиала за сертификатом клиента. На филиале укажите маршруты к сетям офиса. Проверьте транзит и обратные маршруты на обеих сторонах.'],
   sdwan118: ['Выбор каналов SD-WAN для группы voice в GFW dev.118', 'В dev.118 шаблон для звонков задаёт пороги задержки, джиттера и потерь TCP-проб. Запас в 10 мс помогает избегать частых переключений между близкими по качеству каналами.'],
   "flow106": ["Ускорение транзита", "Выберите правила TCP и UDP для flowtable. Для соединений с обязательной инспекцией или журналированием оставьте обычную обработку."],
   "accelerators106": ["Транзит VPP", "Сравните режимы работы VPP и проверьте выделенные порты. На графике видна скорость обработки пакетов."],
@@ -104,11 +105,11 @@ if (navigator.clipboard?.writeText) {
   }
 }
 
-const sdwanPreview = document.querySelector('#show-sdwan');
-if (sdwanPreview) {
-  sdwanPreview.href = '#panel';
-  sdwanPreview.addEventListener('click', () => {
-    choose.value = 'sdwan118';
+const sitePreview = document.querySelector('#show-sites');
+if (sitePreview) {
+  sitePreview.href = '#panel';
+  sitePreview.addEventListener('click', () => {
+    choose.value = 'ovpn124';
     showScreen(0);
   });
 }
