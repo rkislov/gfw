@@ -21,6 +21,7 @@ type Config struct {
 	Outside string        `json:"outside"`
 	Routes  []Route       `json:"routes,omitempty"`
 	PCI     []string      `json:"pci,omitempty"`
+	Mirror  bool          `json:"mirror,omitempty"`
 	HA      bool          `json:"ha,omitempty"`
 	Policy  policy.Config `json:"policy"`
 }
@@ -86,6 +87,11 @@ func (c Config) ports() (Plan, error) {
 		}
 	default:
 		return p, errors.New("неизвестный движок")
+	}
+	if c.Mirror {
+		if c.Engine != "af-packet" {
+			plugins += " plugin af_packet_plugin.so { enable }"
+		}
 	}
 	p.Startup = fmt.Sprintf("unix { nodaemon cli-listen %s runtime-dir %s }\ncpu { main-core %d }\nbuffers { buffers-per-numa 16384 page-size default }\nplugins { %s }\n%s", Socket, Dir, c.CPU, plugins, extra)
 	return p, nil

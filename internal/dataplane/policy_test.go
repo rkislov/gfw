@@ -1,6 +1,7 @@
 package dataplane
 
 import (
+	"github.com/rkislov/gfw/internal/feed"
 	"github.com/rkislov/gfw/internal/policy"
 	"strings"
 	"testing"
@@ -36,5 +37,17 @@ func TestCompile(t *testing.T) {
 	c.Policy.Rules[0].DestinationZone = "lan"
 	if _, e = Compile(c); e == nil {
 		t.Fatal("wrong zone")
+	}
+}
+func TestMirrorFeed(t *testing.T) {
+	c := transit()
+	c.Mirror = true
+	c.Policy.SecurityFeed = &feed.Filter{SHA256: strings.Repeat("a", 64), Values: []string{"203.0.113.0/24"}, Exceptions: []string{"203.0.113.0/25"}}
+	p, e := Compile(c)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if s := p.String(); !strings.Contains(s, "destination host-fastmon both") || !strings.Contains(s, "deny src 203.0.113.128/25") || strings.Contains(s, "203.0.113.0/24") {
+		t.Fatal(s)
 	}
 }

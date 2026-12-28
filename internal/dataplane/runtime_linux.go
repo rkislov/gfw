@@ -165,6 +165,9 @@ func run(ctx context.Context, c Config, p Plan, monitor func(context.Context) er
 		if e != nil {
 			return e
 		}
+		if line == "create host-interface name fastmon" && out == "host-fastmon" {
+			continue
+		}
 		if i < len(p.Interfaces) && out == p.Ports[i] {
 			continue
 		}

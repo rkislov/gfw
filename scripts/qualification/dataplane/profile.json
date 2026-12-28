@@ -1,0 +1,17 @@
+{
+  "engine": "af-xdp",
+  "cpu": 0,
+  "inside": "192.0.2.1/24",
+  "outside": "198.51.100.1/24",
+  "mirror": true,
+  "policy": {
+    "stateful": true, "default_input": "drop", "default_forward": "drop",
+    "zones": [
+      {"id":"lan","name":"LAN","kind":"lan","interfaces":["fast0"]},
+      {"id":"wan","name":"WAN","kind":"wan","interfaces":["fast1"]}
+    ],
+    "rules": [
+      {"id":"ping","name":"Probe","enabled":true,"family":"ipv4","chain":"forward","protocol":"icmp","source_zone":"lan","destination_zone":"wan","action":"accept","log_mode":"off"}
+    ]
+  }
+}

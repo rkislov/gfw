@@ -58,8 +58,12 @@ func Compile(c Config) (Plan, error) {
 		lists[0] = append(lists[0], "deny src "+any4+" dst "+dst)
 		guard = append(guard, "permit src "+any4+" dst "+dst)
 	}
-	if fw.SecurityFeed != nil {
-		return Plan{}, fmt.Errorf("нужен фильтр Linux для Security Feed")
+	denies, e := denyFeed(fw.SecurityFeed)
+	if e != nil {
+		return Plan{}, e
+	}
+	for i := range lists {
+		lists[i] = append(lists[i], denies...)
 	}
 	nat := false
 	for _, n := range fw.NAT {
@@ -138,6 +142,9 @@ func Compile(c Config) (Plan, error) {
 		p.Commands = append(p.Commands, line, fmt.Sprintf("set acl-plugin interface %s %s acl %d", p.Ports[0], []string{"input", "output"}[i], i))
 	}
 	p.Commands = append(p.Commands, "set acl-plugin acl "+strings.Join(append(guard, deny), ", "), "set acl-plugin interface "+p.Ports[1]+" input acl 2")
+	if c.Mirror {
+		p.Commands = append(p.Commands, "create host-interface name fastmon", "set interface state host-fastmon up", "set interface span "+p.Ports[0]+" destination host-fastmon both")
+	}
 	for _, port := range p.Ports {
 		p.Commands = append(p.Commands, "set interface state "+port+" up")
 	}
