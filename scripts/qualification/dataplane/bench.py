@@ -22,6 +22,11 @@ def serve():
         server.settimeout(12)
         pathlib.Path("/run/bench.ready").touch()
         with server.accept()[0] as c:
+            if len(sys.argv) == 3:
+                remote = c.getpeername()[0]
+                if remote != sys.argv[2]:
+                    raise SystemExit("unexpected NAT address " + remote)
+                print(json.dumps({"observed_source":remote}), flush=True)
             c.settimeout(10)
             for _ in range(COUNT + 5):
                 receive(c, 64)

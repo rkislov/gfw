@@ -872,6 +872,27 @@ for (const key of ['overview','adapters','accelerators','tlsproxy','tlslog','fir
    await shot('access-mobile');
  }
 }
+await go('flow');
+await p.evaluate(()=>{
+ const base={chain:'forward',enabled:true,id:'web',name:'HTTPS',family:'ipv4',protocol:'tcp',destination_port:443,source:'',destination:'',action:'accept'};
+ snapshot.config={stateful:true,zones:[{id:'lan',name:'LAN',kind:'lan',interfaces:['lab0']},{id:'wan',name:'WAN',kind:'wan',interfaces:['lab1']}],
+  rules:[base,{...base,id:'audit',log_required:true},{...base,id:'inspected',inspection:{signatures:'alert'}}],address_groups:[],service_groups:[],nat:[]};
+ renderRules();
+});
+await click('#flow-form summary');
+assert.equal(await p.locator('#flow-rules input:disabled').count(),2);
+await p.check('#flow-form [name=enabled]');
+await p.check('#flow-interfaces [value=lab0]');
+await p.check('#flow-rules [value=web]');
+await click('#flow-form button');
+assert.match(await p.innerText('#flow-draft'),/от 2 до 16/);
+await p.check('#flow-interfaces [value=lab1]');
+await click('#flow-form button');
+assert.deepEqual(await p.evaluate(()=>snapshot.config.rules.map(r=>!!r.fast_path)),[true,false,false]);
+assert.deepEqual(await p.evaluate(()=>snapshot.config.flowtable.interfaces),['lab0','lab1']);
+await p.uncheck('#flow-rules [value=web]');
+await click('#flow-form button');
+assert.equal(await p.evaluate(()=>snapshot.config.rules[0].fast_path),false);
 const op=await browser.newPage();
 op.setDefaultTimeout(7500);
 op.on('pageerror',err=>errors.push(err.message));

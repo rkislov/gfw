@@ -3,6 +3,7 @@ package dataplane
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/rkislov/gfw/internal/tuning"
@@ -80,5 +81,21 @@ func TestDedicatedPorts(t *testing.T) {
 	}
 	if check().Adapters[0].Reason != "Занят Linux · eth1" {
 		t.Fatal("management port")
+	}
+}
+
+func TestSensorQueues(t *testing.T) {
+	a := Inventory{CPU: tuning.CPUAllocation{Panel: []int{3}, Workers: []int{0, 1, 2}}}
+	y, err := a.SensorYAML(0, 1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{"rx-descriptors: 1024", "tx-descriptors: 1024", "mempool-size: 8191", "iface=fastids", "no-pci:"} {
+		if !strings.Contains(y, value) {
+			t.Fatal(value)
+		}
+	}
+	if _, err := a.SensorYAML(0, 1, 3); err == nil {
+		t.Fatal("panel CPU")
 	}
 }

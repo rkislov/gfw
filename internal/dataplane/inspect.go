@@ -80,6 +80,8 @@ dpdk:
       threads: 1
       multicast: false
       checksum-checks-offload: false
+      rx-descriptors: 1024
+      tx-descriptors: 1024
       mempool-size: 8191
       mempool-cache-size: 128
       copy-mode: none
