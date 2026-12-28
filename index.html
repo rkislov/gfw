@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>GFW — межсетевой экран для Linux</title>
-<meta name="description" content="Межсетевой экран GFW для ALT Linux и Ubuntu. В 0.22.7 можно выбрать правила для ускорения транзита в Linux и проверить работу VPP на выделенных портах.">
+<meta name="description" content="Межсетевой экран GFW для ALT Linux и Ubuntu. Стабильный выпуск 0.22.7 и предварительная версия dev.118 с аудитом пакетов в ClickHouse и плагином SD-WAN.">
 <meta name="theme-color" content="#071827">
 <link rel="icon" href="img/mark.svg" type="image/svg+xml">
-<link rel="stylesheet" href="site.css?v=227-plugins">
-<script defer src="site.js?v=227"></script>
+<link rel="stylesheet" href="site.css?v=227-118">
+<script defer src="site.js?v=227-118"></script>
 </head>
 <body>
 <div class="top">
@@ -22,6 +22,7 @@
 <h1>Межсетевой экран<br>для <em>Linux</em></h1>
 <p>Настраивайте правила nftables, подключайте VPN и следите за трафиком в одной веб-панели. Если после изменения правил пропадёт доступ, агент вернёт подтверждённую конфигурацию.</p>
 <div class="actions"><a class="button" href="#download">Скачать 0.22.7 <span aria-hidden="true">↓</span></a><a class="secondary" href="#panel">Посмотреть интерфейс <span aria-hidden="true">→</span></a></div>
+<a class="preview-link" href="#preview">Предварительная версия dev.118 · Аудит и SD-WAN ↓</a>
 </div>
 <svg class="map" viewBox="0 0 570 414" role="img" aria-label="Схема прохождения трафика между WAN, локальной сетью и VPN через GFW">
 <defs>
@@ -62,8 +63,11 @@
 <h2>Как устроен GFW</h2>
 <div class="gallery-controls" hidden>
 <label>Экран панели<select id="choose">
+<optgroup label="Предварительная версия dev.118">
+<option value="sdwan118">SD-WAN · Выбор канала по SLA</option>
+</optgroup>
 <optgroup label="Новое в 0.22.7">
-<option value="flow106">Ускорение транзита</option>
+<option value="flow106" selected>Ускорение транзита</option>
 <option value="accelerators106">Транзит VPP</option>
 <option value="adapters106">Сетевые адаптеры и CPU</option>
 </optgroup>
@@ -143,7 +147,7 @@
 <p>В разделе «Межсетевой экран → Настройки → Ускорение транзита» выберите интерфейсы и раскройте «Ускорение по правилам». Для инспекции и обязательного журналирования оставьте обычную обработку. <a class="verify" href="https://github.com/rkislov/gfw/blob/v0.22.7/docs/flowtable.md">Настройка flowtable ↗</a></p>
 <p>Штатная обработка трафика работает в Linux. Для экспериментов с VPP и физическими портами DPDK выделите два порта и отдельный интерфейс управления.</p>
 <p><strong>Перед обновлением проверьте резервную копию.</strong> Сохраните копию вне шлюза и подготовьте доступ к консоли. Перед миграцией сделайте снимок виртуальной машины. <a class="verify" href="https://github.com/rkislov/gfw/blob/v0.22.7/docs/release-0.22.7.md">Как проверить обновление ↗</a></p>
-<p><a class="verify" href="#plugins">Все 16 плагинов ↓</a></p>
+<p><a class="verify" href="#plugins">Плагины стабильной и предварительной версий ↓</a></p>
 </div>
 <div class="chooser">
 <div id="platform" hidden>
@@ -210,11 +214,31 @@ sha256sum --ignore-missing -c SHA256SUMS</code></pre>
 <div class="links"><a href="https://github.com/rkislov/gfw/releases/tag/v0.22.7">Все 18 пакетов и описание выпуска ↗</a>
 <a href="https://github.com/rkislov/gfw/releases">Все выпуски ↗</a></div>
 </div></section>
+<section class="wrap preview" id="preview">
+<div>
+<p class="over">Предварительный выпуск</p>
+<h2>GFW 0.22.7-dev.118</h2>
+<p>Строгий аудит сохраняет метаданные транзитных пакетов в обоих направлениях и отправляет их в ClickHouse. В SD-WAN можно выбрать канал по задержке или распределить трафик между каналами, которые соответствуют требованиям группы.</p>
+<p><strong>Для испытаний.</strong> Перед включением аудита отключите flowtable, проверьте резервную копию и свободное место. При заполнении очереди аудит блокирует транзит.</p>
+<div class="links"><a href="https://github.com/rkislov/gfw/releases/tag/v0.22.7-dev.118">Описание выпуска ↗</a><a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.118/docs/dev118.md">Настройка и тесты ↗</a><a href="img/sdwan118.png" id="show-sdwan">Экран SD-WAN ↑</a></div>
+</div>
+<div class="preview-files">
+<h3>Пакеты dev.118</h3>
+<p>Для установки через панель достаточно GFW. В комплекте 11 системных плагинов.</p>
+<ul><li><b>Ubuntu 26.04 · x86-64</b><div><a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.118/gfw_0.22.7-dev.118-1.ubuntu26.04_amd64.deb" aria-label="Скачать GFW dev.118 для Ubuntu 26.04 · x86-64">GFW ↓</a><a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.118/gfw-nginx_0.22.7-dev.118-1.ubuntu26.04_amd64.deb" aria-label="Скачать Nginx dev.118 для Ubuntu 26.04 · x86-64">Nginx ↓</a><a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.118/gfw-haproxy_0.22.7-dev.118-1.ubuntu26.04_amd64.deb" aria-label="Скачать HAProxy dev.118 для Ubuntu 26.04 · x86-64">HAProxy ↓</a></div></li><li><b>Ubuntu 26.04 · ARM64</b><div><a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.118/gfw_0.22.7-dev.118-1.ubuntu26.04_arm64.deb" aria-label="Скачать GFW dev.118 для Ubuntu 26.04 · ARM64">GFW ↓</a><a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.118/gfw-nginx_0.22.7-dev.118-1.ubuntu26.04_arm64.deb" aria-label="Скачать Nginx dev.118 для Ubuntu 26.04 · ARM64">Nginx ↓</a><a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.118/gfw-haproxy_0.22.7-dev.118-1.ubuntu26.04_arm64.deb" aria-label="Скачать HAProxy dev.118 для Ubuntu 26.04 · ARM64">HAProxy ↓</a></div></li><li><b>ALT Linux p11 · x86-64</b><div><a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.118/gfw-0.22.7-dev.118-1.altp11.x86_64.rpm" aria-label="Скачать GFW dev.118 для ALT Linux p11 · x86-64">GFW ↓</a><a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.118/gfw-nginx-0.22.7-dev.118-1.altp11.x86_64.rpm" aria-label="Скачать Nginx dev.118 для ALT Linux p11 · x86-64">Nginx ↓</a><a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.118/gfw-haproxy-0.22.7-dev.118-1.altp11.x86_64.rpm" aria-label="Скачать HAProxy dev.118 для ALT Linux p11 · x86-64">HAProxy ↓</a></div></li><li><b>ALT Linux p11 · ARM64</b><div><a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.118/gfw-0.22.7-dev.118-1.altp11.aarch64.rpm" aria-label="Скачать GFW dev.118 для ALT Linux p11 · ARM64">GFW ↓</a><a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.118/gfw-nginx-0.22.7-dev.118-1.altp11.aarch64.rpm" aria-label="Скачать Nginx dev.118 для ALT Linux p11 · ARM64">Nginx ↓</a><a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.118/gfw-haproxy-0.22.7-dev.118-1.altp11.aarch64.rpm" aria-label="Скачать HAProxy dev.118 для ALT Linux p11 · ARM64">HAProxy ↓</a></div></li><li><b>ALT Linux p10 · x86-64</b><div><a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.118/gfw-0.22.7-dev.118-1.altp10.x86_64.rpm" aria-label="Скачать GFW dev.118 для ALT Linux p10 · x86-64">GFW ↓</a><a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.118/gfw-nginx-0.22.7-dev.118-1.altp10.x86_64.rpm" aria-label="Скачать Nginx dev.118 для ALT Linux p10 · x86-64">Nginx ↓</a><a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.118/gfw-haproxy-0.22.7-dev.118-1.altp10.x86_64.rpm" aria-label="Скачать HAProxy dev.118 для ALT Linux p10 · x86-64">HAProxy ↓</a></div></li><li><b>ALT Linux p10 · ARM64</b><div><a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.118/gfw-0.22.7-dev.118-1.altp10.aarch64.rpm" aria-label="Скачать GFW dev.118 для ALT Linux p10 · ARM64">GFW ↓</a><a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.118/gfw-nginx-0.22.7-dev.118-1.altp10.aarch64.rpm" aria-label="Скачать Nginx dev.118 для ALT Linux p10 · ARM64">Nginx ↓</a><a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.118/gfw-haproxy-0.22.7-dev.118-1.altp10.aarch64.rpm" aria-label="Скачать HAProxy dev.118 для ALT Linux p10 · ARM64">HAProxy ↓</a></div></li></ul>
+<div class="links"><a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.118/SHA256SUMS">SHA256SUMS ↓</a><a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.118/SHA256SUMS.sig">SHA256SUMS.sig ↓</a><a href="https://raw.githubusercontent.com/rkislov/gfw/v0.22.7-dev.118/internal/update/release.pub">Ключ Ed25519 ↗</a></div>
+</div>
+</section>
 <section class="wrap mirror" id="plugins">
 <p class="over">Система → Плагины</p>
 <h2>Каталог плагинов GFW</h2>
-<p>В панели откройте «Система → Плагины», выберите плагин в каталоге и нажмите «Установить». Десять системных плагинов входят в базовый пакет. Для их зависимостей нужен доступ к репозиториям ОС. Ещё шесть расширений доступны из подписанного зеркала.</p>
+<p>В панели откройте «Система → Плагины», выберите плагин в каталоге и нажмите «Установить». В стабильной версии доступны 10 системных плагинов. В dev.118 их 11, включая SD-WAN. Для их зависимостей нужен доступ к репозиториям ОС. Ещё шесть расширений доступны из подписанного зеркала.</p>
 <ul class="plugin-list">
+  <li id="sdwan">
+    <h3>SD-WAN · Выбор канала</h3><span>Системный</span>
+    <p><strong>С dev.118.</strong> Выбирает канал по задержке, джиттеру и потерям TCP-проб. Можно задать разные требования для звонков, интерактивной работы и передачи данных.</p>
+    <a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.118/docs/dev118.md#как-настроить-sd-wan" aria-label="Настройка SD-WAN">Настройка ↗</a>
+  </li>
   <li id="vpp">
     <h3>VPP · Маршрутизация и ACL</h3><span>Системный</span>
     <p>Передаёт трафик IPv4 между двумя выделенными портами. Поддерживает правила ACL и ограниченный набор режимов NAT44. Режим экспериментальный.</p>
@@ -253,53 +277,53 @@ sha256sum --ignore-missing -c SHA256SUMS</code></pre>
   <li id="qemu-guest-agent">
     <h3>QEMU Guest Agent</h3><span>Системный</span>
     <p>Подключает гостевой агент виртуальной машины к QEMU/KVM. В гипервизоре нужен канал virtio.</p>
-    <a href="https://github.com/rkislov/gfw/blob/v0.22.7/docs/plugins.md#виртуализация-и-ибп" aria-label="Настройка плагина QEMU Guest Agent">Настройка ↗</a>
+    <a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.118/docs/plugins.md#виртуализация-и-ибп" aria-label="Настройка плагина QEMU Guest Agent">Настройка ↗</a>
   </li>
   <li id="open-vm-tools">
     <h3>VMware Tools (open-vm-tools)</h3><span>Системный</span>
     <p>Устанавливает гостевые службы для VMware ESXi и Workstation. В панели видно состояние агента.</p>
-    <a href="https://github.com/rkislov/gfw/blob/v0.22.7/docs/plugins.md#виртуализация-и-ибп" aria-label="Настройка плагина VMware Tools (open-vm-tools)">Настройка ↗</a>
+    <a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.118/docs/plugins.md#виртуализация-и-ибп" aria-label="Настройка плагина VMware Tools (open-vm-tools)">Настройка ↗</a>
   </li>
   <li id="nut">
     <h3>ИБП · Network UPS Tools</h3><span>Системный</span>
     <p>Показывает источник питания, заряд батареи и оставшееся время работы. Нужен настроенный сервер NUT.</p>
-    <a href="https://github.com/rkislov/gfw/blob/v0.22.7/docs/plugins.md#виртуализация-и-ибп" aria-label="Настройка плагина ИБП · Network UPS Tools">Настройка ↗</a>
+    <a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.118/docs/plugins.md#виртуализация-и-ибп" aria-label="Настройка плагина ИБП · Network UPS Tools">Настройка ↗</a>
   </li>
   <li id="blocked-ssh" data-source="mirror">
     <h3>Блокировки SSH</h3><span>Из зеркала</span>
     <p>Открывает журнал трафика с фильтром по отброшенным пакетам TCP на порт 22. Требуется ClickHouse.</p>
-    <a href="https://github.com/rkislov/gfw/blob/v0.22.7/docs/plugins.md#как-применить" aria-label="Установка плагина Блокировки SSH">Установка ↗</a>
+    <a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.118/docs/plugins.md#как-применить" aria-label="Установка плагина Блокировки SSH">Установка ↗</a>
   </li>
   <li id="countries" data-source="mirror">
     <h3>География блокировок</h3><span>Из зеркала</span>
     <p>Показывает на карте страны источников заблокированного трафика за последние сутки. Требуются ClickHouse и GeoIP.</p>
-    <a href="https://github.com/rkislov/gfw/blob/v0.22.7/docs/plugins.md#как-применить" aria-label="Установка плагина География блокировок">Установка ↗</a>
+    <a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.118/docs/plugins.md#как-применить" aria-label="Установка плагина География блокировок">Установка ↗</a>
   </li>
   <li id="dns-traffic" data-source="mirror">
     <h3>Классический DNS</h3><span>Из зеркала</span>
     <p>Показывает соединения с портом назначения 53 в журнале трафика.</p>
-    <a href="https://github.com/rkislov/gfw/blob/v0.22.7/docs/plugins.md#как-применить" aria-label="Установка плагина Классический DNS">Установка ↗</a>
+    <a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.118/docs/plugins.md#как-применить" aria-label="Установка плагина Классический DNS">Установка ↗</a>
   </li>
   <li id="quic-traffic" data-source="mirror">
     <h3>Возможный QUIC</h3><span>Из зеркала</span>
     <p>Находит соединения UDP на порт 443. Это косвенный признак QUIC.</p>
-    <a href="https://github.com/rkislov/gfw/blob/v0.22.7/docs/plugins.md#как-применить" aria-label="Установка плагина Возможный QUIC">Установка ↗</a>
+    <a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.118/docs/plugins.md#как-применить" aria-label="Установка плагина Возможный QUIC">Установка ↗</a>
   </li>
   <li id="top-clients" data-source="mirror">
     <h3>Активные клиенты</h3><span>Из зеркала</span>
     <p>Выводит 25 источников с наибольшим объёмом трафика за последний час.</p>
-    <a href="https://github.com/rkislov/gfw/blob/v0.22.7/docs/plugins.md#как-применить" aria-label="Установка плагина Активные клиенты">Установка ↗</a>
+    <a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.118/docs/plugins.md#как-применить" aria-label="Установка плагина Активные клиенты">Установка ↗</a>
   </li>
   <li id="top-drops" data-source="mirror">
     <h3>Срабатывания правил блокировки</h3><span>Из зеркала</span>
     <p>Показывает 25 правил блокировки, которые чаще всего срабатывали за сутки.</p>
-    <a href="https://github.com/rkislov/gfw/blob/v0.22.7/docs/plugins.md#как-применить" aria-label="Установка плагина Срабатывания правил блокировки">Установка ↗</a>
+    <a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.118/docs/plugins.md#как-применить" aria-label="Установка плагина Срабатывания правил блокировки">Установка ↗</a>
   </li>
 </ul>
 <h3 id="mirror">Зеркало плагинов</h3>
-<p>API 1 · Подпись каталога действует до 28 марта 2027 г., 07:56 UTC. GFW проверяет её при каждом обновлении.</p>
+<p>API 1 · Подпись каталога действует до 28 марта 2027 г., 11:42 UTC. GFW проверяет её при каждом обновлении.</p>
 <div class="endpoint"><code id="mirror-url">https://rkislov.github.io/gfw/plugins/v1/index.json</code><button class="copy-action" data-copy="mirror-url" hidden>Копировать адрес</button></div>
-<div class="links"><a href="plugins/v1/index.json">Каталог JSON ↗</a><a href="plugins/trust.pub" download>Открытый ключ зеркала ↓</a><a href="https://github.com/rkislov/gfw/blob/v0.22.7/docs/plugins.md">Как создать и подключить плагин ↗</a></div>
+<div class="links"><a href="plugins/v1/index.json">Каталог JSON ↗</a><a href="plugins/trust.pub" download>Открытый ключ зеркала ↓</a><a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.118/docs/plugins.md">Как создать и подключить плагин ↗</a></div>
 <details><summary>Подключение зеркала к GFW</summary>
 <ol><li>В панели откройте «Система → Плагины → Зеркало и автообновление каталога».</li>
 <li>Выберите зеркало GFW. Открытый ключ уже встроен в панель.</li>
