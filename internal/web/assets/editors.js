@@ -54,6 +54,11 @@ function registerEditor(id, target, title, reset, standalone = false) {
       if(!dialog.open)return;
       form.dataset.site='1';
       name.textContent=title+' · Site-to-Site';
+      if(id==='ovpn-runtime-form'){
+        form.elements.scenario.value='site';
+        ovpnRuntimeMode();
+        return;
+      }
       const help=node('p',siteHelp+' Разрешите транзит через МСЭ и настройте обратный маршрут. NAT не добавляется.','text-sm text-slate-600 p-4');
       help.dataset.siteHelp='1';
       note.after(help);

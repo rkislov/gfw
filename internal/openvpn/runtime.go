@@ -22,6 +22,9 @@ type Client struct {
 	Address       string   `json:"address"`
 }
 type Instance struct {
+	// Server sites are identified by their per-client networks. A client
+	// with static routes may also be a regular remote-access connection.
+	SiteToSite          bool             `json:"site_to_site,omitempty"`
 	Auth                *identity.Method `json:"auth,omitempty"`
 	PublicEndpoint      string           `json:"public_endpoint,omitempty"`
 	ClientRoutes        []string         `json:"client_routes,omitempty"`
@@ -137,7 +140,7 @@ func (c *RuntimeConfig) HasSites() bool {
 		return false
 	}
 	for _, i := range c.Instances {
-		if i.Mode == "server" && len(i.routes()) > 0 {
+		if i.SiteToSite || i.Mode == "server" && len(i.routes()) > 0 {
 			return true
 		}
 	}
@@ -178,6 +181,9 @@ func ValidateInstance(i Instance) error {
 		if a.Masked().Overlaps(r) {
 			return errors.New("подсеть TUN пересекается со служебными адресами")
 		}
+	}
+	if i.SiteToSite && (i.Mode != "client" || len(i.Routes) == 0) {
+		return errors.New("Site-to-Site на клиенте требует маршрутов к удалённым сетям. На сервере укажите сети в допуске шлюза")
 	}
 	// Reuse the strict structured route validator; no arbitrary directives.
 	p := Profile{ID: i.ID, Name: i.Name, ServerCertificateID: i.CertificateID, ClientCertificateID: i.CertificateID, Remote: "vpn.example.org", Port: i.Port, Protocol: i.Protocol, Routes: i.Routes}
@@ -321,6 +327,9 @@ func PreviewRuntime(c RuntimeConfig) Plan {
 	p := Plan{Actions: []string{}, Warnings: []string{"Изменения требуют подтверждения. При тайм-ауте восстановятся предыдущие экземпляры.", "Откат не отменяет отзыв сертификатов и не понижает номер CRL.", "Применение и обновление CRL перезапускают соединения. Правила доступа VPN задаются в разделе firewall; LAN остаётся защищён."}}
 	for _, i := range c.Instances {
 		p.Actions = append(p.Actions, fmt.Sprintf("%s: %s · %s · %s", i.Name, i.Mode, i.Interface, i.Address))
+		if i.SiteToSite {
+			p.Actions = append(p.Actions, fmt.Sprintf("Site-to-Site · %s через %s · %s", strings.Join(i.Routes, ", "), i.Remote, i.Interface))
+		}
 		for _, c := range i.Clients {
 			if len(c.Networks) > 0 {
 				p.Actions = append(p.Actions, fmt.Sprintf("Site-to-Site · %s через %s · %s", strings.Join(c.Networks, ", "), c.Address, i.Interface))

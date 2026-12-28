@@ -152,3 +152,28 @@ func TestSiteRoutes(t *testing.T) {
 		}
 	}
 }
+
+func TestClientSiteScenario(t *testing.T) {
+	b, _, _ := runtimeFixture(t)
+	i := b.Instance
+	i.Mode = "client"
+	i.ServerCertificateID = i.CertificateID
+	i.CertificateID = i.Clients[0].CertificateID
+	i.Address = "10.80.0.2/24"
+	i.Remote = "198.51.100.10"
+	i.BindAddress = ""
+	i.Clients = nil
+	i.Routes = []string{"192.168.10.0/24"}
+	c := RuntimeConfig{Instances: []Instance{i}}
+	if err := ValidateRuntime(c); err != nil || c.HasSites() {
+		t.Fatal("ordinary routed client", err)
+	}
+	c.Instances[0].SiteToSite = true
+	if err := ValidateRuntime(c); err != nil || !c.HasSites() || !strings.Contains(strings.Join(PreviewRuntime(c).Actions, " "), "Site-to-Site · 192.168.10.0/24") {
+		t.Fatal("site client", err)
+	}
+	c.Instances[0].Routes = nil
+	if ValidateRuntime(c) == nil {
+		t.Fatal("missing route")
+	}
+}

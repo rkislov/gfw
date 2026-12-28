@@ -99,7 +99,7 @@ const panelNav = (() => {
     dns:{dns:'Настройки DNS',dnsForward:'Условная пересылка DNS',dnsblocks:'Блокировки DNS',zones:'Локальные зоны',queries:'Запросы DNS'},
     dhcp:{dhcp:'Настройки DHCP',pools:'Пулы и резервации',leases:'Аренды DHCP'},
     wireguard:{wireguard:'Туннели WireGuard',peers:'Пиры и трафик',wgdevice:'Подключить устройство'},
-    openvpn:{openvpn:'Экземпляры OpenVPN',profiles:'Профили клиентов',sessions:'Сеансы OpenVPN',ovpnlog:'Журнал OpenVPN'},
+    openvpn:{openvpn:'Экземпляры OpenVPN',ovpnsite:'Site-to-Site',profiles:'Профили клиентов',sessions:'Сеансы OpenVPN',ovpnlog:'Журнал OpenVPN'},
     ipsec:{ipsec:'Туннели IPsec',ikesessions:'Сеансы IKEv2',ikelog:'Журнал IKE'},
     ids:{ids:'Настройки IDS / IPS',idset:'Подписки ET',idspolicy:'Правила и IOC',alerts:'События',ioclog:'Файловые IOC в трафике',ioc:'Проверка файла',idslog:'Журнал Suricata'},
     capture:{capture:'Новый захват',captures:'Сеансы и файлы PCAP'}

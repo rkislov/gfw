@@ -136,6 +136,21 @@ await pair.waitFor();
 assert.equal((await pair.textContent()).replace(/\s/g,' '),'640,21 МиБ / 684,23 МиБ');
 assert.equal((await pair.getAttribute('title')).replace(/\s/g,''),'671308424Б/717468740Б');
 await shot('wireguard-volume');
+await go('ovpnsite');
+await p.waitForSelector('#ovpn-site-client');
+assert.ok(!await p.isVisible('#ovpn-runtime-instances'));
+for(const role of ['server','client']){
+ await click('#ovpn-site-'+role);
+ await p.waitForSelector('#ovpn-runtime-form');
+ assert.equal(await p.inputValue('#ovpn-runtime-form [name=mode]'),role);
+ assert.equal(await p.inputValue('#ovpn-runtime-form [name=scenario]'),'site');
+ assert.ok(await p.isVisible('#ovpn-site-guide'));
+ assert.ok(await p.isVisible('#ovpn-runtime-form [name='+(role==='client'?'routes':'add_client_networks')+']'));
+ if(role==='client')assert.ok(await p.evaluate(()=>ovpnRuntimeInstance().site_to_site));
+ await p.keyboard.press('Escape');
+ await p.waitForSelector('#ovpn-runtime-form',{state:'hidden'});
+}
+await shot('openvpn-sites');
 for(const [page,id] of [['peers','wg-peer-form'],['openvpn','ovpn-runtime-form'],['ipsec','ipsec-form']]){
  await go(page);
  await click('#'+id+'-site');
