@@ -49,6 +49,7 @@ type Rule struct {
 }
 
 type Config struct {
+	PacketAudit    bool           `json:"packet_audit,omitempty"`
 	Quarantine     *Quarantine    `json:"quarantine,omitempty"`
 	Flowtable      *FlowConfig    `json:"flowtable,omitempty"`
 	SecurityFeed   *feed.Filter   `json:"security_feed,omitempty"`
@@ -73,6 +74,16 @@ func validCaption(value string, length int) bool {
 }
 
 func Validate(c Config) error {
+	if c.PacketAudit {
+		if !c.Stateful || c.Flowtable != nil {
+			return errors.New("аудит пакетов требует stateful и выключенного flowtable")
+		}
+		for _, r := range c.Rules {
+			if r.Enabled && r.Chain == "forward" && (r.FastPath || r.LogMode != "") {
+				return fmt.Errorf("аудит требует полного журнала и отключения ускорения для правила %s", r.ID)
+			}
+		}
+	}
 	if err := c.validateQuarantine(); err != nil {
 		return err
 	}

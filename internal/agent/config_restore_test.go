@@ -48,7 +48,7 @@ func TestBackupTransitionUsesPreviousManagedScope(t *testing.T) {
 func TestBackupTransitionRejectsUnknownVersion(t *testing.T) {
 	m, _, dir := testManager(t)
 	path := filepath.Join(dir, "restore-from.json")
-	for _, body := range []string{`{"version":29}`, `{"confirmed":{}}`, `{"version":28,"pending":{}}`} {
+	for _, body := range []string{`{"version":30}`, `{"confirmed":{}}`, `{"version":28,"pending":{}}`} {
 		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
 			t.Fatal(err)
 		}

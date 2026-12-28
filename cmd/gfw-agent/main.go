@@ -27,6 +27,7 @@ import (
 	"github.com/rkislov/gfw/internal/capture"
 	"github.com/rkislov/gfw/internal/ids"
 	"github.com/rkislov/gfw/internal/ipsec"
+	"github.com/rkislov/gfw/internal/l7"
 	"github.com/rkislov/gfw/internal/netconfig"
 	"github.com/rkislov/gfw/internal/openvpn"
 	"github.com/rkislov/gfw/internal/policy"
@@ -289,6 +290,11 @@ func run() error {
 						slog.Error("traffic collector shutdown", "error", err)
 					}
 				}()
+				if stopAudit, err := l7.StartAudit(collector); err != nil {
+					slog.Warn("packet audit unavailable", "error", err)
+				} else {
+					defer stopAudit()
+				}
 			}
 		}
 		if *captureEnabled {

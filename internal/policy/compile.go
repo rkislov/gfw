@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rkislov/gfw/internal/l7"
 	"github.com/rkislov/gfw/internal/traffic"
 )
 
@@ -429,6 +430,9 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 		if rule.Enabled {
 			fmt.Fprintf(&b, "  counter %s { }\n", RuleCounterName(rule.ID))
 		}
+	}
+	if c.PacketAudit {
+		fmt.Fprintf(&b, "  chain packet_audit {\n    type filter hook forward priority -5; policy drop;\n    counter queue to %d\n  }\n", l7.AuditQueue)
 	}
 	emitSets(&b, c)
 	if c.Quarantine != nil {

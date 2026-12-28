@@ -222,6 +222,9 @@ func (m *Manager) plan(c policy.Config, revision int64) (Plan, error) {
 	}
 	var text string
 	var err error
+	if c.PacketAudit && !m.traffic.AuditReady() {
+		return Plan{}, errors.New("для покадрового аудита нужен активный обработчик NFQUEUE")
+	}
 	if m.traffic != nil {
 		text, err = policy.CompileLogged(c, m.safety, revision)
 	} else {

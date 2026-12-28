@@ -9,6 +9,7 @@ function renderFlowDraft() {
   const enabled = Boolean(config.flowtable);
   const selected = config.flowtable?.interfaces || [];
   flowForm.elements.enabled.checked = enabled;
+  flowForm.elements.packet_audit.checked = Boolean(config.packet_audit);
   $('flow-ports').disabled = !enabled;
   const ports = [...new Set(config.zones.filter(zone => !['vpn', 'management'].includes(zone.kind)).flatMap(zone => zone.interfaces))].sort();
   $('flow-interfaces').replaceChildren(...ports.map(name => {
@@ -58,6 +59,11 @@ flowForm.addEventListener('submit', event => {
     $('flow-draft').textContent = 'Выберите от 2 до 16 интерфейсов.';
     return;
   }
+  if (enabled && flowForm.elements.packet_audit.checked) {
+    $('flow-draft').textContent = 'Для аудита пакетов отключите ускорение.';
+    return;
+  }
+  snapshot.config.packet_audit = flowForm.elements.packet_audit.checked || undefined;
   snapshot.config.flowtable = enabled ? {interfaces} : undefined;
   for (const box of $('flow-rules').querySelectorAll('input:enabled')) {
     const rule = snapshot.config.rules.find(r => r.id === box.value);

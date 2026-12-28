@@ -337,7 +337,7 @@ func TestJournalRestoreVersions(t *testing.T) {
 			}
 		})
 	}
-	for _, raw := range []string{`{"version":29}`, `{"version":0}`, `{"version":28,"pending":{}}`} {
+	for _, raw := range []string{`{"version":30}`, `{"version":0}`, `{"version":28,"pending":{}}`} {
 		if _, err := parseJournal([]byte(raw)); err == nil {
 			t.Fatal("accepted", raw)
 		}

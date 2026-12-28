@@ -40,18 +40,20 @@ func send(fd int, b []byte) error {
 	native.PutUint32(b, uint32(len(b)))
 	return unix.Sendto(fd, b, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK})
 }
-func listen() (int, error) {
+func listen() (int, error) { return listenQueue(Queue) }
+func listenQueue(queue uint16) (int, error) {
 	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_NETFILTER)
 	if err != nil {
 		return -1, err
 	}
-	if err = configure(fd); err != nil {
+	if err = configureQueue(fd, queue); err != nil {
 		unix.Close(fd)
-		return -1, fmt.Errorf("NFQUEUE L7 %d: %w", Queue, err)
+		return -1, fmt.Errorf("NFQUEUE %d: %w", queue, err)
 	}
 	return fd, nil
 }
-func configure(fd int) error {
+func configure(fd int) error { return configureQueue(fd, Queue) }
+func configureQueue(fd int, queue uint16) error {
 	if err := unix.Bind(fd, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
 		return err
 	}
@@ -65,6 +67,7 @@ func configure(fd int) error {
 	b = attr(b, 3, network.AppendUint32(nil, 4096))
 	b = attr(b, 4, network.AppendUint32(nil, 2)) // mask, flags: NFQA_CFG_F_CONNTRACK
 	b = attr(b, 5, network.AppendUint32(nil, 2))
+	network.PutUint16(b[18:], queue)
 	native.PutUint16(b[6:], unix.NLM_F_REQUEST|unix.NLM_F_ACK)
 	if err := send(fd, b); err != nil {
 		return err
@@ -83,6 +86,9 @@ func configure(fd int) error {
 	return nil
 }
 func verdict(fd int, id uint32, pass bool, qos ...uint16) error {
+	return verdictQueue(fd, Queue, id, pass, qos...)
+}
+func verdictQueue(fd int, queue uint16, id uint32, pass bool, qos ...uint16) error {
 	var body [8]byte
 	if pass {
 		body[3] = 1
@@ -92,7 +98,7 @@ func verdict(fd int, id uint32, pass bool, qos ...uint16) error {
 	msg := buf[:20]
 	native.PutUint16(msg[4:], verdictMsg)
 	native.PutUint16(msg[6:], unix.NLM_F_REQUEST)
-	network.PutUint16(msg[18:], Queue)
+	network.PutUint16(msg[18:], queue)
 	msg = attr(msg, 2, body[:])
 	if pass && len(qos) > 0 && qos[0] != 0 {
 		var mark [4]byte

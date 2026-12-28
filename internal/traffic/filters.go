@@ -84,7 +84,7 @@ func searchCondition(field, op, value, key string, params url.Values) (string, e
 		}
 		parts = []string{"proto={" + key + ":UInt8}"}
 	case field == "kind" && value == "flow":
-		parts = []string{"kind != 'rule' AND kind != 'l7'"}
+		parts = []string{"kind != 'rule' AND kind != 'l7' AND kind != 'packet'"}
 	default:
 		parts = []string{columns[0] + "=" + param}
 	}
@@ -109,7 +109,7 @@ func searchFilters(input, params url.Values) ([]string, error) {
 	// Preserve links from the rule editor and existing API clients.
 	for _, field := range []string{"kind", "user", "application", "category", "group", "ip", "port", "proto", "action", "flow_id", "device", "nat"} {
 		if value := input.Get(field); value != "" {
-			if field == "kind" && value != "l7" && value != "flow" && value != "rule" {
+			if field == "kind" && value != "packet" && value != "l7" && value != "flow" && value != "rule" {
 				return nil, errors.New("Неизвестный вид события")
 			}
 			clause, err := searchCondition(field, "eq", value, field, params)

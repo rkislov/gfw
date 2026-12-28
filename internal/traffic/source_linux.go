@@ -462,3 +462,22 @@ func (c *Collector) ConnectionAttributes(data []byte) (Event, bool) {
 	ok := c.fillConntrack(&e, attributes(data))
 	return e, ok
 }
+
+// PacketObservation records the actual tuple at FORWARD, after DNAT and
+// before SNAT. The conntrack ID links it to the independent translation log.
+func (c *Collector) PacketObservation(data, ct []byte, reply bool, in, out uint32) (Event, bool) {
+	e := Event{At: time.Now().UnixMilli(), Direction: "original", In: in, Out: out}
+	if reply {
+		e.Direction = "reply"
+	}
+	packetTuple(&e, data)
+	if e.Source == "" {
+		return Event{}, false
+	}
+	if conn, ok := c.ConnectionAttributes(ct); ok {
+		e.FlowID, e.Zone = conn.FlowID, conn.Zone
+	}
+	n, one := uint64(len(data)), uint64(1)
+	e.Bytes, e.Packets = &n, &one
+	return e, true
+}

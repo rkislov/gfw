@@ -2,7 +2,7 @@
 
 const trafficConfigForm = $('traffic-config');
 const trafficSearchForm = $('traffic-search');
-const trafficKinds = {l7:'Приложение L7',new: 'Открытие', update: 'Обновление', destroy: 'Закрытие', rule: 'Срабатывание правила', snapshot: 'Активное соединение'};
+const trafficKinds = {packet:'Пакет до фильтрации',l7:'Приложение L7',new: 'Открытие', update: 'Обновление', destroy: 'Закрытие', rule: 'Срабатывание правила', snapshot: 'Активное соединение'};
 const trafficActions = {accept: 'Разрешено', drop: 'Отброшено', reject: 'Отклонено'};
 const natActions = {snat:'SNAT',dnat:'DNAT',masquerade:'Masquerade'};
 const trafficProtocols = {1: 'ICMP', 6: 'TCP', 17: 'UDP', 50: 'ESP', 58: 'ICMPv6', 132: 'SCTP'};

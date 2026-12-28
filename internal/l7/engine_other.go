@@ -16,3 +16,9 @@ func Open(*traffic.Collector) (*Engine, error) { return nil, Probe() }
 func (*Engine) Close()                         {}
 func (*Engine) Sync(map[uint64]Binding)        {}
 func (*Engine) Status() *Status                { return nil }
+
+const AuditQueue = 43150
+
+func StartAudit(*traffic.Collector) (func(), error) {
+	return nil, errors.New("аудит пакетов требует Linux")
+}

@@ -138,6 +138,9 @@ func requiresNetworkV28(c *netconfig.Config) bool {
 	return false
 }
 func (d *diskJournal) save(j journal) error {
+	if j.FirewallConfig != nil && j.FirewallConfig.PacketAudit || j.Pending != nil && j.Pending.FirewallConfig != nil && j.Pending.FirewallConfig.PacketAudit {
+		j.Version = max(j.Version, 29)
+	}
 	if requiresPolicyV28(j.FirewallConfig) || requiresNetworkV28(j.NetworkConfirmed) || j.IDSConfirmed != nil && j.IDSConfirmed.CaptureThreads < 0 ||
 		j.Pending != nil && (requiresPolicyV28(j.Pending.FirewallConfig) || j.Pending.Network != nil && requiresNetworkV28(&j.Pending.Network.Target) || j.Pending.IDS != nil && j.Pending.IDS.Target.CaptureThreads < 0) {
 		j.Version = max(j.Version, 28)
