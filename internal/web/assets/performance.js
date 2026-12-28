@@ -115,7 +115,33 @@ const performanceView = (() => {
   dpProfile.oninput=()=>{
     $('dp-save').disabled=true;dpJSON='';
     $('dp-plan').textContent='';
-    $('dp-pci-box').hidden=$('dp-mode').value!=='dpdk';
+    $('dp-adapters').hidden=$('dp-pci-box').hidden=$('dp-mode').value!=='dpdk';
+  };
+  const dpDevices=[$('dp-dev0'),$('dp-dev1')];
+  function renderAdapters(adapters){
+    grid($('dp-devices'),['PCI','Драйвер','NUMA','IOMMU','Доступность для DPDK'],adapters.map(d=>[
+      d.PCI,d.Driver||'—',d.NUMA==='-1'?'—':d.NUMA||'—',d.IOMMU||'—',d.Reason||'Готов к пробе'
+    ]));
+    const ready=adapters.filter(d=>!d.Reason);
+    for(const select of dpDevices){
+      const selected=select.value;
+      const options=ready.map(d=>new Option(d.PCI,d.PCI));
+      const ids=JSON.stringify(ready.map(d=>d.PCI));
+      if(select.dataset.ids===ids)continue;
+      select.dataset.ids=ids;
+      select.replaceChildren(new Option(ready.length?'Выберите порт':'Нет свободных портов',''),...options);
+      if(ready.some(d=>d.PCI===selected))select.value=selected;
+    }
+    $('dp-assign').disabled=ready.length<2;
+  }
+  $('dp-assign').onclick=()=>{
+    dpProfile.oninput();
+    const [inside,outside]=dpDevices.map(el=>el.value);
+    if(!inside||!outside||inside===outside){
+      $('dp-plan').textContent='Выберите два разных порта VFIO.';
+      return;
+    }
+    $('dp-pci').value=inside+' '+outside;
   };
   const dpZones=[$('dp-zone-in'),$('dp-zone-out')];
   function transitZones(){
@@ -221,6 +247,7 @@ const performanceView = (() => {
       $('dp-info').textContent=[status('VPP','VPP'),status('DPDK','testpmd'),status('DPDKPlugin','VPP DPDK'),status('XDPPlugin','VPP AF_XDP'),status('VFIO','VFIO'),
         'HugePages свободно '+a.HugeFree+' из '+a.HugeTotal+' по '+a.PageKB+' КиБ','CPU панели '+(a.CPU.panel?.join(', ')||'—'),'рабочие CPU '+(a.CPU.workers?.join(', ')||'—'),a.CPU.warning].filter(Boolean).join(' · ');
       grid($('dp-ports'),['Порт','Драйвер','PCI','NUMA','IOMMU','RX / TX','SR-IOV'],(a.Ports||[]).map(p=>[p.Name,p.Driver||'—',p.PCI||'—',p.NUMA==='-1'?'—':p.NUMA||'—',p.IOMMU||'—',p.RX+' / '+p.TX,p.MaxVFs?p.VFs+' / '+p.MaxVFs:'—']));
+      renderAdapters(a.Adapters||[]);
       grid($('dp-numa'),['NUMA','CPU','Свободно 2 МиБ','Свободно 1 ГиБ'],(a.Nodes||[]).map(n=>[n.Name,n.CPUs,n.Free2M,n.Free1G]));
       if(v){
         grid($('dp-counters'),['Порт','Принято','Передано','Отброшено'],v.Ports.map(p=>[p.Name,transitCount(p.RXBytes,p.RX),transitCount(p.TXBytes,p.TX),p.Drops]));

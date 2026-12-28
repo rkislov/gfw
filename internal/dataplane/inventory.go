@@ -18,6 +18,9 @@ type Port struct {
 	Name, PCI, Driver, NUMA, IOMMU string
 	RX, TX, VFs, MaxVFs            int
 }
+type Adapter struct {
+	PCI, Driver, NUMA, IOMMU, Reason string
+}
 type Node struct {
 	Name, CPUs     string
 	Free2M, Free1G int
@@ -29,6 +32,7 @@ type Inventory struct {
 	Live                                   *metrics.Transit
 	Trial, Ready, Note                     string
 	Ports                                  []Port
+	Adapters                               []Adapter
 	Nodes                                  []Node
 	CPU                                    tuning.CPUAllocation
 	VFIO, DPDK, VPP, XDPPlugin, DPDKPlugin bool
@@ -99,7 +103,56 @@ func inventory(root string, cpu tuning.CPUAllocation) Inventory {
 		}
 		a.Ports = append(a.Ports, port)
 	}
+	// Devices bound to VFIO disappear from /sys/class/net. Inspect the PCI
+	// bus independently and reject ports still managed by Linux.
+	for _, p := range paths("sys/bus/pci/devices/*") {
+		id := filepath.Base(p)
+		if !bdf.MatchString(id) || !strings.HasPrefix(read(p+"/class"), "0x02") {
+			continue
+		}
+		d := Adapter{PCI: id, Driver: link(p + "/driver"), NUMA: read(p + "/numa_node"), IOMMU: link(p + "/iommu_group")}
+		peers, err := os.ReadDir(p + "/iommu_group/devices")
+		_, groupErr := os.Stat(filepath.Join(root, "dev/vfio", d.IOMMU))
+		switch {
+		case d.Driver != "vfio-pci":
+			d.Reason = "Порт не выделен для VFIO"
+		case d.IOMMU == "" || err != nil || len(peers) != 1 || peers[0].Name() != id:
+			d.Reason = "Нет отдельной группы IOMMU"
+		case !a.VFIO || groupErr != nil:
+			d.Reason = "Группа VFIO недоступна"
+		case a.HugeFree == 0:
+			d.Reason = "Нет свободных HugePages"
+		case !a.VPP || !a.DPDKPlugin:
+			d.Reason = "Нужен VPP с плагином DPDK"
+		}
+		for _, port := range a.Ports {
+			if port.PCI == id {
+				d.Reason = "Занят Linux · " + port.Name
+				break
+			}
+		}
+		a.Adapters = append(a.Adapters, d)
+	}
 	return a
+}
+
+func (a Inventory) CheckPCI(pair []string) error {
+	if len(pair) != 2 || pair[0] == pair[1] {
+		return fmt.Errorf("нужны два разных выделенных порта")
+	}
+	for _, id := range pair {
+		reason := "сетевой порт не найден"
+		for _, d := range a.Adapters {
+			if d.PCI == id {
+				reason = d.Reason
+				break
+			}
+		}
+		if reason != "" {
+			return fmt.Errorf("DPDK %s: %s", id, reason)
+		}
+	}
+	return nil
 }
 
 func (a Inventory) CheckCPU(id int) error {

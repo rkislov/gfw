@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -44,21 +43,8 @@ func checkLinks(ctx context.Context, c Config) error {
 		return errors.New("установите VPP")
 	}
 	if c.Engine == "dpdk" {
-		if !a.VFIO || a.HugeFree == 0 {
-			return errors.New("нужны VFIO и свободные HugePages")
-		}
-		for _, dev := range c.PCI {
-			path := "/sys/bus/pci/devices/" + dev
-			driver, e := os.Readlink(path + "/driver")
-			class, _ := os.ReadFile(path + "/class")
-			if e != nil || filepath.Base(driver) != "vfio-pci" || !strings.HasPrefix(string(class), "0x02") {
-				return fmt.Errorf("нужен выделенный сетевой порт VFIO %s", dev)
-			}
-			group, e := filepath.EvalSymlinks(path + "/iommu_group")
-			peers, _ := os.ReadDir(group + "/devices")
-			if e != nil || len(peers) != 1 {
-				return errors.New("нужна изолированная группа IOMMU")
-			}
+		if err := a.CheckPCI(c.PCI); err != nil {
+			return err
 		}
 	}
 	var names []string

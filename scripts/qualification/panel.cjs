@@ -792,6 +792,7 @@ assert.equal((await manualPlan).postDataJSON().steering,true);
 await p.route('**/api/v1/metrics/history',r=>r.fulfill({json:{samples:Array.from({length:61},(_,i)=>({transit:{Started:10,At:1000+i*2000,Ports:[{RX:i*200+Math.round(Math.sin(i)*65)},{RX:i*50+Math.round(Math.sin(i*.65)*32)}]}}))}}));
 await p.route('**/api/v1/sysctl/dataplane',r=>r.fulfill({json:{
  VPP:true,DPDK:true,VFIO:true,XDPPlugin:true,DPDKPlugin:true,CPU:{active:true,panel:[3],workers:[0,1,2]},
+ Adapters:[{PCI:'0000:01:00.0',Reason:'Занят Linux · eth0'},{PCI:'0000:02:00.0',Driver:'vfio-pci'},{PCI:'0000:03:00.0',Driver:'vfio-pci'}],
  HugeFree:100,HugeTotal:128,PageKB:2048,Nodes:[{Name:'node0',CPUs:'0-3',Free2M:100,Free1G:0}],
  Ports:[{Name:'eth0',Driver:'virtio_net',PCI:'0000:01:00.0',NUMA:'0',IOMMU:'1',RX:4,TX:4,MaxVFs:0}],
  Trial:'test',Live:{Engine:'af-xdp',Confirmed:false,Started:10,Ports:[{Name:'gfw0',RX:122,TX:32,RXBytes:59372,TXBytes:14578,Drops:1},{Name:"gfw1",RX:32,TX:121,RXBytes:14578,TXBytes:59372,Drops:0}]}
@@ -815,6 +816,15 @@ await fill('#dp-in','198.51.100.10/24');
 assert(await p.isDisabled('#dp-save'));
 await click('#dp-check');
 await p.waitForFunction(()=>document.getElementById('dp-plan').textContent.includes('пересекаются'));
+await p.selectOption('#dp-mode','dpdk');
+assert.equal(await p.locator('#dp-dev0 option[value="0000:01:00.0"]').count(),0);
+await p.selectOption('#dp-dev0','0000:02:00.0');
+await p.selectOption('#dp-dev1','0000:02:00.0');
+await click('#dp-assign');
+assert.match(await p.innerText('#dp-plan'),/разных порта/);
+await p.selectOption('#dp-dev1','0000:03:00.0');
+await click('#dp-assign');
+assert.equal(await p.inputValue('#dp-pci'),'0000:02:00.0 0000:03:00.0');
 await p.selectOption('#dp-zone-in','lan');
 await p.selectOption('#dp-zone-out','lan');
 await click('#dp-copy');

@@ -33,3 +33,52 @@ func TestInventory(t *testing.T) {
 		t.Fatal(a)
 	}
 }
+
+func TestDedicatedPorts(t *testing.T) {
+	r := t.TempDir()
+	write := func(name, value string) {
+		f := filepath.Join(r, name)
+		if e := os.MkdirAll(filepath.Dir(f), 0755); e != nil {
+			t.Fatal(e)
+		}
+		if e := os.WriteFile(f, []byte(value), 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	for _, file := range []string{"dev/vfio/vfio", "usr/bin/vpp", "usr/bin/vppctl", "usr/lib/vpp_plugins/dpdk_plugin.so"} {
+		write(file, "")
+	}
+	write("proc/meminfo", "HugePages_Free: 10")
+	pair := []string{"0000:01:00.0", "0000:02:00.0"}
+	for i, id := range pair {
+		dir := filepath.Join(r, "sys/bus/pci/devices", id)
+		group := []string{"11", "12"}[i]
+		write("dev/vfio/"+group, "")
+		write("sys/bus/pci/devices/"+id+"/class", "0x020000")
+		write("groups/"+group+"/devices/"+id, "")
+		if e := os.Symlink(filepath.Join(r, "groups", group), dir+"/iommu_group"); e != nil {
+			t.Fatal(e)
+		}
+		if e := os.Symlink("/drivers/vfio-pci", dir+"/driver"); e != nil {
+			t.Fatal(e)
+		}
+	}
+	check := func() Inventory { return inventory(r, tuning.CPUAllocation{}) }
+	if e := check().CheckPCI(pair); e != nil {
+		t.Fatal(e)
+	}
+	if check().CheckPCI([]string{pair[0], pair[0]}) == nil {
+		t.Fatal("duplicate")
+	}
+	write("groups/12/devices/0000:02:00.1", "")
+	if check().CheckPCI(pair) == nil {
+		t.Fatal("shared group")
+	}
+	write("sys/class/net/eth1/queues/rx-0/x", "")
+	if e := os.Symlink(filepath.Join(r, "sys/bus/pci/devices", pair[0]), filepath.Join(r, "sys/class/net/eth1/device")); e != nil {
+		t.Fatal(e)
+	}
+	if check().Adapters[0].Reason != "Занят Linux · eth1" {
+		t.Fatal("management port")
+	}
+}

@@ -332,6 +332,15 @@
                 <label><input id="dp-ha" type="checkbox"> Требовать разрешение арбитра HA</label>
                 <label><input id="dp-mirror" type="checkbox"> Копия для Suricata и nDPI</label>
               </div>
+              <fieldset id="dp-adapters" hidden class="my-3 space-y-2">
+                <legend>Выделенные порты DPDK на этом шлюзе</legend>
+                <p class="text-sm">Выберите два свободных устройства VFIO или введите PCI BDF выше для проверки профиля другого стенда. Управление и SSH остаются на интерфейсах Linux.</p>
+                <div class="grid md:grid-cols-3 gap-3">
+                  <label>Порт fast0<select id="dp-dev0"></select></label>
+                  <label>Порт fast1<select id="dp-dev1"></select></label>
+                  <button type="button" class="control" id="dp-assign">Подставить пару PCI</button>
+                </div>
+              </fieldset>
               <label>Маршруты · сеть и шлюз по одному на строку<textarea id="dp-routes" rows="2" placeholder="0.0.0.0/0 198.51.100.2"></textarea></label>
               <fieldset class="my-3 space-y-2">
                 <legend>Скопировать черновик МСЭ в профиль VPP</legend>
@@ -352,6 +361,8 @@
             <div class="module-title"><h2>Готовность DPDK и AF_XDP</h2></div>
             <p id="dp-info" class="text-sm my-3"></p>
             <div id="dp-ports" class="table-wrap"></div>
+            <h3 class="mt-4 font-medium">Сетевые устройства PCI</h3>
+            <div id="dp-devices" class="table-wrap mt-2"></div>
             <div id="dp-numa" class="table-wrap mt-4"></div>
           </div>
           <div class="module-panel mt-4">
