@@ -11,21 +11,13 @@ bash setup.sh
 ip netns exec gfw-fast sysctl -qw net.ipv4.ip_forward=1
 agent=$2
 engines=("$1")
-if [[ $1 == all ]];then engines=(linux af-packet af-xdp);fi
+if [[ $1 == all ]];then engines=(linux flow af-packet af-xdp);fi
 for mode in "${engines[@]}";do
   for ns in gfw-left gfw-right;do ip -n "$ns" neigh flush all >/dev/null;done
-  if [[ $mode == linux ]]; then
+  if [[ $mode == linux || $mode == flow ]]; then
     ip -n gfw-fast addr add 192.0.2.1/24 dev fast0
     ip -n gfw-fast addr add 198.51.100.1/24 dev fast1
-    ip netns exec gfw-fast nft -f - <<'RULES'
-table inet comparison {
- chain forward {
-  type filter hook forward priority 0; policy drop;
-  ct state established,related accept
-  iifname fast0 oifname fast1 tcp dport 8443 accept
- }
-}
-RULES
+    ip netns exec gfw-fast nft -f "$mode.nft"
   else
     python3 -I bench.py profile "$mode" > /run/config.json
     "$agent" dataplane run /run/config.json 25 >/run/agent.log 2>&1 & pid=$!
@@ -41,10 +33,14 @@ RULES
   ip netns exec gfw-left taskset -c "$GFW_BENCH_CPUS" python3 -I bench.py client "$mode"
   wait "$server"
   unlink /run/bench.ready
-  if [[ $mode == linux ]];then
+  if [[ $mode == linux || $mode == flow ]];then
     ip -n gfw-fast addr del 192.0.2.1/24 dev fast0
     ip -n gfw-fast addr del 198.51.100.1/24 dev fast1
-    ip netns exec gfw-fast nft delete table inet comparison
+    if [[ $mode == flow ]]; then
+      ip netns exec gfw-fast nft -j list table inet gfw_flow | python3 -I bench.py counters
+      ip netns exec gfw-fast nft delete table inet gfw_flow
+    fi
+    ip netns exec gfw-fast nft delete table inet gfw
   else
     "$agent" dataplane stop "$(cat /run/gfw-fast/trial)"
     wait "$pid"

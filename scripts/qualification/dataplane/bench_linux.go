@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rkislov/gfw/internal/policy"
 	"github.com/rkislov/gfw/internal/tuning"
 )
 
@@ -20,9 +21,9 @@ var files embed.FS
 
 func Run(ctx context.Context, engine string) error {
 	switch engine {
-	case "linux", "af-xdp", "af-packet", "all":
+	case "linux", "flow", "af-xdp", "af-packet", "all":
 	default:
-		return fmt.Errorf("выберите linux, af-xdp, af-packet или all")
+		return fmt.Errorf("выберите linux, flow, af-xdp, af-packet или all")
 	}
 	if os.Geteuid() != 0 {
 		return fmt.Errorf("для создания изолированного стенда нужен root")
@@ -53,6 +54,15 @@ func Run(ctx context.Context, engine string) error {
 			return e
 		}
 	}
+	for _, mode := range []string{"linux", "flow"} {
+		text, e := rules(mode == "flow")
+		if e != nil {
+			return e
+		}
+		if e = os.WriteFile(filepath.Join(d, mode+".nft"), []byte(text), 0600); e != nil {
+			return e
+		}
+	}
 	// No host network, no host runtime sockets. Death of PID 1 terminates
 	// both endpoints, VPP and all temporary network namespace holders.
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
@@ -63,4 +73,20 @@ func Run(ctx context.Context, engine string) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
+}
+
+func rules(fast bool) (string, error) {
+	c := policy.Default()
+	c.Zones[0].Interfaces = []string{"fast0"}
+	c.Zones[1].Interfaces = []string{"fast1"}
+	c.Rules = []policy.Rule{{ID: "bench", Name: "TCP", Enabled: true, Family: "ipv4", Chain: "forward", Action: "accept", Protocol: "tcp", SourceZone: "lan", DestinationZone: "wan", DestinationPort: 8443, FastPath: fast}}
+	safety := policy.Safety{LANInterface: "fast0", ManagementPort: 443}
+	if fast {
+		c.Flowtable = &policy.FlowConfig{Interfaces: []string{"fast0", "fast1"}}
+	}
+	text, e := policy.CompileManaged(c, safety)
+	if e == nil && fast {
+		text += policy.CompileFlow(c, safety, c.Flowtable.Interfaces)
+	}
+	return text, e
 }

@@ -55,6 +55,13 @@ if __name__ == "__main__":
         serve()
     elif sys.argv[1] == "client":
         client(sys.argv[2])
+    elif sys.argv[1] == "counters":
+        counters = {obj["counter"]["name"]: obj["counter"]["packets"]
+                    for obj in json.load(sys.stdin)["nftables"] if "counter" in obj}
+        hits = counters["gfw_flow_before"] - counters["gfw_flow_after"]
+        if hits <= 0:
+            raise SystemExit("flowtable: no accelerated packets")
+        print(json.dumps({"engine":"flow","accelerated_packets":hits}))
     elif sys.argv[1] == "profile":
         profile = json.loads(pathlib.Path("profile.json").read_text())
         profile.update(engine=sys.argv[2], mirror=False, cpu=int(os.environ["GFW_BENCH_CPUS"].split(",")[0]))

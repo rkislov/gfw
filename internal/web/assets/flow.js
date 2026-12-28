@@ -23,6 +23,27 @@ function renderFlowDraft() {
     return label;
   }));
   if (!ports.length) $('flow-interfaces').append(node('p', 'Добавьте интерфейсы в транзитные зоны.', 'text-sm text-slate-500'));
+  const scheduled = config.rules.some(r => r.enabled && r.schedule);
+  const rows = config.rules.filter(r => r.chain === 'forward').map(r => {
+    const protocol = r.service ? config.service_groups?.find(g => g.id === r.service)?.protocol : r.protocol;
+    const excluded = config.zones.some(z => [r.source_zone, r.destination_zone].includes(z.id) && ['vpn', 'management'].includes(z.kind));
+    const reason = !config.stateful || !r.enabled || r.action !== 'accept' || !['tcp', 'udp', 'tcp_udp'].includes(protocol) ? 'нужен разрешённый транзит TCP/UDP со stateful' :
+      scheduled || r.schedule ? 'расписание' : excluded ? 'защищённая зона' :
+      r.log_mode || r.log_required ? 'режим журнала' :
+      r.inspection || r.l7 || r.https || r.gateway || r.access_group || r.limits || config.quarantine ? 'дополнительная обработка' : '';
+    const label = node('label', '', 'flex items-center gap-2 text-sm');
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.name = 'accelerate';
+    box.value = r.id;
+    box.checked = Boolean(r.fast_path);
+    box.disabled = Boolean(reason && !box.checked);
+    box.className = 'm-0 size-4 w-4';
+    label.append(box, node('span', r.name));
+    if (reason) label.append(node('span', reason, 'text-xs text-slate-500'));
+    return label;
+  });
+  $('flow-rules').replaceChildren(...(rows.length ? rows : [node('p', 'Нет правил транзита.')]));
   const rules = config.rules.filter(rule => rule.enabled && rule.fast_path).length;
   $('flow-draft').textContent = enabled ? `Выбрано ${selected.length} интерфейсов и ${rules} правил с ускорением.` : 'Ускорение в настройках выключено.';
 }
@@ -38,8 +59,12 @@ flowForm.addEventListener('submit', event => {
     return;
   }
   snapshot.config.flowtable = enabled ? {interfaces} : undefined;
+  for (const box of $('flow-rules').querySelectorAll('input:enabled')) {
+    const rule = snapshot.config.rules.find(r => r.id === box.value);
+    if (rule && Boolean(rule.fast_path) !== box.checked) rule.fast_path = box.checked;
+  }
   markDirty();
-  renderFlowDraft();
+  renderRules();
 });
 
 async function refreshFlow() {
@@ -74,7 +99,7 @@ function resetFlow() {
   flowLoading = false;
   flowForm.reset();
   $('flow-counters').hidden = true;
-  for (const id of ['flow-interfaces', 'flow-status', 'flow-reason', 'flow-excluded', 'flow-draft']) $(id).replaceChildren();
+  for (const id of ['flow-rules', 'flow-interfaces', 'flow-status', 'flow-reason', 'flow-excluded', 'flow-draft']) $(id).replaceChildren();
 }
 
 setInterval(() => {

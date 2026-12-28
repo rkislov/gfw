@@ -1073,6 +1073,10 @@
   <form id="flow-form" class="mt-4 space-y-4">
     <label class="flex items-center gap-3"><input type="checkbox" name="enabled" class="m-0 size-4 w-4">Включить программное ускорение</label>
     <fieldset id="flow-ports" disabled><legend class="text-sm font-medium">Транзитные интерфейсы</legend><div id="flow-interfaces" class="mt-2 flex flex-wrap gap-3"></div></fieldset>
+    <details><summary>Ускорение по правилам</summary>
+      <p class="my-2 text-sm text-slate-600">Выберите разрешённый транзит TCP или UDP. После установления соединения ускоренные пакеты проходят мимо журнала правил. Обязательная запись, инспекция и расписания исключают ускорение.</p>
+      <div id="flow-rules" class="space-y-2"></div>
+    </details>
     <button class="rounded-lg border border-teal-700 px-4 py-2 text-sm text-teal-800">Обновить черновик</button>
   </form>
   <p id="flow-draft" class="mt-2 text-xs text-slate-500"></p>

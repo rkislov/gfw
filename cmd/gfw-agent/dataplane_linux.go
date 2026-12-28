@@ -30,7 +30,7 @@ func init() {
 
 func fast(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("dataplane inventory | bench linux|af-xdp|af-packet|all | plan FILE | run FILE [5..300] | confirm ID | stop ID | sensor FILE CPU CPU | ndpi")
+		return fmt.Errorf("dataplane inventory | bench linux|flow|af-xdp|af-packet|all | plan FILE | run FILE [5..300] | confirm ID | stop ID | sensor FILE CPU CPU | ndpi")
 	}
 	if args[0] == "inventory" {
 		return json.NewEncoder(os.Stdout).Encode(dataplane.Inspect())
