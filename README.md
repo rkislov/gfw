@@ -1,18 +1,33 @@
-# GFW
+# GFW · Межсетевой экран для Linux
 
-Автор — Кислов Роман Сергеевич. [Apache License 2.0](LICENSE) · [Уведомления](NOTICE).
+GFW объединяет правила nftables, NAT, VPN и мониторинг в одной веб-панели. Если после применения сетевых настроек доступ пропадёт, агент вернёт последнюю подтверждённую конфигурацию.
 
-[Руководство администратора](docs/administrator.md) · [Руководство пользователя](docs/user.md)
+**[Посмотреть интерфейс](https://rkislov.github.io/gfw/#panel)** · [Выбрать пакет](https://rkislov.github.io/gfw/#download) · [Зеркало плагинов](https://rkislov.github.io/gfw/#plugins) · [Все выпуски](https://github.com/rkislov/gfw/releases)
 
-Система управления NGFW на Go. Один RPM для ALT Linux p10/p11 или один DEB для Ubuntu 26.04 LTS на архитектуру. На ALT поддерживаются VLAN, bridge/bond, IP и маршруты через etcnet. На Ubuntu панель управляет выделенными интерфейсами через Netplan и systemd-networkd. Правила nftables, stateful, NAT, подтверждение и автооткат доступны через Linux-агент. Интерфейс Tailwind CSS встроен в Go-бинарник, внешние CDN не используются.
+**[Стабильный выпуск 0.22.7](https://github.com/rkislov/gfw/releases/tag/v0.22.7)** · [Установка и проверка пакетов](docs/single-package.md) · [Обновление и восстановление](docs/release-0.22.7.md) · [Администратору](docs/administrator.md) · [Пользователю](docs/user.md)
 
-[Сайт проекта](https://rkislov.github.io/gfw/) · [Релизы на GitHub](https://github.com/rkislov/gfw/releases) · [Сборка и установка пакетов](docs/single-package.md).
+Для ALT Linux p10 и p11 выберите RPM, для Ubuntu 26.04 LTS выберите DEB. Поддерживаются x86-64 и ARM64. Начните с базового пакета `gfw`. В нём доступны десять [системных плагинов](docs/plugins.md), в том числе Nginx и HAProxy.
+
+Штатный путь трафика проходит через Linux. [Ускорение flowtable](docs/flowtable.md) можно разрешить для отдельных правил TCP и UDP. [Транзит через VPP](docs/dev100.md) и [прозрачная HTTPS-инспекция](docs/performance-tls.md) остаются экспериментальными.
+
+## Интерфейс
 
 Дашборд показывает загрузку CPU и памяти, трафик интерфейса, график фильтрации XDP, запущенные службы, VPN-сеансы и актуальность IOC. Виджеты можно скрывать и переставлять.
 
 ![Обзор системы GFW на тестовом узле](docs/screenshots/dashboard-xdp.png)
 
 [Правила межсетевого экрана](docs/screenshots/firewall-table.png) · [Настройка захвата пакетов](docs/screenshots/packet-capture.png) · [Сертификаты и ACME](docs/screenshots/certificates.png). Скриншоты сделаны на изолированном тестовом узле с демонстрационными данными.
+
+Об ошибках и предложениях сообщайте в [Issues](https://github.com/rkislov/gfw/issues). Изменения кода предлагайте через pull request из своего форка. Запись в основной репозиторий и слияние PR выполняет владелец.
+
+## Быстрая навигация
+
+[Правила](#управление-политикой) · [Сеть](#управление-сетью) · [DNS и DHCP](#dns-dhcp-и-единая-установка) · [WireGuard](#wireguard-vpn) · [Сертификаты](#сертификаты) · [Security Feed](#подписка-security-feed) · [Обнаружение угроз](#обнаружение-угроз) · [WAF](#сайты-и-waf)
+
+На ALT настройками VLAN, bridge/bond, IP и маршрутами управляет etcnet. На Ubuntu панель управляет выделенными интерфейсами через Netplan и systemd-networkd. Интерфейс Tailwind CSS встроен в Go-бинарник и работает без внешних CDN.
+
+<details>
+<summary>История предварительных сборок 0.22.7</summary>
 
 В **0.22.7-dev.67.1** [список блокировок РКН](docs/l7.md) загружается в группы IPv4 и IPv6. Панель проверяет дату исходного реестра. Если источник устарел или недоступен, автообновление сохраняет предыдущие адреса.
 
@@ -131,7 +146,7 @@
 
 Для Suricata доступны [подписки ET Open и ET Pro](docs/ids.md), выбор категорий и обновление файловых IOC. Режимы IDS и IPS задаются по интерфейсам. [Экран настройки подписок](docs/screenshots/suricata-et.png).
 
-Об ошибках и предложениях сообщайте в [Issues](https://github.com/rkislov/gfw/issues). Изменения кода предлагайте через pull request из своего форка. Запись в основной репозиторий и слияние PR выполняет владелец.
+</details>
 
 ## Запуск
 
