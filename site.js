@@ -1,4 +1,5 @@
 const previews = {
+  audit130: ['Графики аудита и сверка пакетов с ClickHouse в GFW dev.130', 'В разделе «Сбор и ClickHouse» выберите сохранённый диапазон пакетов и нажмите «Сверить диапазон». На демонстрационном экране в пяти записях один пропуск и один повтор.'],
   ovpn124: ['Создание сервера или клиента OpenVPN Site-to-Site в GFW dev.124', 'На центральной площадке закрепите адрес и сети филиала за сертификатом клиента. На филиале укажите маршруты к сетям офиса. Проверьте транзит и обратные маршруты на обеих сторонах.'],
   sdwan118: ['Выбор каналов SD-WAN для группы voice в GFW dev.118', 'В dev.118 шаблон для звонков задаёт пороги задержки, джиттера и потерь TCP-проб. Запас в 10 мс помогает избегать частых переключений между близкими по качеству каналами.'],
   "flow106": ["Ускорение транзита", "Выберите правила TCP и UDP для flowtable. Для соединений с обязательной инспекцией или журналированием оставьте обычную обработку."],
@@ -105,11 +106,11 @@ if (navigator.clipboard?.writeText) {
   }
 }
 
-const sitePreview = document.querySelector('#show-sites');
-if (sitePreview) {
-  sitePreview.href = '#panel';
-  sitePreview.addEventListener('click', () => {
-    choose.value = 'ovpn124';
+const auditPreview = document.querySelector('#show-audit');
+if (auditPreview) {
+  auditPreview.href = '#panel';
+  auditPreview.addEventListener('click', () => {
+    choose.value = 'audit130';
     showScreen(0);
   });
 }
