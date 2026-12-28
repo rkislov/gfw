@@ -25,6 +25,9 @@ func Compile(c Config) (Plan, error) {
 		return Plan{}, e
 	}
 	fw := c.Policy
+	if fw.PacketAudit {
+		return Plan{}, fmt.Errorf("аудит требует транзита через Linux")
+	}
 	if fw.Quarantine != nil || fw.Flowtable != nil {
 		return Plan{}, fmt.Errorf("карантин и flowtable требуют Linux")
 	}

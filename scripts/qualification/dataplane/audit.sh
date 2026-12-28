@@ -9,7 +9,7 @@ test "$(cat /proc/sys/net/ipv4/ip_forward)" = 1
 export LC_ALL=C
 case "$1" in
  linux) ;;
- vpp) ip netns add fabric ;;
+ vpp|dpdk) ip netns add fabric ;;
  *) exit 2 ;;
 esac
 for side in lan wan;do
@@ -32,30 +32,22 @@ for side in lan wan;do
  ip addr add "$net.1/24" dev "${side}0"
  ip link set "${side}0" up
 done
-if [ "$1" = vpp ];then
-cat >/tmp/audit.conf <<'VPP'
-unix { nodaemon cli-listen /tmp/audit.sock runtime-dir /tmp/vpp-audit }
-cpu { main-core 0 }
-buffers { buffers-per-numa 8192 page-size default }
-plugins { plugin default { disable } plugin af_packet_plugin.so { enable } }
-VPP
+export GFW_PATH="$1"
+/lab/audit.test -test.run '^TestInlineAudit$' -test.v >/tmp/collector.log 2>&1 & collector=$!
+trap 'cat /tmp/collector.log; tail -6 /tmp/ips.log 2>/dev/null || true' EXIT
+for i in {1..100};do [ ! -s /tmp/ready ] || break;kill -0 "$collector";sleep .05;done
+if [ "$1" != linux ];then
 ip netns exec fabric vpp -c /tmp/audit.conf >/tmp/vpp.log 2>&1 & vpp=$!
 ctl(){ vppctl -s /tmp/audit.sock "$@"; }
 for i in {1..100};do [ ! -S /tmp/audit.sock ] || break;sleep .05;done
 test -S /tmp/audit.sock || { tail /tmp/vpp.log;exit 1; }
-for side in lan wan;do
- for n in "${side}p" "${side}f";do
-  ctl create host-interface name "$n"
-  ctl set interface state "host-$n" up
- done
- ctl set interface l2 xconnect "host-${side}p" "host-${side}f"
- ctl set interface l2 xconnect "host-${side}f" "host-${side}p"
-done
+while read -r -a command; do
+ result=$(ctl "${command[@]}")
+ if [ -n "$result" ]; then echo "$result";fi
+done </tmp/vpp.cli
+if [ "$1" = dpdk ];then sleep 2;ctl show memif |grep 'flags';fi
 ctl show mode
 fi
-/lab/audit.test -test.run '^TestInlineAudit$' -test.v >/tmp/collector.log 2>&1 & collector=$!
-trap 'cat /tmp/collector.log; tail -6 /tmp/ips.log 2>/dev/null || true' EXIT
-for i in {1..100};do [ ! -s /tmp/ready ] || break;kill -0 "$collector";sleep .05;done
 queue=$(cat /tmp/ready)
 echo 'drop udp any any -> any 9002 (msg:"GFW audit marker"; content:"audit-deny"; sid:1002001; rev:1;)' >/tmp/test.rules
 mkdir /tmp/ips
@@ -68,7 +60,7 @@ for i in {1..50};do [ ! -f /tmp/listening ] || break;sleep .05;done
 ip netns exec lan python3 -I -u /lab/audit.py client
 wait "$server"
 kill -0 "$ips"
-if [ "$1" = vpp ];then
+if [ "$1" != linux ];then
  kill -0 "$vpp"
  ctl show interface
 fi

@@ -3,7 +3,10 @@ package bench
 import (
 	"context"
 	"fmt"
+	"github.com/rkislov/gfw/internal/dataplane"
+	"github.com/rkislov/gfw/internal/l7"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,6 +25,7 @@ func TestInlineAudit(t *testing.T) {
 	}
 	prof := inspection.Profile{Signatures: "policy", Files: "off"}
 	c := policy.Default()
+	c.PacketAudit = true
 	c.Zones[0].Interfaces = []string{"lan0"}
 	c.Zones[1].Interfaces = []string{"wan0"}
 	allow := policy.Rule{ID: "echo", Name: "Echo", Enabled: true, Chain: "forward", Family: "ipv4", Protocol: "udp", Action: "accept", SourceZone: "lan", DestinationZone: "wan", Inspection: &prof, LogRequired: true}
@@ -31,16 +35,22 @@ func TestInlineAudit(t *testing.T) {
 	stream.ID, stream.Name, stream.Protocol, stream.DestinationPort = "stream", "Stream", "tcp", 8443
 	c.Rules = []policy.Rule{deny, allow, stream}
 	c.NAT = []policy.NAT{{ID: "out", Name: "Outbound", Type: "masquerade", SourceZone: "lan", DestinationZone: "wan", Protocol: "any", Enabled: true}}
-	fw, err := policy.CompileLogged(c, policy.Safety{LANInterface: "lan0", ManagementPort: 8443}, 1)
+	plan, err := dataplane.CompileInline(os.Getenv("GFW_PATH"), c, policy.Safety{LANInterface: "lan0", ManagementPort: 8443}, 1)
 	if err != nil {
 		t.Fatal(err)
+	}
+	fw := plan.NFT
+	for name, body := range map[string]string{"audit.conf": plan.Startup, "vpp.cli": strings.Join(plan.Commands, "\n") + "\n"} {
+		if err := os.WriteFile("/tmp/"+name, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// The stock established-reply path has no NFLOG expression. Audit its
 	// verdict separately. Do not attribute replies to a guessed rule ID.
 	fw += fmt.Sprintf(`
 table inet lab_ips {
  chain reference {
-  type filter hook forward priority -5; policy accept;
+  type filter hook forward priority -10; policy accept;
   iifname "lan0" oifname "wan0" udp dport 9001 counter comment "denied"
   iifname "lan0" oifname "wan0" udp dport {9000,9002} counter comment "echo"
   iifname "lan0" oifname "wan0" tcp dport 8443 counter comment "stream"
@@ -67,6 +77,11 @@ table inet lab_ips {
 		t.Fatal(err)
 	}
 	defer col.Close()
+	stop, err := l7.StartAudit(col)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
 	db := traffic.Connect(traffic.Destination{URL: "http://127.0.0.1:8123", Database: "default", User: "default"})
 	if err = db.Init(ctx); err != nil {
 		t.Fatal(err)
@@ -77,7 +92,7 @@ table inet lab_ips {
 		if e != nil {
 			t.Fatal(e)
 		}
-		if st.Lost+st.Evicted+st.NFLOGInvalid+st.BufferOverflow != 0 {
+		if st.Audit.Errors+st.Audit.KernelDrops+st.Audit.Rejected+st.Lost+st.Evicted+st.NFLOGInvalid+st.BufferOverflow != 0 {
 			t.Fatalf("collector loss %+v", st)
 		}
 		if !ready && st.NFLOG {
@@ -103,6 +118,7 @@ table inet lab_ips {
 			continue
 		}
 		if _, e = os.Stat("/tmp/done"); e == nil && st.Buffered == 0 && st.Queued == 0 {
+			t.Logf("audit %+v", st.Audit)
 			t.Logf("NFLOG %d, lost %d, invalid %d, overflow %d", st.NFLOGReceived, st.Lost, st.NFLOGInvalid, st.BufferOverflow)
 			return
 		}
