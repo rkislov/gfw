@@ -1,6 +1,7 @@
 package server
 
 import (
+	"github.com/rkislov/gfw/internal/dataplane"
 	"net/http"
 	"net/url"
 
@@ -9,6 +10,19 @@ import (
 )
 
 func (s *Server) sysctlRoutes(api *http.ServeMux) {
+	api.HandleFunc("GET /api/v1/sysctl/dataplane", func(w http.ResponseWriter, r *http.Request) {
+		if s.AgentSocket == "" {
+			fail(w, 503, "нужен Linux-агент")
+			return
+		}
+		var v dataplane.Inventory
+		if err := agentclient.Call(r.Context(), s.AgentSocket, "GET", "/v1/sysctl/dataplane", nil, &v); err != nil {
+			s.agentError(w, err)
+			return
+		}
+		v.CPU.CheckPanel()
+		respond(w, 200, v)
+	})
 	api.HandleFunc("GET /api/v1/sysctl/cpu", func(w http.ResponseWriter, r *http.Request) {
 		if s.AgentSocket == "" {
 			fail(w, 503, "нужен Linux-агент")

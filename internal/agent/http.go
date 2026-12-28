@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/rkislov/gfw/internal/dataplane"
 	"io"
 	"net/http"
 	"strconv"
@@ -116,6 +117,11 @@ func Handler(m *Manager) http.Handler {
 		return true
 	}
 
+	mux.HandleFunc("GET /v1/sysctl/dataplane", func(w http.ResponseWriter, r *http.Request) {
+		if enabled(w) {
+			jsonResponse(w, 200, dataplane.Inspect())
+		}
+	})
 	mux.HandleFunc("GET /v1/sysctl/cpu", func(w http.ResponseWriter, r *http.Request) {
 		if enabled(w) {
 			jsonResponse(w, 200, tuning.CurrentCPUs())
