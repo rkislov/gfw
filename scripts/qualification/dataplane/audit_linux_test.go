@@ -45,8 +45,6 @@ func TestInlineAudit(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// The stock established-reply path has no NFLOG expression. Audit its
-	// verdict separately. Do not attribute replies to a guessed rule ID.
 	fw += fmt.Sprintf(`
 table inet lab_ips {
  chain reference {
@@ -55,10 +53,6 @@ table inet lab_ips {
   iifname "lan0" oifname "wan0" udp dport {9000,9002} counter comment "echo"
   iifname "lan0" oifname "wan0" tcp dport 8443 counter comment "stream"
   iifname "wan0" oifname "lan0" counter comment "replies"
- }
- chain audit {
-  type filter hook forward priority 5; policy accept;
-  iifname "wan0" oifname "lan0" ct direction reply counter log prefix "gfw:1:forward:accept:@state-reply" group %d snaplen 128
  }
  chain inspect {
   type filter hook forward priority 10; policy drop;
@@ -69,7 +63,7 @@ table inet lab_ips {
   counter comment "delivered"
  }
 }
-`, traffic.Group, policy.InspectionMatch(prof), prof.Queue())
+`, policy.InspectionMatch(prof), prof.Queue())
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	col, err := traffic.Open(t.TempDir())

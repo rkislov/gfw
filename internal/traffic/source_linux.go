@@ -369,6 +369,10 @@ func (c *Collector) parseLog(a attrSet, at int64) (Event, bool) {
 	if strings.Contains(rest, ":") || p[0] != "gfw" || p[4] == "" || len(p[4]) > 80 {
 		return Event{}, false
 	}
+	reply := p[3] == "reply" && p[2] == "forward"
+	if reply {
+		p[3] = "accept"
+	}
 	session := p[3] == "session" && p[2] != "nat"
 	if session {
 		p[3] = "accept"
@@ -392,6 +396,21 @@ func (c *Collector) parseLog(a attrSet, at int64) (Event, bool) {
 	}
 	if len(a[18]) == 0 || !c.fillConntrack(&e, attributes(a[18])) {
 		packetTuple(&e, a[9])
+	}
+	if reply {
+		// NFLOG carries conntrack in the original direction even for a reply.
+		// Use the packet at this hook for display. FlowID still identifies the
+		// original connection and its independent NAT event.
+		e.Direction = "reply"
+		var wire Event
+		packetTuple(&wire, a[9])
+		if wire.Source != "" {
+			e.Source, e.SourcePort, e.Destination, e.DestinationPort, e.Protocol = wire.Source, wire.SourcePort, wire.Destination, wire.DestinationPort, wire.Protocol
+		} else if e.ReplySource != "" {
+			e.Source, e.SourcePort, e.Destination, e.DestinationPort = e.ReplySource, e.ReplySourcePort, e.ReplyDestination, e.ReplyDestinationPort
+		}
+		e.ReplySource, e.ReplyDestination, e.ReplySourcePort, e.ReplyDestinationPort = "", "", 0, 0
+		e.Packets, e.Bytes, e.ReplyPackets, e.ReplyBytes = nil, nil, nil, nil
 	}
 	if e.Direction == "nat" {
 		// NFLOG precedes the translation. A reply tuple here can still be

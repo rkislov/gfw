@@ -209,6 +209,14 @@ async function refreshTraffic() {
     void renderDelivery(state,session,seq);
     if (!state.agent_error) {
       parts.push(`conntrack ${agent.conntrack ? 'активен' : 'неактивен'}`, `NFLOG ${agent.nflog ? 'активен' : 'неактивен'}`);
+      if (agent.audit) {
+        const a = agent.audit;
+        parts.push('Обработчик аудита ' + (a.ready ? 'готов' : 'недоступен'),
+          'Записано пакетов на диск ' + trafficNumber(a.committed),
+          'Отклонено при записи ' + trafficNumber(a.rejected),
+          'Потери NFQUEUE аудита ' + trafficNumber(a.kernel_drops),
+          'Ошибки аудита ' + trafficNumber(a.errors));
+      }
       if (agent.nflog && !agent.nflog_conntrack) parts.push('NFLOG передаёт адреса и порты');
       parts.push(`Учёт пакетов и байтов ${agent.accounting ? 'включён' : 'выключен'}`);
       parts.push(`Вытеснено за всё время ${trafficNumber(agent.evicted)}`, `Потери коллектора ${agent.lost}`);
@@ -245,9 +253,9 @@ const trafficFields = {
   nat:'NAT',kind:'Событие',flow_id:'ID соединения',device:'Устройство'
 };
 const trafficChoices = {
-  kind:{flow:'Все соединения',...trafficKinds},action:{allow:'Разрешено L7',log:'Наблюдение',limit:'Ограничение скорости',...trafficActions,...natActions},proto:trafficProtocols,
+  kind:{flow:'Все соединения',...trafficKinds},action:{observed:'До фильтрации',allow:'Разрешено L7',log:'Наблюдение',limit:'Ограничение скорости',...trafficActions,...natActions},proto:trafficProtocols,
   nat:{nat:'Любой NAT',snat:'SNAT · источник',dnat:'DNAT · назначение',masquerade:'Masquerade'},
-  direction:{input:'Входящий',output:'Исходящий',forward:'Транзит',nat:'Срабатывания NAT'}
+  direction:{original:'Прямой пакет',reply:'Ответный пакет',input:'Входящий',output:'Исходящий',forward:'Транзит',nat:'Срабатывания NAT'}
 };
 const trafficOperators = {eq:'равно',ne:'не равно',has:'содержит',lacks:'не содержит'};
 const trafficFilters = [];

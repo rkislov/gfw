@@ -341,7 +341,11 @@ func natForwards(b *strings.Builder, c Config, tag string, revision *int64) {
 			if revision != nil {
 				fmt.Fprintln(b, "   ", logRule(strings.Join(p, " "), *revision, "forward", "accept", "@nat-"+n.ID))
 			}
-			p = append(p, stamp(tag), "counter accept comment "+strconv.Quote("gfw:nat-forward:"+n.ID))
+			replyTag := tag
+			if c.PacketAudit {
+				replyTag = scheduleTag(tag, Rule{ID: "@nat-" + n.ID})
+			}
+			p = append(p, stamp(replyTag), "counter accept comment "+strconv.Quote("gfw:nat-forward:"+n.ID))
 			fmt.Fprintf(b, "    %s\n", strings.Join(p, " "))
 		}
 	}
@@ -468,10 +472,14 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 			if c.HasHTTPS() {
 				httpsFilter(&b, chain)
 			}
-			fmt.Fprintf(&b, "    ct direction reply ct state { established, related } ct label & %s == %s counter accept comment \"gfw:state-reply\"\n", labelMask(0, 63), labelValue(tag))
-			if chain == "forward" {
-				for _, profile := range c.InspectionProfiles() {
-					fmt.Fprintf(&b, "    ct direction reply ct state { established, related } ct label & %s == %s counter accept comment \"gfw:inspection-reply-%d\"\n", labelMask(0, 63), labelValue(inspectionTag(tag, profile)), profile.ID())
+			if c.PacketAudit && chain == "forward" {
+				auditReplies(&b, c, tag, revision)
+			} else {
+				fmt.Fprintf(&b, "    ct direction reply ct state { established, related } ct label & %s == %s counter accept comment \"gfw:state-reply\"\n", labelMask(0, 63), labelValue(tag))
+				if chain == "forward" {
+					for _, profile := range c.InspectionProfiles() {
+						fmt.Fprintf(&b, "    ct direction reply ct state { established, related } ct label & %s == %s counter accept comment \"gfw:inspection-reply-%d\"\n", labelMask(0, 63), labelValue(inspectionTag(tag, profile)), profile.ID())
+					}
 				}
 			}
 			if chain == "forward" && c.Flowtable != nil && c.FlowRuleCount() > 0 {
@@ -487,10 +495,10 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 					}
 					label := fmt.Sprintf("ct label & %s == %s", labelMask(0, 63), labelValue(scheduleTag(tag, r)))
 					fmt.Fprintf(&b, "    %s ct direction reply %s daddr != @%s counter drop comment %q\n", label, ip, AccessSet(r), "gfw:portal-expired:"+r.ID)
-					if r.Schedule == nil {
+					if r.Schedule == nil && !c.PacketAudit {
 						fmt.Fprintf(&b, "    %s ct direction reply ct state { established, related } %s daddr @%s counter accept comment %q\n", label, ip, AccessSet(r), "gfw:portal-reply:"+r.ID)
 					}
-				} else if chain == "forward" && r.Enabled && r.L7 != nil && r.Schedule == nil {
+				} else if !c.PacketAudit && chain == "forward" && r.Enabled && r.L7 != nil && r.Schedule == nil {
 					fmt.Fprintf(&b, "    ct direction reply ct state { established, related } ct label & %s == %s counter accept comment %q\n", labelMask(0, 63), labelValue(scheduleTag(tag, r)), "gfw:l7-reply:"+r.ID)
 				}
 				if !r.Enabled || r.Schedule == nil || r.Action != "accept" {
@@ -505,7 +513,7 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 				} else if replyChain == "output" {
 					replyChain = "input"
 				}
-				if replyChain == chain {
+				if replyChain == chain && !(chain == "forward" && c.PacketAudit) {
 					fmt.Fprintf(&b, "    %s ct direction reply ct state { established, related } %s counter accept comment %q\n", scheduleGuard(r), label, "gfw:scheduled-reply:"+r.ID)
 				}
 			}

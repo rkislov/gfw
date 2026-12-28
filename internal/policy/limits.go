@@ -92,7 +92,7 @@ func limitStages(l *Limits) []limitStage {
 	return stages
 }
 func ruleTag(c Config, r Rule, tag string) string {
-	if r.Schedule != nil || r.L7 != nil || r.AccessGroup != "" {
+	if (c.PacketAudit && r.Chain == "forward") || r.Schedule != nil || r.L7 != nil || r.AccessGroup != "" {
 		return scheduleTag(tag, r)
 	}
 	if r.Inspection != nil {

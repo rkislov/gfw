@@ -36,6 +36,13 @@ function uiIcon(name) {
 }
 
 function directionIcon(kind) {
+  if (kind === 'original' || kind === 'reply') {
+    const icon = directionIcon('forward');
+    if (kind === 'reply') icon.style.transform = 'scaleX(-1)';
+    icon.title = kind === 'reply' ? 'Ответный пакет' : 'Прямой пакет';
+    icon.setAttribute('aria-label', icon.title);
+    return icon;
+  }
   if (!Object.hasOwn(directions,kind)) return node('span',kind || '—');
   const label = directions[kind];
   const icon = node('span','','packet-direction');

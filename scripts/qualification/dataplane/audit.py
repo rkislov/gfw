@@ -80,17 +80,27 @@ def verify():
     assert counts["stream"] > 0 and counts["replies"] > COUNT
     assert counts["inspected"] == counts["stream"] + counts["echo"] + counts["replies"]
     assert counts["delivered"] == counts["inspected"] - 1
-    sql = """SELECT rule,action,count() AS n,uniqExact(event_id) AS ids
-             FROM gfw_traffic_v1 WHERE kind='rule' AND direction='forward'
-             GROUP BY rule,action FORMAT JSONEachRow"""
-    with urllib.request.urlopen("http://127.0.0.1:8123/", sql.encode(), timeout=6) as response:
-        rows = [json.loads(line) for line in response]
+    def query(sql):
+        with urllib.request.urlopen("http://127.0.0.1:8123/", (sql+" FORMAT JSONEachRow").encode(), timeout=6) as response:
+            return [json.loads(line) for line in response]
+    rows = query("""SELECT kind, direction, rule,action,count() AS n,uniqExact(event_id) AS ids
+             FROM gfw_traffic_v1 WHERE kind='packet' OR (kind='rule' AND direction IN ('forward','reply'))
+             GROUP BY kind,direction,rule,action""")
     assert all(r["n"] == r["ids"] for r in rows)
-    actual = {(r["rule"], r["action"]): int(r["n"]) for r in rows}
+    actual = {(r["kind"],r["direction"],r["rule"],r["action"]): int(r["n"]) for r in rows}
     print("ClickHouse", actual)
-    assert actual == {("deny", "drop"): 1, ("echo", "accept"): counts["echo"],
-                      ("stream", "accept"): counts["stream"],
-                      ("@state-reply", "accept"): counts["replies"]}
+    assert actual == {("rule","forward","deny","drop"): 1,
+                      ("rule","forward","echo","accept"): counts["echo"],
+                      ("rule","forward","stream","accept"): counts["stream"],
+                      ("rule","reply","echo","accept"): COUNT,
+                      ("rule","reply","stream","accept"): counts["replies"]-COUNT,
+                      ("packet","original","","observed"): counts["echo"]+counts["stream"]+1,
+                      ("packet","reply","","observed"): counts["replies"]}
+    assert int(query("""SELECT count() AS n FROM gfw_traffic_v1 WHERE kind='rule'
+        AND rule='echo' AND direction='reply' AND src='198.51.100.2' AND dst='192.0.2.2'
+        AND sport=9000 AND flow_id!=''""")[0]["n"]) == COUNT
+    assert int(query("""SELECT count() AS n FROM gfw_traffic_v1 WHERE kind='rule'
+        AND direction='nat' AND action='masquerade' AND nat=1""")[0]["n"]) > 0
 
 
 if __name__ == "__main__":
