@@ -815,6 +815,16 @@ await fill('#dp-in','198.51.100.10/24');
 assert(await p.isDisabled('#dp-save'));
 await click('#dp-check');
 await p.waitForFunction(()=>document.getElementById('dp-plan').textContent.includes('пересекаются'));
+await p.selectOption('#dp-zone-in','lan');
+await p.selectOption('#dp-zone-out','lan');
+await click('#dp-copy');
+assert.match(await p.innerText('#dp-plan'),/разные/);
+await p.selectOption('#dp-zone-out','wan');
+await click('#dp-copy');
+const copiedFW=JSON.parse(await p.inputValue('#dp-policy'));
+assert.deepEqual(copiedFW.zones.find(z=>z.id==='lan').interfaces,['fast0']);
+assert.deepEqual(copiedFW.zones.find(z=>z.id==='wan').interfaces,['fast1']);
+assert(await p.isDisabled('#dp-save'));
 await click('#dp-mode >> xpath=ancestor::details/summary');
 await p.route('**/api/v1/ids/tls',r=>r.fulfill({json:[{
  at:'2026-12-24T18:24:15Z',client:'10.2.0.10',server:'192.0.2.15',sni:'download.example.org',version:'TLS 1.3',ja3:'',ja4:'',subject:'',issuer:'',fingerprint:''}]}));

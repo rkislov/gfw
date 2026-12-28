@@ -87,12 +87,13 @@ func Compile(c Config) (Plan, error) {
 			p.Commands = append(p.Commands, "nat44 add address "+addr.String())
 		}
 	}
-	for _, r := range fw.Rules {
-		if !r.Enabled {
-			continue
-		}
-		if r.Chain != "forward" || r.Family != "ipv4" || r.SourceInvert || r.DestinationInvert || r.SourceGroup != "" || r.DestinationGroup != "" || r.Service != "" || r.Action == "reject" || r.LogMode != "off" || r.LogRequired || r.Schedule != nil || r.Limits != nil || r.L7 != nil || r.Inspection != nil || r.HTTPS != nil || r.Gateway != "" || r.AccessGroup != "" || r.FastPath {
-			return Plan{}, fmt.Errorf("%s: нужно обычное правило транзита IPv4 без NFLOG, инверсии, групп, расписаний и дополнительной обработки", r.ID)
+	rules, err := fw.StaticTransit(128)
+	if err != nil {
+		return Plan{}, err
+	}
+	for _, r := range rules {
+		if r.Chain != "forward" || r.Family != "ipv4" || r.Action == "reject" || r.LogMode != "off" || r.LogRequired || r.Schedule != nil || r.Limits != nil || r.L7 != nil || r.Inspection != nil || r.HTTPS != nil || r.Gateway != "" || r.AccessGroup != "" || r.FastPath {
+			return Plan{}, fmt.Errorf("%s: нужно обычное правило транзита IPv4 без NFLOG, расписаний и дополнительной обработки", r.ID)
 		}
 		src, dst := r.Source, r.Destination
 		if src == "" {

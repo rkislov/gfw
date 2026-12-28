@@ -27,7 +27,10 @@ import json, sys
 with open(sys.argv[1]) as f:
     profile = json.load(f)
 profile.update(engine=sys.argv[2], mirror=False)
-profile["policy"]["rules"][0].update(id="web",protocol="tcp",destination_port=443)
+fw = profile["policy"]
+fw["address_groups"] = [dict(id="clients",name="Clients",family="ipv4",networks=["192.0.2.0/24"])]
+fw["service_groups"] = [dict(id="https",name="HTTPS",protocol="tcp",ports=["443","8443"])]
+fw["rules"][0].update(id="web",protocol="any",source_group="clients",service="https")
 print(json.dumps(profile))
 PY
     "$agent" dataplane run "$tmp/test.json" 30 >"$tmp/vpp.log" 2>&1 & dp=$!

@@ -333,6 +333,15 @@
                 <label><input id="dp-mirror" type="checkbox"> Копия для Suricata и nDPI</label>
               </div>
               <label>Маршруты · сеть и шлюз по одному на строку<textarea id="dp-routes" rows="2" placeholder="0.0.0.0/0 198.51.100.2"></textarea></label>
+              <fieldset class="my-3 space-y-2">
+                <legend>Скопировать черновик МСЭ в профиль VPP</legend>
+                <p class="text-sm">Выберите две зоны для транзита. Копирование заменит JSON ниже. Все правила останутся в копии. Проверка отклонит несовместимые правила и динамические группы адресов.</p>
+                <div class="grid md:grid-cols-3 gap-3">
+                  <label>Зона fast0<select id="dp-zone-in"></select></label>
+                  <label>Зона fast1<select id="dp-zone-out"></select></label>
+                  <button type="button" class="control" id="dp-copy">Скопировать из МСЭ</button>
+                </div>
+              </fieldset>
               <label>Политика транзита JSON<textarea id="dp-policy" rows="8" spellcheck="false"></textarea></label>
               <button class="control" id="dp-check">Проверить профиль</button>
               <button class="control" disabled id="dp-save">Скачать профиль</button>

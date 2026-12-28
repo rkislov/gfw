@@ -110,12 +110,39 @@ const performanceView = (() => {
   };
   let dpTimer,dpView,dpBusy=false,dpJSON='';
   $('dp-policy').value=JSON.stringify({'stateful': true, 'default_input': 'drop', 'default_forward': 'drop', 'zones': [{'id': 'lan', 'name': 'LAN', 'kind': 'lan', 'interfaces': ['fast0']}, {'id': 'wan', 'name': 'WAN', 'kind': 'wan', 'interfaces': ['fast1']}], 'rules': [{'id': 'ping', 'name': 'Probe', 'enabled': true, 'family': 'ipv4', 'chain': 'forward', 'protocol': 'icmp', 'source_zone': 'lan', 'destination_zone': 'wan', 'action': 'accept', 'log_mode': 'off'}]},null,2);
+  $('dp-policy').defaultValue=$('dp-policy').value;
   const dpProfile=$('dp-mode').closest('details');
   dpProfile.oninput=()=>{
     $('dp-save').disabled=true;dpJSON='';
     $('dp-plan').textContent='';
     $('dp-pci-box').hidden=$('dp-mode').value!=='dpdk';
   };
+  const dpZones=[$('dp-zone-in'),$('dp-zone-out')];
+  function transitZones(){
+    const zones=(snapshot?.config?.zones || []).filter(z=>!['vpn','management'].includes(z.kind));
+    dpZones.forEach((select,i)=>{
+      const selected=select.value||['lan','wan'][i];
+      select.replaceChildren(new Option('Выберите зону',''),...zones.map(z=>new Option(z.name,z.id)));
+      if(zones.some(z=>z.id===selected))select.value=selected;
+    });
+  }
+  $('dp-copy').onclick=()=>{
+    dpProfile.oninput();
+    const ids=dpZones.map(el=>el.value);
+    const draft=snapshot?.config;
+    if(!draft||ids[0]===ids[1]||!ids.every(id=>id&&draft.zones.some(z=>z.id===id&&!['vpn','management'].includes(z.kind)))){
+      $('dp-plan').textContent='Выберите две разные транзитные зоны.';
+      return;
+    }
+    const zones=draft.zones.map(z=>({...z,interfaces:ids.includes(z.id)?['fast'+ids.indexOf(z.id)]:[]}));
+    $('dp-policy').value=JSON.stringify({...draft,zones},null,2);
+    $('dp-plan').textContent='Скопировано правил — '+draft.rules.length+'. Проверьте адреса портов, маршруты и профиль.';
+  };
+  $('logout').addEventListener('click',()=>{
+    dpProfile.oninput();
+    $('dp-policy').value=$('dp-policy').defaultValue;
+    dpZones.forEach(el=>el.replaceChildren());
+  });
   $('dp-check').onclick=async()=>{
     dpProfile.oninput();
     const text=k=>$('dp-'+k).value.trim();
@@ -315,7 +342,7 @@ const performanceView = (() => {
   form.onsubmit=e=>{e.preventDefault();void https('PUT');};
   function page(name){
     clearInterval(dpTimer);
-    if(name==='accelerators'){void hardware();void dataplane();dpTimer=setInterval(dataplane,5000);}
+    if(name==='accelerators'){transitZones();void hardware();void dataplane();dpTimer=setInterval(dataplane,5000);}
     if(name==='tlsproxy')void https();
     if(name==='tlslog') $('tls-refresh').click();
     else {sessions=[];$('tls-rows').replaceChildren();}

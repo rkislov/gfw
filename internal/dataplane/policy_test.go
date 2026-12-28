@@ -52,3 +52,32 @@ func TestMirrorFeed(t *testing.T) {
 		t.Fatal(s)
 	}
 }
+
+func TestGroupACL(t *testing.T) {
+	c := transit()
+	fw := &c.Policy
+	fw.AddressGroups = []policy.AddressGroup{{ID: "a", Name: "Clients", Family: "ipv4", Networks: []string{"192.0.2.1/32", "192.0.2.2/32"}}}
+	fw.ServiceGroups = []policy.ServiceGroup{{ID: "s", Name: "DNS", Protocol: "tcp_udp", Ports: []string{"53-54", "54"}}}
+	r := fw.Rules[0]
+	r.Protocol, r.DestinationPort, r.Service, r.SourceGroup = "any", 0, "s", "a"
+	block := fw.Rules[0]
+	block.ID, block.Action, block.DestinationPort = "block", "drop", 53
+	fw.Rules = []policy.Rule{block, r}
+	p, err := Compile(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := p.String()
+	if strings.Count(s, "permit+reflect src") != 8 || !strings.Contains(s, "192.0.2.2/32 dst 0.0.0.0/0 proto 17 dport 54") || strings.Index(s, "dport 53") > strings.Index(s, "permit+reflect") {
+		t.Fatal(s)
+	}
+	fw.ServiceGroups[0].Ports = []string{"1-65535"}
+	if x, err := Compile(c); err == nil || len(x.Commands) > 0 {
+		t.Fatal("partial plan")
+	}
+	fw.ServiceGroups[0].Ports = []string{"53"}
+	fw.AddressGroups[0].Sources = []policy.AddressSource{{}}
+	if _, err := fw.StaticTransit(128); err == nil {
+		t.Fatal("dynamic address group accepted")
+	}
+}
