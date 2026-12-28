@@ -216,7 +216,7 @@ func (r *Runtime) stageOutput(c Config, download bool) (string, error) {
 		return "", err
 	}
 	files["local.rules"] = signatureActions(files["local.rules"]+et, r.profile.Signatures)
-	c.FileIOC.addRules(files, r.profile.Files)
+	c.FileIOC.AddInlineRules(files, r.profile.Files)
 	for _, name := range []string{"classification.config", "reference.config"} {
 		source, err := os.Open(filepath.Join("/etc/gfw/ids", name))
 		if err != nil {

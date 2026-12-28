@@ -2,8 +2,10 @@ package bench
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"github.com/rkislov/gfw/internal/dataplane"
+	"github.com/rkislov/gfw/internal/ids"
 	"github.com/rkislov/gfw/internal/l7"
 	"os"
 	"strings"
@@ -33,7 +35,25 @@ func TestInlineAudit(t *testing.T) {
 	deny.ID, deny.Name, deny.Action, deny.DestinationPort, deny.Inspection = "deny", "Deny", "drop", 9001, nil
 	stream := allow
 	stream.ID, stream.Name, stream.Protocol, stream.DestinationPort = "stream", "Stream", "tcp", 8443
-	c.Rules = []policy.Rule{deny, allow, stream}
+	files := inspection.Profile{Signatures: "policy", Files: "drop"}
+	web := stream
+	web.ID, web.Name, web.DestinationPort, web.Inspection = "web", "HTTP", 8080, &files
+	web.L7 = &l7.Policy{Unknown: "log", Groups: []l7.Group{
+		{Name: "Forbidden", Apps: []string{"TestSite"}, HostSuffixes: []string{"blocked.example"}, Action: "drop"},
+		{Name: "Web", Apps: []string{"HTTP"}, Action: "log"},
+	}}
+	c.Rules = []policy.Rule{deny, allow, stream, web}
+	ioc := ids.FileIOC{Snapshot: strings.Repeat("a", 64), Lists: map[string]string{"sha256": fmt.Sprintf("%x\n", sha256.Sum256([]byte("GFW-file-marker")))}}
+	if err := ioc.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	rules := map[string]string{}
+	ioc.AddInlineRules(rules, files.Files)
+	for name, data := range rules {
+		if err := os.WriteFile("/tmp/"+name, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	c.NAT = []policy.NAT{{ID: "out", Name: "Outbound", Type: "masquerade", SourceZone: "lan", DestinationZone: "wan", Protocol: "any", Enabled: true}}
 	plan, err := dataplane.CompileInline(os.Getenv("GFW_PATH"), c, policy.Safety{LANInterface: "lan0", ManagementPort: 8443}, 1)
 	if err != nil {
@@ -52,18 +72,21 @@ table inet lab_ips {
   iifname "lan0" oifname "wan0" udp dport 9001 counter comment "denied"
   iifname "lan0" oifname "wan0" udp dport {9000,9002} counter comment "echo"
   iifname "lan0" oifname "wan0" tcp dport 8443 counter comment "stream"
+  iifname "lan0" oifname "wan0" tcp dport 8080 counter comment "web"
+  iifname "wan0" oifname "lan0" tcp sport 8080 counter comment "web_replies"
   iifname "wan0" oifname "lan0" counter comment "replies"
  }
  chain inspect {
   type filter hook forward priority 10; policy drop;
   %s counter queue to %d comment "inspected"
+  %s counter queue to %d comment "files"
  }
  chain passed {
   type filter hook forward priority 20; policy accept;
   counter comment "delivered"
  }
 }
-`, policy.InspectionMatch(prof), prof.Queue())
+`, policy.InspectionMatch(prof), prof.Queue(), policy.InspectionMatch(files), files.Queue())
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	col, err := traffic.Open(t.TempDir())
@@ -76,6 +99,12 @@ table inet lab_ips {
 		t.Fatal(err)
 	}
 	defer stop()
+	dpi, err := l7.Open(col)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dpi.Close()
+	dpi.Sync(c.L7Bindings(policy.Safety{LANInterface: "lan0", ManagementPort: 8443}, 1))
 	db := traffic.Connect(traffic.Destination{URL: "http://127.0.0.1:8123", Database: "default", User: "default"})
 	if err = db.Init(ctx); err != nil {
 		t.Fatal(err)
@@ -93,7 +122,7 @@ table inet lab_ips {
 			if e = os.WriteFile("/tmp/lab.nft", []byte(fw), 0600); e != nil {
 				t.Fatal(e)
 			}
-			if e = os.WriteFile("/tmp/ready", []byte(fmt.Sprint(prof.Queue())), 0600); e != nil {
+			if e = os.WriteFile("/tmp/ready", []byte(fmt.Sprint(prof.Queue(), " ", files.Queue(), "\n")), 0600); e != nil {
 				t.Fatal(e)
 			}
 			ready = true
@@ -112,7 +141,10 @@ table inet lab_ips {
 			continue
 		}
 		if _, e = os.Stat("/tmp/done"); e == nil && st.Buffered == 0 && st.Queued == 0 {
-			t.Logf("audit %+v", st.Audit)
+			t.Logf("audit %+v L7 %+v", st.Audit, dpi.Status())
+			if dpi.Status().Errors > 0 || dpi.Status().Denied == 0 || dpi.Status().Classified < 3 {
+				t.Fatal("L7 not enforced")
+			}
 			t.Logf("NFLOG %d, lost %d, invalid %d, overflow %d", st.NFLOGReceived, st.Lost, st.NFLOGInvalid, st.BufferOverflow)
 			return
 		}

@@ -61,9 +61,10 @@ func reservedFileSID(line string) bool {
 	return false
 }
 
-func (f *FileIOC) AddRules(files map[string]string) { f.addRules(files, "alert") }
+func (f *FileIOC) AddRules(files map[string]string) { f.AddInlineRules(files, "alert") }
 
-func (f *FileIOC) addRules(files map[string]string, action string) {
+// AddInlineRules uses the same action and hash lists as an IPS worker.
+func (f *FileIOC) AddInlineRules(files map[string]string, action string) {
 	if action != "drop" {
 		action = "alert"
 	}

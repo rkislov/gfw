@@ -30,7 +30,7 @@ func TestProfileActions(t *testing.T) {
 			t.Fatal(p)
 		}
 		files := map[string]string{"local.rules": signatureActions(cfg.Rules, p.Signatures)}
-		cfg.FileIOC.addRules(files, p.Files)
+		cfg.FileIOC.AddInlineRules(files, p.Files)
 		if p.Files != "off" && !strings.Contains(files["local.rules"], p.Files+" http ") {
 			t.Fatal(p, files)
 		}

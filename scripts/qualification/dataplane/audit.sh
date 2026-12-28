@@ -34,8 +34,8 @@ for side in lan wan;do
 done
 export GFW_PATH="$1"
 /lab/audit.test -test.run '^TestInlineAudit$' -test.v >/tmp/collector.log 2>&1 & collector=$!
-trap 'cat /tmp/collector.log; tail -6 /tmp/ips.log 2>/dev/null || true' EXIT
-for i in {1..100};do [ ! -s /tmp/ready ] || break;kill -0 "$collector";sleep .05;done
+trap 'cat /tmp/collector.log; tail -n 6 /tmp/ioc.log /tmp/ips.log /tmp/ioc/fast.log 2>/dev/null || true' EXIT
+for i in {1..300};do [ ! -s /tmp/ready ] || break;kill -0 "$collector";sleep .05;done
 if [ "$1" != linux ];then
 ip netns exec fabric vpp -c /tmp/audit.conf >/tmp/vpp.log 2>&1 & vpp=$!
 ctl(){ vppctl -s /tmp/audit.sock "$@"; }
@@ -48,9 +48,13 @@ done </tmp/vpp.cli
 if [ "$1" = dpdk ];then sleep 2;ctl show memif |grep 'flags';fi
 ctl show mode
 fi
-queue=$(cat /tmp/ready)
+read -r queue filequeue </tmp/ready
 echo 'drop udp any any -> any 9002 (msg:"GFW audit marker"; content:"audit-deny"; sid:1002001; rev:1;)' >/tmp/test.rules
-mkdir /tmp/ips
+mkdir /tmp/ips /tmp/ioc
+cd /tmp
+suricata -c /etc/suricata/suricata.yaml -q "$filequeue" -S /tmp/local.rules -l /tmp/ioc >/tmp/ioc.log 2>&1 & ioc=$!
+for i in {1..200};do grep -qw "$filequeue" /proc/net/netfilter/nfnetlink_queue && break;kill -0 "$ioc";sleep .05;done
+grep -qw "$filequeue" /proc/net/netfilter/nfnetlink_queue
 suricata -c /etc/suricata/suricata.yaml -q "$queue" -S /tmp/test.rules -l /tmp/ips >/tmp/ips.log 2>&1 & ips=$!
 for i in {1..200};do grep -qw "$queue" /proc/net/netfilter/nfnetlink_queue && break;kill -0 "$ips";sleep .05;done
 grep -qw "$queue" /proc/net/netfilter/nfnetlink_queue
@@ -59,6 +63,10 @@ ip netns exec wan python3 -I -u /lab/audit.py server & server=$!
 for i in {1..50};do [ ! -f /tmp/listening ] || break;sleep .05;done
 ip netns exec lan python3 -I -u /lab/audit.py client
 wait "$server"
+# Close both traffic sources before draining the collector. A blocked HTTP
+# response can otherwise keep retransmitting after the measurement window.
+ip -n lan link set eth0 down
+ip -n wan link set eth0 down
 kill -0 "$ips"
 if [ "$1" != linux ];then
  kill -0 "$vpp"
@@ -67,6 +75,7 @@ fi
 
 grep -q '1002001' /tmp/ips/fast.log
 sleep 1
+grep -q '3980003' /tmp/ioc/fast.log
 touch /tmp/done
 wait "$collector"
 python3 -I -u /lab/audit.py verify
