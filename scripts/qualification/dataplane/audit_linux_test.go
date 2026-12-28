@@ -1,0 +1,112 @@
+package bench
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/rkislov/gfw/internal/inspection"
+	"github.com/rkislov/gfw/internal/policy"
+	"github.com/rkislov/gfw/internal/traffic"
+)
+
+// TestInlineAudit only runs in the offline topology created by audit.sh.
+func TestInlineAudit(t *testing.T) {
+	if os.Getenv("GFW_AUDIT_LAB") != "isolated" {
+		t.Skip("requires audit.sh")
+	}
+	if _, err := os.Stat("/run/netns/lan"); err != nil {
+		t.Fatal("missing isolated audit environment")
+	}
+	prof := inspection.Profile{Signatures: "policy", Files: "off"}
+	c := policy.Default()
+	c.Zones[0].Interfaces = []string{"lan0"}
+	c.Zones[1].Interfaces = []string{"wan0"}
+	allow := policy.Rule{ID: "echo", Name: "Echo", Enabled: true, Chain: "forward", Family: "ipv4", Protocol: "udp", Action: "accept", SourceZone: "lan", DestinationZone: "wan", Inspection: &prof, LogRequired: true}
+	deny := allow
+	deny.ID, deny.Name, deny.Action, deny.DestinationPort, deny.Inspection = "deny", "Deny", "drop", 9001, nil
+	stream := allow
+	stream.ID, stream.Name, stream.Protocol, stream.DestinationPort = "stream", "Stream", "tcp", 8443
+	c.Rules = []policy.Rule{deny, allow, stream}
+	c.NAT = []policy.NAT{{ID: "out", Name: "Outbound", Type: "masquerade", SourceZone: "lan", DestinationZone: "wan", Protocol: "any", Enabled: true}}
+	fw, err := policy.CompileLogged(c, policy.Safety{LANInterface: "lan0", ManagementPort: 8443}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The stock established-reply path has no NFLOG expression. Audit its
+	// verdict separately. Do not attribute replies to a guessed rule ID.
+	fw += fmt.Sprintf(`
+table inet lab_ips {
+ chain reference {
+  type filter hook forward priority -5; policy accept;
+  iifname "lan0" oifname "wan0" udp dport 9001 counter comment "denied"
+  iifname "lan0" oifname "wan0" udp dport {9000,9002} counter comment "echo"
+  iifname "lan0" oifname "wan0" tcp dport 8443 counter comment "stream"
+  iifname "wan0" oifname "lan0" counter comment "replies"
+ }
+ chain audit {
+  type filter hook forward priority 5; policy accept;
+  iifname "wan0" oifname "lan0" ct direction reply counter log prefix "gfw:1:forward:accept:@state-reply" group %d snaplen 128
+ }
+ chain inspect {
+  type filter hook forward priority 10; policy drop;
+  %s counter queue to %d comment "inspected"
+ }
+ chain passed {
+  type filter hook forward priority 20; policy accept;
+  counter comment "delivered"
+ }
+}
+`, traffic.Group, policy.InspectionMatch(prof), prof.Queue())
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	col, err := traffic.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer col.Close()
+	db := traffic.Connect(traffic.Destination{URL: "http://127.0.0.1:8123", Database: "default", User: "default"})
+	if err = db.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ready := false
+	for ctx.Err() == nil {
+		st, e := col.Status(ctx)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if st.Lost+st.Evicted+st.NFLOGInvalid+st.BufferOverflow != 0 {
+			t.Fatalf("collector loss %+v", st)
+		}
+		if !ready && st.NFLOG {
+			if e = os.WriteFile("/tmp/lab.nft", []byte(fw), 0600); e != nil {
+				t.Fatal(e)
+			}
+			if e = os.WriteFile("/tmp/ready", []byte(fmt.Sprint(prof.Queue())), 0600); e != nil {
+				t.Fatal(e)
+			}
+			ready = true
+		}
+		batch, e := col.Peek(ctx)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if len(batch.Events) > 0 {
+			if e = db.Insert(ctx, batch); e != nil {
+				t.Fatal(e)
+			}
+			if e = col.Ack(ctx, batch.Cursor); e != nil {
+				t.Fatal(e)
+			}
+			continue
+		}
+		if _, e = os.Stat("/tmp/done"); e == nil && st.Buffered == 0 && st.Queued == 0 {
+			t.Logf("NFLOG %d, lost %d, invalid %d, overflow %d", st.NFLOGReceived, st.Lost, st.NFLOGInvalid, st.BufferOverflow)
+			return
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	t.Fatal(ctx.Err())
+}
