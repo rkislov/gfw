@@ -44,6 +44,7 @@ var errAwaitExport = errors.New("waiting for traffic ACK")
 type Collector struct {
 	walDir    string
 	segmented bool
+	workerWAL bool
 
 	conntrackLoss, nflogLoss                     atomic.Uint64
 	exportMu                                     sync.Mutex
@@ -379,9 +380,20 @@ type walBlock struct {
 // Encode protected rows and seal their checksums before acquiring SQLite's
 // single writer. Limit each block so readers can ACK a bounded prefix.
 func encodeBlocks(batch []Event) []walBlock {
+	return encodeLanes(batch, false)
+}
+func encodeLanes(batch []Event, lanes bool) []walBlock {
 	blocks := make([]walBlock, 0, (len(batch)+511)/512)
 	for len(batch) > 0 {
 		n := min(len(batch), 512)
+		if lanes {
+			for i := 1; i < n; i++ {
+				if batch[i].worker != batch[0].worker {
+					n = i
+					break
+				}
+			}
+		}
 		data := make([]byte, blockHeader, blockHeader+n*320)
 		for i := range n {
 			if i == n-1 {
@@ -401,7 +413,7 @@ func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, 
 	audit := batch[0].Kind == "packet" || batch[0].Kind == "vpp"
 	var blocks []walBlock
 	if audit {
-		blocks = encodeBlocks(batch)
+		blocks = encodeLanes(batch, c.workerWAL && batch[0].Kind == "vpp")
 	}
 	var payloadBytes int64
 	tx, err := c.db.BeginTx(ctx, nil)
@@ -464,7 +476,23 @@ func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, 
 	for _, block := range blocks {
 		payloadBytes += int64(len(block.data))
 	}
-	if audit && c.segmented && written >= 512 {
+	if c.workerWAL && batch[0].Kind == "vpp" {
+		// One frame per worker can be waiting for its durability fence.
+		// Persist independently but publish the whole group with one FIFO commit.
+		defer func() {
+			if result != nil {
+				tx.Rollback()
+				for _, b := range blocks {
+					if len(b.data) == 25 && b.data[0] == 2 {
+						c.discardOrphan(int64(binary.LittleEndian.Uint64(b.data[1:])))
+					}
+				}
+			}
+		}()
+		if err = c.stageWorkers(ctx, tx, blocks, last); err != nil {
+			return err
+		}
+	} else if c.segmented && (audit || durable && c.workerWAL) && written >= 512 {
 		tail := last + int64(written)
 		defer func() {
 			if result != nil {

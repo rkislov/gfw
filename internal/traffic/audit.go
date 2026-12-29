@@ -7,25 +7,30 @@ import (
 	"sync/atomic"
 )
 
-// Audit rows bypass the best-effort ingress ring. Only a committed block
-// authorises the kernel to continue to the firewall.
+// WorkerStats counts durable egress observations. Denied is a subset of LAN + WAN.
+type WorkerStats struct {
+	LAN    uint64 `json:"lan"`
+	WAN    uint64 `json:"wan"`
+	Denied uint64 `json:"denied"`
+}
 type AuditStats struct {
-	VPPDenied   uint64         `json:"vpp_denied"`
-	Workers     map[int]uint64 `json:"workers,omitempty"`
-	VPPEgress   uint64         `json:"vpp_egress"`
-	VPPErrors   uint64         `json:"vpp_errors"`
-	Original    uint64         `json:"original"`
-	Reply       uint64         `json:"reply"`
-	Batches     uint64         `json:"batches"`
-	Ready       bool           `json:"ready"`
-	Committed   uint64         `json:"committed"`
-	Rejected    uint64         `json:"rejected"`
-	Errors      uint64         `json:"errors"`
-	KernelDrops uint64         `json:"kernel_drops"`
+	WorkerDetails map[int]WorkerStats `json:"worker_details,omitempty"`
+	VPPDenied     uint64              `json:"vpp_denied"`
+	Workers       map[int]uint64      `json:"workers,omitempty"`
+	VPPEgress     uint64              `json:"vpp_egress"`
+	VPPErrors     uint64              `json:"vpp_errors"`
+	Original      uint64              `json:"original"`
+	Reply         uint64              `json:"reply"`
+	Batches       uint64              `json:"batches"`
+	Ready         bool                `json:"ready"`
+	Committed     uint64              `json:"committed"`
+	Rejected      uint64              `json:"rejected"`
+	Errors        uint64              `json:"errors"`
+	KernelDrops   uint64              `json:"kernel_drops"`
 }
 type auditState struct {
 	vppDenied                                  atomic.Uint64
-	workers                                    [33]atomic.Uint64
+	workers, lan, denied                       [33]atomic.Uint64
 	commitMu                                   sync.Mutex
 	ledger                                     auditLedger
 	vppSerial, vppCommitted, vppErrors         atomic.Uint64
@@ -42,15 +47,19 @@ func (c *Collector) AuditDrops(n uint64)      { c.audit.drops.Add(n) }
 func (c *Collector) PacketAuditStats() AuditStats {
 	a := &c.audit
 	var workers map[int]uint64
+	var details map[int]WorkerStats
 	for i := range a.workers {
 		if n := a.workers[i].Load(); n > 0 {
 			if workers == nil {
 				workers = map[int]uint64{}
+				details = map[int]WorkerStats{}
 			}
 			workers[i] = n
+			lan := min(a.lan[i].Load(), n)
+			details[i] = WorkerStats{LAN: lan, WAN: n - lan, Denied: min(n, a.denied[i].Load())}
 		}
 	}
-	return AuditStats{Workers: workers, VPPDenied: a.vppDenied.Load(), VPPEgress: a.vppCommitted.Load(), VPPErrors: a.vppErrors.Load(), Ready: a.ready.Load(), Committed: a.committed.Load(), Rejected: a.rejected.Load(), Errors: a.errors.Load(), KernelDrops: a.drops.Load(), Original: a.original.Load(), Reply: a.reply.Load(), Batches: a.batches.Load()}
+	return AuditStats{WorkerDetails: details, Workers: workers, VPPDenied: a.vppDenied.Load(), VPPEgress: a.vppCommitted.Load(), VPPErrors: a.vppErrors.Load(), Ready: a.ready.Load(), Committed: a.committed.Load(), Rejected: a.rejected.Load(), Errors: a.errors.Load(), KernelDrops: a.drops.Load(), Original: a.original.Load(), Reply: a.reply.Load(), Batches: a.batches.Load()}
 }
 func (c *Collector) CommitPackets(ctx context.Context, batch []Event) error {
 	if len(batch) == 0 {

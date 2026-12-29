@@ -227,6 +227,7 @@ func verifyPlacement(raw string, workers int) error {
 		return fmt.Errorf("неверное число рабочих потоков VPP")
 	}
 	seen := make(map[string]bool)
+	headers := map[int]bool{}
 	worker := -1
 	for _, line := range strings.Split(raw, "\n") {
 		f := strings.Fields(line)
@@ -238,9 +239,21 @@ func verifyPlacement(raw string, workers int) error {
 			if len(f) == 3 && strings.HasPrefix(f[2], "(vpp_wk_") && strings.HasSuffix(f[2], "):") {
 				n, e := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(f[2], "(vpp_wk_"), "):"))
 				if e == nil {
+					if n < 0 || n >= workers || headers[n] || f[1] != strconv.Itoa(n+1) || f[2] != "(vpp_wk_"+strconv.Itoa(n)+"):" {
+						return fmt.Errorf("неверная нумерация потоков RX")
+					}
+					headers[n] = true
 					worker = n
 				}
 			}
+			continue
+		}
+		if f[0] == "host-fast0" || f[0] == "host-fast1" {
+			side := int(f[0][len("host-fast")] - '0')
+			if len(f) != 4 || f[1] != "queue" || f[2] != "0" || worker != side%workers || seen[f[0]] {
+				return fmt.Errorf("неверная очередь выхода %s", f[0])
+			}
+			seen[f[0]] = true
 			continue
 		}
 		if f[0] != "gfw0" && f[0] != "gfw1" {
@@ -256,8 +269,8 @@ func verifyPlacement(raw string, workers int) error {
 		}
 		seen[key] = true
 	}
-	if len(seen) != 2*workers {
-		return fmt.Errorf("подтверждено %d из %d очередей DPDK", len(seen), 2*workers)
+	if len(seen) != 2*workers+2 {
+		return fmt.Errorf("подтверждено %d из %d очередей транзита", len(seen), 2*workers+2)
 	}
 	return nil
 }
@@ -282,9 +295,13 @@ func checkPlacement(ctx context.Context, c Config) error {
 func verifyPins(threads string, main int, workers []int, read func(string) ([]byte, error)) error {
 	pending := map[int]bool{}
 	for _, cpu := range workers {
+		if cpu == main || pending[cpu] {
+			return fmt.Errorf("CPU %d назначен дважды", cpu)
+		}
 		pending[cpu] = true
 	}
 	seen := map[string]bool{}
+	tids := map[int]bool{}
 	for _, line := range strings.Split(threads, "\n") {
 		f := strings.Fields(line)
 		if len(f) < 2 {
@@ -295,20 +312,21 @@ func verifyPins(threads string, main int, workers []int, read func(string) ([]by
 		if strings.HasPrefix(name, "vpp_wk_") {
 			index = 3
 			i, e := strconv.Atoi(strings.TrimPrefix(name, "vpp_wk_"))
-			if e != nil || i < 0 || i >= len(workers) || name != "vpp_wk_"+strconv.Itoa(i) {
+			if e != nil || i < 0 || i >= len(workers) || f[0] != strconv.Itoa(i+1) || name != "vpp_wk_"+strconv.Itoa(i) {
 				return fmt.Errorf("неожиданный поток %s", name)
 			}
 		} else if name != "vpp_main" {
 			continue
 		}
-		if seen[name] || len(f) <= index {
+		if name == "vpp_main" && f[0] != "0" || seen[name] || len(f) <= index {
 			return fmt.Errorf("неоднозначный поток VPP %s", name)
 		}
 		seen[name] = true
 		tid, err := strconv.Atoi(f[index])
-		if err != nil || tid <= 0 {
+		if err != nil || tid <= 0 || tids[tid] {
 			return fmt.Errorf("неверный TID %s", name)
 		}
+		tids[tid] = true
 		raw, err := read(fmt.Sprintf("/proc/%d/status", tid))
 		if err != nil {
 			return err

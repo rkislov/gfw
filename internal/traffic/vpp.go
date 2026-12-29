@@ -45,7 +45,7 @@ func decodeVPP(b []byte, at int64) ([]Event, error) {
 		}
 		src, _ := netip.AddrFromSlice(r[8 : 8+size])
 		dst, _ := netip.AddrFromSlice(r[24 : 24+size])
-		events[i] = Event{At: at, Kind: "vpp", Action: "egress", Direction: [2]string{"wan", "lan"}[r[1]], Protocol: r[3], Source: src.String(), Destination: dst.String(), SourcePort: be.Uint16(r[40:]), DestinationPort: be.Uint16(r[42:]), Out: be.Uint32(r[44:]), Bytes: &length, Packets: &one}
+		events[i] = Event{worker: r[7], At: at, Kind: "vpp", Action: "egress", Direction: [2]string{"wan", "lan"}[r[1]], Protocol: r[3], Source: src.String(), Destination: dst.String(), SourcePort: be.Uint16(r[40:]), DestinationPort: be.Uint16(r[42:]), Out: be.Uint32(r[44:]), Bytes: &length, Packets: &one}
 		if r[0] == 3 && r[112] != 0 {
 			if r[112] != r[2] || r[113] != r[3] {
 				return nil, errRow
@@ -116,6 +116,7 @@ func (c *Collector) ServeVPP(dir string) (func(), error) {
 
 func (c *Collector) receiveVPP(ctx context.Context, conn *net.UnixConn, frames chan<- vppFrame) {
 	result := make(chan error, 1)
+	worker := -1
 	buf := make([]byte, 256*128+1)
 	for {
 		n, err := conn.Read(buf)
@@ -123,24 +124,31 @@ func (c *Collector) receiveVPP(ctx context.Context, conn *net.UnixConn, frames c
 			return
 		}
 		events, err := decodeVPP(buf[:n], time.Now().UnixMilli())
-		if err != nil || !c.AuditReady() {
+		if err != nil || !c.AuditReady() || worker >= 0 && worker != int(events[0].worker) {
 			c.audit.vppErrors.Add(1)
 			return
 		}
+		worker = int(events[0].worker)
 		// A worker cannot publish its next frame until this commit finishes.
 		frames <- vppFrame{events: events, result: result}
 		if <-result != nil {
 			c.audit.vppErrors.Add(1)
 			return
 		}
-		for i, e := range events {
+		for _, e := range events {
 			if e.Action == "drop" {
 				c.audit.vppDenied.Add(1)
 			} else {
 				c.audit.vppCommitted.Add(1)
 			}
 			if buf[0] >= 2 {
-				c.audit.workers[buf[i*(n/len(events))+7]].Add(1)
+				if e.Direction == "lan" {
+					c.audit.lan[e.worker].Add(1)
+				}
+				if e.Action == "drop" {
+					c.audit.denied[e.worker].Add(1)
+				}
+				c.audit.workers[e.worker].Add(1)
 			}
 		}
 		if _, err = conn.Write([]byte{1}); err != nil {

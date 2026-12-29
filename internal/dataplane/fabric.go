@@ -59,14 +59,14 @@ func (c Config) fabricPlan() (Plan, error) {
 		if err != nil {
 			return Plan{}, err
 		}
-		image, err := acl.policyImage()
+		host := fmt.Sprintf("host-fast%d", i)
+		step, err := acl.binding(i, host, host)
 		if err != nil {
 			return Plan{}, err
 		}
-		host := fmt.Sprintf("host-fast%d", i)
 		p.Interfaces = append(p.Interfaces, fmt.Sprintf("create host-interface name fast%d v2 rx-size 2048 rx-per-block 8192", i))
 		p.Commands = append(p.Commands, "set interface l2 xconnect "+host+" "+p.Ports[i], "set interface l2 xconnect "+p.Ports[i]+" "+host)
-		p.Bindings = append(p.Bindings, ACLStep{image: image, Side: host, Index: i, Count: acl.count(), Create: acl.VPP(), Attach: fmt.Sprintf("set acl-plugin interface %s input acl %d", host, i)})
+		p.Bindings = append(p.Bindings, step)
 	}
 	for _, port := range p.Ports {
 		for worker := range h.Workers {

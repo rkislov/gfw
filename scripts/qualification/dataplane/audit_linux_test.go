@@ -220,6 +220,19 @@ table inet lab_ips {
 			if err != nil || !check.Matched {
 				t.Fatalf("audit reconciliation %+v %v", check, err)
 			}
+			path, err := db.CheckPath(ctx, st.Run, st.AuditWindow)
+			if err != nil || path.Packets != check.Rows {
+				t.Fatalf("path %+v %v", path, err)
+			}
+			t.Logf("paths %+v", path)
+			if path.MissingRule+path.WrongDirection+path.TupleMismatch != 0 {
+				t.Fatal("unpaired firewall observation", path)
+			}
+			if plan.Startup != "" && os.Getenv("GFW_MULTI_WORKER") == "1" {
+				if st.Audit.WorkerDetails[1].LAN == 0 || st.Audit.WorkerDetails[2].WAN == 0 {
+					t.Fatal("inactive exit worker", st.Audit.WorkerDetails)
+				}
+			}
 			var total uint64
 			var before int64
 			for {

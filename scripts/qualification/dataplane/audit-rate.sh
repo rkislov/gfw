@@ -16,4 +16,4 @@ for i in {1..50};do
  if docker exec "$db" clickhouse-client -q 'SELECT version()' 2>/dev/null;then break;fi
  sleep .3
 done
-docker exec -e GFW_AUDIT_OUTAGE_SECONDS="${GFW_AUDIT_OUTAGE_SECONDS:-0}" -e GFW_AUDIT_RATE_MATRIX="${GFW_AUDIT_RATE_MATRIX:-0}" -e GFW_TEST_NATIVE_PORT="${GFW_TEST_NATIVE_PORT:-}" -e GFW_PACKET_WAL="${GFW_PACKET_WAL:-sqlite}" -e GFW_AUDIT_BATCH="${GFW_AUDIT_BATCH:-2048}" -e GFW_AUDIT_RATE=isolated "$db" /lab/audit.test -test.timeout 65m -test.run '^TestAuditLoad$' -test.v
+docker exec -e GFW_AUDIT_COMPRESS_TIME="${GFW_AUDIT_COMPRESS_TIME:-0}" -e GFW_AUDIT_OUTAGE_SECONDS="${GFW_AUDIT_OUTAGE_SECONDS:-0}" -e GFW_AUDIT_RATE_MATRIX="${GFW_AUDIT_RATE_MATRIX:-0}" -e GFW_TEST_NATIVE_PORT="${GFW_TEST_NATIVE_PORT:-}" -e GFW_PACKET_WAL="${GFW_PACKET_WAL:-sqlite}" -e GFW_AUDIT_BATCH="${GFW_AUDIT_BATCH:-2048}" -e GFW_AUDIT_RATE=isolated "$db" /lab/audit.test -test.timeout 65m -test.run '^TestAuditLoad$' -test.v

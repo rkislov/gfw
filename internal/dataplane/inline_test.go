@@ -67,3 +67,29 @@ func TestEgressPlans(t *testing.T) {
 		}
 	}
 }
+
+func TestScheduledPrimaryPreserved(t *testing.T) {
+	c := policy.Default()
+	c.PacketAudit = true
+	c.Zones[0].Interfaces = []string{"lan0"}
+	r := aclRule("hours", 53, "accept")
+	r.Name = "hours"
+	r.Groups = []string{"dns"}
+	r.SourceInvert = true
+	r.Schedule = &policy.Schedule{Timezone: "UTC", StartMinute: 540, EndMinute: 1020}
+	c.Rules = []policy.Rule{r}
+	safety := policy.Safety{LANInterface: "lan0", ManagementPort: 8443}
+	want, err := policy.CompileLogged(c, safety, 7)
+	if err != nil || !strings.Contains(want, "gfw:schedule-expired:hours") || !strings.Contains(want, "gfw:schedule-end:hours") || !strings.Contains(want, "ip saddr != 192.0.2.0/24") {
+		t.Fatal(err, want)
+	}
+	for _, engine := range []string{"linux", "vpp", "dpdk"} {
+		p, err := CompileInline(engine, c, safety, 7)
+		if err != nil || p.NFT != want {
+			t.Fatal(engine, err)
+		}
+	}
+	if _, err := CompileEgress(EgressRules{Rules: c.Rules}); err == nil {
+		t.Fatal("scheduled condition stripped from static ACL")
+	}
+}

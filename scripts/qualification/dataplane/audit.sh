@@ -78,6 +78,7 @@ NFT
 fi
 /lab/audit.test -test.timeout 25h -test.run '^TestInlineAudit$' -test.v >/tmp/collector.log 2>&1 & collector=$!
 dump_failure(){
+ tail -30 /tmp/vpp.log 2>/dev/null || true
  ip -s link show wan0 || true
  ip -s neigh show dev wan0 || true
  nft list chain inet gfw sdwan_learn || true

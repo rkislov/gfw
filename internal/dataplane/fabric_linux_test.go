@@ -164,11 +164,11 @@ func TestFabricParity(t *testing.T) {
 }
 
 func TestRXPlacement(t *testing.T) {
-	raw := "Thread 1 (vpp_wk_0):\n  node dpdk-input:\n    gfw0 queue 0 (polling)\n    gfw1 queue 0 (polling)\nThread 2 (vpp_wk_1):\n    gfw0 queue 1 (polling)\n    gfw1 queue 1 (polling)\n"
+	raw := "Thread 1 (vpp_wk_0):\n    host-fast0 queue 0 (interrupt)\n  node dpdk-input:\n    gfw0 queue 0 (polling)\n    gfw1 queue 0 (polling)\nThread 2 (vpp_wk_1):\n    host-fast1 queue 0 (interrupt)\n    gfw0 queue 1 (polling)\n    gfw1 queue 1 (polling)\n"
 	if e := verifyPlacement(raw, 2); e != nil {
 		t.Fatal(e)
 	}
-	for _, bad := range []string{"", strings.Replace(raw, "wk_1", "wk_0", 1), strings.Replace(raw, "gfw1", "gfw0", 1), strings.Replace(raw, "polling", "interrupt", 1), strings.Replace(raw, "gfw1", "other", 1)} {
+	for _, bad := range []string{"", strings.Replace(raw, "Thread 1", "Thread 3", 1), strings.Replace(raw, "host-fast1", "host-fast0", 1), strings.Replace(raw, "wk_1", "wk_0", 1), strings.Replace(raw, "gfw1", "gfw0", 1), strings.Replace(raw, "polling", "interrupt", 1), strings.Replace(raw, "gfw1", "other", 1)} {
 		if verifyPlacement(bad, 2) == nil {
 			t.Fatal(bad)
 		}

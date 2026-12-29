@@ -27,7 +27,9 @@ func (d *decisionSet) add(e *Event, row []byte) {
 	}
 	d.last = max(d.last, e.At)
 	d.count++
-	d.data = append(d.data, row...)
+	if row != nil {
+		d.data = append(d.data, row...)
+	}
 }
 
 const expectedSchema = "id String, device String, boot String, namespace String, at_ms Int64, kind String, flow_id String, zone UInt16, src String, dst String, sport UInt16, dport UInt16, reply_src String, reply_dst String, reply_sport UInt16, reply_dport UInt16, proto UInt8, nat UInt8, bytes Nullable(UInt64), packets Nullable(UInt64), reply_bytes Nullable(UInt64), reply_packets Nullable(UInt64), rule String, revision Int64, action String, direction String, in_ifindex UInt32, out_ifindex UInt32"

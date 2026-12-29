@@ -9,6 +9,7 @@ const (
 
 type Event struct {
 	sessionStart         bool
+	worker               uint8   // VPP producer, local WAL routing only
 	Trace                string  `json:"trace,omitempty"`
 	EventID              string  `json:"event_id"`
 	Device               string  `json:"device"`

@@ -450,6 +450,27 @@ function trafficDetails(event) {
     };
     fields.append(similar,node('small','У разных пакетов могут совпадать заголовки. Сравните время, направление и ID события.'));
   }
+  if (event.kind==='packet' && [6,17].includes(event.proto)) {
+    const find=node('button','Сопоставить с Suricata','control');
+    const note=node('small','По адресам, портам, протоколу и времени ±2 с в последних 100 оповещениях.');
+    const session=trafficSession;
+    find.type='button';
+    find.onclick=async()=>{
+      find.disabled=true;
+      try {
+        const alerts=await api('/ids/alerts');
+        if(session!==trafficSession || !note.isConnected)return;
+        const matches=alerts.filter(a=>Math.abs(Date.parse(a.at)-event.at_ms)<=2000 &&
+          a.protocol?.toUpperCase()===trafficProtocols[event.proto] &&
+          ((a.src===event.src && a.dst===event.dst && a.src_port===event.sport && a.dst_port===event.dport) ||
+           (a.src===event.dst && a.dst===event.src && a.src_port===event.dport && a.dst_port===event.sport)));
+        note.textContent=matches.length ? 'Возможные совпадения без общего ID пакета · '+matches.map(a=>'SID '+a.sid+' · '+a.action).join(', ') :
+          'В последних 100 оповещениях совпадений нет. По этому результату нельзя судить о прохождении IPS.';
+      } catch(e){note.textContent=e.message;}
+      finally {find.disabled=false;}
+    };
+    fields.append(find,note);
+  }
   $('traffic-detail').showModal();
 }
 function trafficRow(event) {
@@ -616,6 +637,9 @@ $('traffic-clear').onclick = () => {
 function resetTraffic() {
   resetConnections();
   trafficSession++;
+  $('audit-auto').checked=false;
+  clearInterval(auditTimer);
+  $('audit-path').textContent='';
   renderTransitAudit({});
   $('audit-history').replaceChildren();
   $('audit-history-panel').hidden=true;
@@ -773,6 +797,10 @@ const auditSelect=$('audit-segment');
 let auditBefore=0;
 async function auditSegments(before){
   const session=trafficSession;
+  if(checkingAudit)return;
+  checkingAudit=true;
+  const path=$('audit-path');
+  path.textContent='';
   const out=$('traffic-check-result');
   for(const id of ['audit-latest','audit-older','audit-verify']) $(id).disabled=true;
   try {
@@ -785,20 +813,46 @@ async function auditSegments(before){
     $('audit-older').disabled=segments.length<32;
     out.textContent='';
   } catch(e) {if(session===trafficSession)out.textContent=e.message;}
-  finally {$('audit-latest').disabled=false;$('audit-verify').disabled=!auditSelect.value;}
+  finally {checkingAudit=false;$('audit-latest').disabled=false;$('audit-verify').disabled=!auditSelect.value;}
 }
 $('audit-latest').onclick=()=>auditSegments(0);
 $('audit-older').onclick=()=>auditSegments(auditBefore);
+let auditTimer, checkingAudit=false;
+$('audit-auto').onchange=function(){
+  clearInterval(auditTimer);
+  if(!this.checked)return;
+  const tick=()=>{
+    if(!document.hidden && $('traffic-check-audit').getClientRects().length && !checkingAudit)$('traffic-check-audit').click();
+  };
+  tick();
+  auditTimer=setInterval(tick,60000);
+};
 $('traffic-check-audit').onclick=$('audit-verify').onclick=async function(){
+  if(checkingAudit)return;
+  checkingAudit=true;
+  const path=$('audit-path');
+  path.textContent='';
   const out=$('traffic-check-result');
   const session=trafficSession;
   this.disabled=true;
   out.textContent='Сверяем журнал агента и ClickHouse…';
   try {
-    const {result:r,audit:a,queued}=await api('/traffic/audit-check'+(this.id==='audit-verify'?'?segment='+auditSelect.value:''));
+    const {result:r,audit:a,queued,buffered,path:p,path_error}=await api('/traffic/audit-check?path=1'+(this.id==='audit-verify'?'&segment='+auditSelect.value:''));
     if(session!==trafficSession)return;
     const w=r.window;
-    const label=r.matched?'Диапазон совпадает':queued?'Есть расхождение, очередь ещё обрабатывается':'Есть расхождение';
+    path.textContent=p?[
+      'По отпечатку · из '+trafficNumber(p.packets)+' пакетов',
+      'совпало с правилом '+trafficNumber(p.rules),
+      'без записи правила '+trafficNumber(p.missing_rule),
+      'неоднозначно '+trafficNumber(p.ambiguous),
+      'без отпечатка '+trafficNumber(p.no_trace),
+      'другое направление '+trafficNumber(p.wrong_direction),
+      'разные адреса или порты '+trafficNumber(p.tuple_mismatch||0),
+      'L7 '+trafficNumber(p.l7)+' / VPP '+trafficNumber(p.vpp),
+      'неоднозначная связь с L7 или VPP '+trafficNumber(p.shared_trace||0),
+      'Этапы зависят от правила. Отпечатки могут повторяться.'
+    ].join(' · '):(path_error||'');
+    const label=r.matched?'Диапазон совпадает':queued||buffered?'Есть расхождение, очередь ещё обрабатывается':'Есть расхождение';
     out.textContent=[label,'№ '+w.first+'–'+w.last,
       'Прямые '+trafficNumber(r.original)+' из '+trafficNumber(w.original),
       'Ответные '+trafficNumber(r.reply)+' из '+trafficNumber(w.reply),
@@ -816,7 +870,7 @@ $('traffic-check-audit').onclick=$('audit-verify').onclick=async function(){
     if(history.childElementCount>10)history.lastElementChild.remove();
     $('audit-history-panel').hidden=false;
   } catch(e) {if(session===trafficSession)out.textContent=e.message;}
-  finally {this.disabled=this.id==='audit-verify'&&!auditSelect.value;}
+  finally {checkingAudit=false;this.disabled=this.id==='audit-verify'&&!auditSelect.value;}
 };
 
 function renderTransitAudit(state){
@@ -842,9 +896,15 @@ function renderTransitAudit(state){
     if(r.rows)metric('Связанные типы записей', [r.rules,r.l7,r.vpp].map(trafficNumber).join(' / '),'Правила / L7 / VPP в этой партии');
     receipt.textContent='Сверка партии · '+new Date(r.at_ms).toLocaleString('ru-RU')+
       (r.rows?' · '+trafficNumber(r.rows)+' строк · '+trafficNumber(r.duration_ms)+' мс':'')+
+      (r.parts!=null?' · частей INSERT '+trafficNumber(r.parts):'')+
+      (r.duration_ms>0&&r.rows?' · '+trafficNumber(Math.round(r.rows*1000/r.duration_ms))+' строк/с со сверкой':'')+
       (r.replay?' · восстановление, дослано '+trafficNumber(r.resent):'');
   } else receipt.textContent='Пока нет подтверждённой партии с пакетами';
-  if(a.workers)workers.textContent='Записи по потокам VPP · '+Object.entries(a.workers).map(([id,count])=>'№ '+id+' — '+trafficNumber(count)).join(' · ');
+  if(a.workers)workers.textContent='Записи по потокам VPP · '+Object.entries(a.workers).map(([id,count])=>{
+    const d=a.worker_details?.[id];
+    return '№ '+id+' — '+trafficNumber(count)+(d?' (LAN '+trafficNumber(d.lan)+', WAN '+trafficNumber(d.wan)+', из них отклонено '+trafficNumber(d.denied)+')':'');
+  }).join(' · ');
+  if(a.vpp_errors)metric('Ошибки VPP',trafficNumber(a.vpp_errors),'С запуска агента');
 }
 
 function lastDelivery(r){

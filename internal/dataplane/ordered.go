@@ -111,37 +111,45 @@ func CompileEgress(list EgressRules) (*PortACL, error) {
 			continue
 		}
 		want := policy.Rule{ID: r.ID, Name: r.Name, Enabled: true, Chain: "forward", Family: r.Family, Protocol: r.Protocol, Source: r.Source, Destination: r.Destination, DestinationPort: r.DestinationPort, SourceGroup: r.SourceGroup, DestinationGroup: r.DestinationGroup, Service: r.Service, SourceInvert: r.SourceInvert, DestinationInvert: r.DestinationInvert, Action: r.Action, LogRequired: true, Groups: r.Groups, Separator: r.Separator}
-		if !reflect.DeepEqual(r, want) || r.Family == "any" || r.Action == "reject" {
+		if !reflect.DeepEqual(r, want) || r.Action == "reject" || !aclID.MatchString(r.ID) {
 			return nil, fmt.Errorf("правило %s несовместимо с выходной ACL", r.ID)
 		}
-		src, err := get(r.SourceGroup, r.Source, r.Family == "ipv6", r.SourceInvert)
-		if err != nil {
-			return nil, err
+		// Expand at the original position, never partition by family or action.
+		families := []string{r.Family}
+		if r.Family == "any" {
+			families = []string{"ipv4", "ipv6"}
 		}
-		dst, err := get(r.DestinationGroup, r.Destination, r.Family == "ipv6", r.DestinationInvert)
-		if err != nil {
-			return nil, err
-		}
-		single := c
-		rr := r
-		rr.SourceGroup, rr.DestinationGroup = "", ""
-		rr.SourceInvert, rr.DestinationInvert = false, false
-		single.Rules = []policy.Rule{rr}
-		ports, err := single.StaticTransit(maxEntries - len(a.entries))
-		if err != nil {
-			return nil, err
-		}
-		if len(ports) == 0 || len(src) > (maxEntries-len(a.entries))/len(dst)/len(ports) {
-			return nil, fmt.Errorf("после раскрытия групп более %d записей ACL", maxEntries)
-		}
-		for _, p := range ports {
-			proto, ok := map[string]uint8{"any": 0, "tcp": 6, "udp": 17, "icmp": 1, "icmpv6": 58}[p.Protocol]
-			if !ok {
-				return nil, fmt.Errorf("протокол %s не поддерживается", p.Protocol)
+		for _, family := range families {
+			r.Family = family
+			src, err := get(r.SourceGroup, r.Source, r.Family == "ipv6", r.SourceInvert)
+			if err != nil {
+				return nil, err
 			}
-			for _, s := range src {
-				for _, d := range dst {
-					a.entries = append(a.entries, entry{s, d, proto, uint16(p.DestinationPort), r.ID, r.Action})
+			dst, err := get(r.DestinationGroup, r.Destination, r.Family == "ipv6", r.DestinationInvert)
+			if err != nil {
+				return nil, err
+			}
+			single := c
+			rr := r
+			rr.SourceGroup, rr.DestinationGroup = "", ""
+			rr.SourceInvert, rr.DestinationInvert = false, false
+			single.Rules = []policy.Rule{rr}
+			ports, err := single.StaticTransit(maxEntries - len(a.entries))
+			if err != nil {
+				return nil, err
+			}
+			if len(ports) == 0 || len(src) > (maxEntries-len(a.entries))/len(dst)/len(ports) {
+				return nil, fmt.Errorf("после раскрытия групп более %d записей ACL", maxEntries)
+			}
+			for _, p := range ports {
+				proto, ok := map[string]uint8{"any": 0, "tcp": 6, "udp": 17, "icmp": 1, "icmpv6": 58}[p.Protocol]
+				if !ok {
+					return nil, fmt.Errorf("протокол %s не поддерживается", p.Protocol)
+				}
+				for _, s := range src {
+					for _, d := range dst {
+						a.entries = append(a.entries, entry{s, d, proto, uint16(p.DestinationPort), r.ID, r.Action})
+					}
 				}
 			}
 		}

@@ -122,3 +122,30 @@ func TestDedicatedFabric(t *testing.T) {
 		t.Fatal("one way only")
 	}
 }
+
+func TestDualStackFirstMatch(t *testing.T) {
+	r := aclRule("deny", 443, "drop")
+	r.Name, r.Family, r.Source, r.Destination = "deny", "any", "", ""
+	r.Groups = []string{"web"}
+	after := r
+	after.ID, after.Name, after.Action = "allow", "allow", "accept"
+	a, err := CompileEgress(EgressRules{Rules: []policy.Rule{r, after}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []string{"192.0.2.1", "2001:db8::1"} {
+		ip := netip.MustParseAddr(host)
+		if id, op := a.LookupPacket(ip, ip, 17, 443); id != "deny" || op != "drop" {
+			t.Fatal(host, id, op)
+		}
+	}
+	p, err := (InlinePlan{NFT: "required", Startup: "vpp"}).WithACLs(a, a)
+	if err != nil || len(p.Egress) != 2 || p.Egress[0].Count != 6 {
+		t.Fatal(err)
+	}
+	data := p.Egress[0].AuditImage()
+	data[0] = 0
+	if p.Egress[0].AuditImage()[0] != 'G' {
+		t.Fatal("mutable module policy")
+	}
+}

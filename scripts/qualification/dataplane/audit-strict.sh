@@ -12,8 +12,8 @@ esac
 : "${GFW_AUDIT_IMAGE:?}" "${GFW_VPP_AUDIT_PLUGIN:?}" "${GFW_AUDIT_RULES:?}"
 mkdir "$out"
 q=scripts/qualification/dataplane
-unset GFW_STREAM_SECONDS GFW_ACL_SIZE GFW_AUDIT_OUTAGE_SECONDS
-export GFW_MULTI_WORKER=1 GFW_PACKET_WAL=segments GFW_TEST_NATIVE_PORT=9000
+unset GFW_AUDIT_COMPRESS_TIME GFW_STREAM_SECONDS GFW_ACL_SIZE GFW_AUDIT_OUTAGE_SECONDS
+export GFW_MULTI_WORKER=1 GFW_PACKET_WAL=workers GFW_TEST_NATIVE_PORT=9000
 export GFW_TRACE_PROBES=1 GFW_MODULE_ACL=1 GFW_AUDIT_PROFILE=dns
 bash "$q/fabric.sh" >"$out/fabric.log" 2>&1
 bash "$q/vpp-fence.sh" >"$out/fence.log" 2>&1

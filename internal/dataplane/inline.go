@@ -43,6 +43,10 @@ func CompileInline(engine string, c policy.Config, s policy.Safety, rev int64) (
 		p.Commands = append(p.Commands, "create memif socket id 1 filename /tmp/vpp-audit/dp.sock")
 		for i := range 4 {
 			fmt.Fprintf(&dpdk, " vdev net_memif%d,role=client,id=%d,socket=/tmp/vpp-audit/dp.sock,socket-abstract=no", i, i)
+		}
+		// Rotate the WAN pair before bringing links up. VPP assigns queues
+		// round-robin at creation. Avoid moving live interrupt queues.
+		for _, i := range []int{0, 1, 3, 2} {
 			p.Commands = append(p.Commands, fmt.Sprintf("create interface memif id %d socket-id 1 master", i), fmt.Sprintf("set interface state memif1/%d up", i), fmt.Sprintf("set interface state Ethernet%d up", i))
 		}
 		dpdk.WriteString(" }\n")
@@ -52,7 +56,11 @@ func CompileInline(engine string, c policy.Config, s policy.Safety, rev int64) (
 		p.Commands = append(p.Commands, "set interface l2 xconnect "+a+" "+b, "set interface l2 xconnect "+b+" "+a)
 	}
 	for i, side := range []string{"lan", "wan"} {
-		for _, n := range []string{side + "p", side + "f"} {
+		ports := [2]string{side + "f", side + "p"}
+		if i == 1 {
+			ports[0], ports[1] = ports[1], ports[0]
+		}
+		for _, n := range ports {
 			// V3 retires partially filled blocks on a timer. When VPP waits
 			// for a durable ACK this can exhaust the block ring at low pps.
 			// V2 reuses individual slots. These veth legs use a 1500-byte MTU.
@@ -82,6 +90,25 @@ type ACLStep struct {
 	Attach string
 }
 
+// Both physical and virtual fabrics bind the same immutable rule order to
+// the VPP ACL and to the audit module. Never attach only one representation.
+func (a *PortACL) binding(index int, side, host string) (ACLStep, error) {
+	var image []byte
+	var err error
+	if len(a.entries) > 0 {
+		image, err = a.policyImage()
+	} else {
+		image, err = a.UDPImage()
+	}
+	if err != nil {
+		return ACLStep{}, err
+	}
+	return ACLStep{image: image, Side: side, Index: index, Count: a.count(), Create: a.VPP(), Attach: fmt.Sprintf("set acl-plugin interface %s input acl %d", host, index)}, nil
+}
+
+// AuditImage returns a copy to keep the policy used for live validation immutable.
+func (step ACLStep) AuditImage() []byte { return append([]byte(nil), step.image...) }
+
 // WithACLs compiles both egress legs or returns no usable plan.
 func (p InlinePlan) WithACLs(wan, lan *PortACL) (InlinePlan, error) {
 	if p.NFT == "" || len(p.Egress) != 0 || strings.Contains(p.NFT, "table inet audit_acl ") ||
@@ -102,7 +129,11 @@ func (p InlinePlan) WithACLs(wan, lan *PortACL) (InlinePlan, error) {
 			}
 			p.NFT += body
 		} else {
-			p.Egress = append(p.Egress, ACLStep{Side: side, Index: i, Count: acl.count(), Create: acl.VPP(), Attach: fmt.Sprintf("set acl-plugin interface host-%sf input acl %d", side, i)})
+			step, err := acl.binding(i, side, "host-"+side+"f")
+			if err != nil {
+				return InlinePlan{}, err
+			}
+			p.Egress = append(p.Egress, step)
 		}
 	}
 	return p, nil

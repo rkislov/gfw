@@ -20,6 +20,7 @@ type Receipt struct {
 	At         int64  `json:"at_ms"`
 	Original   uint64 `json:"original"`
 	Reply      uint64 `json:"reply"`
+	Parts      int    `json:"parts"`
 	Windows    int    `json:"windows"`
 }
 
@@ -40,6 +41,8 @@ func collectSpans(b Bulk, decisions *decisionSet) ([]span, error) {
 	var seen map[string]struct{}
 	if b.Protected {
 		seen = make(map[string]struct{}, b.Count)
+		// A protected flight verifies every row. Reuse its immutable buffer.
+		decisions.data = b.Body
 	}
 	var spans []span
 	var current *span
@@ -60,7 +63,11 @@ func collectSpans(b Bulk, decisions *decisionSet) ([]span, error) {
 				}
 				seen[e.EventID] = struct{}{}
 			}
-			decisions.add(&e, raw[:len(raw)-len(next)])
+			if b.Protected {
+				decisions.add(&e, nil)
+			} else {
+				decisions.add(&e, raw[:len(raw)-len(next)])
+			}
 			switch e.Kind {
 			case "rule":
 				decisions.rules++
@@ -131,25 +138,33 @@ func (c *ClickHouse) InsertParallel(ctx context.Context, b Bulk) error {
 	// A lost SELECT response must not resubmit a successful INSERT, even
 	// after the ClickHouse deduplication window has advanced.
 	key := sha256.Sum256(b.Body)
-	resent := 0
+
 	if w.pending == nil || *w.pending != key {
 		send := b
-		if b.Replay {
+		w.pendingReplay = b.Replay || b.Protected && w.uncertain != nil && *w.uncertain == key
+		w.pendingParts, w.pendingResent = 0, 0
+		if w.pendingReplay {
 			send, err = c.missingRows(ctx, b)
 			if err != nil {
 				return err
 			}
 			w.confirmed = nil
-			resent = send.Count
+			w.pendingResent = send.Count
 		}
 		if send.Count > 0 {
+			w.pendingParts = partCount(send)
+			// Even a lost first INSERT response requires a read before retry.
+			if b.Protected {
+				w.uncertain = &key
+			}
 			if err = c.insertParts(ctx, send); err != nil {
 				return err
 			}
 		}
+		w.uncertain = nil
 		w.pending = &key
 	}
-	receipt := Receipt{Windows: len(spans), Rows: b.Count, Rules: decisions.rules, VPP: decisions.vpp, L7: decisions.l7, Replay: b.Replay, Resent: resent}
+	receipt := Receipt{Parts: w.pendingParts, Windows: len(spans), Rows: b.Count, Rules: decisions.rules, VPP: decisions.vpp, L7: decisions.l7, Replay: w.pendingReplay, Resent: w.pendingResent}
 	for _, s := range spans {
 		// One exact tuple per unique ID proves both sequence and direction.
 		// Old agents still require the serial range query.
@@ -171,7 +186,8 @@ func (c *ClickHouse) InsertParallel(ctx context.Context, b Bulk) error {
 	}
 	if decisions.count > 0 {
 		if err := c.verifyDecisions(ctx, &decisions); err != nil {
-			if b.Protected && b.Replay {
+			if b.Protected && w.pendingReplay {
+				w.uncertain = &key
 				w.pending = nil
 			}
 			return err

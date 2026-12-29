@@ -530,6 +530,7 @@ const natRows=[
  {...flow,kind:'rule',direction:'nat',action:'snat',rule:'@nat-office',rule_name:'Офис',reply_dst:'198.51.100.10'},
  {...flow,kind:'rule',direction:'nat',action:'dnat',rule:'@nat-web',rule_name:'Публикация HTTPS',nat:false,reply_src:'',reply_dst:''},
 ];
+natRows.push({...flow,kind:'packet',trace:'a'.repeat(32),direction:'original',action:'observed'});
 const natRoute=r=>{
  const params=new URL(r.request().url()).searchParams;
  return r.fulfill({json:params.has('filter')?[natRows[1]]:natRows});
@@ -558,6 +559,15 @@ await click('#traffic-detail [data-close]');
 await rows.nth(2).locator('.icon-btn').click();
 assert.match(await p.innerText('#traffic-fields'),/10.50.0.2:56000 → 10.2.0.11:443/);
 await click('#traffic-detail [data-close]');
+const alert={protocol:'TCP',at:new Date(flow.at_ms).toISOString(),src:flow.dst,dst:flow.src,src_port:flow.dport,dst_port:flow.sport,action:'drop',sid:3910001};
+const relatedIDS=r=>r.fulfill({json:[alert,{...alert,sid:3910002,src_port:444},{...alert,sid:3910003,at:new Date(flow.at_ms+4000).toISOString()}]});
+await p.route('**/api/v1/ids/alerts',relatedIDS);
+await rows.nth(8).locator('.icon-btn').click();
+await p.getByRole('button',{name:'Сопоставить с Suricata'}).click();
+await p.locator('#traffic-fields').filter({hasText:'SID 3910001'}).waitFor();
+assert.doesNotMatch(await p.innerText('#traffic-fields'),/SID 391000[23]/);
+await click('#traffic-detail [data-close]');
+await p.unroute('**/api/v1/ids/alerts',relatedIDS);
 const filtered=p.waitForRequest(r=>new URL(r.url()).searchParams.get('filter')==='nat:eq:dnat');
 await rows.nth(1).locator('.dnat').click();
 await filtered;
@@ -589,17 +599,19 @@ await p.route('**/api/v1/traffic/queue',r=>{
  return r.fulfill({json:{ok:true}});
 });
 await go('logsettings');await click('#traffic-refresh');
-await p.route('**/api/v1/traffic/audit-check',r=>r.fulfill({json:{queued:0,audit:{rejected:0,kernel_drops:0,errors:0},result:{matched:true,missing:0,duplicates:0,rows:42,ids:42,original:22,reply:20,window:{first:1,last:42,original:22,reply:20}}}}));
+await p.route('**/api/v1/traffic/audit-check?path=1',r=>r.fulfill({json:{path:{packets:42,rules:39,ambiguous:2,no_trace:0,wrong_direction:0,missing_rule:1,vpp:22,l7:4},queued:0,audit:{rejected:0,kernel_drops:0,errors:0},result:{matched:true,missing:0,duplicates:0,rows:42,ids:42,original:22,reply:20,window:{first:1,last:42,original:22,reply:20}}}}));
 await p.locator('#audit-receipt').filter({hasText:'дослано 3'}).waitFor();
 assert.match(await p.innerText('#audit-summary'),/8 \/ 7/);
 assert.match(await p.innerText('#audit-workers'),/№ 2 — 14/);
 await p.selectOption('#audit-outage','15');
 await p.locator('#queue-allocated').filter({hasText:'300 событий'}).waitFor();
-await click('#traffic-check-audit');
+await p.check('#audit-auto');
 await p.locator('#traffic-check-result').filter({hasText:'Ответные 20 из 20'}).waitFor();
-await p.unroute('**/api/v1/traffic/audit-check');
+assert.match(await p.innerText('#audit-path'),/неоднозначно 2/);
+await p.uncheck('#audit-auto');
+await p.unroute('**/api/v1/traffic/audit-check?path=1');
 await p.route('**/api/v1/traffic/audit-check?before=0',r=>r.fulfill({json:{segments:[{id:7,run:'abc0123456789',window:{min_ms:Date.now(),first:25,last:29}}]}}));
-await p.route('**/api/v1/traffic/audit-check?segment=7',r=>r.fulfill({json:{queued:0,audit:{rejected:0,kernel_drops:0,errors:0},result:{matched:false,missing:1,duplicates:1,rows:5,ids:4,original:2,reply:3,window:{first:25,last:29,original:3,reply:2}}}}));
+await p.route('**/api/v1/traffic/audit-check?path=1&segment=7',r=>r.fulfill({json:{queued:0,audit:{rejected:0,kernel_drops:0,errors:0},result:{matched:false,missing:1,duplicates:1,rows:5,ids:4,original:2,reply:3,window:{first:25,last:29,original:3,reply:2}}}}));
 await click('#page-logsettings details:has(#audit-latest) summary');
 await click('#audit-latest');
 await click('#audit-verify');
@@ -873,7 +885,13 @@ await p.route('**/api/v1/sysctl/dataplane',r=>r.fulfill({json:{
  Ports:[{Name:'eth0',Driver:'virtio_net',PCI:'0000:01:00.0',NUMA:'0',IOMMU:'1',RX:4,TX:4,MaxVFs:0}],
  Trial:'test',Live:{Engine:'af-xdp',Confirmed:false,Started:10,Ports:[{Name:'gfw0',RX:122,TX:32,RXBytes:59372,TXBytes:14578,Drops:1},{Name:"gfw1",RX:32,TX:121,RXBytes:14578,TXBytes:59372,Drops:0}]}
 }}));
+const dpStatus=r=>r.fulfill({json:{agent:{...agentQueue,audit:{...audit,worker_details:{1:{lan:28,wan:0,denied:1},2:{lan:0,wan:14,denied:2}},vpp_egress:39,vpp_denied:3,vpp_errors:0}}}});
+await p.route('**/api/v1/traffic/status',dpStatus);
 await go('accelerators');await click('#hw-run');
+await p.locator('#dp-audit-workers tbody tr').nth(1).waitFor();
+assert.deepEqual(await p.locator('#dp-audit-workers tbody tr').nth(1).locator('td').allTextContents(),['2','0','14','2']);
+assert.match(await p.innerText('#dp-audit'),/22 \/ 20/);
+await p.unroute('**/api/v1/traffic/status',dpStatus);
 await p.waitForSelector('#hw-rates tbody tr');
 await p.waitForSelector('#dp-counters tbody tr');
 await p.waitForSelector('#dp-plot svg');

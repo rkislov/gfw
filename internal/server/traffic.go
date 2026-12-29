@@ -513,7 +513,7 @@ func (s *Server) trafficAuditCheck(w http.ResponseWriter, r *http.Request) {
 	if c == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 9*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 16*time.Second)
 	defer cancel()
 	w.Header().Set("Cache-Control", "no-store")
 	var seg *traffic.AuditSegment
@@ -571,7 +571,16 @@ func (s *Server) trafficAuditCheck(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	respond(w, 200, map[string]any{"result": check, "audit": st.Audit, "queued": st.Queued, "run": st.Run})
+	response := map[string]any{"result": check, "audit": st.Audit, "queued": st.Queued, "buffered": st.Buffered, "run": st.Run}
+	if q.Get("path") == "1" {
+		p, err := c.CheckPath(ctx, st.Run, st.AuditWindow)
+		if err != nil || p.Packets != check.Rows {
+			response["path_error"] = "Не удалось сопоставить этапы обработки. Повторите после выгрузки очереди."
+		} else {
+			response["path"] = p
+		}
+	}
+	respond(w, 200, response)
 }
 
 // Target around 4096 rows per small insert. If a batch is already large,

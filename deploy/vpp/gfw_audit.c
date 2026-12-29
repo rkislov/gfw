@@ -54,8 +54,7 @@ VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
   u32 *ids = vlib_frame_vector_args (frame);
   u16 next[VLIB_FRAME_SIZE], slots[VLIB_FRAME_SIZE];
   u8 rows[VLIB_FRAME_SIZE*128];
-  int wide = egress[0].head || egress[1].head;
-  int width = wide ? 128 : 48;
+  const int width = 128;
   int n = 0;
   for (int i = 0; i < frame->n_vectors; i++)
     {
@@ -80,7 +79,7 @@ VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
         goto invalid;
       u8 *r = rows+n*width;
       clib_memset (r, 0, width);
-      r[0] = wide ? 3 : 1; // wire version
+      r[0] = 3; // wire version
       r[1] = tx == lan;
       r[2] = v4 ? 4 : 6;
       r[3] = v4 ? ip[9] : ip[6];
@@ -96,7 +95,6 @@ VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
         }
       u32 index = clib_host_to_net_u32 (tx);
       clib_memcpy (r+44, &index, 4);
-      if (wide)
         {
           r[7] = vm->thread_index;
           // Match traffic.HeaderTrace. No packet marks or payload copies.

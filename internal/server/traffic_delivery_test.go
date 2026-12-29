@@ -250,3 +250,46 @@ func TestArchivedAuditCheck(t *testing.T) {
 		}
 	}
 }
+
+func TestAuditPathDoesNotReplaceDeliveryProof(t *testing.T) {
+	run := strings.Repeat("d", 32)
+	st := traffic.Status{Run: run, AuditWindow: traffic.AuditWindow{First: 1, Last: 2, Original: 2, MinMS: 10000, MaxMS: 11000}}
+	noWrite := func(w http.ResponseWriter, r *http.Request) { t.Error("unexpected write"); w.WriteHeader(500) }
+	for _, test := range []struct {
+		name, body string
+		valid      bool
+	}{
+		{"collision", `{"packets":2,"ambiguous":2}`, true},
+		{"concurrent drain", `{"packets":3,"rules":3}`, false},
+		{"truncated", `{"packets":2,"rules":1}`, false},
+		{"unavailable", "", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := deliveryWithStatus(t, func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				if q.Get("param_prefix") == run+"-p-" {
+					io.WriteString(w, `{"rows":2,"ids":2,"original":2}`)
+					return
+				}
+				if q.Get("param_run") != run+"-" || q.Get("param_start") != "8000" || q.Get("param_end") != "13000" {
+					t.Error("scope", q)
+				}
+				if test.body == "" {
+					http.Error(w, "internal db error", 500)
+					return
+				}
+				io.WriteString(w, test.body)
+			}, noWrite, noWrite, st)
+			w := httptest.NewRecorder()
+			s.trafficAuditCheck(w, httptest.NewRequest("GET", "/api/v1/traffic/audit-check?path=1", nil))
+			var got struct {
+				Result traffic.AuditCheck
+				Path   *traffic.PathReport
+				Error  string `json:"path_error"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != 200 || !got.Result.Matched || (got.Error == "") != test.valid || (got.Path != nil) != test.valid || strings.Contains(w.Body.String(), "internal db error") {
+				t.Fatal(err, w.Body.String())
+			}
+		})
+	}
+}

@@ -12,10 +12,24 @@ import (
 // response for the next poll, without keeping the actual traffic in memory.
 const partRows = 8192
 
+// Limit the number of concurrent requests even for very wide rows.
+func partCount(b Bulk) int {
+	n := (b.Count + partRows - 1) / partRows
+	if !b.Protected {
+		if b.Count < 2*partRows {
+			return 1
+		}
+		return n
+	}
+	return max(1, min(b.Count, 4, max(n, (len(b.Body)+(4<<20)-1)/(4<<20))))
+}
+
 type parallelWriter struct {
-	mu        sync.Mutex
-	pending   *[32]byte
-	confirmed map[[32]byte]bool
+	mu                          sync.Mutex
+	pending, uncertain          *[32]byte
+	pendingParts, pendingResent int
+	pendingReplay               bool
+	confirmed                   map[[32]byte]bool
 }
 
 func (c *ClickHouse) insertParts(ctx context.Context, b Bulk) error {
@@ -24,13 +38,8 @@ func (c *ClickHouse) insertParts(ctx context.Context, b Bulk) error {
 	// fixed boundaries so a retry cannot repackage a committed part.
 	rows := partRows
 	if b.Protected {
-		n := min(4, (b.Count+partRows-1)/partRows)
-		if len(b.Body) > 4<<20 {
-			n = min(4, max(n, (len(b.Body)+(4<<20)-1)/(4<<20)))
-		}
-		if n > 1 {
-			rows = (b.Count + n - 1) / n
-		}
+		n := partCount(b)
+		rows = (b.Count + n - 1) / n
 	}
 	if b.Count < 2*rows && (!b.Protected || b.Count <= rows) {
 		return c.InsertBulk(ctx, b)

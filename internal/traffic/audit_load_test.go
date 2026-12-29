@@ -152,6 +152,7 @@ func TestAuditLoad(t *testing.T) {
 	t.Logf("verified %d durable segments", ranges)
 	t.Logf("verified rows, IDs, original, reply, first, last: %s", raw)
 	verifyReceiptFields(t, ctx, db)
+	verifyPath(t, ctx, db)
 }
 func drainRate(ctx context.Context, c *Collector, db *ClickHouse, total int) error {
 	// Include a half-second ClickHouse pause before starting each drain.
@@ -214,12 +215,14 @@ func verifyOutage(t *testing.T, ctx context.Context, c *Collector, db *ClickHous
 		if err = offline.InsertParallel(ctx, b); err == nil {
 			t.Fatal("unexpected ACK")
 		}
-		time.Sleep(time.Second)
+		if os.Getenv("GFW_AUDIT_COMPRESS_TIME") != "1" {
+			time.Sleep(time.Second)
+		}
 	}
 	if err := drainRate(ctx, c, db, seconds*256); err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("recovered %d rows after %ds of refused connections", seconds*256, seconds)
+	t.Logf("recovered %d rows after %d refused connections, compressed=%t", seconds*256, seconds, os.Getenv("GFW_AUDIT_COMPRESS_TIME") == "1")
 }
 
 func verifyReceiptFields(t *testing.T, ctx context.Context, db *ClickHouse) {
@@ -256,4 +259,43 @@ func verifyReceiptFields(t *testing.T, ctx context.Context, db *ClickHouse) {
 		}
 	}
 	t.Log("verified identity, NULL vs zero, trace and verdict conflicts")
+}
+
+func verifyPath(t *testing.T, ctx context.Context, db *ClickHouse) {
+	run := strings.Repeat("b", 32)
+	now := time.Now().UnixMilli()
+	b := Bulk{}
+	add := func(id, kind, dir, tag string) {
+		if tag != "" {
+			tag = traceDigest([]byte(tag))
+		}
+		e := Event{At: now, EventID: run + "-" + id, Protocol: 6, Kind: kind, Direction: dir, Trace: tag}
+		if id == "5" || id == "p-8" || id == "6" {
+			e.SourcePort = 1234
+		}
+		b.Body = appendRow(b.Body, &e)
+		b.Count++
+	}
+	add("p-1", "packet", "original", "a")
+	add("1", "rule", "forward", "a")
+	add("2", "l7", "forward", "b")
+	add("v-1", "vpp", "wan", "b")
+	add("p-2", "packet", "reply", "b")
+	add("3", "rule", "forward", "b")
+	add("p-3", "packet", "reply", "")
+	add("p-4", "packet", "original", "c")
+	add("p-5", "packet", "original", "d")
+	add("4", "rule", "forward", "d")
+	add("p-6", "packet", "original", "e")
+	add("5", "rule", "forward", "e")
+	add("p-7", "packet", "original", "d")
+	add("p-8", "packet", "original", "a")
+	add("6", "rule", "forward", "a")
+	if err := db.InsertBulk(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	v, err := db.CheckPath(ctx, run, AuditWindow{First: 1, Last: 6, MinMS: now, MaxMS: now})
+	if err != nil || v != (PathReport{Packets: 6, TupleMismatch: 1, Rules: 1, SharedTrace: 2, VPP: 1, L7: 1, WrongDirection: 1, NoTrace: 1, MissingRule: 1, Ambiguous: 1}) {
+		t.Fatal(v, err)
+	}
 }

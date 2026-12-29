@@ -105,3 +105,85 @@ func TestSegmentPublicationRollback(t *testing.T) {
 		t.Fatal(err, b.Count, b.Protected)
 	}
 }
+
+func TestWorkerWALAtomic(t *testing.T) {
+	t.Setenv("GFW_PACKET_WAL", "workers")
+	c, path := testSpool(t)
+	dir := filepath.Dir(path)
+	if err := c.initFiles(dir); err != nil {
+		t.Fatal(err)
+	}
+	c.SetAuditReady(true)
+	ctx := t.Context()
+	batch := []Event{{At: 1, Kind: "vpp", EventID: "v-1", worker: 1}, {At: 2, Kind: "vpp", EventID: "v-2", worker: 1}, {At: 3, Kind: "vpp", EventID: "v-3", worker: 2}}
+	count := func(want int) {
+		t.Helper()
+		var allocated int64
+		if err := c.db.QueryRow("SELECT " + fileBytes).Scan(&allocated); err != nil || allocated != 4096*int64(want) {
+			t.Fatal(allocated, err)
+		}
+		files, err := filepath.Glob(filepath.Join(dir, "packet-*.wal"))
+		if err != nil || len(files) != want {
+			t.Fatal(files, err)
+		}
+	}
+	if _, err := c.db.Exec("CREATE TRIGGER broken BEFORE INSERT ON spool WHEN NEW.seq=3 BEGIN SELECT RAISE(FAIL,'io'); END"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.tryAppend(ctx, batch, true, 0); err == nil {
+		t.Fatal("partial commit")
+	}
+	count(0)
+	if _, err := c.db.Exec("DROP TRIGGER broken"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.appendBatch(ctx, batch, true); err != nil {
+		t.Fatal(err)
+	}
+	count(2)
+	b, err := c.ExportBulk(ctx)
+	if err != nil || !b.Protected || b.Count != 3 {
+		t.Fatal(err, b.Count)
+	}
+	if err = c.initFiles(dir); err != nil {
+		t.Fatal(err)
+	}
+	replay, err := c.ExportBulk(ctx)
+	if err != nil || !replay.Replay || !bytes.Equal(b.Body, replay.Body) {
+		t.Fatal(err)
+	}
+	for _, expected := range batch {
+		e, next, err := readRow(b.Body)
+		if err != nil || expected.EventID != e.EventID {
+			t.Fatal(e, err)
+		}
+		b.Body = next
+	}
+	if err = c.Ack(ctx, b.Cursor); err != nil {
+		t.Fatal(err)
+	}
+	count(0)
+}
+
+func TestAllocationMigration(t *testing.T) {
+	c, _ := testSpool(t)
+	if _, err := c.db.Exec("DROP TABLE packet_files; DROP TABLE packet_allocation; CREATE TABLE packet_files(tail INTEGER PRIMARY KEY,size INTEGER NOT NULL); INSERT INTO packet_files VALUES(1,1),(2,4096),(3,4097)"); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := c.db.Exec(fileSchema); err != nil {
+			t.Fatal(err)
+		}
+		var n int
+		if err := c.db.QueryRow("SELECT " + fileBytes).Scan(&n); err != nil || n != 16384 {
+			t.Fatal(n, err)
+		}
+	}
+	if _, err := c.db.Exec("DELETE FROM packet_files WHERE tail=3; UPDATE packet_files SET size=8193 WHERE tail=1"); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := c.db.QueryRow("SELECT " + fileBytes).Scan(&n); err != nil || n != 16384 {
+		t.Fatal(n, err)
+	}
+}

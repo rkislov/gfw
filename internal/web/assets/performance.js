@@ -251,6 +251,36 @@ const performanceView = (() => {
     labels.append(node('span','−2 мин'),node('span','−1 мин'),node('span','Сейчас'));
     box.append(legend,svg,labels);
   }
+  let auditGeneration=0, auditLoading=false;
+  async function auditStatus(){
+    if(auditLoading||document.hidden||$('page-accelerators').hidden||!$('login').hidden||!isAdmin())return;
+    const generation=auditGeneration;
+    const summary=$('dp-audit'), table=$('dp-audit-workers');
+    const active=()=>generation===auditGeneration&&$('login').hidden&&isAdmin();
+    const number=n=>Number.isFinite(n)?n.toLocaleString('ru-RU'):'—';
+    const card=(title,value,caption)=>{
+      const box=node('div');
+      box.append(node('small',title),node('strong',value),node('small',caption));
+      summary.append(box);
+    };
+    auditLoading=true;
+    try{
+      const state=await api('/traffic/status');
+      if(!active())return;
+      summary.replaceChildren();
+      table.replaceChildren();
+      const a=state.agent?.audit;
+      if(state.agent_error||!a){summary.textContent='Статус агента недоступен';return;}
+      card('Аудит FORWARD',a.ready?'Готов':'Не готов','Прямые / ответные с запуска · '+number(a.original)+' / '+number(a.reply));
+      card('Очередь ClickHouse',number(state.agent.queued),'Запись / подтверждение в секунду · '+number(state.agent.write_rate)+' / '+number(state.agent.ack_rate));
+      card('Отказы и потери',number(a.rejected)+' / '+number(a.kernel_drops),'Отказы записи / потери NFQUEUE с запуска');
+      card('Выход VPP',number(a.vpp_egress),'Запреты ACL / ошибки аудита · '+number(a.vpp_denied)+' / '+number(a.vpp_errors));
+      const rows=Object.entries(a.worker_details||{}).map(([id,d])=>[id,number(d.lan),number(d.wan),number(d.denied)]);
+      if(rows.length)grid(table,['Поток VPP','К LAN','К WAN','Из них отклонено'],rows);
+    }catch(e){
+      if(active()){summary.textContent='Состояние аудита недоступно';table.replaceChildren();}
+    }finally{auditLoading=false;}
+  }
   async function dataplane(){
     if(dpBusy||$('page-accelerators').hidden||!$('login').hidden||!isAdmin())return;
     dpBusy=true;
@@ -388,7 +418,14 @@ const performanceView = (() => {
   form.onsubmit=e=>{e.preventDefault();void https('PUT');};
   function page(name){
     clearInterval(dpTimer);
-    if(name==='accelerators'){transitZones();void hardware();void dataplane();dpTimer=setInterval(dataplane,5000);}
+    auditGeneration++;
+    $('dp-audit').replaceChildren();
+    $('dp-audit-workers').replaceChildren();
+    if(name==='accelerators'){
+      transitZones();void hardware();
+      const poll=()=>{void dataplane();void auditStatus();};
+      poll();dpTimer=setInterval(poll,5000);
+    }
     if(name==='tlsproxy')void https();
     if(name==='tlslog') $('tls-refresh').click();
     else {sessions=[];$('tls-rows').replaceChildren();}

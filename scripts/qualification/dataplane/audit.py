@@ -20,8 +20,8 @@ TRACE = os.getenv("GFW_TRACE_PROBES")=="1"
 DURATION = int(os.getenv("GFW_STREAM_SECONDS", "0"))
 PPS = int(os.getenv("GFW_STREAM_PPS", "256"))
 if DURATION:
-    if not (1 <= DURATION <= 86400 and 32 <= PPS <= 4096 and PROFILE == "udp" and not TRACE and not ACL):
-        raise ValueError("continuous run requires UDP without trace or ACL scale")
+    if not (1 <= DURATION <= 86400 and 32 <= PPS <= 4096 and PROFILE == "udp" and not TRACE):
+        raise ValueError("continuous run requires UDP without unique port probes")
 COUNT = DURATION * PPS if DURATION else 20000
 WINDOW = 32
 # IP lengths including the 20-byte IPv4 and 8-byte UDP headers.
@@ -331,7 +331,7 @@ def verify():
 
     if TRACE:
         required=int(os.environ["GFW_PATH"]!="linux")
-        wide=int(bool(ACL) and os.environ.get("GFW_MODULE_ACL")=="1")
+        wide=required
         # No aggregate cancellation: exactly one serial, one real matched
         # rule and (if enabled) one VPP egress per witness, per direction.
         trace=query(f"""SELECT count() AS witnesses,uniqExact(packet_id) AS unique_packets,

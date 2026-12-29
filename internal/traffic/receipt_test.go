@@ -110,3 +110,36 @@ func TestDecisionReceiptRejectsWrongVerdicts(t *testing.T) {
 		t.Fatal(err, inserts.Load())
 	}
 }
+
+func TestProtectedLostInsertResponse(t *testing.T) {
+	var inserts atomic.Int32
+	b := Bulk{Protected: true, Count: 1, Body: appendRow(nil, &Event{At: 1, Kind: "packet", Direction: "reply", EventID: strings.Repeat("a", 32) + "-p-1"})}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch {
+		case strings.HasPrefix(q.Get("query"), "INSERT"):
+			inserts.Add(1)
+			w.WriteHeader(503)
+		case q.Get("wanted_format") == "RowBinary":
+			w.Write([]byte{1, 0, 0, 0, 0, 0, 0, 0, 1})
+			w.Write(b.Body)
+		case q.Get("expected_format") == "RowBinary":
+			fmt.Fprint(w, `{"rows":1,"ids":1,"verified":1}`)
+		default:
+			t.Error("unexpected query")
+			w.WriteHeader(400)
+		}
+	}))
+	defer server.Close()
+	c := Connect(Destination{URL: server.URL})
+	defer c.Close()
+	if err := c.InsertParallel(t.Context(), b); err == nil {
+		t.Fatal("premature ACK")
+	}
+	if err := c.InsertParallel(t.Context(), b); err != nil {
+		t.Fatal(err)
+	}
+	if r := c.LastReceipt(); inserts.Load() != 1 || r == nil || !r.Replay || r.Parts != 0 || r.Resent != 0 {
+		t.Fatal(r, inserts.Load())
+	}
+}

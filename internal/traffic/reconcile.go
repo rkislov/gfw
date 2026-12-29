@@ -113,11 +113,16 @@ type AuditCheck struct {
 
 var runPattern = regexp.MustCompile("^[0-9a-f]{32}$")
 
+func validWindow(run string, w AuditWindow) bool {
+	return runPattern.MatchString(run) && w.First > 0 && w.Last >= w.First && w.Last-w.First < 2*auditSpan &&
+		w.MinMS > 0 && w.MaxMS >= w.MinMS && w.MaxMS <= 1<<63-2001
+}
+
 // CheckAudit compares a frozen serial range, even if traffic continues.
 // Never use FINAL: duplicates still awaiting merge are significant here.
 func (c *ClickHouse) CheckAudit(ctx context.Context, run string, w AuditWindow) (AuditCheck, error) {
 	var v AuditCheck
-	if !runPattern.MatchString(run) || w.First == 0 || w.Last < w.First || w.Last-w.First >= 2*auditSpan || w.MinMS <= 0 || w.MaxMS < w.MinMS {
+	if !validWindow(run, w) {
 		return v, errors.New("Нет диапазона пакетов для сверки с ClickHouse")
 	}
 	params := url.Values{"param_prefix": {run + "-p-"}, "param_low": {strconv.FormatUint(w.First, 10)}, "param_high": {strconv.FormatUint(w.Last, 10)}, "param_start": {strconv.FormatInt(w.MinMS, 10)}, "param_end": {strconv.FormatInt(w.MaxMS, 10)}, "max_threads": {"2"}, "max_execution_time": {"6"}, "max_bytes_to_read": {"536870912"}}

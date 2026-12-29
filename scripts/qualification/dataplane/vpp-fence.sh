@@ -70,15 +70,15 @@ for action,expected in [("no",(0,)),("timeout",(0,)),("slow",(0,1))]:
         c.settimeout(4)
         for side in expected:
             while True:
-                data = c.recv(16384)
-                assert data and len(data) % 48 == 0
-                ipv4 = [data[i:i+4] for i in range(0,len(data),48) if data[i+2]==4]
+                data = c.recv(32769)
+                assert data and len(data) % 128 == 0
+                ipv4 = [data[i:i+4] for i in range(0,len(data),128) if data[i+2]==4]
                 if ipv4: break
                 c.send(b'\x01')
-            assert ipv4 == [bytes((1,side,4,17))]
+            assert ipv4 == [bytes((3,side,4,17))]
             if action == "timeout":
                 c.settimeout(6)
-                assert c.recv(16384) == b"", "VPP did not fence the timed out socket"
+                assert c.recv(32769) == b"", "VPP did not fence the timed out socket"
                 continue
             if action == "slow" and side == 0:
                 time.sleep(1.25)
