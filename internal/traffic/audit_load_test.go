@@ -43,9 +43,19 @@ func TestAuditLoad(t *testing.T) {
 		width = 256
 	}
 	t.Logf("events per WAL commit: %d", width)
+	// Include the drain in delivered/s. Measure the continuous writer
+	// separately from the half-second stall used by the burst matrix.
+	continuous := os.Getenv("GFW_AUDIT_CONTINUOUS") == "1"
+	if continuous && os.Getenv("GFW_AUDIT_RATE_MATRIX") == "1" {
+		t.Fatal("continuous and matrix are separate scenarios")
+	}
 	type scenario struct{ mbps, length int }
 	cases := []scenario{{1000, 1500}, {10000, 1500}}
 	matrix := os.Getenv("GFW_AUDIT_RATE_MATRIX") == "1"
+	if continuous {
+		cases = []scenario{{6000, 1500}} // 500,000 rows/s offered over two seconds
+		t.Log("continuous writer, no artificial ClickHouse pause")
+	}
 	if matrix {
 		cases = nil
 		for _, size := range []int{64, 128, 512, 1500} {
@@ -67,7 +77,7 @@ func TestAuditLoad(t *testing.T) {
 		op, stop := context.WithCancel(ctx)
 		start := time.Now()
 		go func() {
-			uploaded <- drainRate(op, c, db, total)
+			uploaded <- drainRate(op, c, db, total, !continuous)
 		}()
 		var peak int
 		block := make([]Event, width)
@@ -155,12 +165,13 @@ func TestAuditLoad(t *testing.T) {
 	verifyPath(t, ctx, db)
 	verifyPacketLookup(t, ctx, db)
 }
-func drainRate(ctx context.Context, c *Collector, db *ClickHouse, total int) error {
-	// Include a half-second ClickHouse pause before starting each drain.
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(500 * time.Millisecond):
+func drainRate(ctx context.Context, c *Collector, db *ClickHouse, total int, pause bool) error {
+	if pause {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
 	for total > 0 {
 		// Wait before sealing the flight. Its size must not change after selection.
@@ -220,7 +231,7 @@ func verifyOutage(t *testing.T, ctx context.Context, c *Collector, db *ClickHous
 			time.Sleep(time.Second)
 		}
 	}
-	if err := drainRate(ctx, c, db, seconds*256); err != nil {
+	if err := drainRate(ctx, c, db, seconds*256, true); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("recovered %d rows after %d refused connections, compressed=%t", seconds*256, seconds, os.Getenv("GFW_AUDIT_COMPRESS_TIME") == "1")
@@ -308,6 +319,9 @@ func verifyPacketLookup(t *testing.T, ctx context.Context, db *ClickHouse) {
 	key := run + "-p-1"
 	add := func(id, kind, dir string, stamp int64) {
 		e := Event{EventID: run + "-" + id, At: at, Protocol: 17, Kind: kind, Direction: dir, KernelUS: stamp, Trace: traceDigest([]byte("repeat"))}
+		if id == "other-zone" {
+			e.Zone = 7
+		}
 		if err := db.InsertBulk(ctx, Bulk{Body: appendRow(nil, &e), Count: 1}); err != nil {
 			t.Fatal(err)
 		}
@@ -349,6 +363,15 @@ func verifyPacketLookup(t *testing.T, ctx context.Context, db *ClickHouse) {
 	if err != nil || report.StampMismatch != 1 || report.Ambiguous != 1 || report.Rules != 0 || report.RuleDeficit != 0 {
 		t.Fatal(report, err)
 	}
+	run = strings.Repeat("f", 32)
+	key = run + "-p-1"
+	add("p-1", "packet", "original", 100)
+	add("other-zone", "rule", "forward", 100)
+	check(1)
+	report, err = db.CheckPath(ctx, run, w)
+	if err != nil || report.FlowConflicts != 1 || report.KernelPairs != 0 || report.Rules != 0 || report.Ambiguous != 1 {
+		t.Fatal(report, err)
+	}
 	run = strings.Repeat("e", 32)
 	key = run + "-p-1"
 	add("p-1", "packet", "original", 100)
@@ -365,5 +388,5 @@ func verifyPacketLookup(t *testing.T, ctx context.Context, db *ClickHouse) {
 	}
 	add("v-2", "vpp", "wan", 0)
 	check(1)
-	t.Log("verified repeated headers, packet lookup, VPP ambiguity, reply mismatch and ambiguous kernel timestamp")
+	t.Log("verified zone conflict, repeated headers, packet lookup, VPP ambiguity, reply mismatch and ambiguous kernel timestamp")
 }

@@ -14,6 +14,8 @@ type WorkerStats struct {
 	Denied uint64 `json:"denied"`
 }
 type AuditStats struct {
+	Reloadable    bool                `json:"reloadable,omitempty"`
+	Reloads       uint64              `json:"reloads"`
 	RingFrames    uint64              `json:"ring_frames"`
 	RingRows      uint64              `json:"ring_rows"`
 	Rebinds       uint64              `json:"rebinds"`
@@ -32,6 +34,10 @@ type AuditStats struct {
 	KernelDrops   uint64              `json:"kernel_drops"`
 }
 type auditState struct {
+	// Owned by the sole NFQUEUE reader until it exits.
+	lastKernel, lastUser uint32
+
+	reloads                                    atomic.Uint64
 	ringFrames, ringRows                       atomic.Uint64
 	rebinds                                    atomic.Uint64
 	vppDenied                                  atomic.Uint64
@@ -46,10 +52,17 @@ type auditState struct {
 
 func (c *Collector) SetAuditReady(ready bool) { c.audit.ready.Store(ready) }
 func (c *Collector) AuditReady() bool         { return c != nil && c.audit.ready.Load() }
-func (c *Collector) AuditRebound()            { c.audit.rebinds.Add(1) }
-func (c *Collector) AuditError()              { c.audit.errors.Add(1) }
-func (c *Collector) AuditRejected()           { c.audit.rejected.Add(1) }
-func (c *Collector) AuditDrops(n uint64)      { c.audit.drops.Add(n) }
+func (c *Collector) AuditRebound() {
+	c.audit.lastKernel, c.audit.lastUser = 0, 0
+	c.audit.rebinds.Add(1)
+}
+func (c *Collector) AuditError()    { c.audit.errors.Add(1) }
+func (c *Collector) AuditRejected() { c.audit.rejected.Add(1) }
+func (c *Collector) SampleAuditDrops(kernel, user uint32) {
+	a := &c.audit
+	a.drops.Add(uint64(kernel-a.lastKernel) + uint64(user-a.lastUser))
+	a.lastKernel, a.lastUser = kernel, user
+}
 func (c *Collector) PacketAuditStats() AuditStats {
 	a := &c.audit
 	var workers map[int]uint64
@@ -65,7 +78,7 @@ func (c *Collector) PacketAuditStats() AuditStats {
 			details[i] = WorkerStats{LAN: lan, WAN: n - lan, Denied: min(n, a.denied[i].Load())}
 		}
 	}
-	return AuditStats{RingFrames: a.ringFrames.Load(), RingRows: a.ringRows.Load(), Rebinds: a.rebinds.Load(), WorkerDetails: details, Workers: workers, VPPDenied: a.vppDenied.Load(), VPPEgress: a.vppCommitted.Load(), VPPErrors: a.vppErrors.Load(), Ready: a.ready.Load(), Committed: a.committed.Load(), Rejected: a.rejected.Load(), Errors: a.errors.Load(), KernelDrops: a.drops.Load(), Original: a.original.Load(), Reply: a.reply.Load(), Batches: a.batches.Load()}
+	return AuditStats{Reloadable: c.handoff != nil, Reloads: a.reloads.Load(), RingFrames: a.ringFrames.Load(), RingRows: a.ringRows.Load(), Rebinds: a.rebinds.Load(), WorkerDetails: details, Workers: workers, VPPDenied: a.vppDenied.Load(), VPPEgress: a.vppCommitted.Load(), VPPErrors: a.vppErrors.Load(), Ready: a.ready.Load(), Committed: a.committed.Load(), Rejected: a.rejected.Load(), Errors: a.errors.Load(), KernelDrops: a.drops.Load(), Original: a.original.Load(), Reply: a.reply.Load(), Batches: a.batches.Load()}
 }
 func (c *Collector) CommitPackets(ctx context.Context, batch []Event) error {
 	if len(batch) == 0 {

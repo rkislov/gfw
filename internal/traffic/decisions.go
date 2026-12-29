@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime/multipart"
 	"net/url"
 	"strconv"
@@ -49,22 +50,23 @@ const receiptFields = `device,boot,namespace,at_ms,toString(kind),flow_id,zone,s
 func (c *ClickHouse) verifyDecisions(ctx context.Context, d *decisionSet) error {
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
-	part, err := writer.CreateFormFile("expected", "expected.bin")
+	_, err := writer.CreateFormFile("expected", "expected.bin")
 	if err != nil {
 		return err
 	}
-	if _, err = part.Write(d.data); err != nil {
-		return err
-	}
+	split := body.Len()
 	if err = writer.Close(); err != nil {
 		return err
 	}
+	// Allocate only the multipart envelope. The frozen RowBinary buffer
+	// remains immutable until every parallel verification has returned.
+	payload := io.MultiReader(bytes.NewReader(body.Bytes()[:split]), bytes.NewReader(d.data), bytes.NewReader(body.Bytes()[split:]))
 	params := url.Values{"expected_format": {"RowBinary"}, "expected_structure": {expectedSchema},
 		"param_start": {strconv.FormatInt(d.first, 10)}, "param_end": {strconv.FormatInt(d.last, 10)}, "max_threads": {"2"}, "max_execution_time": {"6"}}
 	raw, err := c.post(ctx, `SELECT count() AS rows, uniqExact(event_id) AS ids,
  countIf((event_id,`+receiptFields+`) IN (SELECT id,`+receiptFields+` FROM expected)) AS verified
  FROM gfw_traffic_v1 WHERE at_ms BETWEEN {start:Int64} AND {end:Int64}
- AND event_id IN (SELECT id FROM expected) FORMAT JSONEachRow`, &body, params, 4096, writer.FormDataContentType())
+ AND event_id IN (SELECT id FROM expected) FORMAT JSONEachRow`, payload, params, 4096, writer.FormDataContentType())
 	if err != nil {
 		return fmt.Errorf("сверка решений ClickHouse: %w", err)
 	}

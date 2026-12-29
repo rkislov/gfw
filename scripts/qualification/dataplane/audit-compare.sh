@@ -19,8 +19,8 @@ profile=${GFW_AUDIT_PROFILE:-smoke}
 size=${GFW_ACL_SIZE:-}
 case "$size" in
  "") ;;
- 2000|10000|50000|100000) test "$profile" != smoke || exit 2 ;;
- *) echo "Use GFW_ACL_SIZE=2000, 10000, 50000 or 100000" >&2;exit 2 ;;
+ 2000|5000|10000|50000|100000) test "$profile" != smoke || exit 2 ;;
+ *) echo "Use GFW_ACL_SIZE=2000, 5000, 10000, 50000 or 100000" >&2;exit 2 ;;
 esac
 limits=(--cpus=3 --memory=1g)
 case "$profile" in
@@ -32,7 +32,8 @@ case "$profile" in
   ;;
  *) echo "Unknown GFW_AUDIT_PROFILE: $profile" >&2;exit 2 ;;
 esac
-cp "$q/audit.sh" "$q/audit.py" "$lab"
+GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go build -o "$lab/gfw-agent" ./cmd/gfw-agent
+cp "$q/handoff.sh" "$q/audit.sh" "$q/audit.py" "$lab"
 GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go test -c -o "$lab/audit.test" "./$q"
 for path in ${GFW_AUDIT_PATHS:-linux vpp dpdk};do
  echo "path=$path"
@@ -48,7 +49,7 @@ for path in ${GFW_AUDIT_PATHS:-linux vpp dpdk};do
  docker run --rm --network "container:$db" "${limits[@]}" -e GFW_AUDIT_PROFILE="$profile" -e GFW_ACL_SIZE="$size" \
    --cap-add=NET_ADMIN --cap-add=SYS_ADMIN --cap-add=NET_RAW \
    -e GFW_STREAM_SECONDS="${GFW_STREAM_SECONDS:-0}" -e GFW_STREAM_PPS="${GFW_STREAM_PPS:-256}" \
-   -e GFW_TRACE_PROBES="${GFW_TRACE_PROBES:-0}" -e GFW_MODULE_ACL="${GFW_MODULE_ACL:-0}" -e GFW_TEST_NATIVE_PORT="${GFW_TEST_NATIVE_PORT:-}" -e GFW_PACKET_WAL="${GFW_PACKET_WAL:-sqlite}" -e GFW_PACKET_MIX="${GFW_PACKET_MIX:-0}" -e GFW_MULTI_WORKER="${GFW_MULTI_WORKER:-0}" -e GFW_AUDIT_LAB=isolated -v "$lab:/lab:ro" \
+   -e GFW_TRACE_PROBES="${GFW_TRACE_PROBES:-0}" -e GFW_MODULE_ACL="${GFW_MODULE_ACL:-0}" -e GFW_TEST_NATIVE_PORT="${GFW_TEST_NATIVE_PORT:-}" -e GFW_PACKET_WAL="${GFW_PACKET_WAL:-sqlite}" -e GFW_PACKET_MIX="${GFW_PACKET_MIX:-0}" -e GFW_MULTI_WORKER="${GFW_MULTI_WORKER:-0}" -e GFW_HANDOFF_ONLY="${GFW_HANDOFF_ONLY:-0}" -e GFW_AUDIT_LAB=isolated -v "$lab:/lab:ro" \
    --entrypoint /bin/bash "$image" /lab/audit.sh "$path"
  docker stop -t 2 "$db" >/dev/null
  db=

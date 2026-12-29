@@ -3,6 +3,7 @@ package agent
 import (
 	"encoding/json"
 	"net/http"
+	"os"
 	"strconv"
 
 	"github.com/rkislov/gfw/internal/traffic"
@@ -52,6 +53,11 @@ func registerTraffic(mux *http.ServeMux, m *Manager) {
 		if err != nil {
 			jsonResponse(w, 503, map[string]string{"error": "traffic spool unavailable"})
 			return
+		}
+		if s.Audit.Reloadable {
+			m.mu.Lock()
+			s.Audit.Reloadable = !m.auditReloading && m.dpi == nil && os.Getenv("GFW_VPP_AUDIT") != "1" && m.traffic.CanReload()
+			m.mu.Unlock()
 		}
 		if nft, ok := m.backend.(NFT); ok {
 			s.RateLimited = nft.trafficRateLimited()

@@ -2,6 +2,7 @@ package dataplane
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/rkislov/gfw/internal/policy"
@@ -36,22 +37,26 @@ func CompileInline(engine string, c policy.Config, s policy.Safety, rev int64) (
 		return InlinePlan{}, fmt.Errorf("неизвестный режим транзита")
 	}
 	plugins := "plugin default { disable } plugin af_packet_plugin.so { enable } plugin gfw_audit_plugin.so { enable }"
+	buffers := 8192
 	var dpdk strings.Builder
 	if engine == "dpdk" {
+		// Four virtual links can build up a backlog while a worker waits
+		// for its durable ACK. Give both memif endpoints 2^12 slots.
+		buffers = 32768
 		plugins += " plugin dpdk_plugin.so { enable } plugin memif_plugin.so { enable }"
 		dpdk.WriteString("dpdk { no-pci no-hugetlb")
 		p.Commands = append(p.Commands, "create memif socket id 1 filename /tmp/vpp-audit/dp.sock")
 		for i := range 4 {
-			fmt.Fprintf(&dpdk, " vdev net_memif%d,role=client,id=%d,socket=/tmp/vpp-audit/dp.sock,socket-abstract=no", i, i)
+			fmt.Fprintf(&dpdk, " vdev net_memif%d,role=client,id=%d,socket=/tmp/vpp-audit/dp.sock,socket-abstract=no,rsize=12", i, i)
 		}
 		// Rotate the WAN pair before bringing links up. VPP assigns queues
 		// round-robin at creation. Avoid moving live interrupt queues.
 		for _, i := range []int{0, 1, 3, 2} {
-			p.Commands = append(p.Commands, fmt.Sprintf("create interface memif id %d socket-id 1 master", i), fmt.Sprintf("set interface state memif1/%d up", i), fmt.Sprintf("set interface state Ethernet%d up", i))
+			p.Commands = append(p.Commands, fmt.Sprintf("create interface memif id %d socket-id 1 ring-size 4096 master", i), fmt.Sprintf("set interface state memif1/%d up", i), fmt.Sprintf("set interface state Ethernet%d up", i))
 		}
 		dpdk.WriteString(" }\n")
 	}
-	p.Startup = "unix { nodaemon cli-listen /tmp/audit.sock runtime-dir /tmp/vpp-audit }\ncpu { main-core 0 }\nbuffers { buffers-per-numa 8192 page-size default }\nplugins { " + plugins + " }\n" + dpdk.String()
+	p.Startup = "unix { nodaemon cli-listen /tmp/audit.sock runtime-dir /tmp/vpp-audit }\ncpu { main-core 0 }\nbuffers { buffers-per-numa " + strconv.Itoa(buffers) + " page-size default }\nplugins { " + plugins + " }\n" + dpdk.String()
 	pair := func(a, b string) {
 		p.Commands = append(p.Commands, "set interface l2 xconnect "+a+" "+b, "set interface l2 xconnect "+b+" "+a)
 	}

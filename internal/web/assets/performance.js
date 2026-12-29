@@ -202,7 +202,11 @@ const performanceView = (() => {
       dpJSON=payload;
       const plan=await api('/sysctl/dataplane/preview',{method:'POST',body:payload});
       if(dpJSON!==payload)return;
-      $('dp-plan').textContent=[plan.startup,...(plan.interfaces||[]),...plan.commands,
+      const placement=plan.rx?.length?[
+        'План DPDK · минимум '+plan.huge_pages_2m+' страниц по 2 МиБ на одном узле NUMA',
+        ...plan.rx.map(r=>'Поток '+r.worker+' · CPU '+r.cpu+' · RX на обоих портах '+r.queues.join(', ')), ''
+      ]:[];
+      $('dp-plan').textContent=[...placement,plan.startup,...(plan.interfaces||[]),...plan.commands,
         ...(plan.Bindings||[]).flatMap(b=>[b.Create,b.Attach]),...(plan.return_only?['gfw return-only '+plan.return_only]:[]),...(plan.Activate||[])].join('\n');
       $('dp-save').disabled=false;
     }catch(e){$('dp-plan').textContent=e.message;}
@@ -312,13 +316,17 @@ const performanceView = (() => {
       card('Очередь ClickHouse',number(state.agent.queued),'Запись / подтверждение в секунду · '+number(state.agent.write_rate)+' / '+number(state.agent.ack_rate));
       card('Отказы и потери',number(a.rejected)+' / '+number(a.kernel_drops),'Отказы записи / потери NFQUEUE с запуска');
       card('Выход VPP',number(a.vpp_egress),'Запреты ACL / ошибки аудита · '+number(a.vpp_denied)+' / '+number(a.vpp_errors));
+      if(a.reloadable||a.reloads)card('Перезагрузки сборщика',number(a.reloads||0),a.reloadable?'С сохранением очередей ядра':'Смена процесса сейчас недоступна');
       if(a.ring_frames)card('Общая память VPP',number(a.ring_rows)+' событий',number(a.ring_frames)+' блоков подтверждено на диске');
       if(state.sample){
         const {state:status,run,check,path,at_ms}=state.sample;
-        const verdict={paired:'Пакеты и правила совпали',errors:'Есть ошибки сбора',mismatch:'Есть расхождения',uncertain:'Есть неоднозначные связи',idle:'Нет наблюдений',pending:'Ожидание выгрузки',unavailable:'Сверка недоступна'};
+        const verdict={linux_paired:'Решения Linux подтверждены, связь с L7 и VPP неоднозначна',paired:'Пакеты и правила совпали',errors:'Есть ошибки сбора',mismatch:'Есть расхождения',uncertain:'Есть неоднозначные связи',idle:'Нет наблюдений',pending:'Ожидание выгрузки',unavailable:'Сверка недоступна'};
         const stale=Date.now()-at_ms>90000||run&&run!==state.agent.run;
         const details=[new Date(at_ms).toLocaleTimeString('ru')];
         if(check)details.push('ID '+number(check.ids)+' · пропуски / повторы '+number(check.missing)+' / '+number(check.duplicates));
+        if(path?.flow_conflicts)details.push('Разные соединения или зоны '+number(path.flow_conflicts));
+        if(path?.stamp_mismatch)details.push('Разное время ядра '+number(path.stamp_mismatch)+' · совпало по соединению '+number(path.flow_candidates));
+        if(path?.shared_trace)details.push('Повторяющиеся отпечатки '+number(path.shared_trace));
         if(path)details.push('По метке ядра '+number(path.kernel_pairs)+' из '+number(path.packets)+' · L7 '+number(path.l7)+' · VPP '+number(path.vpp));
         card('Автосверка диапазона',stale?'Данные устарели':verdict[status]||'Нет данных',details.join(' · '));
       }

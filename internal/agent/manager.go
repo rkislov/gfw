@@ -114,6 +114,8 @@ type Plan struct {
 	Warnings        []string      `json:"warnings"`
 }
 type Manager struct {
+	auditReloading bool
+
 	dpi          *l7.Engine
 	dpiRetry     time.Time
 	httpsConfig  *policy.Config

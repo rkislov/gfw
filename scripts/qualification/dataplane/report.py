@@ -16,7 +16,7 @@ def row(root, size, mode):
         return found[0]
 
     match(r"^--- PASS: TestInlineAudit ")
-    match(r"^verified Linux deny rules 2000$")
+    match(r"^verified Linux deny rules %d$" % (5000 if size == 5000 else 2000))
     match(r"NFLOG \d+, lost 0, invalid 0, overflow 0")
     if mode == "linux":
         match(r"replayed 20000 events, resumed transit")
@@ -29,20 +29,38 @@ def row(root, size, mode):
     match(r"^ACL coverage .*'ports': %d, 'wrong': 0}" % (size-1))
     elapsed = match(r"^echoes 20000 elapsed_s ([0-9.]+)")
     original, reply, total = map(int, match(
-        r"audit \{(?:RingFrames:\d+ RingRows:\d+ )?(?:Rebinds:\d+ WorkerDetails:map\[[^\]]*\] )?VPPDenied:\d+ Workers:map\[[^\]]*\] VPPEgress:\d+ VPPErrors:0 Original:(\d+) Reply:(\d+) Batches:[1-9]\d* Ready:true Committed:(\d+) Rejected:0 Errors:0 KernelDrops:0}"))
+        r"audit \{(?:Reloadable:(?:true|false) Reloads:\d+ )?(?:RingFrames:\d+ RingRows:\d+ )?(?:Rebinds:\d+ WorkerDetails:map\[[^\]]*\] )?VPPDenied:\d+ Workers:map\[[^\]]*\] VPPEgress:\d+ VPPErrors:0 Original:(\d+) Reply:(\d+) Batches:[1-9]\d* Ready:true Committed:(\d+) Rejected:0 Errors:0 KernelDrops:0}"))
     ch = ast.literal_eval(match(r"^ClickHouse (\{.*\})$"))
     if ("AssertionError" in log or "FAIL:" in log or original + reply != total or
             ch["packet", "original", "", "observed"] != original or
             ch["packet", "reply", "", "observed"] != reply):
         raise ValueError(f"{path}: audit mismatch")
-    return (size, mode, original, reply, total, elapsed)
+    if size == 5000:
+        if mode == "linux":
+            match(r"^--- PASS: TestLiveHandoff ")
+            match(r"reloads=3 rows=2400 original=1200 reply=1200 ")
+        if mode == "dpdk":
+            rings = re.findall(r"ring-size (\d+) int-fd", log)
+            if len(rings) < 8 or set(rings) != {"4096"}:
+                raise ValueError(f"{path}: unexpected memif capacity")
+        match(r"^Per-packet path .*'witnesses': 40000, 'unique_packets': 40000, 'bad': 0}")
+        match(r"^DNS coverage .*'flows': 20000, 'packets': 20000, 'bad': 0}")
+        match(r"^Firewall tuple mismatches .*'mismatches': 0}")
+    exact, ambiguous = "—", "—"
+    if " paths {" in log or size == 5000:
+        fields = dict(re.findall(r"(\w+):(\d+)", match(r" paths \{([^}]+)}")))
+        exact, ambiguous = int(fields["KernelPairs"]), int(fields["Ambiguous"])
+        if size == 5000 and (exact + ambiguous != total or int(fields["Packets"]) != total):
+            raise ValueError(f"{path}: incomplete path report")
+    return (size, mode, original, reply, total, exact, ambiguous, elapsed)
 
 
 def main():
+    sizes = [int(arg) for arg in sys.argv[2:]] or (2000, 10000, 50000, 100000)
     rows = [row(Path(sys.argv[1]), size, mode)
-            for size in (2000, 10000, 50000, 100000) for mode in ("linux", "vpp", "dpdk")]
-    print("| Правил | Путь | Прямые | Ответные | В ClickHouse | Время UDP, с |")
-    print("|---:|:---|---:|---:|---:|---:|")
+            for size in sizes for mode in ("linux", "vpp", "dpdk")]
+    print("| Правил | Путь | Прямые | Ответные | В ClickHouse | По метке ядра | Неоднозначно | Время UDP, с |")
+    print("|---:|:---|---:|---:|---:|---:|---:|---:|")
     for record in rows:
         print("| " + " | ".join(map(str, record)) + " |")
     print()

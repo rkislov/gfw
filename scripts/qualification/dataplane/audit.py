@@ -13,7 +13,7 @@ import urllib.request
 PROFILE = os.getenv("GFW_AUDIT_PROFILE", "smoke")
 DNS = PROFILE == "dns"
 PORT = 53 if DNS else 9000
-PRIMARY = 2000 if PROFILE in ("dns", "udp") else 0
+PRIMARY = (5000 if os.getenv('GFW_ACL_SIZE') == '5000' else 2000) if PROFILE in ("dns", "udp") else 0
 ACL = int(os.getenv("GFW_ACL_SIZE") or 0)
 SCALE = ACL - 1 if ACL else 0
 TRACE = os.getenv("GFW_TRACE_PROBES")=="1"
@@ -221,6 +221,16 @@ def verify():
         if "comment" in rule:
             counts[rule["comment"]] = next(x["counter"]["packets"] for x in rule["expr"] if "counter" in x)
     print("independent counters", counts)
+    if ACL == 5000:
+        sent = {}
+        for side in ("lan", "wan"):
+            state = json.loads(subprocess.check_output([
+                "ip", "netns", "exec", side, "nft", "-j", "list", "table", "inet", "audit_source"]))
+            sent[side], = [expr["counter"]["packets"] for entry in state["nftables"]
+                           for expr in entry.get("rule", {}).get("expr", []) if "counter" in expr]
+        print("UDP at origin", sent)
+        assert sent == {"lan": PRIMARY + SCALE + COUNT + 2, "wan": COUNT}
+        assert sent["lan"] == counts["primary"] + counts["scale"] + counts["echo"] + counts["denied"]
     assert counts["scale_snat"] == SCALE and counts["primary_leaks"] == 0
     assert counts["default_syn"] == 1 and counts["sdwan_syn"] == 2, "SD-WAN selection"
     assert counts["echo"] == COUNT + 1 and counts["denied"] == 1
@@ -289,7 +299,7 @@ def verify():
     assert all(int(r["n"]) == 1 and r["action"] == "drop" for r in checks)
     print("verified Linux deny rules", len(checks))
     wrong=query("""SELECT count() AS n FROM gfw_traffic_v1 WHERE proto=17
-        AND dst='198.51.100.2' AND dport BETWEEN 60000 AND 61999 AND
+        AND dst='198.51.100.2' AND dport BETWEEN 60000 AND 64999 AND
         (kind='vpp' OR (kind='rule' AND (direction!='forward' OR action!='drop'
          OR rule!=concat('scale',leftPad(toString(dport-60000),4,'0')))))""")[0]
     assert int(wrong['n'])==0, wrong

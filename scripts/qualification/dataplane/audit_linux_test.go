@@ -65,7 +65,11 @@ func TestInlineAudit(t *testing.T) {
 		allow.L7 = &l7.Policy{Unknown: "log", Groups: []l7.Group{{Name: "Network", Apps: []string{"DNS", "QUIC", "HTTP", "TLS"}, Action: "log"}}}
 		stream.L7 = allow.L7
 		// Independent, non-overlapping Linux denies also run with VPP ACLs.
-		for i := range 2000 {
+		limit := 2000
+		if os.Getenv("GFW_ACL_SIZE") == "5000" {
+			limit = 5000
+		}
+		for i := range limit {
 			r := deny
 			r.ID = fmt.Sprintf("scale%04d", i)
 			r.Name = r.ID
@@ -112,7 +116,7 @@ func TestInlineAudit(t *testing.T) {
 table inet lab_ips {
  chain reference {
   type filter hook forward priority -10; policy accept;
-  iifname "lan0" oifname "wan0" udp dport 60000-61999 counter comment "primary"
+  iifname "lan0" oifname "wan0" udp dport 60000-64999 counter comment "primary"
   iifname "lan0" oifname "wan0" udp dport 10000-59999 counter comment "scale"
   iifname "lan0" oifname "wan0" udp dport 9001 counter comment "denied"
   iifname "lan0" oifname "wan0" udp dport {%d,9002} counter comment "echo"
@@ -131,7 +135,7 @@ table inet lab_ips {
  chain translated {
   type filter hook postrouting priority 105; policy accept;
   oifname "wan0" ip saddr 198.51.100.1 udp dport 10000-59999 counter comment "scale_snat"
-  oifname "wan0" ip saddr 198.51.100.1 udp dport 60000-61999 counter comment "primary_leaks"
+  oifname "wan0" ip saddr 198.51.100.1 udp dport 60000-64999 counter comment "primary_leaks"
  }
  chain passed {
   type filter hook forward priority 20; policy accept;

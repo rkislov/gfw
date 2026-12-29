@@ -30,3 +30,6 @@ func (a CPUAllocation) WorkerBudget(quota int) int {
 	}
 	return max(1, quota-1)
 }
+
+// InheritedCPUs reports an already restricted affinity after audit exec.
+func InheritedCPUs() CPUAllocation { return CPUAllocation{Workers: allowedCPUs()} }

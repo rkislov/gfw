@@ -200,6 +200,13 @@ func TestRXPlacement(t *testing.T) {
 
 func TestLivePins(t *testing.T) {
 	threads := "0 vpp_main 66 other (0) 1\n1 vpp_wk_0 workers 69 other (0) 2\n2 vpp_wk_1 workers 70 other (0) 3"
+	swapped := func(path string) ([]byte, error) {
+		cpu := map[string]string{"/proc/66/status": "1", "/proc/69/status": "3", "/proc/70/status": "2"}[path]
+		return []byte("Cpus_allowed_list: " + cpu), nil
+	}
+	if verifyPins(threads, 1, []int{3, 2}, swapped) == nil {
+		t.Fatal("swapped RX workers")
+	}
 	for _, mask := range []string{"3", "2", "0", "2-3", "", "1,3"} {
 		read := func(path string) ([]byte, error) {
 			cpu := map[string]string{"/proc/66/status": "1", "/proc/69/status": "2", "/proc/70/status": mask}[path]

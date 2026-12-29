@@ -96,6 +96,10 @@ func auditMux(m *Manager) *http.ServeMux {
 		}
 		m.mu.Lock()
 		defer m.mu.Unlock()
+		if m.auditReloading {
+			http.Error(w, "reloading", 503)
+			return
+		}
 		if err := m.applyBindings(set); err != nil {
 			jsonResponse(w, 503, map[string]string{"error": err.Error()})
 			return
@@ -110,7 +114,16 @@ func RunAuditService(ctx context.Context, dir, socket string) error {
 	if err != nil {
 		return err
 	}
-	defer c.Close()
+	return serveAudit(ctx, c, socket, nil, nil)
+}
+func serveAudit(ctx context.Context, c *traffic.Collector, socket string, reload <-chan os.Signal, replace func(*Manager, func() error) (bool, error)) error {
+	var err error
+	consumed := false
+	defer func() {
+		if !consumed {
+			c.Close()
+		}
+	}()
 	m := &Manager{traffic: c, backend: NFT{Path: "/usr/sbin/nft"}, now: time.Now}
 	defer m.StopQueues()
 	if err = m.ensureAudit(); err != nil {
@@ -153,13 +166,20 @@ func RunAuditService(ctx context.Context, dir, socket string) error {
 	}
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ln) }()
-	select {
-	case <-ctx.Done():
-		return srv.Shutdown(context.Background())
-	case err := <-done:
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
+	for {
+		select {
+		case <-reload:
+			consumed, err = replace(m, func() error { return srv.Shutdown(context.Background()) })
+			if consumed {
+				return err
+			}
+		case <-ctx.Done():
+			return srv.Shutdown(context.Background())
+		case err := <-done:
+			if errors.Is(err, http.ErrServerClosed) {
+				return nil
+			}
+			return err
 		}
-		return err
 	}
 }

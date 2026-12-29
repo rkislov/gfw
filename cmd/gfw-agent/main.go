@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/rkislov/gfw/internal/agentclient"
 	"github.com/rkislov/gfw/internal/identity"
 	"github.com/rkislov/gfw/internal/tuning"
 	"io"
@@ -40,13 +41,63 @@ import (
 	"github.com/rkislov/gfw/internal/xdpguard"
 )
 
+func reloadAudit(pidText string) error {
+	pid, err := strconv.Atoi(pidText)
+	if err != nil || pid <= 1 {
+		return errors.New("invalid collector PID")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+	read := func() (traffic.Status, error) {
+		var s traffic.Status
+		err := agentclient.Call(ctx, "/run/gfw-audit/control.sock", "GET", "/v1/traffic/status", nil, &s)
+		return s, err
+	}
+	before, err := read()
+	if err != nil {
+		return err
+	}
+	if !before.Audit.Reloadable || !before.Audit.Ready || !before.NFLOG || !before.Conntrack || before.Run == "" {
+		return errors.New("collector not ready for handoff")
+	}
+	if err = syscall.Kill(pid, syscall.SIGHUP); err != nil {
+		return err
+	}
+	for ctx.Err() == nil {
+		time.Sleep(100 * time.Millisecond)
+		after, err := read()
+		if err != nil {
+			continue
+		}
+		if after.Run != before.Run {
+			return errors.New("collector restarted without handoff")
+		}
+		if after.Audit.Ready && after.NFLOG && after.Conntrack && after.Audit.Reloads > before.Audit.Reloads {
+			return nil
+		}
+	}
+	return errors.New("audit handoff not confirmed, inspect gfw-audit journal")
+}
+
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "audit-reload" {
+		if err := reloadAudit(os.Args[2]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "audit" {
-		cpus := tuning.ReservePanelCPU()
+		// Exec inherits the already reserved worker mask.
+		var cpus tuning.CPUAllocation
+		if os.Getenv("GFW_NETLINK_HANDOFF_V1") == "" {
+			cpus = tuning.ReservePanelCPU()
+		} else {
+			cpus = tuning.InheritedCPUs()
+		}
 		slog.Info("audit CPU allocation", "workers", cpus.Workers, "warning", cpus.Warning)
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
-		if err := agent.RunAuditService(ctx, "/var/lib/gfw-agent/traffic", "/run/gfw-audit/control.sock"); err != nil {
+		if err := agent.RunManagedAudit(ctx, "/var/lib/gfw-agent/traffic", "/run/gfw-audit/control.sock", "/usr/sbin/gfw-agent"); err != nil {
 			log.Fatal(err)
 		}
 		return

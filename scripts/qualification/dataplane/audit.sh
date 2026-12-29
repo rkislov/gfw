@@ -81,9 +81,19 @@ NFT
  wait "$worker"
  nft list counter inet fault_lab passed |grep 'packets 17 '
  nft delete table inet fault_lab
+ python3 -I -c 'import urllib.request;urllib.request.urlopen("http://127.0.0.1:8123/",b"CREATE DATABASE handoff").read()'
+ bash /lab/handoff.sh
+ if [ "${GFW_HANDOFF_ONLY:-}" = 1 ];then exit 0;fi
 fi
 /lab/audit.test -test.timeout 25h -test.run '^TestInlineAudit$' -test.v >/tmp/collector.log 2>&1 & collector=$!
 dump_failure(){
+ if [ -S /tmp/audit.sock ];then
+  for query in "show errors" "show interface" "show memif" "show buffers";do
+   timeout 3 vppctl -s /tmp/audit.sock "$query" || true
+  done
+ fi
+ for side in lan wan;do ip netns exec "$side" nft list table inet audit_source || true;done
+ ip -s link show lan0 || true
  tail -30 /tmp/vpp.log 2>/dev/null || true
  ip -s link show wan0 || true
  ip -s neigh show dev wan0 || true
@@ -127,6 +137,8 @@ if [ "$1" = dpdk ];then
   sleep .1
  done
  test "$ready" = 4 || { ctl show hardware-interfaces; exit 1; }
+ ctl show memif |tee /tmp/rings
+ awk '/ring-size / {n++; if ($0 !~ /ring-size 4096 /) bad++} END {exit (n<8 || bad)}' /tmp/rings
 fi
 if [ "${GFW_MULTI_WORKER:-0}" = 1 ]; then
  ctl show threads | tee /tmp/threads
@@ -209,6 +221,20 @@ if [ "$1" != linux ];then
  while read -r -a command;do ctl "${command[@]}";done </tmp/activate.cli
  ctl clear errors
  ctl clear interfaces
+fi
+# Count probes at each origin before a packet can be lost on the way
+# to Linux FORWARD. No retries or filtering on the sending side.
+if [ "${GFW_ACL_SIZE:-}" = 5000 ];then
+ for side in lan wan;do
+  ip netns exec "$side" nft -f - <<'NFT'
+table inet audit_source {
+ chain sent {
+  type filter hook output priority filter; policy accept;
+  meta nfproto ipv4 meta l4proto udp counter
+ }
+}
+NFT
+ done
 fi
 ip netns exec wan python3 -I -u /lab/audit.py server & server=$!
 for i in {1..50};do [ ! -f /tmp/listening ] || break;sleep .05;done

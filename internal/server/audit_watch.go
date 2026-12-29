@@ -26,8 +26,12 @@ func sampleState(st traffic.Status, c traffic.AuditCheck, p traffic.PathReport) 
 	if !c.Matched || !c.DirectionsChecked || !c.DirectionsMatch || p.Packets == 0 || p.Packets != c.Rows || p.RuleDeficit != 0 || p.RuleSurplus != 0 || p.WrongDirection != 0 || p.TupleMismatch != 0 || p.MissingRule != 0 || p.FlowConflicts != 0 {
 		return "mismatch"
 	}
-	if p.Ambiguous != 0 || p.NoTrace != 0 || p.Rules != p.Packets || p.KernelPairs != p.Packets || p.SharedTrace != 0 {
+	if p.Ambiguous != 0 || p.NoTrace != 0 || p.Rules != p.Packets || p.KernelPairs != p.Packets {
 		return "uncertain"
+	}
+	// Shared headers only limit attribution to other hooks.
+	if p.SharedTrace != 0 {
+		return "linux_paired"
 	}
 	return "paired"
 }

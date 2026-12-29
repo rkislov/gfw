@@ -85,6 +85,15 @@ func (c *ClickHouse) insertIndexed(ctx context.Context, b Bulk, offsets []int) e
 	}
 	var wg sync.WaitGroup
 	issues := make([]error, len(parts))
+	// Protected retries query missing rows from ClickHouse. Do not retain
+	// per-part hashes or reuse unrelated acknowledgements across flights.
+	if b.Protected {
+		for i, part := range parts {
+			wg.Go(func() { issues[i] = c.InsertBulk(ctx, part) })
+		}
+		wg.Wait()
+		return errors.Join(issues...)
+	}
 	keys := make([][32]byte, len(parts))
 	for i, part := range parts {
 		key := sha256.Sum256(part.Body)

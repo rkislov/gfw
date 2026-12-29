@@ -31,14 +31,21 @@ type Route struct {
 	Prefix string `json:"prefix"`
 	Via    string `json:"via"`
 }
+type RXAssignment struct {
+	Worker int   `json:"worker"`
+	CPU    int   `json:"cpu"`
+	Queues []int `json:"queues"`
+}
 type Plan struct {
-	ReturnOnly string    `json:"return_only,omitempty"`
-	Bindings   []ACLStep `json:",omitempty"`
-	Activate   []string  `json:",omitempty"`
-	Startup    string    `json:"startup"`
-	Interfaces []string  `json:"interfaces"`
-	Commands   []string  `json:"commands"`
-	Ports      [2]string `json:"ports"`
+	RX          []RXAssignment `json:"rx,omitempty"`
+	HugePages2M int            `json:"huge_pages_2m,omitempty"`
+	ReturnOnly  string         `json:"return_only,omitempty"`
+	Bindings    []ACLStep      `json:",omitempty"`
+	Activate    []string       `json:",omitempty"`
+	Startup     string         `json:"startup"`
+	Interfaces  []string       `json:"interfaces"`
+	Commands    []string       `json:"commands"`
+	Ports       [2]string      `json:"ports"`
 }
 
 func validIP(ip netip.Addr) bool { return ip.Is4() && ip.IsGlobalUnicast() && !ip.IsLoopback() }

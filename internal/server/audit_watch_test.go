@@ -18,7 +18,10 @@ func TestSampleState(t *testing.T) {
 	}
 	want("paired")
 	p.SharedTrace = 1
+	want("linux_paired")
+	p.KernelPairs--
 	want("uncertain")
+	p.KernelPairs++
 	p.SharedTrace = 0
 	p.FlowConflicts = 1
 	want("mismatch")

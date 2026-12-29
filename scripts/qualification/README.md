@@ -128,3 +128,7 @@ GFW_QUALIFICATION_LAB=1 python3 scripts/qualification/upgrade-auth.py /packages/
 ## Строгий аудит dev.166
 
 [Порядок запуска и измеренные результаты](../../docs/dev166.md). Для проверки общей памяти пересоберите модуль VPP и используйте сборщик этой версии. В `fabric.sh` проверяется условие «Только ответы», в `vpp-fence.sh` проверяются ответы на дескрипторы слотов. Нагрузочные тесты запускайте последовательно.
+
+## Строгий аудит dev.172
+
+[Подготовка, результаты и ограничения](../../docs/dev172.md). Для виртуального стенда используйте `bash scripts/qualification/dataplane/audit-strict.sh dist/audit-virtual-172 virtual`. В отчёте отдельно проверяйте неоднозначные пары и число записей по направлениям. Для теста смены процесса без запуска профиля Suricata задайте `GFW_HANDOFF_ONLY=1 GFW_AUDIT_PATHS=linux` при запуске `audit-compare.sh`.

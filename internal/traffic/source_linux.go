@@ -49,19 +49,47 @@ func (c *Collector) source(ctx context.Context, logging bool) {
 }
 
 func (c *Collector) receive(ctx context.Context, logging bool) error {
-	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_NETFILTER)
-	if err != nil {
+	fd := -1
+	h := c.handoff
+	var logSeq uint32
+	var seenSeq bool
+	if h != nil {
+		if logging {
+			fd, h.Log = h.Log, -1
+			logSeq, seenSeq = h.LogSeq, h.Seen
+		} else {
+			fd, h.CT = h.CT, -1
+		}
+	}
+	inherited := fd >= 0
+	var err error
+	if !inherited {
+		fd, err = unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_NETFILTER)
+		if err != nil {
+			return err
+		}
+	}
+	bound := false
+	defer func() {
+		if bound && ctx.Err() != nil && h != nil && h.saving.Load() {
+			if logging {
+				h.Log, h.LogSeq, h.Seen = fd, logSeq, seenSeq
+			} else {
+				h.CT = fd
+			}
+			return
+		}
+		unix.Close(fd)
+	}()
+	timeout := unix.Timeval{Sec: 1}
+	if err = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &timeout); err != nil {
 		return err
 	}
-	defer unix.Close(fd)
-	if err = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Sec: 1}); err != nil {
-		return err
-	}
-	// A burst of conntrack expirations can coincide with a large NFLOG
-	// flush. Size each socket locally; do not modify host-wide sysctls.
-	const burst = 64 << 20
-	if unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, burst) != nil {
-		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, burst)
+	if !inherited {
+		const burst = 64 << 20
+		if unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, burst) != nil {
+			_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, burst)
+		}
 	}
 	loss := &c.conntrackLoss
 	if logging {
@@ -72,19 +100,29 @@ func (c *Collector) receive(ctx context.Context, logging bool) error {
 	if !logging {
 		sa.Groups = 7
 	}
-	if err = unix.Bind(fd, sa); err != nil {
+	if !inherited {
+		err = unix.Bind(fd, sa)
+	}
+	if err != nil {
 		return err
 	}
 	var early [][]byte
 	if logging {
 		withConntrack := true
-		err = bindLog(fd, withConntrack, &early)
+		if inherited {
+			withConntrack = h.WithCT
+		} else {
+			err = bindLog(fd, withConntrack, &early)
+		}
 		if errors.Is(err, unix.EOPNOTSUPP) {
 			withConntrack = false
 			err = bindLog(fd, withConntrack, &early)
 		}
 		if err != nil {
 			return fmt.Errorf("NFLOG: %w", err)
+		}
+		if h != nil {
+			h.WithCT = withConntrack
 		}
 		c.nflogConntrack.Store(withConntrack)
 		c.note(nflogIssue, nil)
@@ -96,24 +134,33 @@ func (c *Collector) receive(ctx context.Context, logging bool) error {
 		c.conntrack.Store(true)
 		defer c.conntrack.Store(false)
 	}
+	if h != nil {
+		if err = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Usec: 25000}); err != nil {
+			return err
+		}
+	}
 	buffer := make([]byte, 256<<10)
-	var logSeq uint32
-	seenSeq := false
-	var snapshotSeq uint32
-	var snapshotPending bool
-	var snapshotCount int
-	var lastSnapshot, nextSnapshot time.Time
-	for ctx.Err() == nil {
+	bound = true
+	// A dump can span exec. Keep its sequence and budget so remaining
+	// responses are not interpreted as new conntrack notifications.
+	var dump snapshotState
+	if !logging && h != nil {
+		if inherited {
+			dump = h.Snapshot
+		}
+		defer func() { h.Snapshot = dump }()
+	}
+	for ctx.Err() == nil || len(early) > 0 {
 		now := time.Now()
-		if !logging && !now.Before(nextSnapshot) {
-			if snapshotPending {
+		if !logging && !now.Before(dump.Next) {
+			if dump.Pending {
 				c.incompleteSnapshots.Add(1)
 			}
-			snapshotSeq++
-			snapshotCount = 0
-			lastSnapshot, nextSnapshot = now, now.Add(5*time.Minute)
-			snapshotPending = requestSnapshot(fd, snapshotSeq) == nil
-			if !snapshotPending {
+			dump.Seq++
+			dump.Count = 0
+			dump.Last, dump.Next = now, now.Add(5*time.Minute)
+			dump.Pending = requestSnapshot(fd, dump.Seq) == nil
+			if !dump.Pending {
 				c.incompleteSnapshots.Add(1)
 			}
 		}
@@ -135,7 +182,7 @@ func (c *Collector) receive(ctx context.Context, logging bool) error {
 			reportLoss(1)
 			seenSeq = false
 			if !logging {
-				nextSnapshot = lastSnapshot.Add(30 * time.Second)
+				dump.Next = dump.Last.Add(30 * time.Second)
 			}
 			continue
 		}
@@ -151,13 +198,13 @@ func (c *Collector) receive(ctx context.Context, logging bool) error {
 			continue
 		}
 		for _, m := range messages {
-			snapshot := !logging && snapshotPending && m.Header.Seq == snapshotSeq
+			snapshot := !logging && dump.Pending && m.Header.Seq == dump.Seq
 			if snapshot && (m.Header.Type == unix.NLMSG_DONE || m.Header.Type == unix.NLMSG_ERROR) {
-				if snapshotCount > snapshotLimit || m.Header.Flags&unix.NLM_F_DUMP_INTR != 0 ||
+				if dump.Count > snapshotLimit || m.Header.Flags&unix.NLM_F_DUMP_INTR != 0 ||
 					m.Header.Type == unix.NLMSG_ERROR || len(m.Data) >= 4 && binary.NativeEndian.Uint32(m.Data) != 0 {
 					c.incompleteSnapshots.Add(1)
 				}
-				snapshotPending = false
+				dump.Pending = false
 				continue
 			}
 			if len(m.Data) < 4 {
@@ -175,7 +222,7 @@ func (c *Collector) receive(ctx context.Context, logging bool) error {
 					seenSeq, logSeq = true, current
 				}
 				if event, ok := c.parseLog(attrs, at); ok {
-					if c.AuditReady() && (event.Direction == "forward" || event.Direction == "reply" || event.Direction == "nat") {
+					if (c.AuditReady() || h != nil) && (event.Direction == "forward" || event.Direction == "reply" || event.Direction == "nat") {
 						event.Trace = HeaderTrace(attrs[9])
 						event.SetKernelStamp(attrs[3])
 						// Compare the tuple at FORWARD, including DNAT. The separate
@@ -196,8 +243,8 @@ func (c *Collector) receive(ctx context.Context, logging bool) error {
 				kind := "update"
 				switch {
 				case snapshot:
-					snapshotCount++
-					if snapshotCount > snapshotLimit {
+					dump.Count++
+					if dump.Count > snapshotLimit {
 						continue
 					}
 					kind = "snapshot"
@@ -220,6 +267,13 @@ func (c *Collector) receive(ctx context.Context, logging bool) error {
 		}
 	}
 	return nil
+}
+
+type snapshotState struct {
+	Seq        uint32
+	Count      int
+	Pending    bool
+	Last, Next time.Time
 }
 
 const snapshotLimit = 1024

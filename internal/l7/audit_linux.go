@@ -30,6 +30,9 @@ func StartAnnotatedAudit(c *traffic.Collector, annotate func(*traffic.Event)) (f
 		if err := c.WaitForNFLOG(ready); err != nil {
 			return -1, errors.New("NFLOG не подтвердил готовность службы аудита")
 		}
+		if fd := c.TakeAuditFD(); fd >= 0 {
+			return fd, nil
+		}
 		return openQueue(AuditQueue, &pending)
 	}
 	fd, err := bind(context.Background())
@@ -42,8 +45,11 @@ func StartAnnotatedAudit(c *traffic.Collector, annotate func(*traffic.Event)) (f
 	go func() {
 		defer close(done)
 		for {
-			_ = auditLoop(ctx, fd, c, annotate, &pending)
+			loopErr := auditLoop(ctx, fd, c, annotate, &pending)
 			c.SetAuditReady(false)
+			if loopErr == nil && ctx.Err() != nil && c.KeepAuditFD(fd) {
+				return
+			}
 			unix.Close(fd)
 			if ctx.Err() != nil {
 				return
@@ -78,11 +84,8 @@ func auditLoop(ctx context.Context, fd int, c *traffic.Collector, annotate func(
 	var ids [maxBatch]uint32
 	var verdicts [256 * 32]byte
 	batch := make([]traffic.Event, maxBatch)
-	// Each newly bound socket has fresh 32-bit counters. Keep the collector
-	// totals across worker restarts and handle wrap on either counter.
-	var kernelDrops, userDrops uint32
 	next := time.Now()
-	for ctx.Err() == nil {
+	for ctx.Err() == nil || len(*pending) > 0 {
 		if !time.Now().Before(next) {
 			if data, err := os.ReadFile("/proc/net/netfilter/nfnetlink_queue"); err == nil {
 				for _, line := range strings.Split(string(data), "\n") {
@@ -91,8 +94,7 @@ func auditLoop(ctx context.Context, fd int, c *traffic.Collector, annotate func(
 						a, ea := strconv.ParseUint(f[5], 10, 32)
 						b, eb := strconv.ParseUint(f[6], 10, 32)
 						if ea == nil && eb == nil {
-							c.AuditDrops(uint64(uint32(a)-kernelDrops) + uint64(uint32(b)-userDrops))
-							kernelDrops, userDrops = uint32(a), uint32(b)
+							c.SampleAuditDrops(uint32(a), uint32(b))
 						}
 					}
 				}
@@ -177,7 +179,7 @@ func auditLoop(ctx context.Context, fd int, c *traffic.Collector, annotate func(
 		if size == 0 {
 			continue
 		}
-		pass := c.CommitPackets(ctx, batch[:size]) == nil
+		pass := c.CommitPackets(context.WithoutCancel(ctx), batch[:size]) == nil
 		for start := 0; start < size; start += 256 {
 			var err error
 			messages := auditVerdicts(verdicts[:], ids[start:min(start+256, size)], pass)

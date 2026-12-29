@@ -182,6 +182,7 @@ func (e exposition) health(s *monitorMetrics, now time.Time) {
 		e.set("traffic_evicted_total", t.Evicted)
 		a := t.Audit
 		e.set("audit_ready", a.Ready)
+		e.set("audit_reloads_total", a.Reloads)
 		e.set("audit_committed_total", a.Original, "direction", "original")
 		e.set("audit_committed_total", a.Reply, "direction", "reply")
 		e.set("audit_rejected_total", a.Rejected)

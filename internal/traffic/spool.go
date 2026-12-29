@@ -43,6 +43,7 @@ const (
 var errAwaitExport = errors.New("waiting for traffic ACK")
 
 type Collector struct {
+	handoff   *socketHandoff
 	owner     *os.File
 	walDir    string
 	segmented bool
@@ -96,11 +97,15 @@ func deviceID(dir string) (string, error) {
 	return value, os.WriteFile(path, []byte(value), 0600)
 }
 
-func Open(dir string) (*Collector, error) {
+func Open(dir string) (*Collector, error) { return openCollector(dir, nil, nil) }
+func openCollector(dir string, handoff *socketHandoff, owner *os.File) (*Collector, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	owner, err := os.OpenFile(filepath.Join(dir, "collector.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	var err error
+	if owner == nil {
+		owner, err = os.OpenFile(filepath.Join(dir, "collector.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -140,6 +145,8 @@ func Open(dir string) (*Collector, error) {
 		db.Close()
 		return nil, err
 	}
+	c.handoff = handoff
+	c.restoreHandoff()
 	c.startWriter()
 	c.owner, owner = owner, nil
 	c.startSources(ctx)

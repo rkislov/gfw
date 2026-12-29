@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -314,6 +315,7 @@ func checkPlacement(ctx context.Context, c Config) error {
 // Compare live Linux CPU masks with the reserved plan, not just VPP's
 // configured lcore numbers. A cpuset change can invalidate a running plan.
 func verifyPins(threads string, main int, workers []int, read func(string) ([]byte, error)) error {
+	workers = slices.Sorted(slices.Values(workers))
 	pending := map[int]bool{}
 	for _, cpu := range workers {
 		if cpu == main || pending[cpu] {
@@ -329,6 +331,7 @@ func verifyPins(threads string, main int, workers []int, read func(string) ([]by
 			continue
 		}
 		name := f[1]
+		expectedCPU := main
 		index := 2
 		if strings.HasPrefix(name, "vpp_wk_") {
 			index = 3
@@ -336,6 +339,7 @@ func verifyPins(threads string, main int, workers []int, read func(string) ([]by
 			if e != nil || i < 0 || i >= len(workers) || f[0] != strconv.Itoa(i+1) || name != "vpp_wk_"+strconv.Itoa(i) {
 				return fmt.Errorf("неожиданный поток %s", name)
 			}
+			expectedCPU = workers[i]
 		} else if name != "vpp_main" {
 			continue
 		}
@@ -359,7 +363,7 @@ func verifyPins(threads string, main int, workers []int, read func(string) ([]by
 			}
 		}
 		cpu, err := strconv.Atoi(mask)
-		if err != nil || name == "vpp_main" && cpu != main || name != "vpp_main" && !pending[cpu] {
+		if err != nil || cpu != expectedCPU {
 			return fmt.Errorf("привязка %s к CPU %q нарушает план DPDK", name, mask)
 		}
 		delete(pending, cpu)

@@ -2,6 +2,7 @@ package dataplane
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -50,6 +51,22 @@ func (h *InlineHardware) validateResources() error {
 	}
 	return nil
 }
+
+// corelist-workers is a CPU bitmap. Worker indices follow CPU order,
+// even when an administrator supplied the list in a different order.
+func (h *InlineHardware) rxPlan() []RXAssignment {
+	cpus := slices.Sorted(slices.Values(h.Workers))
+	out := make([]RXAssignment, len(cpus))
+	for i, cpu := range cpus {
+		out[i] = RXAssignment{Worker: i, CPU: cpu}
+		for q := i; q < h.queues(); q += len(cpus) {
+			out[i].Queues = append(out[i].Queues, q)
+		}
+	}
+	return out
+}
+func (h *InlineHardware) minPages() int { return 256 + (h.buffers()-32768)/512 }
+
 func (c Config) fabricPlan() (Plan, error) {
 	h := c.Inline
 	if h == nil || len(h.Workers) < 1 || len(h.Workers) > 32 || c.Mirror || len(c.Routes) != 0 || c.Inside != "" || c.Outside != "" {
@@ -81,10 +98,11 @@ func (c Config) fabricPlan() (Plan, error) {
 	}
 	var p Plan
 	p.ReturnOnly = h.ReturnOnly
+	p.RX, p.HugePages2M = h.rxPlan(), h.minPages()
 	p.Ports = [2]string{"gfw0", "gfw1"}
 	var startup strings.Builder
 	fmt.Fprintf(&startup, "unix { nodaemon cli-listen %s runtime-dir %s }\n", Socket, Dir)
-	fmt.Fprintf(&startup, "cpu { main-core %d corelist-workers %s }\n", c.CPU, workerList(h.Workers))
+	fmt.Fprintf(&startup, "cpu { main-core %d corelist-workers %s }\n", c.CPU, workerList(slices.Sorted(slices.Values(h.Workers))))
 	fmt.Fprintf(&startup, "buffers { buffers-per-numa %d page-size 2M }", h.buffers())
 	startup.WriteString("\nplugins { plugin default { disable } plugin dpdk_plugin.so { enable } plugin af_packet_plugin.so { enable } plugin acl_plugin.so { enable } plugin gfw_audit_plugin.so { enable } }\ndpdk {")
 	for i, id := range c.PCI {
@@ -107,8 +125,10 @@ func (c Config) fabricPlan() (Plan, error) {
 		p.Bindings = append(p.Bindings, step)
 	}
 	for _, port := range p.Ports {
-		for queue := range h.queues() {
-			p.Commands = append(p.Commands, fmt.Sprintf("set interface rx-placement %s queue %d worker %d", port, queue, queue%len(h.Workers)))
+		for _, assignment := range p.RX {
+			for _, queue := range assignment.Queues {
+				p.Commands = append(p.Commands, fmt.Sprintf("set interface rx-placement %s queue %d worker %d", port, queue, assignment.Worker))
+			}
 		}
 	}
 	p.Commands = append(p.Commands, "gfw audit gfw1 gfw0")
@@ -167,7 +187,7 @@ func (a Inventory) checkFabric(c Config) error {
 		if n.Name != "node"+numa {
 			continue
 		}
-		need := 256 + (c.Inline.buffers()-32768)/512
+		need := c.Inline.minPages()
 		if int(n.Free2M) < need {
 			return fmt.Errorf("нужно не менее %d свободных HugePages по 2 МиБ на %s", need, n.Name)
 		}

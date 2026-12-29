@@ -186,6 +186,16 @@ func TestRSSPlan(t *testing.T) {
 	if e != nil || !strings.Contains(p.Startup, "buffers-per-numa 65536") || !strings.Contains(p.Startup, "num-rx-queues 4 num-tx-queues 2") || !strings.Contains(strings.Join(p.Commands, "\n"), "gfw1 queue 3 worker 1") {
 		t.Fatal(e, p)
 	}
+	c.Inline.Workers = []int{3, 2}
+	shuffled, err := Compile(c)
+	if err != nil || shuffled.Startup != p.Startup || len(shuffled.RX) != 2 || shuffled.HugePages2M != 320 || c.Inline.Workers[0] != 3 {
+		t.Fatal(err, shuffled)
+	}
+	for i, assignment := range shuffled.RX {
+		if assignment.Worker != i || assignment.CPU != i+2 || len(assignment.Queues) != 2 || assignment.Queues[0] != i || assignment.Queues[1] != i+2 {
+			t.Fatal(assignment)
+		}
+	}
 	for _, q := range []int{-1, 1, 3, 18, 65} {
 		c.Inline.RXQueues = q
 		if _, e = Compile(c); e == nil {
