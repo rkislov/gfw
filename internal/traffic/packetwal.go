@@ -1,0 +1,178 @@
+package traffic
+
+import (
+	"context"
+	"database/sql"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+)
+
+// Optional immutable RowBinary segments. SQLite FULL remains the commit
+// record and the only FIFO, including mixed rule, NAT, VPP and packet rows.
+// No reference becomes visible before data and directory are both synced.
+const fileSchema = "CREATE TABLE IF NOT EXISTS packet_files(tail INTEGER PRIMARY KEY, size INTEGER NOT NULL);"
+const fileBytes = "COALESCE((SELECT sum(size) FROM packet_files),0)"
+
+var segmentName = regexp.MustCompile("^packet-[0-9]{20}\\.wal$")
+
+func segmentPath(dir string, tail int64) string {
+	return filepath.Join(dir, fmt.Sprintf("packet-%020d.wal", tail))
+}
+
+func (c *Collector) initFiles(dir string) error {
+	c.walDir = dir
+	c.segmented = os.Getenv("GFW_PACKET_WAL") == "segments"
+	// Serialize orphan collection with publication across processes.
+	tx, err := c.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec("UPDATE packet_files SET size=size WHERE 0"); err != nil {
+		return err
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	rows, err := tx.Query("SELECT tail,size FROM packet_files")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	keep := map[string]bool{}
+	for rows.Next() {
+		var tail, size int64
+		if err = rows.Scan(&tail, &size); err != nil {
+			return err
+		}
+		path := segmentPath(dir, tail)
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() != size {
+			return fmt.Errorf("incomplete audit WAL at %d", tail)
+		}
+		keep[filepath.Base(path)] = true
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	// A crash before publishing a transaction or after an ACK leaves an orphan.
+	for _, f := range files {
+		if f.Type().IsRegular() && segmentName.MatchString(f.Name()) && !keep[f.Name()] {
+			if err = os.Remove(filepath.Join(dir, f.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// Only retire a failed publication while holding the SQLite writer lock.
+// An ambiguous COMMIT may already have published this file.
+func (c *Collector) discardOrphan(tail int64) {
+	tx, err := c.db.Begin()
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec("UPDATE packet_files SET size=size WHERE 0"); err != nil {
+		return
+	}
+	var count int
+	if tx.QueryRow("SELECT count(*) FROM packet_files WHERE tail=?", tail).Scan(&count) == nil && count == 0 {
+		os.Remove(segmentPath(c.walDir, tail))
+	}
+}
+
+func (c *Collector) stageFile(ctx context.Context, tx *sql.Tx, blocks []walBlock, tail int64) error {
+	var size int64
+	for _, b := range blocks {
+		size += int64(len(b.data))
+	}
+	var ok bool
+	if err := tx.QueryRowContext(ctx, "SELECT page_count*page_size+"+fileBytes+"+? <= limit_mib*1048576 FROM pragma_page_count,pragma_page_size,queue_disk WHERE id=1", size).Scan(&ok); err != nil {
+		return err
+	}
+	if !ok {
+		return errDiskLimit
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO packet_files VALUES(?,?)", tail, size); err != nil {
+		return err
+	}
+	path := segmentPath(c.walDir, tail)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	var off uint64
+	for i, b := range blocks {
+		if _, err = f.Write(b.data); err != nil {
+			f.Close()
+			return err
+		}
+		ref := []byte{2}
+		ref = binary.LittleEndian.AppendUint64(ref, uint64(tail))
+		ref = binary.LittleEndian.AppendUint64(ref, off)
+		ref = binary.LittleEndian.AppendUint32(ref, uint32(len(b.data)))
+		ref = append(ref, b.data[1:5]...)
+		blocks[i].data = ref
+		off += uint64(len(b.data))
+	}
+	if err = errors.Join(f.Sync(), f.Close()); err != nil {
+		return err
+	}
+	dir, err := os.Open(c.walDir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(dir.Sync(), dir.Close())
+}
+
+func (c *Collector) resolveBlock(ref []byte) ([]byte, error) {
+	if len(ref) == 0 || ref[0] != 2 {
+		return ref, nil
+	}
+	if len(ref) != 25 || c.walDir == "" {
+		return nil, errRow
+	}
+	le := binary.LittleEndian
+	tail, off, size := int64(le.Uint64(ref[1:])), int64(le.Uint64(ref[9:])), le.Uint32(ref[17:])
+	if tail < 1 || off < 0 || size <= blockHeader || size > BulkBytes {
+		return nil, errRow
+	}
+	f, err := os.Open(segmentPath(c.walDir, tail))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data := make([]byte, size)
+	if _, err = io.ReadFull(io.NewSectionReader(f, off, int64(size)), data); err != nil {
+		return nil, err
+	}
+	if data[0] != 1 || le.Uint32(data[1:]) != le.Uint32(ref[21:]) {
+		return nil, errRow
+	}
+	return data, nil
+}
+
+func retiredFiles(ctx context.Context, tx *sql.Tx, seq int64) ([]int64, error) {
+	rows, err := tx.QueryContext(ctx, "DELETE FROM packet_files WHERE tail<=? RETURNING tail", seq)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err = rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}

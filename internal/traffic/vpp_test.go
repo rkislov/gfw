@@ -92,3 +92,26 @@ func TestVPPCommitFence(t *testing.T) {
 		t.Fatal("evicted VPP without ACK", e)
 	}
 }
+
+func TestVPPPolicyFrame(t *testing.T) {
+	r := append(vppFixture(), make([]byte, 64)...)
+	r[0], r[6], r[7] = 2, 2, 32
+	copy(r[48:], "block-443")
+	b, err := decodeVPP(r, 1)
+	if err != nil || b[0].Rule != "block-443" || b[0].Action != "drop" {
+		t.Fatal(err, b)
+	}
+	for _, f := range []func([]byte){
+		func(row []byte) { row[6] = 0 },
+		func(row []byte) { row[7] = 33 },
+		func(row []byte) { row[6] = 3 },
+		func(row []byte) { row[49] = 0 },
+		func(row []byte) { clear(row[48:]) },
+	} {
+		bad := append([]byte(nil), r...)
+		f(bad)
+		if _, err := decodeVPP(bad, 1); err == nil {
+			t.Fatal("invalid verdict accepted")
+		}
+	}
+}

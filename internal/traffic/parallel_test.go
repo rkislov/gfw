@@ -61,3 +61,10 @@ func TestParallelRetriesOnlyMissingPart(t *testing.T) {
 		t.Fatal("truncated batch inserted")
 	}
 }
+
+func TestShortIncompleteFlight(t *testing.T) {
+	b := Bulk{Count: 2, Body: appendRow(nil, &Event{EventID: "x"})}
+	if err := new(ClickHouse).InsertParallel(t.Context(), b); err != errRow {
+		t.Fatal(err)
+	}
+}

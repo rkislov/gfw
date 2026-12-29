@@ -13,6 +13,11 @@ func LoadFixture(dir string) (*Collector, func(Event), error) {
 	}
 	c := &Collector{db: db, reader: reader, run: "0123456789abcdef0123456789abcdef", device: "1234567890abcdef1234567890abcdef", boot: "aafdd84d-d3ed-4bd0-9248-c213c44fa51d", namespace: "net:[4026531840]", queue: make(chan *Event, burstCapacity), stop: func() {}}
 	c.nflogConntrack.Store(true)
+	if err = c.initFiles(dir); err != nil {
+		reader.Close()
+		db.Close()
+		return nil, nil, err
+	}
 	c.startWriter()
 	return c, c.enqueue, nil
 }

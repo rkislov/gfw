@@ -132,10 +132,97 @@ func attachFabric(ctx context.Context, p Plan) error {
 	if err := fabricGuard(ctx); err != nil {
 		return err
 	}
+	for _, step := range p.Bindings {
+		if step.image != nil {
+			if err := loadModuleACL(ctx, []string{"lan", "wan"}[step.Index], step.image); err != nil {
+				return err
+			}
+		}
+	}
 	for _, cmd := range p.Activate {
 		if out, e := ctl(ctx, cmd); e != nil || out != "" {
 			return fmt.Errorf("ошибка включения порта %s", cmd)
 		}
 	}
 	return nil
+}
+
+func loadModuleACL(ctx context.Context, side string, image []byte) error {
+	if (side != "wan" && side != "lan") || len(image) < 8+entrySize {
+		return fmt.Errorf("неверная сторона или ACL модуля GFW")
+	}
+	path := Dir + "/policy-" + side
+	// Replace a stale file from a killed VPP without following symlinks.
+	f, err := os.CreateTemp(Dir, "policy-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(image)
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err = os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	defer os.Remove(path)
+	out, err := ctl(ctx, "gfw policy "+side)
+	if err != nil || out != fmt.Sprintf("GFW policy %s %d", side, (len(image)-8)/entrySize) {
+		return fmt.Errorf("VPP не подтвердил ACL модуля GFW %s: %.120s", side, out)
+	}
+	return nil
+}
+
+// A requested queue count in startup.conf does not prove that the PMD
+// created these queues. Require one polling worker per queue on both NICs.
+func verifyPlacement(raw string, workers int) error {
+	if workers < 1 || workers > 32 {
+		return fmt.Errorf("неверное число рабочих потоков VPP")
+	}
+	seen := make(map[string]bool)
+	worker := -1
+	for _, line := range strings.Split(raw, "\n") {
+		f := strings.Fields(line)
+		if len(f) == 0 {
+			continue
+		}
+		if f[0] == "Thread" {
+			worker = -1
+			if len(f) == 3 && strings.HasPrefix(f[2], "(vpp_wk_") && strings.HasSuffix(f[2], "):") {
+				n, e := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(f[2], "(vpp_wk_"), "):"))
+				if e == nil {
+					worker = n
+				}
+			}
+			continue
+		}
+		if f[0] != "gfw0" && f[0] != "gfw1" {
+			continue
+		}
+		if len(f) != 4 || f[1] != "queue" || f[3] != "(polling)" {
+			return fmt.Errorf("неизвестный режим RX %s", f[0])
+		}
+		n, e := strconv.Atoi(f[2])
+		key := fmt.Sprintf("%s/%d", f[0], n)
+		if e != nil || n < 0 || n >= workers || n != worker || seen[key] {
+			return fmt.Errorf("некорректная привязка RX %s", key)
+		}
+		seen[key] = true
+	}
+	if len(seen) != 2*workers {
+		return fmt.Errorf("подтверждено %d из %d очередей DPDK", len(seen), 2*workers)
+	}
+	return nil
+}
+
+func checkPlacement(ctx context.Context, n int) error {
+	raw, err := ctl(ctx, "show interface rx-placement")
+	if err != nil {
+		return err
+	}
+	return verifyPlacement(raw, n)
 }

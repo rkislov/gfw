@@ -1,0 +1,99 @@
+// Immutable post-NAT ACL loaded before the PCI ports are enabled. The native
+// input ACL and the mandatory Linux path remain independent enforcement points.
+#include <fcntl.h>
+#include <sys/stat.h>
+#define ACL_WIDTH 104
+typedef struct {
+  u32 *head, *next;
+  u8 *rules;
+} gfw_acl_t;
+static gfw_acl_t egress[2];
+
+static int
+in_prefix (const u8 *ip, const u8 *net, u8 bits)
+{
+  u8 n = bits / 8, rem = bits % 8;
+  return !memcmp (ip, net, n) &&
+         (!rem || !((ip[n] ^ net[n]) & (0xff << (8-rem))));
+}
+
+// Bucket zero holds wildcard ports. Merge both lists by source ordinal,
+// so a later exact port can never override an earlier wildcard deny.
+static int
+decide (u8 *row)
+{
+  gfw_acl_t *a = &egress[row[1]];
+  if (!a->head)
+    return 0;
+  u32 port = row[42]*256 + row[43];
+  u32 x = a->head[0], y = port ? a->head[port] : ~0u;
+  while (x != ~0u || y != ~0u)
+    {
+      u32 i = x < y ? x : y;
+      const u8 *r = a->rules + ACL_WIDTH*i;
+      if (r[0] == row[2] && (!r[1] || r[1] == row[3]) &&
+          in_prefix (row+8, r+8, r[2]) && in_prefix (row+24, r+24, r[3]))
+        {
+          clib_memcpy (row+48,r+40,64);
+          return r[4] ? 1 : 2;
+        }
+      if (i == x) x = a->next[x]; else y = a->next[y];
+    }
+  clib_memcpy (row+48,"@default",8);
+  return 2;
+}
+
+static clib_error_t *
+load_policy (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  int side;
+  if (unformat(input,"wan")) side=0;
+  else if (unformat(input,"lan")) side=1;
+  else return clib_error_return(0,"expected wan or lan");
+  if (egress[side].head || wan == ~0u)
+    return clib_error_return(0,"enable audit once before loading policy");
+  const char *path = side ? "/run/gfw-fast/policy-lan" : "/run/gfw-fast/policy-wan";
+  int f = open(path, O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+  struct stat st;
+  u8 *buf=0;
+  if (f<0 || fstat(f,&st) || !S_ISREG(st.st_mode) || st.st_uid!=0 ||
+      (st.st_mode&077) || st.st_size<8+ACL_WIDTH || st.st_size>8+100003*ACL_WIDTH)
+    goto invalid;
+  vec_validate(buf, st.st_size-1);
+  for (int off=0;off<st.st_size;){
+    ssize_t got=read(f,buf+off,st.st_size-off);
+    if (got<=0) goto invalid;
+    off+=got;
+  }
+  u32 n = (u32)buf[4]<<24 | buf[5]<<16 | buf[6]<<8 | buf[7];
+  if (memcmp(buf,"GFW1",4) || !n || n>100003 || st.st_size!=8+n*ACL_WIDTH)
+    goto invalid;
+  for (u32 i=0;i<n;i++){
+    u8 *r=buf+8+i*ACL_WIDTH;
+    u8 bits=r[0]==4 ? 32 : 128;
+    if ((r[0]!=4 && r[0]!=6) || r[2]>bits || r[3]>bits || r[4]>1 ||
+        r[5] || !r[40] || ((r[6]||r[7]) && r[1]!=6 && r[1]!=17))
+      goto invalid;
+  }
+  close(f);
+  gfw_acl_t a={0};
+  vec_validate_init_empty(a.head,65535,~0u);
+  vec_validate(a.next,n-1);
+  a.rules=buf+8;
+  for (int i=n-1;i>=0;i--){
+    u8 *r=a.rules+i*ACL_WIDTH;
+    int port=r[6]*256+r[7];
+    a.next[i]=a.head[port];
+    a.head[port]=i;
+  }
+  egress[side]=a;
+  vlib_cli_output(vm,"GFW policy %s %u",side?"lan":"wan",n);
+  return 0;
+invalid:
+  if (f>=0) close(f);
+  vec_free(buf);
+  return clib_error_return(0,"invalid policy file");
+}
+VLIB_CLI_COMMAND (gfw_policy_command, static) = {
+ .path="gfw policy", .short_help="gfw policy <wan|lan>", .function=load_policy,
+};

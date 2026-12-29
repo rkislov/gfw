@@ -54,7 +54,7 @@ func (c *Collector) recordHistory(ctx context.Context) {
 			continue
 		}
 		now := time.Now()
-		incoming := s.ConntrackReceived + s.NFLOGReceived + s.Audit.Committed + s.Audit.VPPEgress
+		incoming := s.ConntrackReceived + s.NFLOGReceived + s.Audit.Committed + s.Audit.VPPEgress + s.Audit.VPPDenied
 		confirmed := c.confirmed.Load()
 		lost := s.Lost + s.Evicted
 		if baseline {

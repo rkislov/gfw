@@ -16,7 +16,7 @@ var trafficFields = map[string][]string{
 	"port":  {"sport", "dport", "reply_sport", "reply_dport"},
 	"sport": {"sport"}, "dport": {"dport"},
 	"proto": {"proto"}, "rule": {"rule"}, "action": {"action"}, "kind": {"kind"},
-	"direction": {"direction"}, "flow_id": {"splitByChar('|',flow_id)[1]"}, "device": {"device"},
+	"event_id": {"event_id"}, "direction": {"direction"}, "flow_id": {"splitByChar('|',flow_id)[1]"}, "device": {"device"},
 	"nat":         {"nat"},
 	"user":        {"splitByChar('|',flow_id)[6]"},
 	"application": {"splitByChar('|',flow_id)[3]"}, "category": {"splitByChar('|',flow_id)[4]"},
@@ -107,7 +107,7 @@ func searchFilters(input, params url.Values) ([]string, error) {
 		return nil, errors.New("Неизвестный способ объединения условий")
 	}
 	// Preserve links from the rule editor and existing API clients.
-	for _, field := range []string{"kind", "user", "application", "category", "group", "ip", "port", "proto", "action", "flow_id", "device", "nat"} {
+	for _, field := range []string{"kind", "user", "application", "category", "group", "ip", "port", "proto", "action", "event_id", "flow_id", "device", "nat"} {
 		if value := input.Get(field); value != "" {
 			if field == "kind" && value != "vpp" && value != "packet" && value != "l7" && value != "flow" && value != "rule" {
 				return nil, errors.New("Неизвестный вид события")
@@ -172,7 +172,7 @@ func searchFilters(input, params url.Values) ([]string, error) {
 		}
 		quick = append(quick, clause)
 		if op == "has" {
-			for _, column := range []string{"rule", "device", "flow_id", "action", "direction", "kind"} {
+			for _, column := range []string{"rule", "device", "event_id", "flow_id", "action", "direction", "kind"} {
 				quick = append(quick, "positionCaseInsensitiveUTF8("+column+",{quick:String}) > 0")
 			}
 		}

@@ -48,6 +48,13 @@ func prepareACL(t *testing.T, plan *dataplane.InlinePlan) func(*traffic.Event) {
 		if e != nil {
 			t.Fatal(e)
 		}
+		if os.Getenv("GFW_MODULE_ACL") == "1" {
+			image, err := a.UDPImage()
+			if err != nil {
+				t.Fatal(err)
+			}
+			write("policy-"+side, string(image))
+		}
 		legs[i] = a
 	}
 	*plan, err = plan.WithACLs(legs[0], legs[1])

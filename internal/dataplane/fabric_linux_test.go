@@ -130,6 +130,16 @@ func TestFabricParity(t *testing.T) {
 	check("nftables")
 	run("ip", "netns", "exec", "a", "nft", "delete", "table", "inet", "audit_acl")
 	ctlOK("set interface state host-fast0 down", "")
+	image, err := acl.policyImage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = loadModuleACL(ctx, "wan", image); err != nil {
+		t.Fatal(err)
+	}
+	ctlOK("set interface state host-fast0 up", "")
+	check("GFW module")
+	ctlOK("set interface state host-fast0 down", "")
 	plan.Bindings = []ACLStep{{Side: "host-fast0", Create: acl.VPP(), Count: acl.count(), Attach: "set acl-plugin interface host-fast0 input acl 0"}}
 	if err = attachFabric(ctx, plan); err != nil {
 		t.Fatal(err)
@@ -137,5 +147,17 @@ func TestFabricParity(t *testing.T) {
 	check("VPP")
 	if st := c.PacketAuditStats(); st.VPPEgress == 0 || st.VPPErrors != 0 {
 		t.Fatal(st)
+	}
+}
+
+func TestRXPlacement(t *testing.T) {
+	raw := "Thread 1 (vpp_wk_0):\n  node dpdk-input:\n    gfw0 queue 0 (polling)\n    gfw1 queue 0 (polling)\nThread 2 (vpp_wk_1):\n    gfw0 queue 1 (polling)\n    gfw1 queue 1 (polling)\n"
+	if e := verifyPlacement(raw, 2); e != nil {
+		t.Fatal(e)
+	}
+	for _, bad := range []string{"", strings.Replace(raw, "wk_1", "wk_0", 1), strings.Replace(raw, "gfw1", "gfw0", 1), strings.Replace(raw, "polling", "interrupt", 1), strings.Replace(raw, "gfw1", "other", 1)} {
+		if verifyPlacement(bad, 2) == nil {
+			t.Fatal(bad)
+		}
 	}
 }

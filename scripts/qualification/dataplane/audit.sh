@@ -69,7 +69,7 @@ NFT
  python3 -I -c 'import urllib.request; assert urllib.request.urlopen("http://127.0.0.1:8123/",b"SELECT count(),uniqExact(event_id) FROM recovery.gfw_traffic_v1").read().split()==[b"20000",b"20000"]'
  nft delete table inet fault_lab
 fi
-/lab/audit.test -test.run '^TestInlineAudit$' -test.v >/tmp/collector.log 2>&1 & collector=$!
+/lab/audit.test -test.timeout 25h -test.run '^TestInlineAudit$' -test.v >/tmp/collector.log 2>&1 & collector=$!
 dump_failure(){
  nft list chain inet gfw route_select || true
  nft list chain inet gfw sdwan_learn || true
@@ -117,6 +117,7 @@ if [ "${GFW_MULTI_WORKER:-0}" = 1 ]; then
  ctl show threads | tee /tmp/threads
  grep -q 'vpp_wk_1' /tmp/threads
 fi
+ctl show interface rx-placement | tee /tmp/rx-placement
 ctl show mode
 echo 'VPP startup counters'
 ctl show errors
@@ -163,6 +164,14 @@ table inet sink {
 }
 SINK
  if [ "$1" != linux ];then
+  if [ "$GFW_MODULE_ACL" = 1 ];then
+   mkdir -p /run/gfw-fast
+   for side in wan lan;do
+    cp /tmp/policy-$side /run/gfw-fast/
+    total=4; if [ "$side" = wan ]; then total=$((GFW_ACL_SIZE+3));fi
+    ctl gfw policy "$side" | tr -d '\r' | grep -Fx "GFW policy $side $total"
+   done
+  else
   index=0
   for side in wan lan;do
    result=$(ctl exec /tmp/$side.acl | tr -d '\r')
@@ -176,6 +185,7 @@ SINK
   done
   ctl show acl-plugin interface |tee /tmp/bindings
   for i in 0 1;do grep -F "input acl(s): $i" /tmp/bindings >/dev/null;done
+  fi
  fi
 fi
 if [ "$1" != linux ];then
@@ -201,8 +211,12 @@ if [ -n "${GFW_ACL_SIZE:-}" ];then
  if [ "$1" = linux ];then
   denied=$(nft list chain inet audit_acl denied |awk '/counter packets/{print $3}')
  else
+  if [ "$GFW_MODULE_ACL" = 1 ];then
+   denied=$(awk '/GFW policy deny/{n+=$1}END{print n+0}' /tmp/vpp.errors)
+  else
   denied=$(awk '/ACL deny packets/{n+=$1}END{print n+0}' /tmp/vpp.errors)
   test "$(awk '/drops +[0-9]/{n+=$NF}END{print n+0}' /tmp/vpp.work)" = "$expected"
+  fi
  fi
  echo "ACL drops $denied expected $expected"
  test "$denied" = "$expected"

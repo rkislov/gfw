@@ -51,3 +51,19 @@ func TestAuditCheck(t *testing.T) {
 		srv.Close()
 	}
 }
+
+func TestDirectionSwapSameSum(t *testing.T) {
+	// 1+4 == 2+3. Counts, unique IDs and sums all look valid.
+	var l auditLedger
+	l.record(4, []Event{{At: 1, Direction: "reply"}, {At: 1, Direction: "original"}, {At: 1, Direction: "original"}, {At: 1, Direction: "reply"}})
+	for _, offsets := range []string{"[1,2]", "[3,0]"} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, `{"rows":4,"ids":4,"original":2,"reply":2,"reply_sum":5,"offsets":%s}`, offsets)
+		}))
+		check, err := Connect(Destination{URL: srv.URL}).CheckAudit(t.Context(), strings.Repeat("a", 32), l.snapshot())
+		srv.Close()
+		if err != nil || !check.DirectionsChecked || check.Matched != (offsets == "[3,0]") {
+			t.Fatal(check, err)
+		}
+	}
+}

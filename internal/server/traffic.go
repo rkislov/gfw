@@ -37,6 +37,7 @@ type trafficManager struct {
 	initialized bool
 	lastError   string
 	lastWrite   time.Time
+	nextPoll    time.Duration
 }
 
 func (s *Server) EnableTraffic(dir string) error {
@@ -85,6 +86,10 @@ func (s *Server) trafficStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.mu.Lock()
+	var receipt *traffic.Receipt
+	if m.client != nil {
+		receipt = m.client.LastReceipt()
+	}
 	pending, failures := m.pendingID != "", m.ackFailures
 	conf, reason, last, ready := m.config, m.lastError, m.lastWrite, m.initialized
 	m.mu.Unlock()
@@ -100,7 +105,7 @@ func (s *Server) trafficStatus(w http.ResponseWriter, r *http.Request) {
 	} else {
 		agentError = "Linux-агент не подключён"
 	}
-	respond(w, 200, map[string]any{"config": conf, "error": reason, "last_write": last, "ready": ready, "ack_pending": pending, "ack_failures": failures, "agent": agent, "agent_error": agentError})
+	respond(w, 200, map[string]any{"receipt": receipt, "config": conf, "error": reason, "last_write": last, "ready": ready, "ack_pending": pending, "ack_failures": failures, "agent": agent, "agent_error": agentError})
 }
 
 func (s *Server) trafficConfig(w http.ResponseWriter, r *http.Request) {
@@ -291,12 +296,13 @@ func (s *Server) RunTraffic(ctx context.Context) {
 			}
 			m := s.traffic
 			m.mu.Lock()
+			delay := m.nextPoll
 			idle := m.lastError != "" || m.client == nil || time.Since(m.lastWrite) > time.Second
 			m.mu.Unlock()
 			if idle {
 				timer.Reset(time.Second)
 			} else {
-				timer.Reset(150 * time.Millisecond)
+				timer.Reset(max(10*time.Millisecond, delay))
 			}
 		}
 	}
@@ -326,7 +332,7 @@ func (s *Server) readTraffic(ctx context.Context, batch *traffic.Batch) (*traffi
 		return nil, err
 	}
 	batch.Cursor = cursor
-	return &traffic.Bulk{Count: count, Cursor: cursor, LastID: last, Body: data}, nil
+	return &traffic.Bulk{Protected: res.Header.Get("X-GFW-Protected") == "true", Count: count, Cursor: cursor, LastID: last, Body: data}, nil
 }
 
 func (s *Server) deliverTraffic(ctx context.Context) bool {
@@ -457,6 +463,8 @@ func (s *Server) deliverTraffic(ctx context.Context) bool {
 	}
 	m.pendingID, m.lastError = "", ""
 	m.lastWrite = time.Now().UTC()
+	// Adjust only between ACKs. Never change the bytes of a frozen retry.
+	m.nextPoll = deliveryDelay(count)
 	return more
 }
 
@@ -548,4 +556,10 @@ func (s *Server) trafficAuditCheck(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	respond(w, 200, map[string]any{"result": check, "audit": st.Audit, "queued": st.Queued, "run": st.Run})
+}
+
+// Target around 4096 rows per small insert. If a batch is already large,
+// the worker drains immediately. Bound latency at low event rates.
+func deliveryDelay(rows int) time.Duration {
+	return time.Duration(max(10, min(150, 4096*10/max(1, rows)))) * time.Millisecond
 }

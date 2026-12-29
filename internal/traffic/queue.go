@@ -88,8 +88,11 @@ func StoreQueueConfig(ctx context.Context, db *sql.DB, cfg QueueConfig) error {
 	}
 	// Legacy requests and backups specify only the number of events.
 	if cfg.DiskMiB != 0 {
+		if _, err = tx.ExecContext(ctx, fileSchema); err != nil {
+			return err
+		}
 		var allocated int64
-		if err := tx.QueryRowContext(ctx, "SELECT page_size*page_count FROM pragma_page_size,pragma_page_count").Scan(&allocated); err != nil {
+		if err := tx.QueryRowContext(ctx, "SELECT page_size*page_count+"+fileBytes+" FROM pragma_page_size,pragma_page_count").Scan(&allocated); err != nil {
 			return err
 		}
 		if allocated > int64(cfg.DiskMiB)<<20 {

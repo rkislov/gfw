@@ -795,8 +795,13 @@ await p.route('**/api/v1/ids/alerts?ioc=1',r=>r.fulfill({json:[{at:new Date((ioc
 await p.route('**/api/v1/xdp/state',r=>r.fulfill({json:{confirmed:{feed:{sha256:'b'.repeat(64)}},runtime:[{feed_drops:303}]}}));
 await p.route('**/api/v1/services/state',r=>r.fulfill({json:{runtime:{dns_running:true,dns_filter:{count:182234,sha256:'c'.repeat(64)},queries:189,blocked:16}}}));
 await p.route('**/api/v1/feed',r=>r.fulfill({json:{has_key:true,success_at:new Date().toISOString(),interval_hours:12,entries:[{name:'iocs.json',sha256:'a'.repeat(64),count:541508},{name:'ips.txt',sha256:'b'.repeat(64),count:192659},{name:'domains.txt',sha256:'c'.repeat(64),count:180774}]}}));
+await p.route('**/api/v1/traffic/status',r=>r.fulfill({json:{agent:{...agentQueue,audit:{ready:true,original:50000,reply:32100,rejected:0,kernel_drops:0,vpp_egress:82000}},ready:true,receipt:{at_ms:Date.now(),original:997,reply:555}}}));
 await go('overview');
 await p.waitForSelector('#overview-file-activity .ioc-counts');
+await p.waitForSelector('#overview-packet-chart svg');
+assert.equal(await p.locator('#overview-packet-chart svg').count(),2);
+assert.match(await p.innerText('#overview-delivery'),/прямых 997 · ответных 555/);
+await p.unroute('**/api/v1/traffic/status');
 assert.match(await p.innerText('#overview-file-activity'),/297/);
 assert.match(await p.innerText('[data-widget=feed]'),/Снимок актуален/);
 assert.ok(!await p.locator('[data-widget=ioc] #overview-ioc-details').count());
@@ -805,7 +810,7 @@ assert.equal(await p.locator('#overview-security strong').nth(2).innerText(),'1'
 await p.locator('#overview-security svg').last().press('ArrowLeft');
 assert.equal(await p.locator('#overview-security svg').last().getAttribute('aria-valuenow'),'28');
 await p.locator('#overview-security svg').last().blur();
-if(process.env.GFW_TEST_SHOTS)for(const id of ['security','feed'])await p.locator('[data-widget='+id+']').screenshot({path:path.join(process.env.GFW_TEST_SHOTS,id+'-widget.png')});
+if(process.env.GFW_TEST_SHOTS)for(const id of ['security','feed','delivery'])await p.locator('[data-widget='+id+']').screenshot({path:path.join(process.env.GFW_TEST_SHOTS,id+'-widget.png')});
 await p.evaluate(()=>document.querySelector('#overview-layout').parentElement.open=true);
 await click('#layout-security');
 assert.equal(await p.locator('[data-widget="vpn"]').isVisible(),false);

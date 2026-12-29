@@ -14,19 +14,15 @@ const partRows = 8192
 
 type parallelWriter struct {
 	mu        sync.Mutex
+	pending   *[32]byte
 	confirmed map[[32]byte]bool
 }
 
-func (c *ClickHouse) InsertParallel(ctx context.Context, b Bulk) error {
-	if b.Count < 1 || b.Count > BulkSize || len(b.Body) > BulkBytes {
-		return errRow
-	}
+func (c *ClickHouse) insertParts(ctx context.Context, b Bulk) error {
 	if b.Count < 2*partRows {
 		return c.InsertBulk(ctx, b)
 	}
 	w := &c.parallel
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	var parts []Bulk
 	for b.Count >= partRows {
 		data := b.Body

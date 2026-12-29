@@ -52,15 +52,16 @@ func appendRow(b []byte, e *Event) []byte {
 
 var errRow = errors.New("invalid traffic RowBinary data")
 
-func readRow(b []byte) (Event, []byte, error) { return parseRow(b, true) }
-func parseRow(b []byte, decode bool) (Event, []byte, error) {
+func readRow(b []byte) (Event, []byte, error)               { return parseRow(b, true) }
+func parseRow(b []byte, decode bool) (Event, []byte, error) { return scanRow(b, decode, false) }
+func scanRow(b []byte, decode, audit bool) (Event, []byte, error) {
 	var e Event
 	str := func(s *string) bool {
 		n, k := binary.Uvarint(b)
 		if k <= 0 || n > uint64(len(b)-k) {
 			return false
 		}
-		if decode {
+		if decode || audit && (s == &e.EventID || s == &e.Kind || s == &e.Direction || s == &e.Rule || s == &e.Action) {
 			*s = string(b[k : k+int(n)])
 		}
 		b = b[k+int(n):]
@@ -125,10 +126,11 @@ const BulkSize = 32768
 const BulkBytes = 16 << 20
 
 type Bulk struct {
-	Cursor int64
-	Count  int
-	LastID string
-	Body   []byte
+	Protected bool
+	Cursor    int64
+	Count     int
+	LastID    string
+	Body      []byte
 }
 
 func (b Bulk) Decode() ([]Event, error) {

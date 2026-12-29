@@ -38,7 +38,7 @@ const [syncOverview, resetOverview] = (() => {
   };
   for (const [mode,order] of Object.entries({
     network:['interface','wan','routing','vpn','xdp','system'],
-    security:['security','l7','ioc','feed','xdp','audit'],default:keys
+    security:['security','delivery','l7','ioc','feed','xdp','audit'],default:keys
   })) {
     $('layout-'+mode).onclick = () => {
       preferences.hidden=keys.filter(k=>!order.includes(k));
@@ -502,6 +502,35 @@ const [syncOverview, resetOverview] = (() => {
     if (!signal.aborted && active()) metricsTimer = setTimeout(() => collectMetrics(signal), sampleMS);
   }
 
+  function renderDeliveryWidget(state){
+    const status=$('delivery-state'), box=$('overview-packet-chart');
+    const t=state?.agent, a=t?.audit;
+    box.replaceChildren();
+    renderRows('overview-delivery',[]);
+    if(!a || state.agent_error){
+      status.textContent=state?.agent_error || 'Нет данных коллектора';
+      return;
+    }
+    const issues=[];
+    if(!a.ready) issues.push('Обработчик аудита неактивен');
+    if(!state.ready || state.error) issues.push('Доставка в ClickHouse не подтверждена');
+    if(a.kernel_drops || a.rejected || a.errors || a.vpp_errors || t.lost || t.buffer_overflow || t.nflog_invalid || t.nflog_loss || t.conntrack_loss || t.error) issues.push('Есть отказы или ошибки сбора с запуска агента');
+    if(t.evicted) issues.push('Вытеснено из очереди за всё время · '+trafficNumber(t.evicted));
+    if(state.ack_pending) issues.push('Ожидается подтверждение очереди');
+    status.classList.toggle('text-red-700',issues.length>0);
+    status.textContent=issues.join(' · ') || (state.receipt ? 'Строгий аудит · Linux FORWARD' : 'Ожидается первая сверка с ClickHouse');
+    const rows=[
+      ['На диске с запуска · прямые / ответные',trafficNumber(a.original)+' / '+trafficNumber(a.reply),'logsettings'],
+      ['Очередь всех событий',trafficNumber(t.queued)+' из '+trafficNumber(t.capacity),'logsettings'],
+      ['Отклонено / потери NFQUEUE',trafficNumber(a.rejected)+' / '+trafficNumber(a.kernel_drops),'logsettings'],
+      ['Выход VPP / запрет модуля',trafficNumber(a.vpp_egress||0)+' / '+trafficNumber(a.vpp_denied||0),'logsettings']
+    ];
+    if(t.fill_seconds!=null) rows.push(['До заполнения',queueDuration(t.fill_seconds),'logsettings']);
+    if(state.receipt) rows.push(['ClickHouse',lastDelivery(state.receipt),'logsettings']);
+    renderRows('overview-delivery',rows);
+    renderQueueCharts(t.history,box,true);
+  }
+
   async function collectRuntime(signal) {
     runtimeTimer = null;
     if (runtimeBusy || !active()) return;
@@ -516,6 +545,7 @@ const [syncOverview, resetOverview] = (() => {
       firewall: '/changes/state', services: '/services/state', fess: '/fess/state', ids: '/ids/state',
       xdp: '/xdp/state', flow: '/firewall/flow', capture: '/captures', traffic: '/traffic/status'
     });
+    if (enabled('delivery')) requests.traffic='/traffic/status';
     if (enabled('feed')) Object.assign(requests,{feed:'/feed',ids:'/ids/state'});
     if (enabled('ioc')) Object.assign(requests, {feed: '/feed', ids: '/ids/state', xdp:'/xdp/state', services:'/services/state'});
     const bounded = AbortSignal.any([signal, AbortSignal.timeout(7000)]);
@@ -534,6 +564,7 @@ const [syncOverview, resetOverview] = (() => {
         ['Ошибки',format.format(s.errors),'firewall']
       ]:[['Анализ L7',data.firewall?'Выключен':'Нет данных','ndpi']]);
     }
+    if(enabled('delivery')) renderDeliveryWidget(data.traffic);
     if(enabled('security'))renderSecurity(data.security?.series);
     if(enabled('feed'))renderSnapshot(data.feed,data.ids);
     if (enabled('modules')) renderServices(data);
@@ -566,7 +597,7 @@ const [syncOverview, resetOverview] = (() => {
       polling = new AbortController();
       if (enabled('system') || enabled('interface') || enabled('xdp')) void collectMetrics(polling.signal);
     }
-    if (active() && (enabled('modules') || enabled('vpn') || enabled('ioc') || enabled('feed') || enabled('security') || enabled('l7')) && !runtimeBusy && !runtimeTimer) void collectRuntime(polling.signal);
+    if (active() && (enabled('delivery') || enabled('modules') || enabled('vpn') || enabled('ioc') || enabled('feed') || enabled('security') || enabled('l7')) && !runtimeBusy && !runtimeTimer) void collectRuntime(polling.signal);
   }
 
   select.addEventListener('change', () => {
@@ -589,6 +620,7 @@ const [syncOverview, resetOverview] = (() => {
     stop();
     account = null;
     clearMetrics('Собираем замеры…');
+    renderDeliveryWidget(null);
     renderRows('overview-l7', []);
     $('overview-security').replaceChildren();
     $('security-period').textContent='Собираем события…';

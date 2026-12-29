@@ -74,6 +74,7 @@ func CompileInline(engine string, c policy.Config, s policy.Safety, rev int64) (
 // ACLStep requires a fresh VPP instance. Check the returned index, list
 // length and binding for each step before running Activate.
 type ACLStep struct {
+	image  []byte
 	Side   string
 	Index  int
 	Count  int

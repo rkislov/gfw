@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -18,13 +19,17 @@ import (
 const vppRow = 48
 
 func decodeVPP(b []byte, at int64) ([]Event, error) {
-	if len(b) == 0 || len(b)%vppRow != 0 || len(b) > 256*vppRow {
+	width := vppRow
+	if len(b) > 0 && b[0] == 2 {
+		width = 112
+	}
+	if len(b) == 0 || len(b)%width != 0 || len(b) > 256*width {
 		return nil, errRow
 	}
-	events := make([]Event, len(b)/vppRow)
+	events := make([]Event, len(b)/width)
 	for i := range events {
-		r := b[i*vppRow:][:vppRow]
-		if r[0] != 1 || r[1] > 1 || r[2] != 4 && r[2] != 6 || r[6] != 0 || r[7] != 0 {
+		r := b[i*width:][:width]
+		if r[0] != b[0] || (r[0] != 1 && r[0] != 2) || r[1] > 1 || r[2] != 4 && r[2] != 6 || r[0] == 1 && (r[6] != 0 || r[7] != 0) || r[6] > 2 || r[7] > 32 {
 			return nil, errRow
 		}
 		size, minLen := 4, 20
@@ -39,6 +44,16 @@ func decodeVPP(b []byte, at int64) ([]Event, error) {
 		src, _ := netip.AddrFromSlice(r[8 : 8+size])
 		dst, _ := netip.AddrFromSlice(r[24 : 24+size])
 		events[i] = Event{At: at, Kind: "vpp", Action: "egress", Direction: [2]string{"wan", "lan"}[r[1]], Protocol: r[3], Source: src.String(), Destination: dst.String(), SourcePort: be.Uint16(r[40:]), DestinationPort: be.Uint16(r[42:]), Out: be.Uint32(r[44:]), Bytes: &length, Packets: &one}
+		if r[0] == 2 {
+			id := string(bytes.TrimRight(r[48:], "\x00"))
+			if r[6] == 0 && id != "" || r[6] != 0 && !exportRuleID.MatchString(id) && !(r[6] == 2 && (id == "@default" || id == "@unsupported")) {
+				return nil, errRow
+			}
+			events[i].Rule = id
+			if r[6] == 2 {
+				events[i].Action = "drop"
+			}
+		}
 	}
 	return events, nil
 }
@@ -89,7 +104,7 @@ func (c *Collector) ServeVPP(dir string) (func(), error) {
 }
 
 func (c *Collector) receiveVPP(ctx context.Context, conn *net.UnixConn) {
-	buf := make([]byte, 256*vppRow+1)
+	buf := make([]byte, 256*112+1)
 	for {
 		n, err := conn.Read(buf)
 		if err != nil {
@@ -109,7 +124,16 @@ func (c *Collector) receiveVPP(ctx context.Context, conn *net.UnixConn) {
 			c.audit.vppErrors.Add(1)
 			return
 		}
-		c.audit.vppCommitted.Add(uint64(len(events)))
+		for i, e := range events {
+			if e.Action == "drop" {
+				c.audit.vppDenied.Add(1)
+			} else {
+				c.audit.vppCommitted.Add(1)
+			}
+			if buf[0] == 2 {
+				c.audit.workers[buf[i*112+7]].Add(1)
+			}
+		}
 		if _, err = conn.Write([]byte{1}); err != nil {
 			c.audit.vppErrors.Add(1)
 			return

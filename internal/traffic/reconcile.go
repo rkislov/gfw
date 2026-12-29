@@ -2,6 +2,8 @@ package traffic
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/url"
@@ -14,18 +16,34 @@ import (
 // scan of the device's history. Timestamp bounds use event time, not ACK time.
 const auditSpan = 131072
 
+func directionHash(bits []byte) string {
+	h := sha256.Sum256(bits)
+	return hex.EncodeToString(h[:])
+}
+func markDirection(bits []byte, index uint64, reply bool) []byte {
+	for uint64(len(bits)) <= index/8 {
+		bits = append(bits, 0)
+	}
+	if reply {
+		bits[index/8] |= 1 << (index % 8)
+	}
+	return bits
+}
+
 type AuditWindow struct {
-	ReplySum uint64 `json:"reply_sum"`
-	First    uint64 `json:"first"`
-	Last     uint64 `json:"last"`
-	Original uint64 `json:"original"`
-	Reply    uint64 `json:"reply"`
-	MinMS    int64  `json:"min_ms"`
-	MaxMS    int64  `json:"max_ms"`
+	Directions string `json:"directions,omitempty"`
+	ReplySum   uint64 `json:"reply_sum"`
+	First      uint64 `json:"first"`
+	Last       uint64 `json:"last"`
+	Original   uint64 `json:"original"`
+	Reply      uint64 `json:"reply"`
+	MinMS      int64  `json:"min_ms"`
+	MaxMS      int64  `json:"max_ms"`
 }
 type auditLedger struct {
 	mu                sync.Mutex
 	previous, current AuditWindow
+	prevBits, bits    []byte
 }
 
 func (l *auditLedger) record(last uint64, events []Event) {
@@ -36,9 +54,11 @@ func (l *auditLedger) record(last uint64, events []Event) {
 		a := &l.current
 		if a.First != 0 && a.Last+1 != serial {
 			l.previous, l.current = AuditWindow{}, AuditWindow{}
+			l.prevBits, l.bits = nil, nil
 		}
 		if a.Last != 0 && a.Last-a.First+1 == auditSpan {
 			l.previous, l.current = l.current, AuditWindow{}
+			l.prevBits, l.bits = l.bits, l.prevBits[:0]
 		}
 		at := events[i].At
 		if a.First == 0 {
@@ -49,6 +69,7 @@ func (l *auditLedger) record(last uint64, events []Event) {
 		a.MinMS = min(at, a.MinMS)
 		a.MaxMS = max(at, a.MaxMS)
 		a.Last = serial
+		l.bits = markDirection(l.bits, serial-a.First, events[i].Direction == "reply")
 		switch events[i].Direction {
 		case "original":
 			a.Original++
@@ -70,19 +91,24 @@ func (l *auditLedger) snapshot() AuditWindow {
 		a.Reply += b.Reply
 		a.ReplySum += b.ReplySum
 	}
+	if a.First != 0 {
+		a.Directions = directionHash(append(l.prevBits[:len(l.prevBits):len(l.prevBits)], l.bits...))
+	}
 	return a
 }
 
 type AuditCheck struct {
-	ReplySum   uint64      `json:"reply_sum"`
-	Missing    uint64      `json:"missing"`
-	Duplicates uint64      `json:"duplicates"`
-	Window     AuditWindow `json:"window"`
-	Original   uint64      `json:"original"`
-	Reply      uint64      `json:"reply"`
-	Rows       uint64      `json:"rows"`
-	Unique     uint64      `json:"ids"`
-	Matched    bool        `json:"matched"`
+	DirectionsChecked bool        `json:"directions_checked"`
+	DirectionsMatch   bool        `json:"directions_match"`
+	ReplySum          uint64      `json:"reply_sum"`
+	Missing           uint64      `json:"missing"`
+	Duplicates        uint64      `json:"duplicates"`
+	Window            AuditWindow `json:"window"`
+	Original          uint64      `json:"original"`
+	Reply             uint64      `json:"reply"`
+	Rows              uint64      `json:"rows"`
+	Unique            uint64      `json:"ids"`
+	Matched           bool        `json:"matched"`
 }
 
 var runPattern = regexp.MustCompile("^[0-9a-f]{32}$")
@@ -96,7 +122,9 @@ func (c *ClickHouse) CheckAudit(ctx context.Context, run string, w AuditWindow) 
 	}
 	params := url.Values{"param_prefix": {run + "-p-"}, "param_low": {strconv.FormatUint(w.First, 10)}, "param_high": {strconv.FormatUint(w.Last, 10)}, "param_start": {strconv.FormatInt(w.MinMS, 10)}, "param_end": {strconv.FormatInt(w.MaxMS, 10)}, "max_threads": {"2"}, "max_execution_time": {"6"}, "max_bytes_to_read": {"536870912"}}
 	raw, err := c.request(ctx, `WITH toUInt64OrZero(substring(event_id,36)) AS serial
- SELECT count() AS rows, uniqExact(serial) AS ids, countIf(direction='original') AS original, countIf(direction='reply') AS reply, sumIf(bitAnd(serial,4294967295),direction='reply') AS reply_sum
+ SELECT count() AS rows, uniqExact(serial) AS ids, countIf(direction='original') AS original, countIf(direction='reply') AS reply, sumIf(bitAnd(serial,4294967295),direction='reply') AS reply_sum,
+ groupArrayIf(262144)(toUInt32(serial-{low:UInt64}),direction='reply') AS offsets,
+ countIf(event_id!=concat({prefix:String},toString(serial))) AS malformed
  FROM gfw_traffic_v1
  WHERE at_ms BETWEEN {start:Int64} AND {end:Int64} AND kind='packet'
  AND startsWith(event_id,{prefix:String}) AND serial BETWEEN {low:UInt64} AND {high:UInt64}
@@ -104,12 +132,29 @@ func (c *ClickHouse) CheckAudit(ctx context.Context, run string, w AuditWindow) 
 	if err != nil {
 		return v, err
 	}
-	if err = json.Unmarshal(raw, &v); err != nil {
+	var result struct {
+		*AuditCheck
+		Offsets   []uint32 `json:"offsets"`
+		Malformed uint64   `json:"malformed"`
+	}
+	result.AuditCheck = &v
+	if err = json.Unmarshal(raw, &result); err != nil {
 		return v, err
 	}
 	v.Window = w
 	v.Missing = w.Last - w.First + 1 - min(w.Last-w.First+1, v.Unique)
 	v.Duplicates = v.Rows - min(v.Rows, v.Unique)
-	v.Matched = v.ReplySum == w.ReplySum && v.Rows == w.Last-w.First+1 && v.Rows == v.Unique && v.Original == w.Original && v.Reply == w.Reply && v.Original+v.Reply == v.Rows
+	if w.Directions != "" {
+		v.DirectionsChecked = true
+		bits := make([]byte, 1+(w.Last-w.First)/8)
+		for _, x := range result.Offsets {
+			if uint64(x) > w.Last-w.First {
+				return v, errRow
+			}
+			markDirection(bits, uint64(x), true)
+		}
+		v.DirectionsMatch = uint64(len(result.Offsets)) == w.Reply && directionHash(bits) == w.Directions
+	}
+	v.Matched = result.Malformed == 0 && (!v.DirectionsChecked || v.DirectionsMatch) && v.ReplySum == w.ReplySum && v.Rows == w.Last-w.First+1 && v.Rows == v.Unique && v.Original == w.Original && v.Reply == w.Reply && v.Original+v.Reply == v.Rows
 	return v, nil
 }

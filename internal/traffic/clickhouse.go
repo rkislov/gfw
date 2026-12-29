@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -44,6 +45,7 @@ func (d Destination) Validate() error {
 }
 
 type ClickHouse struct {
+	receipt     atomic.Pointer[Receipt]
 	parallel    parallelWriter
 	destination Destination
 	client      *http.Client
@@ -73,6 +75,10 @@ func (c *ClickHouse) request(ctx context.Context, query string, data io.Reader, 
 	return c.requestLimited(ctx, query, data, params, 2<<20)
 }
 func (c *ClickHouse) requestLimited(ctx context.Context, query string, data io.Reader, params url.Values, limit int64) ([]byte, error) {
+	return c.post(ctx, query, data, params, limit, "application/octet-stream")
+}
+
+func (c *ClickHouse) post(ctx context.Context, query string, data io.Reader, params url.Values, limit int64, contentType string) ([]byte, error) {
 	if params == nil {
 		params = url.Values{}
 	}
@@ -87,7 +93,7 @@ func (c *ClickHouse) requestLimited(ctx context.Context, query string, data io.R
 	if c.destination.User != "" || c.destination.Password != "" {
 		req.SetBasicAuth(c.destination.User, c.destination.Password)
 	}
-	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("Content-Type", contentType)
 	response, err := c.client.Do(req)
 	if err != nil {
 		return nil, errors.New("Не удалось подключиться к ClickHouse")
@@ -125,7 +131,7 @@ func (c *ClickHouse) Insert(ctx context.Context, batch Batch) error {
 	for i := range batch.Events {
 		body = appendRow(body, &batch.Events[i])
 	}
-	return c.InsertBulk(ctx, Bulk{Body: body, Count: len(batch.Events)})
+	return c.InsertParallel(ctx, Bulk{Body: body, Count: len(batch.Events)})
 }
 
 func (c *ClickHouse) Search(ctx context.Context, input url.Values) ([]Event, error) {

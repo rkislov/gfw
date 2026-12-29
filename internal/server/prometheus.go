@@ -189,6 +189,10 @@ func (e exposition) health(s *monitorMetrics, now time.Time) {
 		e.set("audit_errors_total", a.Errors)
 		e.set("vpp_egress_committed_total", a.VPPEgress)
 		e.set("vpp_egress_errors_total", a.VPPErrors)
+		e.set("vpp_policy_denied_total", a.VPPDenied)
+		for _, id := range slices.Sorted(maps.Keys(a.Workers)) {
+			e.set("vpp_worker_observations_total", a.Workers[id], "worker", strconv.Itoa(id))
+		}
 		e.set("traffic_queue_capacity", t.Capacity)
 		e.set("traffic_queue_events", t.Queued)
 		e.set("traffic_queue_disk_limit_bytes", int64(t.DiskMiB)<<20)

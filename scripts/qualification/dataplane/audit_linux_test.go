@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -135,6 +136,13 @@ table inet lab_ips {
  }
 }
 `, port, policy.GatewayMark(web.Gateway), policy.InspectionMatch(prof), prof.Queue(), policy.InspectionMatch(files), files.Queue())
+	if duration := os.Getenv("GFW_STREAM_SECONDS"); duration != "" && duration != "0" {
+		seconds, e := strconv.Atoi(duration)
+		if e != nil || seconds < 1 || seconds > 86400 {
+			t.Fatal("invalid stream duration")
+		}
+		deadline += time.Duration(seconds)*time.Second + 30*time.Minute
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), deadline)
 	defer cancel()
 	col, err := traffic.Open(t.TempDir())
@@ -203,17 +211,24 @@ table inet lab_ips {
 			if err != nil || !check.Matched {
 				t.Fatalf("audit reconciliation %+v %v", check, err)
 			}
-			segments, err := col.AuditSegments(ctx, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
 			var total uint64
-			for _, seg := range segments {
-				v, err := db.CheckAudit(ctx, seg.Run, seg.Window)
-				if err != nil || !v.Matched {
-					t.Fatalf("segment reconciliation %+v %v", v, err)
+			var before int64
+			for {
+				segments, err := col.AuditSegments(ctx, before)
+				if err != nil {
+					t.Fatal(err)
 				}
-				total += v.Unique
+				if len(segments) == 0 {
+					break
+				}
+				for _, seg := range segments {
+					v, err := db.CheckAudit(ctx, seg.Run, seg.Window)
+					if err != nil || !v.Matched || !v.DirectionsMatch {
+						t.Fatalf("segment reconciliation %+v %v", v, err)
+					}
+					total += v.Unique
+					before = seg.ID
+				}
 			}
 			if total != st.Audit.Committed {
 				t.Fatalf("verified %d of %d", total, st.Audit.Committed)

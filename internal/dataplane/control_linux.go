@@ -114,6 +114,9 @@ func Serve(ctx context.Context, c Config, lease func() bool, ttl time.Duration) 
 					}
 				}
 				if c.Inline != nil {
+					if err := checkPlacement(ctx, len(c.Inline.Workers)); err != nil {
+						return err
+					}
 					if err := fabricGuard(ctx); err != nil {
 						return err
 					}

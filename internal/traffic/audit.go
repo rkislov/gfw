@@ -10,18 +10,22 @@ import (
 // Audit rows bypass the best-effort ingress ring. Only a committed block
 // authorises the kernel to continue to the firewall.
 type AuditStats struct {
-	VPPEgress   uint64 `json:"vpp_egress"`
-	VPPErrors   uint64 `json:"vpp_errors"`
-	Original    uint64 `json:"original"`
-	Reply       uint64 `json:"reply"`
-	Batches     uint64 `json:"batches"`
-	Ready       bool   `json:"ready"`
-	Committed   uint64 `json:"committed"`
-	Rejected    uint64 `json:"rejected"`
-	Errors      uint64 `json:"errors"`
-	KernelDrops uint64 `json:"kernel_drops"`
+	VPPDenied   uint64         `json:"vpp_denied"`
+	Workers     map[int]uint64 `json:"workers,omitempty"`
+	VPPEgress   uint64         `json:"vpp_egress"`
+	VPPErrors   uint64         `json:"vpp_errors"`
+	Original    uint64         `json:"original"`
+	Reply       uint64         `json:"reply"`
+	Batches     uint64         `json:"batches"`
+	Ready       bool           `json:"ready"`
+	Committed   uint64         `json:"committed"`
+	Rejected    uint64         `json:"rejected"`
+	Errors      uint64         `json:"errors"`
+	KernelDrops uint64         `json:"kernel_drops"`
 }
 type auditState struct {
+	vppDenied                                  atomic.Uint64
+	workers                                    [33]atomic.Uint64
 	commitMu                                   sync.Mutex
 	ledger                                     auditLedger
 	vppSerial, vppCommitted, vppErrors         atomic.Uint64
@@ -37,7 +41,16 @@ func (c *Collector) AuditRejected()           { c.audit.rejected.Add(1) }
 func (c *Collector) AuditDrops(n uint64)      { c.audit.drops.Add(n) }
 func (c *Collector) PacketAuditStats() AuditStats {
 	a := &c.audit
-	return AuditStats{VPPEgress: a.vppCommitted.Load(), VPPErrors: a.vppErrors.Load(), Ready: a.ready.Load(), Committed: a.committed.Load(), Rejected: a.rejected.Load(), Errors: a.errors.Load(), KernelDrops: a.drops.Load(), Original: a.original.Load(), Reply: a.reply.Load(), Batches: a.batches.Load()}
+	var workers map[int]uint64
+	for i := range a.workers {
+		if n := a.workers[i].Load(); n > 0 {
+			if workers == nil {
+				workers = map[int]uint64{}
+			}
+			workers[i] = n
+		}
+	}
+	return AuditStats{Workers: workers, VPPDenied: a.vppDenied.Load(), VPPEgress: a.vppCommitted.Load(), VPPErrors: a.vppErrors.Load(), Ready: a.ready.Load(), Committed: a.committed.Load(), Rejected: a.rejected.Load(), Errors: a.errors.Load(), KernelDrops: a.drops.Load(), Original: a.original.Load(), Reply: a.reply.Load(), Batches: a.batches.Load()}
 }
 func (c *Collector) CommitPackets(ctx context.Context, batch []Event) error {
 	if len(batch) == 0 {

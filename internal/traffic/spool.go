@@ -28,7 +28,7 @@ const spoolSchema = `PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA bu
  CREATE TABLE IF NOT EXISTS writer_checkpoint(id INTEGER PRIMARY KEY CHECK(id=1), last_event TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS totals(id INTEGER PRIMARY KEY CHECK(id=1), evicted INTEGER NOT NULL);
 	INSERT OR IGNORE INTO totals VALUES(1,0);
-` + queueSchema + segmentSchema
+` + queueSchema + segmentSchema + fileSchema
 
 const (
 	// Reserve pointers only. Event payloads live until the writer consumes them.
@@ -42,6 +42,9 @@ const (
 var errAwaitExport = errors.New("waiting for traffic ACK")
 
 type Collector struct {
+	walDir    string
+	segmented bool
+
 	conntrackLoss, nflogLoss                     atomic.Uint64
 	exportMu                                     sync.Mutex
 	audit                                        auditState
@@ -116,6 +119,12 @@ func Open(dir string) (*Collector, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &Collector{db: db, reader: reader, queue: make(chan *Event, burstCapacity), stop: cancel, device: device, boot: strings.TrimSpace(string(boot)), namespace: ns, run: hex.EncodeToString(run[:])}
+	if err = c.initFiles(dir); err != nil {
+		cancel()
+		reader.Close()
+		db.Close()
+		return nil, err
+	}
 	c.startWriter()
 	c.startSources(ctx)
 	return c, nil
@@ -387,7 +396,7 @@ func encodeBlocks(batch []Event) []walBlock {
 	return blocks
 }
 
-func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, trim int) error {
+func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, trim int) (result error) {
 	written := len(batch)
 	audit := batch[0].Kind == "packet" || batch[0].Kind == "vpp"
 	var blocks []walBlock
@@ -438,7 +447,7 @@ func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, 
 		if protected {
 			return errAwaitExport
 		}
-		if _, err = trimPrefix(ctx, tx, last-int64(depth)+int64(cut)); err != nil {
+		if _, err = c.trimPrefix(ctx, tx, last-int64(depth)+int64(cut)); err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, "UPDATE totals SET evicted=evicted+? WHERE id=1", cut); err != nil {
@@ -454,6 +463,20 @@ func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, 
 	}
 	for _, block := range blocks {
 		payloadBytes += int64(len(block.data))
+	}
+	if audit && c.segmented && written >= 512 {
+		tail := last + int64(written)
+		defer func() {
+			if result != nil {
+				tx.Rollback()
+				c.discardOrphan(tail)
+			}
+		}()
+		if err = c.stageFile(ctx, tx, blocks, tail); err != nil {
+			return err
+		}
+	}
+	for _, block := range blocks {
 		last += int64(block.count)
 		if _, err = tx.ExecContext(ctx, "INSERT INTO spool(seq,at,body,n) VALUES(?,?,?,?)", last, block.at, block.data, block.count); err != nil {
 			return err
@@ -470,7 +493,7 @@ func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, 
 		}
 	}
 	var over bool
-	if err := tx.QueryRowContext(ctx, "SELECT page_count*page_size > limit_mib*1048576 FROM pragma_page_count,pragma_page_size,queue_disk WHERE id=1").Scan(&over); err != nil {
+	if err := tx.QueryRowContext(ctx, "SELECT page_count*page_size+"+fileBytes+" > limit_mib*1048576 FROM pragma_page_count,pragma_page_size,queue_disk WHERE id=1").Scan(&over); err != nil {
 		return err
 	}
 	if over {
@@ -510,7 +533,7 @@ func unpack(data []byte, n int) ([]byte, int, error) {
 }
 
 // ACK and capacity eviction can end inside a block (legacy 1000-row API).
-func trimPrefix(ctx context.Context, tx *sql.Tx, seq int64) (int64, error) {
+func (c *Collector) trimPrefix(ctx context.Context, tx *sql.Tx, seq int64) (int64, error) {
 	var first, last int64
 	if err := tx.QueryRowContext(ctx, "SELECT COALESCE((SELECT seq-n FROM spool ORDER BY seq LIMIT 1),0),COALESCE((SELECT max(seq) FROM spool),0)").Scan(&first, &last); err != nil {
 		return 0, err
@@ -534,6 +557,11 @@ func trimPrefix(ctx context.Context, tx *sql.Tx, seq int64) (int64, error) {
 		if err := tx.QueryRowContext(ctx, "SELECT body FROM spool WHERE seq=?", end).Scan(&data); err != nil {
 			return 0, err
 		}
+		raw, err := c.resolveBlock(data)
+		if err != nil {
+			return 0, err
+		}
+		data = raw
 		body, off, err := unpack(data, n)
 		if err != nil {
 			return 0, err
@@ -590,7 +618,11 @@ func (c *Collector) peekBulk(ctx context.Context, limit int, end int64) (Bulk, e
 		if err = rows.Scan(&seq, &n, &data, &tailSeq); err != nil {
 			return b, err
 		}
-		body, off, err := unpack(data, n)
+		raw, err := c.resolveBlock(data)
+		if err != nil {
+			return b, err
+		}
+		body, off, err := unpack(raw, n)
 		if err != nil {
 			return b, err
 		}
@@ -667,12 +699,21 @@ func (c *Collector) Ack(ctx context.Context, seq int64) error {
 			return err
 		}
 	}
-	n, err := trimPrefix(ctx, tx, seq)
+	n, err := c.trimPrefix(ctx, tx, seq)
+	if err != nil {
+		return err
+	}
+	retired, err := retiredFiles(ctx, tx, seq)
 	if err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {
 		return err
+	}
+	for _, tail := range retired {
+		if e := os.Remove(segmentPath(c.walDir, tail)); e != nil && !os.IsNotExist(e) {
+			c.AuditError()
+		}
 	}
 	if n > 0 {
 		c.confirmed.Add(uint64(n))
@@ -713,7 +754,7 @@ func (c *Collector) Status(ctx context.Context) (Status, error) {
 	}
 	err := c.reader.QueryRowContext(ctx, "SELECT "+queueSize+`,
  COALESCE((SELECT at FROM spool ORDER BY seq LIMIT 1),0),evicted,capacity,limit_mib,
- (page_count-freelist_count)*page_size,page_count*page_size
+ (page_count-freelist_count)*page_size+`+fileBytes+`,page_count*page_size+`+fileBytes+`
  FROM totals,queue_config,queue_disk,pragma_page_count,pragma_freelist_count,pragma_page_size`).Scan(&s.Queued, &s.Oldest, &s.Evicted, &s.Capacity, &s.DiskMiB, &s.DiskUsedBytes, &s.DiskAllocatedBytes)
 	if err == nil {
 		c.rates.report(time.Now(), &s)

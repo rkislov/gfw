@@ -17,7 +17,13 @@ SCALE = 2000 if PROFILE in ("dns", "udp") else 0
 ACL = int(os.getenv("GFW_ACL_SIZE") or 0)
 if ACL:
     SCALE = ACL - 1
-COUNT = 20000
+TRACE = os.getenv("GFW_TRACE_PROBES")=="1"
+DURATION = int(os.getenv("GFW_STREAM_SECONDS", "0"))
+PPS = int(os.getenv("GFW_STREAM_PPS", "256"))
+if DURATION:
+    if not (1 <= DURATION <= 86400 and 32 <= PPS <= 4096 and PROFILE == "udp" and not TRACE and not ACL):
+        raise ValueError("continuous run requires UDP without trace or ACL scale")
+COUNT = DURATION * PPS if DURATION else 20000
 WINDOW = 32
 # IP lengths including the 20-byte IPv4 and 8-byte UDP headers.
 SIZES = (64, 128, 512, 1500) if os.getenv("GFW_PACKET_MIX") == "1" else (540,)
@@ -65,9 +71,12 @@ def server():
         data, peer = ready[0].recvfrom(1500)
         assert peer[0] == "198.51.100.1"
         n = number(data)
+        # Windows are sent sequentially, with arbitrary arrival order inside each.
+        if seq % WINDOW == 0:
+            seen.clear()
+        assert n // WINDOW == seq // WINDOW and n < COUNT and n not in seen
         seen.add(n)
         ready[0].sendto(datagram(n, True), peer)
-    assert seen == set(range(COUNT))
     with stream.accept()[0] as conn:
         conn.settimeout(6)
         assert conn.getpeername()[0] == "198.51.100.1"
@@ -98,6 +107,8 @@ def server():
 
 def client():
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        if TRACE:
+            s.bind(("192.0.2.2",41000))
         s.settimeout(2)
         s.sendto(b"deny", (WAN, 9001))
         s.sendto(b"audit-deny", (WAN, 9002))
@@ -109,7 +120,7 @@ def client():
         start = time.monotonic()
         for base in range(0, COUNT, WINDOW):
             sender = s
-            if SCALE:
+            if SCALE and not TRACE and not DURATION:
                 # Keep each source port bound until the last window completes.
                 sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 sockets.append(sender)
@@ -117,6 +128,21 @@ def client():
             pending = set(range(base, min(COUNT, base + WINDOW)))
             # Send all IDs, including 0x0400, in a fixed order. With 0x0400
             # first, Suricata 8.0.3 detects DCE/RPC on this DNS flow.
+            if TRACE:
+                # A unique, non-reused port per request plus direction is a
+                # wire witness in this isolated one-to-one NAT topology.
+                batch = []
+                for n in sorted(pending, reverse=True):
+                    sock = socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+                    sock.bind(("192.0.2.2",20000+n))
+                    sock.settimeout(8)
+                    sock.sendto(datagram(n),(WAN,PORT))
+                    batch.append((n,sock))
+                for n,sock in batch:
+                    with sock:
+                        reply,addr=sock.recvfrom(1500)
+                        assert addr==(WAN,PORT) and number(reply,True)==n
+                continue
             for n in sorted(pending, reverse=True):
                 sender.sendto(datagram(n), (WAN, PORT))
             while pending:
@@ -126,6 +152,8 @@ def client():
                     raise AssertionError(("missing replies", base, sorted(pending))) from exc
                 assert addr == (WAN, PORT)
                 pending.remove(number(reply, True))
+            if DURATION:
+                time.sleep(max(0, start + min(COUNT, base + WINDOW)/PPS - time.monotonic()))
         for sender in sockets:
             sender.close()
         print("IPv4 sizes", SIZES if not DNS else (540,))
@@ -170,7 +198,7 @@ def verify():
     assert 0 < counts["files"] < counts["web"] + counts["web_replies"]
     assert counts["delivered"] < counts["inspected"] + counts["files"] - 1
     def query(sql):
-        with urllib.request.urlopen("http://127.0.0.1:8123/", (sql+" FORMAT JSONEachRow").encode(), timeout=6) as response:
+        with urllib.request.urlopen("http://127.0.0.1:8123/", (sql+" FORMAT JSONEachRow").encode(), timeout=600 if DURATION else 6) as response:
             return [json.loads(line) for line in response]
     if ACL:
         expected = set(range(31, SCALE, 32))
@@ -207,6 +235,14 @@ def verify():
         print("VPP egress", output)
         assert all(r["n"] == r["ids"] and not int(r["wrong"]) and not int(r["forbidden"]) for r in output)
         dropped = SCALE-SCALE//32 if ACL else 0
+        if ACL and os.environ.get("GFW_MODULE_ACL") == "1":
+            observed = query("""SELECT count() AS n, uniqExact(rule) AS rules,
+                countIf(action='drop') AS denied,
+                countIf(rule!=concat('acl',leftPad(toString(dport-10000+if(dst='198.51.100.3',50000,0)),5,'0'))
+                 OR (action='drop')!=((dport-10000+if(dst='198.51.100.3',50000,0))%32!=31)) AS wrong
+                FROM gfw_traffic_v1 WHERE kind='vpp' AND direction='wan' AND proto=17 AND dport BETWEEN 10000 AND 59999""")[0]
+            print("GFW module decisions",observed)
+            assert int(observed["n"])==int(observed["rules"])==SCALE and int(observed["denied"])==dropped and int(observed["wrong"])==0
         assert {r["direction"]: int(r["n"]) for r in output} == {
             "wan": counts["tx_wan"]-dropped, "lan": counts["tx_lan"]}
     rows = query("""SELECT kind, direction, if(kind='packet','',rule) AS matched,action,count() AS n,uniqExact(event_id) AS ids
@@ -259,6 +295,26 @@ def verify():
     assert int(query("""SELECT count() AS n FROM gfw_traffic_v1 WHERE kind='rule'
         AND direction='nat' AND action='masquerade' AND nat=1""")[0]["n"]) > 0
 
+    if TRACE:
+        required=int(os.environ["GFW_PATH"]!="linux")
+        # No aggregate cancellation: exactly one serial, one real matched
+        # rule and (if enabled) one VPP egress per witness, per direction.
+        trace=query(f"""SELECT count() AS witnesses,uniqExact(packet_id) AS unique_packets,
+                  countIf(p!=1 OR results!=1 OR exits!={required} OR flows!=1 OR flow='') AS bad
+              FROM (SELECT if(dport={PORT},sport,dport) AS witness, sport={PORT} AS reverse,
+                  anyIf(event_id,kind='packet') AS packet_id,
+                  countIf(kind='packet' AND direction=if(reverse,'reply','original')) AS p,
+                  countIf(kind='rule' AND direction=if(reverse,'reply','forward')
+                         AND rule='echo' AND action='accept') AS results,
+                  countIf(kind='vpp' AND direction=if(reverse,'lan','wan') AND action='egress') AS exits,
+                  uniqExactIf(flow_id,kind!='vpp') AS flows, anyIf(flow_id,kind='packet') AS flow
+                FROM gfw_traffic_v1 WHERE proto=17 AND
+                    ((sport={PORT} AND dport BETWEEN 20000 AND 39999) OR
+                     (dport={PORT} AND sport BETWEEN 20000 AND 39999))
+                  AND (kind IN ('vpp','packet') OR (kind='rule' AND direction IN ('forward','reply')))
+                GROUP BY witness,reverse)""")[0]
+        print("Per-packet path",trace)
+        assert int(trace['witnesses'])==int(trace['unique_packets'])==2*COUNT and int(trace['bad'])==0
     if DNS:
         # nDPI records the decision once per conntrack flow, even if a cached
         # decision covers multiple requests. Match every packet to its flow.

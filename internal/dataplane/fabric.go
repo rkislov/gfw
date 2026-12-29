@@ -59,10 +59,19 @@ func (c Config) fabricPlan() (Plan, error) {
 		if err != nil {
 			return Plan{}, err
 		}
+		image, err := acl.policyImage()
+		if err != nil {
+			return Plan{}, err
+		}
 		host := fmt.Sprintf("host-fast%d", i)
 		p.Interfaces = append(p.Interfaces, fmt.Sprintf("create host-interface name fast%d v2 rx-size 2048 rx-per-block 8192", i))
 		p.Commands = append(p.Commands, "set interface l2 xconnect "+host+" "+p.Ports[i], "set interface l2 xconnect "+p.Ports[i]+" "+host)
-		p.Bindings = append(p.Bindings, ACLStep{Side: host, Index: i, Count: acl.count(), Create: acl.VPP(), Attach: fmt.Sprintf("set acl-plugin interface %s input acl %d", host, i)})
+		p.Bindings = append(p.Bindings, ACLStep{image: image, Side: host, Index: i, Count: acl.count(), Create: acl.VPP(), Attach: fmt.Sprintf("set acl-plugin interface %s input acl %d", host, i)})
+	}
+	for _, port := range p.Ports {
+		for worker := range h.Workers {
+			p.Commands = append(p.Commands, fmt.Sprintf("set interface rx-placement %s queue %d worker %d", port, worker, worker))
+		}
 	}
 	p.Commands = append(p.Commands, "gfw audit gfw1 gfw0")
 	p.Activate = []string{"set interface state host-fast0 up", "set interface state host-fast1 up", "set interface state gfw0 up", "set interface state gfw1 up"}

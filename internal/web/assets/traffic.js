@@ -35,8 +35,7 @@ function queueDuration(seconds) {
   return '≈ '+trafficNumber(Math.floor(seconds/86400))+' дн. '+Math.floor(seconds%86400/3600)+' ч';
 }
 
-function renderQueueCharts(points) {
-  const box=$('queue-history');
+function renderQueueCharts(points,box=$('queue-history'),compact=false) {
   box.replaceChildren();
   if (!points?.length) {
     box.append(node('p','Нет измерений за последние две минуты','text-sm text-slate-500'));
@@ -57,6 +56,7 @@ function renderQueueCharts(points) {
     ['Возраст старейшего события','с',[['age_ms','На диске','#9e5a10']]],
     ['Потери и вытеснения','соб.',[['losses','За интервал','#b72d51']]]
   ]) {
+    if(compact && !['input','original'].includes(series[0][0])) continue;
     const card=node('div','','queue-plot');
     const chart=svgNode('svg',{viewBox:'0 0 400 72',preserveAspectRatio:'none','aria-hidden':'true'});
     const legend=node('div','','queue-legend');
@@ -221,9 +221,12 @@ async function refreshTraffic() {
           'Отклонено при записи ' + trafficNumber(a.rejected),
           'Потери NFQUEUE аудита ' + trafficNumber(a.kernel_drops),
           'Ошибки аудита ' + trafficNumber(a.errors));
-        if (a.vpp_egress || a.vpp_errors) parts.push(
+        if(state.receipt) parts.push(lastDelivery(state.receipt));
+        if (a.vpp_egress || a.vpp_errors || a.vpp_denied) parts.push(
           'На выходе VPP ' + trafficNumber(a.vpp_egress) + ' (отдельный счётчик)',
+          'Отброшено ACL модуля GFW '+trafficNumber(a.vpp_denied||0),
           'Ошибки записи VPP ' + trafficNumber(a.vpp_errors));
+        for(const [worker,total] of Object.entries(a.workers||{})) parts.push('VPP · поток '+worker+' · '+trafficNumber(total)+' наблюдений');
       }
       if (agent.nflog && !agent.nflog_conntrack) parts.push('NFLOG передаёт адреса и порты');
       parts.push(`Учёт пакетов и байтов ${agent.accounting ? 'включён' : 'выключен'}`);
@@ -258,12 +261,12 @@ const trafficFields = {
   port:'Порт (оба направления)',sport:'Порт источника',dport:'Порт назначения',
   rule:'Правило',proto:'Протокол',action:'Действие',direction:'Направление',
   user:'Пользователь портала',application:'Приложение nDPI',category:'Категория nDPI',group:'Группа L7',master:'Базовый протокол L7',
-  nat:'NAT',kind:'Событие',flow_id:'ID соединения',device:'Устройство'
+  nat:'NAT',kind:'Событие',event_id:'ID события',flow_id:'ID соединения',device:'Устройство'
 };
 const trafficChoices = {
   kind:{flow:'Все соединения',...trafficKinds},action:{observed:'До фильтрации',allow:'Разрешено L7',log:'Наблюдение',limit:'Ограничение скорости',...trafficActions,...natActions},proto:trafficProtocols,
   nat:{nat:'Любой NAT',snat:'SNAT · источник',dnat:'DNAT · назначение',masquerade:'Masquerade'},
-  direction:{original:'Прямой пакет',reply:'Ответный пакет',input:'Входящий',output:'Исходящий',forward:'Транзит',nat:'Срабатывания NAT'}
+  direction:{wan:'VPP → WAN',lan:'VPP → LAN',original:'Прямой пакет',reply:'Ответный пакет',input:'Входящий',output:'Исходящий',forward:'Транзит',nat:'Срабатывания NAT'}
 };
 const trafficOperators = {eq:'равно',ne:'не равно',has:'содержит',lacks:'не содержит'};
 const trafficFilters = [];
@@ -410,12 +413,13 @@ function trafficDetails(event) {
     item.append(node('strong',label),content);
     fields.append(item);
   }
-  if (event.kind === 'rule' && event.src) {
+  if ((event.kind === 'rule' && event.src) || (['packet','l7'].includes(event.kind) && event.flow_id)) {
+    const byFlow = event.flow_id && (translation || event.kind !== 'rule');
     const related = node('button','Соединения по адресу и порту','control');
-    if (translation && event.flow_id) related.textContent = 'Показать это соединение';
+    if (byFlow) related.textContent = 'Показать это соединение';
     related.onclick = () => {
       $('traffic-detail').close();
-      if (translation && event.flow_id) filterTraffic({flow_id:event.flow_id});
+      if (byFlow) filterTraffic({flow_id:event.flow_id});
       else filterTraffic({kind:'flow',ip:event.src,port:event.dport,proto:event.proto,device:event.device});
     };
     fields.append(related);
@@ -435,7 +439,11 @@ function trafficRow(event) {
   row.append(node('td',new Date(event.at_ms).toLocaleString('ru-RU')));
   const kind = node('span',event.kind==='destroy' ? trafficKinds.destroy : trafficActions[event.action] || trafficKinds[event.kind] || event.kind,'verdict');
   const translation = event.direction === 'nat' && Object.hasOwn(natActions,event.action);
-  if (event.kind==='l7') {
+  if (event.kind==='vpp' && event.action==='drop') {
+    kind.textContent='Запрет VPP';
+    kind.classList.add('drop');
+    kind.prepend(uiIcon('drop'));
+  } else if (event.kind==='l7') {
     kind.replaceChildren(filter('application',event.application,'L7 · '+event.application),node('small',[trafficChoices.action[event.action],event.category,event.group].filter(Boolean).join(' · ')));
   } else if (translation) {
     const button = filter('action',event.action,natActions[event.action]);
@@ -476,7 +484,10 @@ function trafficRow(event) {
     }
   }
   const rule = row.insertCell();
-  if (event.rule) {
+  if (event.kind==='vpp' && event.rule) {
+    const title = event.rule==='@default' ? 'Запрет по умолчанию' : event.rule==='@unsupported' ? 'Неподдерживаемый пакет' : event.rule;
+    rule.append(filter('rule',event.rule,'VPP · '+title));
+  } else if (event.rule) {
     const current = !dirty && snapshot?.revision === event.revision;
     const limit = /^lim-([ncs])-(.+)$/.exec(event.rule);
     const id = limit ? limit[2] : event.rule;
@@ -753,9 +764,14 @@ $('traffic-check-audit').onclick=$('audit-verify').onclick=async function(){
     out.textContent=[label,'№ '+w.first+'–'+w.last,
       'Прямые '+trafficNumber(r.original)+' из '+trafficNumber(w.original),
       'Ответные '+trafficNumber(r.reply)+' из '+trafficNumber(w.reply),
+      r.directions_checked ? (r.directions_match?'Направление каждого ID совпадает':'Расхождение направлений по ID'):'Старый диапазон, доступны только суммы по направлениям',
       'Уникальные ID '+trafficNumber(r.ids)+' из '+trafficNumber(r.rows)+' строк',
       'Отсутствует '+trafficNumber(r.missing)+', повторов '+trafficNumber(r.duplicates),
       'С запуска агента · отклонено '+trafficNumber(a.rejected)+', потери NFQUEUE '+trafficNumber(a.kernel_drops)+', ошибки '+trafficNumber(a.errors)].join(' · ');
   } catch(e) {out.textContent=e.message;}
   finally {this.disabled=false;}
 };
+
+function lastDelivery(r){
+  return 'Последняя сверенная партия · '+new Date(r.at_ms).toLocaleString('ru-RU')+' · прямых '+trafficNumber(r.original)+' · ответных '+trafficNumber(r.reply);
+}

@@ -56,3 +56,13 @@ func TestNATFilters(t *testing.T) {
 		}
 	}
 }
+
+func TestEventIDFilter(t *testing.T) {
+	id := strings.Repeat("3", 32) + "-p-12345"
+	for _, input := range []url.Values{{"event_id": {id}}, {"filter": {"event_id:eq:" + id}}, {"q": {id}}} {
+		clauses, err := searchFilters(input, url.Values{})
+		if err != nil || len(clauses) != 1 || !strings.Contains(clauses[0], "event_id") || strings.Contains(clauses[0], id) {
+			t.Fatal(clauses, err)
+		}
+	}
+}

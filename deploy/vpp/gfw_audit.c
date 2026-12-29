@@ -17,6 +17,7 @@ VLIB_PLUGIN_REGISTER () = {
 // Each VPP thread owns a separate ordered ACK channel. Each message contains 1..256
 // fixed size records. No packet payload is passed to the collector.
 static u32 wan = ~0, lan = ~0;
+#include "gfw_policy.h"
 static __thread int fd = -1;
 static int
 commit_frame (u8 *rows, int bytes)
@@ -46,13 +47,15 @@ fail:
   return 0;
 }
 
-static char *errors[] = { "GFW audit unavailable", "GFW unsupported frame" };
+static char *errors[] = { "GFW audit unavailable", "GFW unsupported frame", "GFW policy deny" };
 VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
                                vlib_frame_t *frame)
 {
   u32 *ids = vlib_frame_vector_args (frame);
   u16 next[VLIB_FRAME_SIZE], slots[VLIB_FRAME_SIZE];
-  u8 rows[VLIB_FRAME_SIZE][48];
+  u8 rows[VLIB_FRAME_SIZE*112];
+  int wide = egress[0].head || egress[1].head;
+  int width = wide ? 112 : 48;
   int n = 0;
   for (int i = 0; i < frame->n_vectors; i++)
     {
@@ -75,9 +78,9 @@ VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
       if (off < 20 || len < off || len > 65535 ||
           len + 14 > vlib_buffer_length_in_chain (vm, b))
         goto invalid;
-      u8 *r = rows[n];
-      clib_memset (r, 0, 48);
-      r[0] = 1; // wire version
+      u8 *r = rows+n*width;
+      clib_memset (r, 0, width);
+      r[0] = wide ? 2 : 1; // wire version
       r[1] = tx == lan;
       r[2] = v4 ? 4 : 6;
       r[3] = v4 ? ip[9] : ip[6];
@@ -93,13 +96,32 @@ VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
         }
       u32 index = clib_host_to_net_u32 (tx);
       clib_memcpy (r+44, &index, 4);
+      if (wide)
+        {
+          r[7] = vm->thread_index;
+          // Never interpret an unknown fragment or extension as a wildcard permit.
+          if (egress[r[1]].head &&
+              ((v4 && ((ip[6]&63) || ip[7])) ||
+               (!v4 && (r[3]==0 || r[3]==43 || r[3]==44 || r[3]==51 || r[3]==60))))
+            {
+              r[6] = 2;
+              clib_memcpy (r+48,"@unsupported",12);
+            }
+          else
+            r[6] = decide (r);
+          if (r[6] == 2)
+            {
+              b->error = node->errors[2];
+              next[i] = 0;
+            }
+        }
       slots[n++] = i;
       continue;
 invalid:
       b->error = node->errors[1];
       next[i] = 0;
     }
-  if (n && !commit_frame (&rows[0][0], n*48))
+  if (n && !commit_frame (rows, n*width))
     for (int j = 0; j < n; j++)
       {
         int i = slots[j];
