@@ -25,7 +25,7 @@ func TestFrozenExportCrashAndGrowth(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, e := a.ExportBulk(ctx)
-	if e != nil || b.Count != 2 {
+	if e != nil || !b.Protected || b.Replay || b.Count != 2 {
 		t.Fatal(b, e)
 	}
 	a.db.Close()
@@ -40,7 +40,7 @@ func TestFrozenExportCrashAndGrowth(t *testing.T) {
 		}
 	}
 	again, err := a.ExportBulk(ctx)
-	if err != nil || again.Count != 2 || again.Cursor != b.Cursor || !bytes.Equal(b.Body, again.Body) {
+	if err != nil || !again.Protected || !again.Replay || again.Count != 2 || again.Cursor != b.Cursor || !bytes.Equal(b.Body, again.Body) {
 		t.Fatal(err, again)
 	}
 	if err = a.Ack(ctx, again.Cursor); err != nil {

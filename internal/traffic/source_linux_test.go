@@ -76,3 +76,14 @@ func TestSessionNFLOG(t *testing.T) {
 		t.Fatal(e, ok)
 	}
 }
+
+func TestDeniedReplyDirection(t *testing.T) {
+	var c Collector
+	for _, state := range []byte{0, 1, 2, 3, 4} {
+		a := attrSet{10: []byte("gfw:77:forward:drop:@quarantine"), 19: []byte{0, 0, 0, state}}
+		e, ok := c.parseLog(a, 11)
+		if !ok || (e.Direction == "reply") != (state >= 3) || e.Action != "drop" {
+			t.Fatal(state, e)
+		}
+	}
+}

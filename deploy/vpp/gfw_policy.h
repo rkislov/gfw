@@ -4,7 +4,7 @@
 #include <sys/stat.h>
 #define ACL_WIDTH 104
 typedef struct {
-  u32 *head, *next;
+  u32 *head, *next, count;
   u8 *rules;
 } gfw_acl_t;
 static gfw_acl_t egress[2];
@@ -80,6 +80,7 @@ load_policy (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
   vec_validate_init_empty(a.head,65535,~0u);
   vec_validate(a.next,n-1);
   a.rules=buf+8;
+  a.count=n;
   for (int i=n-1;i>=0;i--){
     u8 *r=a.rules+i*ACL_WIDTH;
     int port=r[6]*256+r[7];

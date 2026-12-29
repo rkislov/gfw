@@ -42,15 +42,31 @@ func TestAuditRecovery(t *testing.T) {
 		if err != nil || b.Count != 20000 {
 			t.Fatal(err, b.Count)
 		}
-		db := traffic.Connect(traffic.Destination{URL: "http://127.0.0.1:8123", Database: "recovery", User: "default"})
+		db := traffic.Connect(traffic.Destination{NativePort: os.Getenv("GFW_TEST_NATIVE_PORT"), URL: "http://127.0.0.1:8123", Database: "recovery", User: "default"})
 		if err = db.Init(ctx); err != nil {
 			t.Fatal(err)
+		}
+		// Commit a non-aligned prefix only. Replaying all original chunks with
+		// their deduplication tokens would silently duplicate this prefix.
+		defer db.Close()
+		const prefix = 1234
+		events, e := b.Decode()
+		if e != nil {
+			t.Fatal(e)
+		}
+		if err = db.Insert(ctx, traffic.Batch{Events: events[:prefix]}); err != nil {
+			t.Fatal(err)
+		}
+		b, err = c.ExportBulk(ctx)
+		if err != nil || !b.Replay {
+			t.Fatal("missing replay marker", err)
 		}
 		if err = db.InsertParallel(ctx, b); err != nil {
 			t.Fatal(err)
 		}
 		// Simulate a lost ACK and a fresh exporter without in-memory checkpoints.
-		replay := traffic.Connect(traffic.Destination{URL: "http://127.0.0.1:8123", Database: "recovery", User: "default"})
+		replay := traffic.Connect(traffic.Destination{NativePort: os.Getenv("GFW_TEST_NATIVE_PORT"), URL: "http://127.0.0.1:8123", Database: "recovery", User: "default"})
+		defer replay.Close()
 		retry, err := c.ExportBulk(ctx)
 		if err != nil || retry.Cursor != b.Cursor || !bytes.Equal(retry.Body, b.Body) {
 			t.Fatal("export boundary moved", err)

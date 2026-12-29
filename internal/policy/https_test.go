@@ -23,6 +23,12 @@ func TestHTTPSRule(t *testing.T) {
 			t.Fatal(part)
 		}
 	}
+	strict := c
+	strict.PacketAudit = true
+	logged, err := CompileLogged(strict, safety, 77)
+	if err != nil || strings.Count(logged, "gfw:77:forward:drop:secure") != 1 || strings.Contains(text, "gfw:1:forward:drop:secure") {
+		t.Fatal("missing or duplicate HTTPS fallback drop", err)
+	}
 	rules := c.HTTPSRules(safety)
 	if len(rules) != 1 {
 		t.Fatal(rules)

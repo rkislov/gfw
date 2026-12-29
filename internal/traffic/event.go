@@ -52,6 +52,8 @@ type Batch struct {
 }
 
 type Status struct {
+	OutageRows          int64        `json:"outage_rows,omitempty"`
+	OutageBytes         int64        `json:"outage_bytes,omitempty"`
 	ConntrackLoss       uint64       `json:"conntrack_loss"`
 	NFLOGLoss           uint64       `json:"nflog_loss"`
 	AuditWindow         AuditWindow  `json:"audit_window"`

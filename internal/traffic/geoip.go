@@ -184,7 +184,9 @@ func (c *ClickHouse) installGeo(ctx context.Context, s GeoSnapshot, rows []byte)
 		return badGeo
 	}
 	// Independent HTTP timeout for bulk writes. Do not change the collector client.
-	ch := Connect(c.destination)
+	target := c.destination
+	target.NativePort = ""
+	ch := Connect(target)
 	ch.client.Timeout = 60 * time.Second
 	t := "gfw_geo_ranges_" + s.Slot
 	d := "gfw_geoip_" + s.Slot

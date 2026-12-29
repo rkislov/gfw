@@ -15,13 +15,16 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/ClickHouse/ch-go/chpool"
 )
 
 type Destination struct {
-	URL      string `json:"url"`
-	Database string `json:"database"`
-	User     string `json:"user"`
-	Password string `json:"password,omitempty"`
+	NativePort string `json:"native_port,omitempty"`
+	URL        string `json:"url"`
+	Database   string `json:"database"`
+	User       string `json:"user"`
+	Password   string `json:"password,omitempty"`
 }
 
 var identifier = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,62}$`)
@@ -29,6 +32,12 @@ var identifier = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,62}$`)
 func (d Destination) Validate() error {
 	if d.URL == "" {
 		return nil
+	}
+	if d.NativePort != "" {
+		port, err := strconv.ParseUint(d.NativePort, 10, 16)
+		if err != nil || port == 0 || strconv.FormatUint(port, 10) != d.NativePort {
+			return errors.New("Порт ClickHouse Native должен быть от 1 до 65535")
+		}
 	}
 	u, err := url.Parse(d.URL)
 	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "" && u.Path != "/" {
@@ -45,6 +54,8 @@ func (d Destination) Validate() error {
 }
 
 type ClickHouse struct {
+	native      *chpool.Pool
+	nativeErr   error
 	receipt     atomic.Pointer[Receipt]
 	parallel    parallelWriter
 	destination Destination
@@ -52,8 +63,12 @@ type ClickHouse struct {
 }
 
 func Connect(d Destination) *ClickHouse {
-	return &ClickHouse{destination: d, client: &http.Client{Timeout: 10 * time.Second,
+	c := &ClickHouse{destination: d, client: &http.Client{Timeout: 10 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	if d.NativePort != "" {
+		c.initNative()
+	}
+	return c
 }
 
 const table = "gfw_traffic_v1"

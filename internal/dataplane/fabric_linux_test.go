@@ -2,6 +2,7 @@ package dataplane
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"strings"
@@ -139,6 +140,7 @@ func TestFabricParity(t *testing.T) {
 	}
 	ctlOK("set interface state host-fast0 up", "")
 	check("GFW module")
+	ctlOK("show gfw audit", fmt.Sprintf("GFW audit wan %d lan 0", (len(image)-8)/entrySize))
 	ctlOK("set interface state host-fast0 down", "")
 	plan.Bindings = []ACLStep{{Side: "host-fast0", Create: acl.VPP(), Count: acl.count(), Attach: "set acl-plugin interface host-fast0 input acl 0"}}
 	if err = attachFabric(ctx, plan); err != nil {

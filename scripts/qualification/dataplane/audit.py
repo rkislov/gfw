@@ -13,10 +13,9 @@ import urllib.request
 PROFILE = os.getenv("GFW_AUDIT_PROFILE", "smoke")
 DNS = PROFILE == "dns"
 PORT = 53 if DNS else 9000
-SCALE = 2000 if PROFILE in ("dns", "udp") else 0
+PRIMARY = 2000 if PROFILE in ("dns", "udp") else 0
 ACL = int(os.getenv("GFW_ACL_SIZE") or 0)
-if ACL:
-    SCALE = ACL - 1
+SCALE = ACL - 1 if ACL else 0
 TRACE = os.getenv("GFW_TRACE_PROBES")=="1"
 DURATION = int(os.getenv("GFW_STREAM_SECONDS", "0"))
 PPS = int(os.getenv("GFW_STREAM_PPS", "256"))
@@ -66,7 +65,7 @@ def server():
     pathlib.Path("/tmp/listening").touch()
     seen = set()
     for seq in range(COUNT):
-        ready, _, _ = select.select(listeners, [], [], 90 if ACL and seq == 0 else 15)
+        ready, _, _ = select.select(listeners, [], [], 260 if ACL and seq == 0 else 15)
         assert ready == listeners[:1], ("missing or prohibited packet", seq)
         data, peer = ready[0].recvfrom(1500)
         assert peer[0] == "198.51.100.1"
@@ -89,8 +88,14 @@ def server():
         assert received == PAYLOAD
         conn.sendall(b"ok")
     for probe in ("clean", "file", "blocked"):
+        # A denied request can be stopped before accept(). Require the
+        # independent client handshake, SYN counts and nDPI drop below.
+        # Neither an accepted socket nor a missing one may deliver data.
+        if probe == "blocked" and not select.select([web], [], [], 3)[0]:
+            print("nDPI probe stopped before accept")
+            break
         with web.accept()[0] as conn:
-            conn.settimeout(0.6)
+            conn.settimeout(3)
             data = b""
             try:
                 data = conn.recv(4096)
@@ -105,6 +110,24 @@ def server():
     assert not select.select(listeners, [], [], .5)[0], "unexpected packet"
 
 
+def wait_acl_receiver(sent):
+    # Every 32nd probe should arrive. Bound outstanding probes when
+    # testing rule coverage, without ever retransmitting or skipping IDs.
+    expected = sent // 32
+    deadline = time.monotonic() + 8
+    while True:
+        chain = json.loads(subprocess.check_output([
+            "ip", "netns", "exec", "wan", "nft", "-j", "list",
+            "chain", "inet", "sink", "measure"]))
+        count, = [x["counter"]["packets"] for entry in chain["nftables"]
+                  for x in entry.get("rule", {}).get("expr", []) if "counter" in x]
+        if count == expected:
+            return
+        if count > expected or time.monotonic() >= deadline:
+            raise AssertionError(("ACL probe window", sent, count, expected))
+        time.sleep(.025)
+
+
 def client():
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         if TRACE:
@@ -112,15 +135,22 @@ def client():
         s.settimeout(2)
         s.sendto(b"deny", (WAN, 9001))
         s.sendto(b"audit-deny", (WAN, 9002))
+        for idx in range(PRIMARY):
+            s.sendto(b"linux-deny", (WAN, 60000 + idx))
+            if idx % 16 == 15:
+                time.sleep(.007)
+        s.settimeout(8)
         for idx in range(SCALE):
             s.sendto(b"blocked-rule-probe", (WAN if idx < 50000 else "198.51.100.3", 10000 + idx % 50000))
             if idx % 16 == 15:
-                time.sleep(.007)
+                time.sleep(.014)
+            if idx % 512 == 511:
+                wait_acl_receiver(idx + 1)
         sockets = []
         start = time.monotonic()
         for base in range(0, COUNT, WINDOW):
             sender = s
-            if SCALE and not TRACE and not DURATION:
+            if PRIMARY and not TRACE and not DURATION:
                 # Keep each source port bound until the last window completes.
                 sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 sockets.append(sender)
@@ -169,7 +199,7 @@ def client():
         with socket.create_connection((WAN, 8080), timeout=3) as conn:
             host = b"blocked.example" if probe == "blocked" else b"safe.example"
             conn.sendall(b"GET /sample.bin HTTP/1.1\r\nHost: " + host + b"\r\nConnection: close\r\n\r\n")
-            conn.settimeout(.75)
+            conn.settimeout(2)
             data = bytearray()
             try:
                 while chunk := conn.recv(4096):
@@ -191,6 +221,7 @@ def verify():
         if "comment" in rule:
             counts[rule["comment"]] = next(x["counter"]["packets"] for x in rule["expr"] if "counter" in x)
     print("independent counters", counts)
+    assert counts["scale_snat"] == SCALE and counts["primary_leaks"] == 0
     assert counts["default_syn"] == 1 and counts["sdwan_syn"] == 2, "SD-WAN selection"
     assert counts["echo"] == COUNT + 1 and counts["denied"] == 1
     assert counts["stream"] > 0 and counts["replies"] > COUNT
@@ -250,15 +281,18 @@ def verify():
              GROUP BY kind,direction,matched,action""")
     for r in rows:
         r["rule"] = r.pop("matched")
-    if ACL:
-        assert not any(r["rule"].startswith("scale") for r in rows)
+    assert counts["primary"] == PRIMARY and counts["scale"] == SCALE
     checks = [r for r in rows if r["rule"].startswith("scale")]
     rows = [r for r in rows if not r["rule"].startswith("scale")]
-    assert len(checks) == (0 if ACL else counts["scale"]) and counts["scale"] == SCALE
-    assert {r["rule"] for r in checks} == {f"scale{i:04d}" for i in range(0 if ACL else SCALE)}
+    assert len(checks) == PRIMARY
+    assert {r["rule"] for r in checks} == {f"scale{i:04d}" for i in range(PRIMARY)}
     assert all(int(r["n"]) == 1 and r["action"] == "drop" for r in checks)
-    if not ACL:
-        print("verified deny rules", len(checks))
+    print("verified Linux deny rules", len(checks))
+    wrong=query("""SELECT count() AS n FROM gfw_traffic_v1 WHERE proto=17
+        AND dst='198.51.100.2' AND dport BETWEEN 60000 AND 61999 AND
+        (kind='vpp' OR (kind='rule' AND (direction!='forward' OR action!='drop'
+         OR rule!=concat('scale',leftPad(toString(dport-60000),4,'0')))))""")[0]
+    assert int(wrong['n'])==0, wrong
     assert all(r["n"] == r["ids"] for r in rows)
     actual = {(r["kind"],r["direction"],r["rule"],r["action"]): int(r["n"]) for r in rows}
     print("ClickHouse", actual)
@@ -287,7 +321,7 @@ def verify():
                       ("rule","reply","stream","accept"): counts["replies"]-COUNT-counts["web_replies"],
                       ("rule","forward","web","accept"): counts["web"],
                       ("rule","reply","web","accept"): counts["web_replies"],
-                      ("packet","original","","observed"): counts["echo"]+counts["stream"]+counts["web"]+1+SCALE,
+                      ("packet","original","","observed"): counts["echo"]+counts["stream"]+counts["web"]+1+SCALE+PRIMARY,
                       ("packet","reply","","observed"): counts["replies"]}
     assert int(query(f"""SELECT count() AS n FROM gfw_traffic_v1 WHERE kind='rule'
         AND rule='echo' AND direction='reply' AND src='198.51.100.2' AND dst='192.0.2.2'

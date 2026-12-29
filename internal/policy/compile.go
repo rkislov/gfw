@@ -220,7 +220,7 @@ func ruleLines(c Config, r Rule, tag string, revision *int64) []string {
 		p := ruleMatch(c, r, proto)
 		// Never fall through to uninspected IPv4 forwarding on a missed redirect.
 		if r.HTTPS != nil {
-			out = append(out, strings.Join(p, " ")+" counter drop comment "+strconv.Quote("gfw:https-missed:"+r.ID))
+			out = append(out, c.auditDrop(strings.Join(p, " "), revision, r.Chain, r.ID)+" counter drop comment "+strconv.Quote("gfw:https-missed:"+r.ID))
 			continue
 		}
 		if r.Limits != nil {
@@ -461,7 +461,7 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 		fmt.Fprintf(&b, "  chain %s {\n    type filter hook %s priority 0; policy %s;\n", chain, chain, verdict)
 		systemRules(&b, chain, safety)
 		if chain == "forward" {
-			c.emitQuarantine(&b, safety)
+			c.emitQuarantine(&b, safety, revision)
 			emitFeedRules(&b, feedSets, revision)
 		}
 		if c.Stateful {
@@ -494,7 +494,8 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 						ip = "ip6"
 					}
 					label := fmt.Sprintf("ct label & %s == %s", labelMask(0, 63), labelValue(scheduleTag(tag, r)))
-					fmt.Fprintf(&b, "    %s ct direction reply %s daddr != @%s counter drop comment %q\n", label, ip, AccessSet(r), "gfw:portal-expired:"+r.ID)
+					expired := fmt.Sprintf("%s ct direction reply %s daddr != @%s", label, ip, AccessSet(r))
+					fmt.Fprintf(&b, "    %s counter drop comment %q\n", c.auditDrop(expired, revision, chain, r.ID), "gfw:portal-expired:"+r.ID)
 					if r.Schedule == nil && !c.PacketAudit {
 						fmt.Fprintf(&b, "    %s ct direction reply ct state { established, related } %s daddr @%s counter accept comment %q\n", label, ip, AccessSet(r), "gfw:portal-reply:"+r.ID)
 					}
@@ -505,8 +506,10 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 					continue
 				}
 				label := fmt.Sprintf("ct label & %s == %s", labelMask(0, 63), labelValue(scheduleTag(tag, r)))
-				fmt.Fprintf(&b, "    %s meta time != @%s counter drop comment %q\n", label, scheduleName(r), "gfw:schedule-expired:"+r.ID)
-				fmt.Fprintf(&b, "    %s meta time @%s_end counter drop comment %q\n", label, scheduleName(r), "gfw:schedule-end:"+r.ID)
+				expired := fmt.Sprintf("%s meta time != @%s", label, scheduleName(r))
+				fmt.Fprintf(&b, "    %s counter drop comment %q\n", c.auditDrop(expired, revision, chain, r.ID), "gfw:schedule-expired:"+r.ID)
+				end := fmt.Sprintf("%s meta time @%s_end", label, scheduleName(r))
+				fmt.Fprintf(&b, "    %s counter drop comment %q\n", c.auditDrop(end, revision, chain, r.ID), "gfw:schedule-end:"+r.ID)
 				replyChain := r.Chain
 				if replyChain == "input" {
 					replyChain = "output"

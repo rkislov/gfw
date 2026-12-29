@@ -60,7 +60,7 @@ func (c Config) validateQuarantine() error {
 	}
 	return errors.New("для карантина назначьте интерфейс зоне WAN")
 }
-func (c Config) emitQuarantine(b *strings.Builder, s *Safety) {
+func (c Config) emitQuarantine(b *strings.Builder, s *Safety, revision *int64) {
 	if c.Quarantine == nil {
 		return
 	}
@@ -73,7 +73,8 @@ func (c Config) emitQuarantine(b *strings.Builder, s *Safety) {
 			match += fmt.Sprintf(" iifname != %q", s.LANInterface)
 		}
 		for i, family := range []string{"ip", "ip6"} {
-			fmt.Fprintf(b, "    %s %s saddr @gfw_tmp%d counter drop comment %q\n", match, family, 4+2*i, "gfw:quarantine")
+			guard := fmt.Sprintf("%s %s saddr @gfw_tmp%d", match, family, 4+2*i)
+			fmt.Fprintf(b, "    %s counter drop comment %q\n", c.auditDrop(guard, revision, "forward", "@quarantine"), "gfw:quarantine")
 		}
 	}
 }

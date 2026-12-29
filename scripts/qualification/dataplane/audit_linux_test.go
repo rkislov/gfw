@@ -50,7 +50,7 @@ func TestInlineAudit(t *testing.T) {
 	port := 9000
 	deadline := 60 * time.Second
 	if profile == "udp" || profile == "dns" {
-		deadline = 5 * time.Minute
+		deadline = 7 * time.Minute
 		if profile == "dns" {
 			port = 53
 		}
@@ -64,16 +64,15 @@ func TestInlineAudit(t *testing.T) {
 		}
 		allow.L7 = &l7.Policy{Unknown: "log", Groups: []l7.Group{{Name: "Network", Apps: []string{"DNS", "QUIC", "HTTP", "TLS"}, Action: "log"}}}
 		stream.L7 = allow.L7
-		if !native {
-			for i := range 2000 {
-				r := deny
-				r.ID = fmt.Sprintf("scale%04d", i)
-				r.Name = r.ID
-				r.DestinationPort = 10000 + i
-				r.Source = "192.0.2.0/24"
-				r.Destination = "198.51.100.2/32"
-				c.Rules = append(c.Rules, r)
-			}
+		// Independent, non-overlapping Linux denies also run with VPP ACLs.
+		for i := range 2000 {
+			r := deny
+			r.ID = fmt.Sprintf("scale%04d", i)
+			r.Name = r.ID
+			r.DestinationPort = 60000 + i
+			r.Source = "192.0.2.0/24"
+			r.Destination = "198.51.100.2/32"
+			c.Rules = append(c.Rules, r)
 		}
 	}
 	c.Rules = append(c.Rules, deny, allow, stream, web)
@@ -113,6 +112,7 @@ func TestInlineAudit(t *testing.T) {
 table inet lab_ips {
  chain reference {
   type filter hook forward priority -10; policy accept;
+  iifname "lan0" oifname "wan0" udp dport 60000-61999 counter comment "primary"
   iifname "lan0" oifname "wan0" udp dport 10000-59999 counter comment "scale"
   iifname "lan0" oifname "wan0" udp dport 9001 counter comment "denied"
   iifname "lan0" oifname "wan0" udp dport {%d,9002} counter comment "echo"
@@ -127,6 +127,11 @@ table inet lab_ips {
   type filter hook forward priority 10; policy drop;
   %s counter queue to %d comment "inspected"
   %s counter queue to %d comment "files"
+ }
+ chain translated {
+  type filter hook postrouting priority 105; policy accept;
+  oifname "wan0" ip saddr 198.51.100.1 udp dport 10000-59999 counter comment "scale_snat"
+  oifname "wan0" ip saddr 198.51.100.1 udp dport 60000-61999 counter comment "primary_leaks"
  }
  chain passed {
   type filter hook forward priority 20; policy accept;
@@ -168,7 +173,8 @@ table inet lab_ips {
 	}
 	defer dpi.Close()
 	dpi.Sync(c.L7Bindings(policy.Safety{LANInterface: "lan0", ManagementPort: 8443}, 1))
-	db := traffic.Connect(traffic.Destination{URL: "http://127.0.0.1:8123", Database: "default", User: "default"})
+	db := traffic.Connect(traffic.Destination{NativePort: os.Getenv("GFW_TEST_NATIVE_PORT"), URL: "http://127.0.0.1:8123", Database: "default", User: "default"})
+	defer db.Close()
 	if err = db.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +184,7 @@ table inet lab_ips {
 		if e != nil {
 			t.Fatal(e)
 		}
-		if st.Audit.VPPErrors+st.Audit.Errors+st.Audit.KernelDrops+st.Audit.Rejected+st.Lost+st.Evicted+st.NFLOGInvalid+st.BufferOverflow != 0 {
+		if st.Audit.VPPErrors+st.Audit.Errors+st.Audit.KernelDrops+st.Audit.Rejected+st.Lost+st.Evicted+st.NFLOGLoss+st.ConntrackLoss+st.NFLOGInvalid+st.BufferOverflow != 0 {
 			t.Fatalf("collector loss %+v", st)
 		}
 		if !ready && st.NFLOG {

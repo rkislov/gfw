@@ -139,10 +139,28 @@ func attachFabric(ctx context.Context, p Plan) error {
 			}
 		}
 	}
+	if len(p.Bindings) == 2 {
+		if err := checkModule(ctx, p); err != nil {
+			return err
+		}
+	}
 	for _, cmd := range p.Activate {
 		if out, e := ctl(ctx, cmd); e != nil || out != "" {
 			return fmt.Errorf("ошибка включения порта %s", cmd)
 		}
+	}
+	return nil
+}
+
+// Only dpdk-inline has two physical egress policies. Verify before
+// activation and during service, including after the operator confirms it.
+func checkModule(ctx context.Context, p Plan) error {
+	if len(p.Bindings) != 2 || len(p.Bindings[0].image) == 0 || len(p.Bindings[1].image) == 0 {
+		return fmt.Errorf("неполная политика выходного аудита VPP")
+	}
+	out, err := ctl(ctx, "show gfw audit")
+	if err != nil || out != fmt.Sprintf("GFW audit wan %d lan %d", (len(p.Bindings[1].image)-8)/entrySize, (len(p.Bindings[0].image)-8)/entrySize) {
+		return fmt.Errorf("не подтверждены выходной аудит и обе ACL модуля GFW. Проверьте версию gfw_audit_plugin.so")
 	}
 	return nil
 }

@@ -138,6 +138,11 @@ func (s *Server) trafficConfig(w http.ResponseWriter, r *http.Request) {
 		conf = traffic.Destination{}
 	}
 	if conf.Password == "" && conf.URL == m.config.URL && conf.User == m.config.User {
+		if conf.NativePort != "" && conf.NativePort != m.config.NativePort && m.config.Password != "" {
+			m.mu.Unlock()
+			fail(w, 400, "При смене порта Native введите пароль ClickHouse повторно")
+			return
+		}
 		conf.Password = m.config.Password
 	}
 	m.mu.Unlock()
@@ -156,12 +161,16 @@ func (s *Server) trafficConfig(w http.ResponseWriter, r *http.Request) {
 	m.pendingID = ""
 	m.ackFailures = 0
 	m.config = conf
+	old := m.client
 	m.client = nil
 	m.initialized = false
 	m.lastError = ""
 	m.lastWrite = time.Time{}
 	if conf.URL != "" {
 		m.client = traffic.Connect(conf)
+	}
+	if old != nil {
+		go old.Close()
 	}
 	respond(w, 200, map[string]bool{"ok": true})
 }
@@ -284,6 +293,13 @@ func (s *Server) RunTraffic(ctx context.Context) {
 	if s.traffic == nil {
 		return
 	}
+	defer func() {
+		m := s.traffic
+		m.mu.Lock()
+		c := m.client
+		m.mu.Unlock()
+		c.Close()
+	}()
 	// Drain large backlogs immediately. Coalesce smaller inserts between polls.
 	timer := time.NewTimer(0)
 	defer timer.Stop()
@@ -332,7 +348,7 @@ func (s *Server) readTraffic(ctx context.Context, batch *traffic.Batch) (*traffi
 		return nil, err
 	}
 	batch.Cursor = cursor
-	return &traffic.Bulk{Protected: res.Header.Get("X-GFW-Protected") == "true", Count: count, Cursor: cursor, LastID: last, Body: data}, nil
+	return &traffic.Bulk{Replay: res.Header.Get("X-GFW-Replay") == "true", Protected: res.Header.Get("X-GFW-Protected") == "true", Count: count, Cursor: cursor, LastID: last, Body: data}, nil
 }
 
 func (s *Server) deliverTraffic(ctx context.Context) bool {

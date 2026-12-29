@@ -168,3 +168,19 @@ enable (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 VLIB_CLI_COMMAND (gfw_audit_command, static) = {
   .path = "gfw audit", .short_help = "gfw audit <wan> <lan>", .function = enable,
 };
+
+// Query live feature arcs, not just the startup configuration. A disabled
+// output feature would allow traffic to pass without the durable ACK.
+static clib_error_t *
+show_audit (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  if (wan == ~0u || lan == ~0u ||
+      vnet_feature_is_enabled ("interface-output", "gfw-audit", wan) != 1 ||
+      vnet_feature_is_enabled ("interface-output", "gfw-audit", lan) != 1)
+    return clib_error_return (0, "missing GFW output feature");
+  vlib_cli_output (vm, "GFW audit wan %u lan %u", egress[0].count, egress[1].count);
+  return 0;
+}
+VLIB_CLI_COMMAND (gfw_show_audit_command, static) = {
+  .path = "show gfw audit", .short_help = "show gfw audit", .function = show_audit,
+};

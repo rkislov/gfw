@@ -29,7 +29,7 @@ func decodeVPP(b []byte, at int64) ([]Event, error) {
 	events := make([]Event, len(b)/width)
 	for i := range events {
 		r := b[i*width:][:width]
-		if r[0] != b[0] || (r[0] != 1 && r[0] != 2) || r[1] > 1 || r[2] != 4 && r[2] != 6 || r[0] == 1 && (r[6] != 0 || r[7] != 0) || r[6] > 2 || r[7] > 32 {
+		if r[7] != b[7] || r[0] != b[0] || (r[0] != 1 && r[0] != 2) || r[1] > 1 || r[2] != 4 && r[2] != 6 || r[0] == 1 && (r[6] != 0 || r[7] != 0) || r[6] > 2 || r[7] > 32 {
 			return nil, errRow
 		}
 		size, minLen := 4, 20
@@ -78,7 +78,10 @@ func (c *Collector) ServeVPP(dir string) (func(), error) {
 	go func() {
 		defer close(done)
 		var workers sync.WaitGroup
-		defer workers.Wait()
+		frames := make(chan vppFrame, 33)
+		drained := make(chan struct{})
+		go func() { defer close(drained); c.writeVPP(ctx, frames) }()
+		defer func() { workers.Wait(); close(frames); <-drained }()
 		slots := make(chan struct{}, 33) // main thread and up to 32 packet workers
 		for {
 			conn, e := l.AcceptUnix()
@@ -92,7 +95,7 @@ func (c *Collector) ServeVPP(dir string) (func(), error) {
 					defer conn.Close()
 					stop := context.AfterFunc(ctx, func() { conn.Close() })
 					defer stop()
-					c.receiveVPP(ctx, conn)
+					c.receiveVPP(ctx, conn, frames)
 				})
 			default:
 				c.audit.vppErrors.Add(1)
@@ -103,7 +106,8 @@ func (c *Collector) ServeVPP(dir string) (func(), error) {
 	return sync.OnceFunc(func() { cancel(); l.Close(); <-done }), nil
 }
 
-func (c *Collector) receiveVPP(ctx context.Context, conn *net.UnixConn) {
+func (c *Collector) receiveVPP(ctx context.Context, conn *net.UnixConn, frames chan<- vppFrame) {
+	result := make(chan error, 1)
 	buf := make([]byte, 256*112+1)
 	for {
 		n, err := conn.Read(buf)
@@ -115,12 +119,9 @@ func (c *Collector) receiveVPP(ctx context.Context, conn *net.UnixConn) {
 			c.audit.vppErrors.Add(1)
 			return
 		}
-		for i := range events {
-			e := &events[i]
-			e.Device, e.Boot, e.Namespace = c.device, c.boot, c.namespace
-			e.EventID = c.run + "-v-" + strconv.FormatUint(c.audit.vppSerial.Add(1), 10)
-		}
-		if c.appendBatch(ctx, events, true) != nil {
+		// A worker cannot publish its next frame until this commit finishes.
+		frames <- vppFrame{events: events, result: result}
+		if <-result != nil {
 			c.audit.vppErrors.Add(1)
 			return
 		}
@@ -137,6 +138,45 @@ func (c *Collector) receiveVPP(ctx context.Context, conn *net.UnixConn) {
 		if _, err = conn.Write([]byte{1}); err != nil {
 			c.audit.vppErrors.Add(1)
 			return
+		}
+	}
+}
+
+type vppFrame struct {
+	events []Event
+	result chan<- error
+}
+
+// Coalesce only frames already waiting behind a disk sync. No latency timer,
+// no asynchronous ACK and no reordering within a worker's socket.
+func (c *Collector) writeVPP(ctx context.Context, frames <-chan vppFrame) {
+	for first := range frames {
+		group := [33]vppFrame{first}
+		n, total := 1, len(first.events)
+		for n < len(group) && len(frames) > 0 {
+			group[n] = <-frames
+			total += len(group[n].events)
+			n++
+		}
+		batch := first.events
+		if n > 1 {
+			batch = make([]Event, 0, total)
+			for _, f := range group[:n] {
+				batch = append(batch, f.events...)
+			}
+		}
+		start := c.audit.vppSerial.Add(uint64(total)) - uint64(total)
+		for i := range batch {
+			e := &batch[i]
+			e.Device, e.Boot, e.Namespace = c.device, c.boot, c.namespace
+			e.EventID = c.run + "-v-" + strconv.FormatUint(start+uint64(i)+1, 10)
+		}
+		err := errAwaitExport
+		if c.AuditReady() {
+			err = c.appendBatch(ctx, batch, true)
+		}
+		for _, f := range group[:n] {
+			f.result <- err
 		}
 	}
 }

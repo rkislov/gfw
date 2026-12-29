@@ -125,6 +125,20 @@ func Serve(ctx context.Context, c Config, lease func() bool, ttl time.Duration) 
 				if e != nil {
 					return e
 				}
+				if c.Inline != nil {
+					if e := checkModule(ctx, p); e != nil {
+						return e
+					}
+					bindings, e := ctl(ctx, "show acl-plugin interface")
+					if e != nil {
+						return e
+					}
+					for _, step := range p.Bindings {
+						if !bound(line, bindings, step) {
+							return fmt.Errorf("потеряна привязка выходной ACL %s", step.Side)
+						}
+					}
+				}
 				if e := snapshot(line, p, c, start, confirmed); e != nil {
 					return e
 				}

@@ -267,9 +267,11 @@ func bindLog(fd int, withConntrack bool) error {
 	}
 }
 
-// Only attributes up to CTA_ZONE and NFULA_CT are consumed. Ignore unknown
+// Only attributes up to CTA_ZONE and NFULA_CT_INFO are consumed. Ignore unknown
 // attributes, including future extensions, without allocating per-message maps.
-type attrSet [max(nl.CTA_ZONE, 18) + 1][]byte
+const nfLogCTInfo = 19 // NFULA_CT_INFO
+
+type attrSet [max(nl.CTA_ZONE, nfLogCTInfo) + 1][]byte
 
 func attributes(b []byte) (out attrSet) {
 	for len(b) >= 4 {
@@ -406,6 +408,11 @@ func (c *Collector) parseLog(a attrSet, at int64) (Event, bool) {
 	}
 	if len(a[18]) == 0 || !c.fillConntrack(&e, attributes(a[18])) {
 		packetTuple(&e, a[9])
+	}
+	// A denied return packet does not carry the "reply" accept prefix.
+	// Preserve the verdict and use the same conntrack direction as NFQUEUE.
+	if info := u32(a[nfLogCTInfo]); p[2] == "forward" && (info == 3 || info == 4) {
+		reply = true
 	}
 	if reply {
 		// NFLOG carries conntrack in the original direction even for a reply.

@@ -97,7 +97,7 @@ func TestQueueForecast(t *testing.T) {
 	r.add(start, 1200, 200, 720000)
 	s := Status{Queued: 1000, Capacity: 2000, DiskMiB: 64, DiskUsedBytes: 1 << 20}
 	r.report(start.Add(10*time.Second), &s)
-	if s.WriteRate != 120 || s.AckRate != 20 || s.FillSeconds == nil || *s.FillSeconds != 10 || s.FillLimit != "events" {
+	if s.OutageRows != 36000 || s.OutageBytes != 21600000 || s.WriteRate != 120 || s.AckRate != 20 || s.FillSeconds == nil || *s.FillSeconds != 10 || s.FillLimit != "events" {
 		t.Fatal(s)
 	}
 	s.DiskUsedBytes = 50 << 20

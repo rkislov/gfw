@@ -129,6 +129,7 @@ func (c *Collector) ExportBulk(ctx context.Context) (Bulk, error) {
 	start := b.Cursor - int64(b.Count) + 1
 	if end != 0 {
 		b.Protected = true
+		b.Replay = true
 		if b.Cursor != end || start != begin {
 			return Bulk{}, errors.New("changed traffic export segment")
 		}

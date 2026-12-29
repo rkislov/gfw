@@ -61,7 +61,7 @@ func scanRow(b []byte, decode, audit bool) (Event, []byte, error) {
 		if k <= 0 || n > uint64(len(b)-k) {
 			return false
 		}
-		if decode || audit && (s == &e.EventID || s == &e.Kind || s == &e.Direction || s == &e.Rule || s == &e.Action) {
+		if decode || audit && (s == &e.EventID || s == &e.Kind || s == &e.Direction || s == &e.Rule || s == &e.Action || s == &e.FlowID || s == &e.Source || s == &e.Destination || s == &e.ReplySource || s == &e.ReplyDestination) {
 			*s = string(b[k : k+int(n)])
 		}
 		b = b[k+int(n):]
@@ -127,6 +127,7 @@ const BulkBytes = 16 << 20
 
 type Bulk struct {
 	Protected bool
+	Replay    bool
 	Cursor    int64
 	Count     int
 	LastID    string
@@ -172,6 +173,9 @@ func (c *ClickHouse) InsertBulk(ctx context.Context, b Bulk) error {
 	// after collector restart. The server window is finite. Keep event_id
 	// for re-batched or late retries and ReplacingMergeTree reconciliation.
 	sum := sha256.Sum256(b.Body)
+	if c.destination.NativePort != "" {
+		return c.insertNative(ctx, b, hex.EncodeToString(sum[:]))
+	}
 	body, err := c.request(ctx, "INSERT INTO "+table+" FORMAT RowBinary", bytes.NewReader(b.Body), url.Values{"async_insert": {"0"}, "insert_deduplication_token": {hex.EncodeToString(sum[:])}})
 	if err == nil && len(bytes.TrimSpace(body)) != 0 {
 		return errors.New("ClickHouse не подтвердил запись RowBinary")

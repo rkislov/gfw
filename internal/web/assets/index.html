@@ -1655,6 +1655,8 @@
       <summary class="cursor-pointer text-sm font-medium">Подключение к ClickHouse</summary>
       <form id="traffic-config" class="mt-4 grid gap-4 sm:grid-cols-2">
         <label>Адрес<input name="url" type="url" maxlength="512" placeholder="http://127.0.0.1:8123" spellcheck="false"></label>
+        <label>Порт ClickHouse Native (необязательно)<input name="native_port" inputmode="numeric" pattern="[0-9]{1,5}" placeholder="9000 или 9440 для TLS"></label>
+        <p class="text-xs text-slate-500 sm:col-span-2">Укажите порт того же сервера для записи с LZ4. HTTPS включает TLS и для Native. Для сверки нужен HTTP API. Оставьте порт пустым для записи через HTTP API. При смене порта введите пароль заново.</p>
         <label>База данных<input name="database" value="default" maxlength="63" spellcheck="false"></label>
         <label>Пользователь<input name="user" maxlength="128" autocomplete="off" spellcheck="false"></label>
         <label>Пароль<input name="password" type="password" maxlength="1024" autocomplete="new-password"></label>

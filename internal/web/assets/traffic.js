@@ -6,7 +6,7 @@ const trafficKinds = {vpp:'Выход VPP',packet:'Пакет до фильтр�
 const trafficActions = {egress:'На выходе VPP',accept: 'Разрешено', drop: 'Отброшено', reject: 'Отклонено'};
 const natActions = {snat:'SNAT',dnat:'DNAT',masquerade:'Masquerade'};
 const trafficProtocols = {1: 'ICMP', 6: 'TCP', 17: 'UDP', 50: 'ESP', 58: 'ICMPv6', 132: 'SCTP'};
-const trafficSystemRules = {'@default': 'Блокировка по умолчанию', '@invalid': 'Некорректное состояние'};
+const trafficSystemRules = {'@quarantine': 'Карантин IP', '@default': 'Блокировка по умолчанию', '@invalid': 'Некорректное состояние'};
 let trafficConfigLoaded = false, trafficSession = 0, trafficRequest = 0, trafficPage = 1, trafficHasNext = false;
 
 const trafficNumber = n => Number(n).toLocaleString('ru-RU');
@@ -22,6 +22,14 @@ function trafficWarning(state) {
   if (previousTraffic && !state.agent_error) {
     if (a.evicted>previousTraffic.evicted) alerts.push('Вытеснено с прошлой проверки '+trafficNumber(a.evicted-previousTraffic.evicted));
     if (a.lost>previousTraffic.lost) alerts.push('Потери коллектора с прошлой проверки '+trafficNumber(a.lost-previousTraffic.lost));
+  }
+  if (!state.agent_error && a.audit?.ready) {
+    if (a.audit.rejected || a.audit.kernel_drops || a.audit.errors || a.audit.vpp_errors) {
+      alerts.push('После запуска агента были ошибки аудита. Проверьте оба направления в журнале доставки');
+    }
+    if (a.nflog_loss || a.conntrack_loss || a.nflog_invalid || a.buffer_overflow || a.lost) {
+      alerts.push('Возможны пропуски в журнале решений МСЭ и соединений');
+    }
   }
   if (!state.agent_error) previousTraffic=a;
   return alerts.join(' · ');
@@ -102,7 +110,13 @@ async function renderDelivery(state,session,seq) {
   $('queue-disk-load').max=metrics ? a.disk_mib*2**20 : 1;
   $('queue-disk-load').value=metrics ? a.disk_used_bytes : 0;
   $('queue-allocated').replaceChildren();
-  if(metrics)$('queue-allocated').append('Файл базы · ',dataUnits.bytes(a.disk_allocated_bytes));
+  if(metrics)$('queue-allocated').append('Выделено · ',dataUnits.bytes(a.disk_allocated_bytes));
+  if (metrics && a.outage_rows>0) {
+    const tight=a.outage_rows>capacity-a.queued || a.outage_bytes>a.disk_mib*2**20-a.disk_used_bytes;
+    const reserve=node('span','',tight?'block text-amber-700':'block');
+    reserve.append('Если ClickHouse недоступен 5 мин, при текущем потоке потребуется ещё около ',trafficNumber(a.outage_rows),' событий и ',dataUnits.bytes(a.outage_bytes),' без учёта индексов.',tight?' Лимита очереди может не хватить.':'');
+    $('queue-allocated').append(reserve);
+  }
   $('queue-rate').textContent=metrics ? rate(a.write_rate) : 'Нет данных';
   $('queue-ack').textContent=metrics ? 'Подтверждено ClickHouse · '+rate(a.ack_rate) : '';
   $('queue-eta').textContent=!metrics ? 'Нет данных' : a.fill_seconds==null ? 'Очередь не растёт' : queueDuration(a.fill_seconds);
@@ -201,7 +215,7 @@ async function refreshTraffic() {
     const state = await api('/traffic/status');
     if (session !== trafficSession || seq!==trafficPoll) return;
     if (!trafficConfigLoaded && state.config) {
-      for (const field of ['url', 'database', 'user']) {
+      for (const field of ['url', 'database', 'user', 'native_port']) {
         trafficConfigForm.elements[field].value = state.config[field] || (field === 'database' ? 'default' : '');
       }
       trafficConfigLoaded = true;

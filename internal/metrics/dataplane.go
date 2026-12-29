@@ -1,6 +1,7 @@
 package metrics
 
 type TransitPort struct {
+	RXErrors, TXErrors              uint64
 	Name                            string
 	RX, TX, RXBytes, TXBytes, Drops uint64
 }

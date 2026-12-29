@@ -31,6 +31,13 @@ for side in lan wan;do
  ip -n "$side" route add default via "$net.1"
  ip addr add "$net.1/24" dev "${side}0"
  ip link set "${side}0" up
+ # The measured burst starts at the first IPv4 datagram. Avoid filling
+ # the kernel's unresolved-neighbour queue while VPP learns the peers.
+ mac=$(ip -n "$side" -o link show eth0 |awk '{for(i=1;i<NF;i++) if($i=="link/ether")print $(i+1)}')
+ ip neigh replace "$net.2" lladdr "$mac" nud permanent dev "${side}0"
+ if [ "$side" = wan ] && [ "${GFW_ACL_SIZE:-}" = 100000 ];then
+  ip neigh replace "$net.3" lladdr "$mac" nud permanent dev wan0
+ fi
 done
 if [ "${GFW_ACL_SIZE:-}" = 100000 ];then ip -n wan addr add 198.51.100.3/32 dev eth0;fi
 export GFW_PATH="$1"
@@ -71,7 +78,8 @@ NFT
 fi
 /lab/audit.test -test.timeout 25h -test.run '^TestInlineAudit$' -test.v >/tmp/collector.log 2>&1 & collector=$!
 dump_failure(){
- nft list chain inet gfw route_select || true
+ ip -s link show wan0 || true
+ ip -s neigh show dev wan0 || true
  nft list chain inet gfw sdwan_learn || true
  nft list table inet gfw |grep -A6 "set sdwan_" || true
  grep "sdwan" /tmp/lab.nft || true
@@ -171,6 +179,7 @@ SINK
     total=4; if [ "$side" = wan ]; then total=$((GFW_ACL_SIZE+3));fi
     ctl gfw policy "$side" | tr -d '\r' | grep -Fx "GFW policy $side $total"
    done
+   ctl show gfw audit | tr -d '\r' | grep -Fx "GFW audit wan $((GFW_ACL_SIZE+3)) lan 4"
   else
   index=0
   for side in wan lan;do

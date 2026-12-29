@@ -161,6 +161,10 @@ func (r *queueRates) report(now time.Time, s *Status) {
 	s.FillSeconds = nil
 	s.WriteRate = float64(writes) / span
 	s.AckRate = float64(acks) / span
+	// Additional payload for a five-minute ClickHouse outage. Estimate
+	// from incoming data, never from net growth while export is healthy.
+	s.OutageRows = int64(math.Ceil(s.WriteRate * 300))
+	s.OutageBytes = int64(math.Ceil(float64(payload) * 300 / span))
 	remaining := float64(s.Capacity - s.Queued)
 	s.FillLimit = "events"
 	if s.Queued > 0 && s.DiskUsedBytes > 0 {

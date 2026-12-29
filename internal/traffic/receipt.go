@@ -30,6 +30,10 @@ func collectSpans(b Bulk, decisions *decisionSet) ([]span, error) {
 	if b.Count < 1 || b.Count > BulkSize || len(b.Body) > BulkBytes {
 		return nil, errRow
 	}
+	var seen map[string]struct{}
+	if b.Protected {
+		seen = make(map[string]struct{}, b.Count)
+	}
 	var spans []span
 	var current *span
 	for range b.Count {
@@ -38,9 +42,15 @@ func collectSpans(b Bulk, decisions *decisionSet) ([]span, error) {
 			return nil, err
 		}
 		b.Body = next
-		if e.Kind == "vpp" || b.Protected && (e.Kind == "rule" || e.Kind == "l7") {
+		if e.Kind == "vpp" || b.Protected {
 			if e.EventID == "" || e.At <= 0 {
 				return nil, errRow
+			}
+			if seen != nil {
+				if _, exists := seen[e.EventID]; exists {
+					return nil, errRow
+				}
+				seen[e.EventID] = struct{}{}
 			}
 			decisions.add(&e)
 		}
@@ -74,7 +84,9 @@ func collectSpans(b Bulk, decisions *decisionSet) ([]span, error) {
 		default:
 			return nil, errRow
 		}
-		current.bits = markDirection(current.bits, n-current.First, e.Direction == "reply")
+		if !b.Protected {
+			current.bits = markDirection(current.bits, n-current.First, e.Direction == "reply")
+		}
 	}
 	if len(b.Body) != 0 {
 		return nil, errRow
@@ -85,6 +97,9 @@ func collectSpans(b Bulk, decisions *decisionSet) ([]span, error) {
 // A successful HTTP INSERT alone is not sufficient to release the FIFO.
 // A retry uses the same frozen blocks, even when only the SELECT timed out.
 func (c *ClickHouse) InsertParallel(ctx context.Context, b Bulk) error {
+	if b.Replay && !b.Protected {
+		return errRow
+	}
 	var decisions decisionSet
 	spans, err := collectSpans(b, &decisions)
 	if err != nil {
@@ -93,20 +108,37 @@ func (c *ClickHouse) InsertParallel(ctx context.Context, b Bulk) error {
 	w := &c.parallel
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if len(spans) == 0 && decisions.count == 0 {
+	if len(spans) == 0 && decisions.count == 0 && !b.Replay {
 		return c.insertParts(ctx, b)
 	}
 	// A lost SELECT response must not resubmit a successful INSERT, even
 	// after the ClickHouse deduplication window has advanced.
 	key := sha256.Sum256(b.Body)
 	if w.pending == nil || *w.pending != key {
-		if err = c.insertParts(ctx, b); err != nil {
-			return err
+		send := b
+		if b.Replay {
+			send, err = c.missingRows(ctx, b)
+			if err != nil {
+				return err
+			}
+			w.confirmed = nil
+		}
+		if send.Count > 0 {
+			if err = c.insertParts(ctx, send); err != nil {
+				return err
+			}
 		}
 		w.pending = &key
 	}
 	receipt := Receipt{Windows: len(spans)}
 	for _, s := range spans {
+		// One exact tuple per unique ID proves both sequence and direction.
+		// Old agents still require the serial range query.
+		if b.Protected {
+			receipt.Original += s.Original
+			receipt.Reply += s.Reply
+			continue
+		}
 		s.Directions = directionHash(s.bits)
 		v, err := c.CheckAudit(ctx, s.run, s.AuditWindow)
 		if err != nil {
@@ -120,6 +152,9 @@ func (c *ClickHouse) InsertParallel(ctx context.Context, b Bulk) error {
 	}
 	if decisions.count > 0 {
 		if err := c.verifyDecisions(ctx, &decisions); err != nil {
+			if b.Protected && b.Replay {
+				w.pending = nil
+			}
 			return err
 		}
 	}

@@ -36,3 +36,12 @@ func auditReplies(b *strings.Builder, c Config, tag string, rev *int64) {
 		}
 	}
 }
+
+// Emit the log and the early drop in the same nft rule. A separate match
+// could change while a timed set or an access grant expires.
+func (c Config) auditDrop(match string, revision *int64, chain, id string) string {
+	if c.PacketAudit && revision != nil && chain == "forward" {
+		return logRule(match, *revision, chain, "drop", id)
+	}
+	return match
+}

@@ -97,6 +97,11 @@ func TestVPPPolicyFrame(t *testing.T) {
 	r := append(vppFixture(), make([]byte, 64)...)
 	r[0], r[6], r[7] = 2, 2, 32
 	copy(r[48:], "block-443")
+	other := append([]byte(nil), r...)
+	other[7] = 1
+	if _, err := decodeVPP(append(r, other...), 1); err == nil {
+		t.Fatal("mixed worker IDs in one VPP frame")
+	}
 	b, err := decodeVPP(r, 1)
 	if err != nil || b[0].Rule != "block-443" || b[0].Action != "drop" {
 		t.Fatal(err, b)

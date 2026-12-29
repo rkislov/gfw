@@ -25,7 +25,7 @@ func TestPrometheusGFW(t *testing.T) {
 		feed:      store.FeedStatus{SuccessAt: now.Format(time.RFC3339), Error: "secret", Entries: []feed.Entry{{Name: "iocs.json", Count: 55, Source: "secret"}}},
 		sources:   []store.SourceStatus{{Name: "https://secret", Error: "secret"}},
 		checks:    []monitor.Check{{ID: "ids", State: "ok", Detail: "secret"}, {ID: "gateway/secret", State: "off"}},
-		collector: &traffic.Status{Audit: traffic.AuditStats{Ready: true, Original: 101, Reply: 83, VPPEgress: 175}, NFLOGReceived: 9821, ConntrackReceived: 120, Lost: 1},
+		collector: &traffic.Status{Audit: traffic.AuditStats{Ready: true, Original: 101, Reply: 83, VPPEgress: 175}, NFLOGReceived: 9821, NFLOGLoss: 2, ConntrackLoss: 3, OutageRows: 2500, OutageBytes: 600000, ConntrackReceived: 120, Lost: 1},
 	}
 	e.health(m, now)
 	b := string(e.render())
@@ -39,6 +39,8 @@ func TestPrometheusGFW(t *testing.T) {
 		`gfw_suricata_et_rules{source="et-open"} 4096`,
 		"gfw_suricata_file_ioc_hashes 300",
 		`gfw_traffic_received_total{source="nflog"} 9821`,
+		"gfw_traffic_nflog_loss_signals_total 2", "gfw_traffic_conntrack_loss_signals_total 3",
+		"gfw_traffic_queue_outage_5m_events 2500", "gfw_traffic_queue_outage_5m_bytes 600000",
 		`gfw_audit_committed_total{direction="original"} 101`,
 		`gfw_audit_committed_total{direction="reply"} 83`,
 		`gfw_vpp_egress_committed_total 175`,
@@ -76,9 +78,11 @@ func TestInfraMetrics(t *testing.T) {
 
 func TestTransitMetrics(t *testing.T) {
 	e := exposition{}
-	e.host(metrics.Sample{Transit: &metrics.Transit{Engine: "af-xdp", Confirmed: true, Ports: [2]metrics.TransitPort{{Name: "gfw0", RX: 32}, {Name: "gfw1", Drops: 7}}}})
+	e.host(metrics.Sample{Transit: &metrics.Transit{Engine: "af-xdp", Confirmed: true, Ports: [2]metrics.TransitPort{{Name: "gfw0", RX: 32, RXErrors: 7, TXErrors: 9}, {Name: "gfw1", Drops: 7}}}})
 	text := string(e.render())
-	for _, want := range []string{"gfw_dataplane_up 1", `gfw_dataplane_receive_packets_total{engine="af-xdp",port="gfw0"} 32`, `gfw_dataplane_drops_total{engine="af-xdp",port="gfw1"} 7`} {
+	for _, want := range []string{"gfw_dataplane_up 1",
+		`gfw_dataplane_receive_errors_total{engine="af-xdp",port="gfw0"} 7`,
+		`gfw_dataplane_transmit_errors_total{engine="af-xdp",port="gfw0"} 9`, `gfw_dataplane_receive_packets_total{engine="af-xdp",port="gfw0"} 32`, `gfw_dataplane_drops_total{engine="af-xdp",port="gfw1"} 7`} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("missing %s in %s", want, text)
 		}

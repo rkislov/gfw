@@ -36,3 +36,35 @@ func TestAuditReplyLabels(t *testing.T) {
 		}
 	}
 }
+
+func TestAuditEarlyDrops(t *testing.T) {
+	c := Default()
+	c.PacketAudit = true
+	c.Zones[0].Interfaces = []string{"lan0"}
+	c.Zones[1].Interfaces = []string{"wan0"}
+	c.Quarantine = &Quarantine{Minutes: 15, Severity: 2}
+	r := Rule{ID: "limited", Name: "limited", Chain: "forward", Action: "accept", Family: "ipv4", Protocol: "tcp", SourceZone: "lan", AccessGroup: "dev", Enabled: true}
+	s := r
+	s.ID, s.Name, s.AccessGroup = "calendar", "calendar", ""
+	s.Schedule = &Schedule{Timezone: "UTC", StartMinute: 60, EndMinute: 120}
+	c.Rules = []Rule{r, s}
+	nft, err := CompileLogged(c, Safety{LANInterface: "lan0", ManagementPort: 8443}, 77)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for label, id := range map[string]string{"portal-expired:limited": "limited", "schedule-expired:calendar": "calendar", "schedule-end:calendar": "calendar", "quarantine": "@quarantine"} {
+		hits := 0
+		for _, line := range strings.Split(nft, "\n") {
+			if strings.Contains(line, "gfw:"+label+"\"") && strings.Contains(line, "gfw:77:forward:drop:"+id+"\"") && strings.Contains(line, "counter drop") {
+				hits++
+			}
+		}
+		want := 1
+		if label == "quarantine" {
+			want = 2
+		}
+		if hits != want {
+			t.Errorf("%s: %d logged drops, want %d", label, hits, want)
+		}
+	}
+}

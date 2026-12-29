@@ -64,6 +64,10 @@ func parsePorts(raw string, names [2]string) ([2]metrics.TransitPort, error) {
 			p.RXBytes = n
 		case "tx bytes":
 			p.TXBytes = n
+		case "rx-error":
+			p.RXErrors = n
+		case "tx-error":
+			p.TXErrors = n
 		case "drops":
 			p.Drops = n
 		}

@@ -269,7 +269,7 @@ const performanceView = (() => {
       renderAdapters(a.Adapters||[]);
       grid($('dp-numa'),['NUMA','CPU','Свободно 2 МиБ','Свободно 1 ГиБ'],(a.Nodes||[]).map(n=>[n.Name,n.CPUs,n.Free2M,n.Free1G]));
       if(v){
-        grid($('dp-counters'),['Порт','Принято','Передано','Отброшено'],v.Ports.map(p=>[p.Name,transitCount(p.RXBytes,p.RX),transitCount(p.TXBytes,p.TX),p.Drops]));
+        grid($('dp-counters'),['Порт','Принято','Передано','Отброшено','Ошибки RX','Ошибки TX'],v.Ports.map(p=>[p.Name,transitCount(p.RXBytes,p.RX),transitCount(p.TXBytes,p.TX),p.Drops,p.RXErrors??'—',p.TXErrors??'—']));
         try{transitGraph((await api('/metrics/history')).samples,v.Started);}
         catch{$('dp-plot').textContent='История скоростей пока недоступна.';}
       }else{$('dp-plot').replaceChildren();$('dp-counters').replaceChildren();}

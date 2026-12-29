@@ -66,6 +66,7 @@ func registerTraffic(mux *http.ServeMux, m *Manager) {
 			}
 			w.Header().Set("Content-Type", "application/octet-stream")
 			w.Header().Set("Content-Length", strconv.Itoa(len(b.Body)))
+			w.Header().Set("X-GFW-Replay", strconv.FormatBool(b.Replay))
 			w.Header().Set("X-GFW-Protected", strconv.FormatBool(b.Protected))
 			w.Header().Set("X-GFW-Count", strconv.Itoa(b.Count))
 			w.Header().Set("X-GFW-Cursor", strconv.FormatInt(b.Cursor, 10))

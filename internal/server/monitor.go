@@ -331,6 +331,8 @@ func (s *Server) serviceChecks(ctx context.Context, c monitor.Config, siem store
 				monitor.Probe("nflog", "NFLOG", true, t.NFLOG, "Журнал правил"),
 				monitor.Probe("queue", "Очередь записи в ClickHouse", true, queueOK, detail),
 				monitor.Loss("evicted", "Вытеснение из очереди", t.Evicted), monitor.Loss("lost", "Потери коллектора", t.Lost),
+				monitor.Loss("nflog-loss", "Сигналы потерь NFLOG", t.NFLOGLoss),
+				monitor.Loss("conntrack-loss", "Сигналы потерь conntrack", t.ConntrackLoss),
 				monitor.Loss("invalid", "Ошибки NFLOG", t.NFLOGInvalid), monitor.Loss("incomplete", "Неполные снимки conntrack", t.IncompleteSnapshots))
 			if t.RateLimited != nil {
 				add(monitor.Loss("ratelimit", "Ограничение NFLOG", *t.RateLimited))

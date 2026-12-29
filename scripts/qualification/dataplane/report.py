@@ -16,6 +16,7 @@ def row(root, size, mode):
         return found[0]
 
     match(r"^--- PASS: TestInlineAudit ")
+    match(r"^verified Linux deny rules 2000$")
     match(r"NFLOG \d+, lost 0, invalid 0, overflow 0")
     if mode == "linux":
         match(r"replayed 20000 events, resumed transit")
@@ -28,7 +29,7 @@ def row(root, size, mode):
     match(r"^ACL coverage .*'ports': %d, 'wrong': 0}" % (size-1))
     elapsed = match(r"^echoes 20000 elapsed_s ([0-9.]+)")
     original, reply, total = map(int, match(
-        r"audit \{VPPEgress:\d+ VPPErrors:0 Original:(\d+) Reply:(\d+) Batches:[1-9]\d* Ready:true Committed:(\d+) Rejected:0 Errors:0 KernelDrops:0}"))
+        r"audit \{VPPDenied:\d+ Workers:map\[[^\]]*\] VPPEgress:\d+ VPPErrors:0 Original:(\d+) Reply:(\d+) Batches:[1-9]\d* Ready:true Committed:(\d+) Rejected:0 Errors:0 KernelDrops:0}"))
     ch = ast.literal_eval(match(r"^ClickHouse (\{.*\})$"))
     if ("AssertionError" in log or "FAIL:" in log or original + reply != total or
             ch["packet", "original", "", "observed"] != original or

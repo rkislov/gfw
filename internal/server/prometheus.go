@@ -86,7 +86,7 @@ func (e exposition) host(m metrics.Sample) {
 	if v := m.Transit; v != nil {
 		e.set("dataplane_confirmed", v.Confirmed, "engine", v.Engine)
 		for _, p := range v.Ports {
-			for k, x := range map[string]uint64{"receive_packets": p.RX, "transmit_packets": p.TX, "receive_bytes": p.RXBytes, "transmit_bytes": p.TXBytes, "drops": p.Drops} {
+			for k, x := range map[string]uint64{"receive_packets": p.RX, "transmit_packets": p.TX, "receive_bytes": p.RXBytes, "transmit_bytes": p.TXBytes, "drops": p.Drops, "receive_errors": p.RXErrors, "transmit_errors": p.TXErrors} {
 				e.set("dataplane_"+k+"_total", x, "engine", v.Engine, "port", p.Name)
 			}
 		}
@@ -193,6 +193,10 @@ func (e exposition) health(s *monitorMetrics, now time.Time) {
 		for _, id := range slices.Sorted(maps.Keys(a.Workers)) {
 			e.set("vpp_worker_observations_total", a.Workers[id], "worker", strconv.Itoa(id))
 		}
+		e.set("traffic_nflog_loss_signals_total", t.NFLOGLoss)
+		e.set("traffic_conntrack_loss_signals_total", t.ConntrackLoss)
+		e.set("traffic_queue_outage_5m_events", t.OutageRows)
+		e.set("traffic_queue_outage_5m_bytes", t.OutageBytes)
 		e.set("traffic_queue_capacity", t.Capacity)
 		e.set("traffic_queue_events", t.Queued)
 		e.set("traffic_queue_disk_limit_bytes", int64(t.DiskMiB)<<20)

@@ -24,7 +24,8 @@ func TestAuditLoad(t *testing.T) {
 	defer c.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
-	db := Connect(Destination{URL: "http://127.0.0.1:8123", Database: "default", User: "default"})
+	db := Connect(Destination{NativePort: os.Getenv("GFW_TEST_NATIVE_PORT"), URL: "http://127.0.0.1:8123", Database: "default", User: "default"})
+	defer db.Close()
 	if err := db.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -33,10 +34,26 @@ func TestAuditLoad(t *testing.T) {
 		width = 256
 	}
 	t.Logf("events per WAL commit: %d", width)
-	for _, rate := range []int{1, 10} {
-		const length = 1500
+	type scenario struct{ mbps, length int }
+	cases := []scenario{{1000, 1500}, {10000, 1500}}
+	matrix := os.Getenv("GFW_AUDIT_RATE_MATRIX") == "1"
+	if matrix {
+		cases = nil
+		for _, size := range []int{64, 128, 512, 1500} {
+			for _, mbps := range []int{1000, 2500, 5000, 10000} {
+				cases = append(cases, scenario{mbps, size})
+			}
+		}
+	}
+	for _, test := range cases {
+		rate, length := test.mbps, test.length
 		// About two seconds per target. Never catch up by dropping rows.
-		total := (rate * 2_000_000_000 / (length * 8)) / width * width
+		total := int(int64(rate)*2_000_000/int64(length*8)) / width * width
+		// Bound disk use for high packet rates. These are offered bursts, not
+		// link speed measurements. Report completed rows per wall-clock second.
+		if matrix {
+			total = min(total, 131072)
+		}
 		uploaded := make(chan error, 1)
 		op, stop := context.WithCancel(ctx)
 		start := time.Now()
@@ -71,7 +88,7 @@ func TestAuditLoad(t *testing.T) {
 				}
 				peak = max(peak, s.Queued)
 			}
-			deadline := start.Add(time.Duration(int64(n+len(block)) * length * 8 / int64(rate)))
+			deadline := start.Add(time.Duration(int64(n+len(block)) * int64(length) * 8000 / int64(rate)))
 			if remaining := time.Until(deadline); remaining > 0 {
 				time.Sleep(remaining)
 			}
@@ -91,7 +108,7 @@ func TestAuditLoad(t *testing.T) {
 		if e != nil || !check.Matched {
 			t.Fatal(check, e)
 		}
-		t.Logf("target=%d Gbps events=%d WAL=%.0f/s delivered=%.0f/s sampled_peak=%d drain=%v", rate, total, float64(total)/write.Seconds(), float64(total)/elapsed.Seconds(), peak, elapsed-write)
+		t.Logf("target=%d Mbps length=%d events=%d WAL=%.0f/s delivered=%.0f/s sampled_peak=%d drain=%v", rate, length, total, float64(total)/write.Seconds(), float64(total)/elapsed.Seconds(), peak, elapsed-write)
 	}
 	s := c.PacketAuditStats()
 	sql := "SELECT count(),uniqExact(event_id),countIf(direction='original'),countIf(direction='reply'),min(toUInt64(substring(event_id,36))),max(toUInt64(substring(event_id,36))) FROM gfw_traffic_v1 WHERE kind='packet'"
@@ -99,22 +116,31 @@ func TestAuditLoad(t *testing.T) {
 	if e != nil || string(raw) != fmt.Sprintf("%d\t%d\t%d\t%d\t1\t%d\n", s.Committed, s.Committed, s.Original, s.Reply, s.Committed) {
 		t.Fatal(e, string(raw), s)
 	}
-	segments, err := c.AuditSegments(ctx, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	var before int64
 	var verified uint64
-	for _, seg := range segments {
-		check, err := db.CheckAudit(ctx, seg.Run, seg.Window)
-		if err != nil || !check.Matched {
-			t.Fatal(check, err)
+	var ranges int
+	for {
+		segments, err := c.AuditSegments(ctx, before)
+		if err != nil {
+			t.Fatal(err)
 		}
-		verified += check.Unique
+		if len(segments) == 0 {
+			break
+		}
+		ranges += len(segments)
+		for _, seg := range segments {
+			before = seg.ID
+			check, err := db.CheckAudit(ctx, seg.Run, seg.Window)
+			if err != nil || !check.Matched || !check.DirectionsMatch {
+				t.Fatal(check, err)
+			}
+			verified += check.Unique
+		}
 	}
 	if verified != s.Committed {
 		t.Fatal(verified, s.Committed)
 	}
-	t.Logf("verified %d durable segments", len(segments))
+	t.Logf("verified %d durable segments", ranges)
 	t.Logf("verified rows, IDs, original, reply, first, last: %s", raw)
 }
 func drainRate(ctx context.Context, c *Collector, db *ClickHouse, total int) error {
