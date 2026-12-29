@@ -9,6 +9,7 @@ const (
 
 type Event struct {
 	sessionStart         bool
+	Trace                string  `json:"trace,omitempty"`
 	EventID              string  `json:"event_id"`
 	Device               string  `json:"device"`
 	Boot                 string  `json:"boot"`

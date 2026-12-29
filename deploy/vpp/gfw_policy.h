@@ -1,11 +1,13 @@
 // Immutable post-NAT ACL loaded before the PCI ports are enabled. The native
 // input ACL and the mandatory Linux path remain independent enforcement points.
 #include <fcntl.h>
+#include <vppinfra/crypto/sha2.h>
 #include <sys/stat.h>
 #define ACL_WIDTH 104
 typedef struct {
   u32 *head, *next, count;
   u8 *rules;
+  char digest[65];
 } gfw_acl_t;
 static gfw_acl_t egress[2];
 
@@ -26,10 +28,15 @@ decide (u8 *row)
   if (!a->head)
     return 0;
   u32 port = row[42]*256 + row[43];
-  u32 x = a->head[0], y = port ? a->head[port] : ~0u;
-  while (x != ~0u || y != ~0u)
+  // TCP and UDP have distinct buckets. A wildcard protocol still competes
+  // with both exact and wildcard ports, in the original policy order.
+  u32 base = row[3] == 6 ? 1 : row[3] == 17 ? 65537 : 0;
+  u32 x = a->head[0], y = base ? a->head[base] : ~0u;
+  u32 z = base && port ? a->head[base+port] : ~0u;
+  while (x != ~0u || y != ~0u || z != ~0u)
     {
       u32 i = x < y ? x : y;
+      if (z < i) i = z;
       const u8 *r = a->rules + ACL_WIDTH*i;
       if (r[0] == row[2] && (!r[1] || r[1] == row[3]) &&
           in_prefix (row+8, r+8, r[2]) && in_prefix (row+24, r+24, r[3]))
@@ -37,7 +44,9 @@ decide (u8 *row)
           clib_memcpy (row+48,r+40,64);
           return r[4] ? 1 : 2;
         }
-      if (i == x) x = a->next[x]; else y = a->next[y];
+      if (i == x) x = a->next[x];
+      else if (i == y) y = a->next[y];
+      else z = a->next[z];
     }
   clib_memcpy (row+48,"@default",8);
   return 2;
@@ -77,13 +86,22 @@ load_policy (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
   }
   close(f);
   gfw_acl_t a={0};
-  vec_validate_init_empty(a.head,65535,~0u);
+  // This image is immutable for the life of the VPP process.
+  u8 digest[32];
+  const char *hex = "0123456789abcdef";
+  clib_sha256(buf, st.st_size, digest);
+  for (int i=0; i<32; i++){
+    a.digest[2*i] = hex[digest[i] >> 4];
+    a.digest[2*i+1] = hex[digest[i] & 15];
+  }
+  vec_validate_init_empty(a.head,131072,~0u);
   vec_validate(a.next,n-1);
   a.rules=buf+8;
   a.count=n;
   for (int i=n-1;i>=0;i--){
     u8 *r=a.rules+i*ACL_WIDTH;
     int port=r[6]*256+r[7];
+    port += r[1]==6 ? 1 : r[1]==17 ? 65537 : 0;
     a.next[i]=a.head[port];
     a.head[port]=i;
   }

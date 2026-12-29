@@ -1,0 +1,113 @@
+package traffic
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"strings"
+)
+
+// HeaderTrace is a correlation hint, never a deduplication key. NAT, hop
+// limits, checksums and routing marks must not change it. Repeated packets
+// can have the same header. Keep the independent event IDs in that case.
+// The VPP output feature constructs the same 16 bytes (wire version 3).
+func HeaderTrace(ip []byte) string {
+	var tag [16]byte
+	if len(ip) < 20 {
+		return ""
+	}
+	tag[0] = ip[0] >> 4
+	off := 40
+	switch tag[0] {
+	case 4:
+		off = int(ip[0]&15) * 4
+		if off < 20 || ip[6]&63 != 0 || ip[7] != 0 {
+			return ""
+		}
+		tag[1] = ip[9]
+		copy(tag[2:6], ip[2:6])
+	case 6:
+		if len(ip) < 40 {
+			return ""
+		}
+		tag[1] = ip[6]
+		copy(tag[2:4], ip[4:6])
+		tag[4] = ip[1] & 15
+		copy(tag[5:7], ip[2:4])
+	default:
+		return ""
+	}
+	length := int(binary.BigEndian.Uint16(tag[2:]))
+	if tag[0] == 6 {
+		length += 40
+	}
+	if length < off || off > len(ip) {
+		return ""
+	}
+	l4 := ip[off:min(length, len(ip))]
+	switch tag[1] {
+	case 6:
+		if len(l4) < 14 {
+			return ""
+		}
+		tag[7] = l4[13]
+		copy(tag[8:], l4[4:12])
+	case 17:
+		if len(l4) < 8 {
+			return ""
+		}
+		if len(l4) >= 20 && (binary.BigEndian.Uint16(l4) == 53 || binary.BigEndian.Uint16(l4[2:]) == 53) {
+			copy(tag[8:10], l4[8:10]) // DNS transaction ID
+			tag[10] = l4[10] & 128
+		}
+	case 1, 58:
+		if len(l4) < 8 {
+			return ""
+		}
+		copy(tag[8:10], l4[:2])
+		copy(tag[10:12], l4[6:8])
+	default:
+		return ""
+	}
+	return traceDigest(tag[:])
+}
+
+func traceDigest(tag []byte) string {
+	sum := sha256.Sum256(tag)
+	return hex.EncodeToString(sum[:16])
+}
+
+// Preserve the 28-column RowBinary ABI and existing L7 field positions.
+// Store only a derived header key. Join session/NAT state on the original ID.
+func (e *Event) wireFlow() string {
+	if e.Trace == "" {
+		return e.FlowID
+	}
+	fields := strings.Count(e.FlowID, "|")
+	if fields > 5 {
+		return e.FlowID
+	}
+	return e.FlowID + strings.Repeat("|", 6-fields) + e.Trace
+}
+
+func (e *Event) unpackFlow() {
+	if !strings.Contains(e.FlowID, "|") {
+		return
+	}
+	v := strings.SplitN(e.FlowID, "|", 7)
+	if len(v) == 7 && len(v[6]) == 32 {
+		if _, err := hex.DecodeString(v[6]); err == nil {
+			e.Trace = v[6]
+			e.FlowID = v[0]
+		}
+	}
+	if e.Kind == "l7" && len(v) >= 5 {
+		if e.Trace == "" {
+			v = strings.SplitN(e.FlowID, "|", 6)
+		}
+		if len(v) >= 6 {
+			e.User = v[5]
+		}
+		e.FlowID, e.Master, e.Application, e.Category, e.Group = v[0], v[1], v[2], v[3], v[4]
+	}
+}

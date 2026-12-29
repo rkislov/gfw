@@ -11,8 +11,9 @@ import (
 // Only fixed column names and operators enter the query. All user input is
 // passed separately as typed ClickHouse parameters.
 var trafficFields = map[string][]string{
-	"ip":  {"src", "dst", "reply_src", "reply_dst"},
-	"src": {"src"}, "dst": {"dst"},
+	"trace": {"splitByChar('|',flow_id)[7]"},
+	"ip":    {"src", "dst", "reply_src", "reply_dst"},
+	"src":   {"src"}, "dst": {"dst"},
 	"port":  {"sport", "dport", "reply_sport", "reply_dport"},
 	"sport": {"sport"}, "dport": {"dport"},
 	"proto": {"proto"}, "rule": {"rule"}, "action": {"action"}, "kind": {"kind"},
@@ -107,7 +108,7 @@ func searchFilters(input, params url.Values) ([]string, error) {
 		return nil, errors.New("Неизвестный способ объединения условий")
 	}
 	// Preserve links from the rule editor and existing API clients.
-	for _, field := range []string{"kind", "user", "application", "category", "group", "ip", "port", "proto", "action", "event_id", "flow_id", "device", "nat"} {
+	for _, field := range []string{"kind", "user", "application", "category", "group", "ip", "port", "proto", "action", "event_id", "flow_id", "trace", "device", "nat"} {
 		if value := input.Get(field); value != "" {
 			if field == "kind" && value != "vpp" && value != "packet" && value != "l7" && value != "flow" && value != "rule" {
 				return nil, errors.New("Неизвестный вид события")

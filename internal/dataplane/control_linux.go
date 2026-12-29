@@ -97,6 +97,7 @@ func Serve(ctx context.Context, c Config, lease func() bool, ttl time.Duration) 
 		confirmed := false
 		start := time.Now().UnixMilli()
 		defer os.Remove(sampleFile)
+		expected := expectedModule(p)
 		for {
 			select {
 			case <-ctx.Done():
@@ -114,7 +115,7 @@ func Serve(ctx context.Context, c Config, lease func() bool, ttl time.Duration) 
 					}
 				}
 				if c.Inline != nil {
-					if err := checkPlacement(ctx, len(c.Inline.Workers)); err != nil {
+					if err := checkPlacement(ctx, c); err != nil {
 						return err
 					}
 					if err := fabricGuard(ctx); err != nil {
@@ -126,7 +127,7 @@ func Serve(ctx context.Context, c Config, lease func() bool, ttl time.Duration) 
 					return e
 				}
 				if c.Inline != nil {
-					if e := checkModule(ctx, p); e != nil {
+					if e := checkModule(ctx, expected); e != nil {
 						return e
 					}
 					bindings, e := ctl(ctx, "show acl-plugin interface")

@@ -216,7 +216,7 @@ func run(ctx context.Context, c Config, p Plan, monitor func(context.Context) er
 		}
 	}
 	if c.Inline != nil {
-		if err := checkPlacement(ctx, len(c.Inline.Workers)); err != nil {
+		if err := checkPlacement(ctx, c); err != nil {
 			return err
 		}
 		if err := attachFabric(ctx, p); err != nil {

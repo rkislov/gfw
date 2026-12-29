@@ -5,8 +5,10 @@ package traffic
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -22,12 +24,19 @@ func TestAuditLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	outage, err := strconv.Atoi("0" + os.Getenv("GFW_AUDIT_OUTAGE_SECONDS"))
+	if err != nil || outage > 3600 {
+		t.Fatal("outage must be 0..3600 seconds")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute+time.Duration(outage)*time.Second)
 	defer cancel()
 	db := Connect(Destination{NativePort: os.Getenv("GFW_TEST_NATIVE_PORT"), URL: "http://127.0.0.1:8123", Database: "default", User: "default"})
 	defer db.Close()
 	if err := db.Init(ctx); err != nil {
 		t.Fatal(err)
+	}
+	if outage > 0 {
+		verifyOutage(t, ctx, c, db, outage)
 	}
 	width := 2048
 	if os.Getenv("GFW_AUDIT_BATCH") == "256" {
@@ -142,6 +151,7 @@ func TestAuditLoad(t *testing.T) {
 	}
 	t.Logf("verified %d durable segments", ranges)
 	t.Logf("verified rows, IDs, original, reply, first, last: %s", raw)
+	verifyReceiptFields(t, ctx, db)
 }
 func drainRate(ctx context.Context, c *Collector, db *ClickHouse, total int) error {
 	// Include a half-second ClickHouse pause before starting each drain.
@@ -179,4 +189,71 @@ func drainRate(ctx context.Context, c *Collector, db *ClickHouse, total int) err
 		total -= b.Count
 	}
 	return nil
+}
+
+// Exercise the real protected FIFO against a refused connection. The test
+// runs in a networkless container. Bound the offered load to 256 packets/s.
+func verifyOutage(t *testing.T, ctx context.Context, c *Collector, db *ClickHouse, seconds int) {
+	t.Helper()
+	offline := Connect(Destination{URL: "http://127.0.0.1:1", Database: "default", User: "default"})
+	defer offline.Close()
+	var cursor int64
+	for i := range seconds {
+		batch := make([]Event, 256)
+		for j := range batch {
+			batch[j] = Event{At: time.Now().UnixMilli(), Direction: []string{"original", "reply"}[j%2]}
+		}
+		if err := c.CommitPackets(ctx, batch); err != nil {
+			t.Fatal(err)
+		}
+		b, err := c.ExportBulk(ctx)
+		if err != nil || b.Count != 256 || !b.Protected || (i > 0 && (!b.Replay || cursor != b.Cursor)) {
+			t.Fatal("flight changed during outage", i, b.Count, err)
+		}
+		cursor = b.Cursor
+		if err = offline.InsertParallel(ctx, b); err == nil {
+			t.Fatal("unexpected ACK")
+		}
+		time.Sleep(time.Second)
+	}
+	if err := drainRate(ctx, c, db, seconds*256); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("recovered %d rows after %ds of refused connections", seconds*256, seconds)
+}
+
+func verifyReceiptFields(t *testing.T, ctx context.Context, db *ClickHouse) {
+	t.Helper()
+	e := Event{Kind: "rule", Action: "accept", Direction: "reply", EventID: "check-receipt", At: time.Now().UnixMilli(), Device: "test", Boot: "boot", Namespace: "ns", Rule: "echo", Trace: traceDigest([]byte("check"))}
+	if err := db.InsertBulk(ctx, Bulk{Body: appendRow(nil, &e), Count: 1}); err != nil {
+		t.Fatal(err)
+	}
+	found, err := db.Search(ctx, url.Values{"hours": {"1"}, "trace": {e.Trace}})
+	if err != nil || len(found) != 1 || found[0].Trace != e.Trace || found[0].FlowID != "" || found[0].EventID != e.EventID {
+		t.Fatal("trace search", len(found), err)
+	}
+	for _, field := range []string{"same", "device", "boot", "namespace", "counter", "trace", "verdict"} {
+		changed := e
+		switch field {
+		case "device":
+			changed.Device = "other"
+		case "boot":
+			changed.Boot = "other"
+		case "namespace":
+			changed.Namespace = "other"
+		case "counter":
+			changed.ReplyPackets = new(uint64)
+		case "trace":
+			changed.Trace = traceDigest([]byte("wrong"))
+		case "verdict":
+			changed.Action = "drop"
+		}
+		var d decisionSet
+		d.add(&changed, appendRow(nil, &changed))
+		err := db.verifyDecisions(ctx, &d)
+		if field == "same" && err != nil || field != "same" && (err == nil || !strings.Contains(err.Error(), "совпало 0")) {
+			t.Fatalf("%s: %v", field, err)
+		}
+	}
+	t.Log("verified identity, NULL vs zero, trace and verdict conflicts")
 }

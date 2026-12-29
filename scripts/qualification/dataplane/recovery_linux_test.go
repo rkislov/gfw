@@ -32,7 +32,7 @@ func TestAuditRecovery(t *testing.T) {
 		}
 		initial := make([]traffic.Event, 20000)
 		for i := range initial {
-			initial[i] = traffic.Event{At: time.Now().UnixMilli(), Direction: "original", Rule: "fixture"}
+			initial[i] = traffic.Event{At: time.Now().UnixMilli(), Direction: []string{"original", "reply"}[i%2], Rule: "fixture"}
 		}
 		if err = c.CommitPackets(ctx, initial); err != nil {
 			t.Fatal(err)
@@ -64,6 +64,9 @@ func TestAuditRecovery(t *testing.T) {
 		if err = db.InsertParallel(ctx, b); err != nil {
 			t.Fatal(err)
 		}
+		if r := db.LastReceipt(); r == nil || !r.Replay || r.Resent != 20000-prefix || r.Original != 10000 || r.Reply != 10000 {
+			t.Fatalf("incomplete replay receipt %+v", r)
+		}
 		// Simulate a lost ACK and a fresh exporter without in-memory checkpoints.
 		replay := traffic.Connect(traffic.Destination{NativePort: os.Getenv("GFW_TEST_NATIVE_PORT"), URL: "http://127.0.0.1:8123", Database: "recovery", User: "default"})
 		defer replay.Close()
@@ -74,12 +77,15 @@ func TestAuditRecovery(t *testing.T) {
 		if err = replay.InsertParallel(ctx, retry); err != nil {
 			t.Fatal(err)
 		}
+		if r := replay.LastReceipt(); r == nil || !r.Replay || r.Resent != 0 || r.Rows != 20000 {
+			t.Fatalf("unexpected second delivery %+v", r)
+		}
 		segments, err := c.AuditSegments(ctx, 0)
 		if err != nil || len(segments) != 1 {
 			t.Fatal(segments, err)
 		}
 		check, err := db.CheckAudit(ctx, segments[0].Run, segments[0].Window)
-		if err != nil || !check.Matched || check.Unique != 20000 {
+		if err != nil || !check.Matched || check.Unique != 20000 || !check.DirectionsMatch || check.Original != 10000 || check.Reply != 10000 {
 			t.Fatal(check, err)
 		}
 		if err = c.Ack(ctx, b.Cursor); err != nil {

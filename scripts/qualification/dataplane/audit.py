@@ -304,7 +304,7 @@ def verify():
                countIf(kind='packet') AS observed, countIf(kind='rule') AS decisions
         FROM gfw_traffic_v1
         WHERE kind='packet' OR (kind='rule' AND direction IN ('forward','reply'))
-        GROUP BY src,dst,sport,dport,proto,reverse
+        GROUP BY src,dst,sport,dport,proto,reverse,splitByChar('|',flow_id)[7]
         HAVING observed != decisions)""")
     print("Firewall tuple mismatches", gaps)
     assert int(gaps[0]["mismatches"]) == 0
@@ -325,23 +325,27 @@ def verify():
                       ("packet","reply","","observed"): counts["replies"]}
     assert int(query(f"""SELECT count() AS n FROM gfw_traffic_v1 WHERE kind='rule'
         AND rule='echo' AND direction='reply' AND src='198.51.100.2' AND dst='192.0.2.2'
-        AND sport={PORT} AND flow_id!=''""")[0]["n"]) == COUNT
+        AND sport={PORT} AND splitByChar('|',flow_id)[1]!=''""")[0]["n"]) == COUNT
     assert int(query("""SELECT count() AS n FROM gfw_traffic_v1 WHERE kind='rule'
         AND direction='nat' AND action='masquerade' AND nat=1""")[0]["n"]) > 0
 
     if TRACE:
         required=int(os.environ["GFW_PATH"]!="linux")
+        wide=int(bool(ACL) and os.environ.get("GFW_MODULE_ACL")=="1")
         # No aggregate cancellation: exactly one serial, one real matched
         # rule and (if enabled) one VPP egress per witness, per direction.
         trace=query(f"""SELECT count() AS witnesses,uniqExact(packet_id) AS unique_packets,
-                  countIf(p!=1 OR results!=1 OR exits!={required} OR flows!=1 OR flow='') AS bad
+                  countIf(p!=1 OR results!=1 OR exits!={required} OR flows!=1 OR flow='' OR hints!=1 OR width!=32) AS bad
               FROM (SELECT if(dport={PORT},sport,dport) AS witness, sport={PORT} AS reverse,
                   anyIf(event_id,kind='packet') AS packet_id,
                   countIf(kind='packet' AND direction=if(reverse,'reply','original')) AS p,
                   countIf(kind='rule' AND direction=if(reverse,'reply','forward')
                          AND rule='echo' AND action='accept') AS results,
                   countIf(kind='vpp' AND direction=if(reverse,'lan','wan') AND action='egress') AS exits,
-                  uniqExactIf(flow_id,kind!='vpp') AS flows, anyIf(flow_id,kind='packet') AS flow
+                  uniqExactIf(splitByChar('|',flow_id)[1],kind!='vpp') AS flows,
+                  anyIf(splitByChar('|',flow_id)[1],kind='packet') AS flow,
+                  uniqExactIf(splitByChar('|',flow_id)[7],kind!='vpp' OR {wide}) AS hints,
+                  minIf(length(splitByChar('|',flow_id)[7]),kind!='vpp' OR {wide}) AS width
                 FROM gfw_traffic_v1 WHERE proto=17 AND
                     ((sport={PORT} AND dport BETWEEN 20000 AND 39999) OR
                      (dport={PORT} AND sport BETWEEN 20000 AND 39999))
@@ -353,10 +357,13 @@ def verify():
         # nDPI records the decision once per conntrack flow, even if a cached
         # decision covers multiple requests. Match every packet to its flow.
         coverage = query("""SELECT count() AS flows, sum(p) AS packets,
-              countIf(id='' OR p=0 OR decisions!=1) AS bad
+              countIf(id='' OR p=0 OR decisions!=1 OR NOT has(hints,trigger_hint) OR width!=32) AS bad
             FROM (
               SELECT splitByChar('|',flow_id)[1] AS id,
                      countIf(kind='packet') AS p,
+                     groupUniqArrayIf(splitByChar('|',flow_id)[7],kind='packet') AS hints,
+                     anyIf(splitByChar('|',flow_id)[7],kind='l7') AS trigger_hint,
+                     min(length(splitByChar('|',flow_id)[7])) AS width,
                      countIf(kind='l7' AND splitByChar('|',flow_id)[3]='DNS' AND action='log') AS decisions
               FROM gfw_traffic_v1 WHERE proto=17 AND dport=53
                 AND ((kind='packet' AND direction='original') OR (kind='l7' AND rule='echo'))

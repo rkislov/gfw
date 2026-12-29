@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"errors"
 	"hash/maphash"
+	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -57,6 +58,7 @@ type Engine struct {
 	stop                                                        chan struct{}
 	workers                                                     []*shard
 	packets, hits, denied, limited, faults, unknown, classified atomic.Uint64
+	backpressure, timeouts                                      atomic.Uint64
 }
 type shard struct {
 	mark     uint32
@@ -123,7 +125,7 @@ func (e *Engine) Status() *Status {
 	if e == nil {
 		return nil
 	}
-	return &Status{Running: !e.dead.Load() && !e.closed.Load(), Workers: len(e.workers), Packets: e.packets.Load(), Hits: e.hits.Load(), Denied: e.denied.Load(), Limited: e.limited.Load(), Errors: e.faults.Load(), Unknown: e.unknown.Load(), Classified: e.classified.Load()}
+	return &Status{Running: !e.dead.Load() && !e.closed.Load(), Workers: len(e.workers), Backpressure: e.backpressure.Load(), Timeouts: e.timeouts.Load(), Packets: e.packets.Load(), Hits: e.hits.Load(), Denied: e.denied.Load(), Limited: e.limited.Load(), Errors: e.faults.Load(), Unknown: e.unknown.Load(), Classified: e.classified.Load()}
 }
 func (e *Engine) answer(id uint32, pass bool, mark ...uint32) {
 	if !pass {
@@ -173,6 +175,19 @@ func (e *Engine) read() {
 		select {
 		case s.input <- f:
 		default:
+			if e.collector.AuditReady() {
+				// Retain order on a temporarily busy shard. Bound the wait
+				// to avoid stalling the entire kernel queue indefinitely.
+				e.backpressure.Add(1)
+				select {
+				case s.input <- f:
+					continue
+				case <-e.stop:
+					f.release()
+					return
+				case <-time.After(100 * time.Millisecond):
+				}
+			}
 			f.release()
 			e.faults.Add(1)
 			e.answer(f.id, false)
@@ -248,9 +263,16 @@ func (s *shard) handle(f frame, d *dispatch, now time.Time) bool {
 				}
 			}
 			var err error
-			c, err = s.worker.detect(v.id, f.packet, now)
+			timeout := 500 * time.Millisecond
+			if s.collector.AuditReady() {
+				timeout = 2 * time.Second
+			}
+			c, err = s.worker.detectWithin(v.id, f.packet, now, timeout)
 			if err != nil {
 				s.faults.Add(1)
+				if errors.Is(err, os.ErrDeadlineExceeded) {
+					s.timeouts.Add(1)
+				}
 				s.worker.close()
 				s.worker = nil
 				s.retry = now.Add(time.Second)
@@ -279,6 +301,9 @@ func (s *shard) handle(f frame, d *dispatch, now time.Time) bool {
 		a.Revision = d.Revision
 		a.Action = v.result.action
 		if s.collector != nil {
+			if s.collector.AuditReady() {
+				a.Trace = traffic.HeaderTrace(f.packet)
+			}
 			s.collector.LogApplication(a, c.Master, c.App, c.Category, v.result.name)
 		}
 	}

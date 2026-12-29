@@ -97,6 +97,10 @@ func start() (*worker, error) {
 func (w *worker) close() { w.conn.Close(); w.cmd.Process.Kill(); w.cmd.Wait() }
 
 func (w *worker) detect(id uint64, packet []byte, now time.Time) (Class, error) {
+	return w.detectWithin(id, packet, now, 500*time.Millisecond)
+}
+
+func (w *worker) detectWithin(id uint64, packet []byte, now time.Time, timeout time.Duration) (Class, error) {
 	if len(packet) == 0 || len(packet) > 65535 {
 		return Class{}, errors.New("invalid IP length")
 	}
@@ -105,7 +109,9 @@ func (w *worker) detect(id uint64, packet []byte, now time.Time) (Class, error) 
 	binary.BigEndian.PutUint64(msg[8:], uint64(now.UnixMilli()))
 	binary.BigEndian.PutUint16(msg[16:], uint16(len(packet)))
 	copy(msg[18:], packet)
-	w.conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
+	if err := w.conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return Class{}, err
+	}
 	if _, err := w.conn.Write(msg); err != nil {
 		return Class{}, err
 	}

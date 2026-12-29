@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"sync"
 )
 
 // Optional immutable RowBinary segments. SQLite FULL remains the commit
@@ -109,12 +111,16 @@ func (c *Collector) stageFile(ctx context.Context, tx *sql.Tx, blocks []walBlock
 	if err != nil {
 		return err
 	}
+	if err = reserveSegment(f, size); err != nil {
+		return errors.Join(err, f.Close())
+	}
+	// Disjoint extents may complete out of order. Publish their references
+	// in the original order only after all writes succeeded.
+	if err = writeExtents(ctx, f, blocks); err != nil {
+		return errors.Join(err, f.Close())
+	}
 	var off uint64
 	for i, b := range blocks {
-		if _, err = f.Write(b.data); err != nil {
-			f.Close()
-			return err
-		}
 		ref := []byte{2}
 		ref = binary.LittleEndian.AppendUint64(ref, uint64(tail))
 		ref = binary.LittleEndian.AppendUint64(ref, off)
@@ -175,4 +181,37 @@ func retiredFiles(ctx context.Context, tx *sql.Tx, seq int64) ([]int64, error) {
 		ids = append(ids, id)
 	}
 	return ids, rows.Err()
+}
+
+func writeExtents(ctx context.Context, w io.WriterAt, blocks []walBlock) error {
+	offsets := make([]int64, len(blocks))
+	for i := 1; i < len(blocks); i++ {
+		offsets[i] = offsets[i-1] + int64(len(blocks[i-1].data))
+	}
+	workers := min(4, runtime.GOMAXPROCS(0), max(1, len(blocks)))
+	write := func(start int) error {
+		for i := start; i < len(blocks); i += workers {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			n, err := w.WriteAt(blocks[i].data, offsets[i])
+			if err != nil {
+				return err
+			}
+			if n != len(blocks[i].data) {
+				return io.ErrShortWrite
+			}
+		}
+		return nil
+	}
+	if workers == 1 {
+		return write(0)
+	}
+	var wg sync.WaitGroup
+	errs := make([]error, workers)
+	for i := range workers {
+		wg.Go(func() { errs[i] = write(i) })
+	}
+	wg.Wait()
+	return errors.Join(errs...)
 }

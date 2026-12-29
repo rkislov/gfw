@@ -184,6 +184,9 @@ table inet lab_ips {
 		if e != nil {
 			t.Fatal(e)
 		}
+		if status := dpi.Status(); status.Errors > 0 || !status.Running {
+			t.Fatalf("L7 fault %+v, audit %+v", status, st.Audit)
+		}
 		if st.Audit.VPPErrors+st.Audit.Errors+st.Audit.KernelDrops+st.Audit.Rejected+st.Lost+st.Evicted+st.NFLOGLoss+st.ConntrackLoss+st.NFLOGInvalid+st.BufferOverflow != 0 {
 			t.Fatalf("collector loss %+v", st)
 		}

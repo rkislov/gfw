@@ -21,7 +21,7 @@ func appendRow(b []byte, e *Event) []byte {
 	str(e.Namespace)
 	b = le.AppendUint64(b, uint64(e.At))
 	str(e.Kind)
-	str(e.FlowID)
+	str(e.wireFlow())
 	b = le.AppendUint16(b, e.Zone)
 	str(e.Source)
 	str(e.Destination)

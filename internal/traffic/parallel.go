@@ -19,22 +19,36 @@ type parallelWriter struct {
 }
 
 func (c *ClickHouse) insertParts(ctx context.Context, b Bulk) error {
-	if b.Count < 2*partRows {
+	// Protected flights are frozen. Balance large/wide rows across at
+	// most four connections. Ordinary growing FIFO prefixes keep exact
+	// fixed boundaries so a retry cannot repackage a committed part.
+	rows := partRows
+	if b.Protected {
+		n := min(4, (b.Count+partRows-1)/partRows)
+		if len(b.Body) > 4<<20 {
+			n = min(4, max(n, (len(b.Body)+(4<<20)-1)/(4<<20)))
+		}
+		if n > 1 {
+			rows = (b.Count + n - 1) / n
+		}
+	}
+	if b.Count < 2*rows && (!b.Protected || b.Count <= rows) {
 		return c.InsertBulk(ctx, b)
 	}
 	w := &c.parallel
 	var parts []Bulk
-	for b.Count >= partRows {
+	for b.Count >= rows || b.Protected && b.Count > 0 {
+		n := min(rows, b.Count)
 		data := b.Body
-		for range partRows {
+		for range n {
 			_, tail, err := parseRow(b.Body, false)
 			if err != nil {
 				return err
 			}
 			b.Body = tail
 		}
-		parts = append(parts, Bulk{Body: data[:len(data)-len(b.Body)], Count: partRows})
-		b.Count -= partRows
+		parts = append(parts, Bulk{Body: data[:len(data)-len(b.Body)], Count: n})
+		b.Count -= n
 	}
 	tail := b.Body
 	for range b.Count {

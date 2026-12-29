@@ -53,9 +53,9 @@ VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
 {
   u32 *ids = vlib_frame_vector_args (frame);
   u16 next[VLIB_FRAME_SIZE], slots[VLIB_FRAME_SIZE];
-  u8 rows[VLIB_FRAME_SIZE*112];
+  u8 rows[VLIB_FRAME_SIZE*128];
   int wide = egress[0].head || egress[1].head;
-  int width = wide ? 112 : 48;
+  int width = wide ? 128 : 48;
   int n = 0;
   for (int i = 0; i < frame->n_vectors; i++)
     {
@@ -80,7 +80,7 @@ VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
         goto invalid;
       u8 *r = rows+n*width;
       clib_memset (r, 0, width);
-      r[0] = wide ? 2 : 1; // wire version
+      r[0] = wide ? 3 : 1; // wire version
       r[1] = tx == lan;
       r[2] = v4 ? 4 : 6;
       r[3] = v4 ? ip[9] : ip[6];
@@ -99,6 +99,33 @@ VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
       if (wide)
         {
           r[7] = vm->thread_index;
+          // Match traffic.HeaderTrace. No packet marks or payload copies.
+          u8 *tag = r+112, *l4 = ip+off;
+          int avail = clib_min (len, b->current_length-14) - off;
+          if (!(v4 && ((ip[6]&63) || ip[7])) &&
+              ((r[3] == 6 && avail >= 14) ||
+               ((r[3] == 1 || r[3] == 58 || r[3] == 17) && avail >= 8)))
+            {
+              tag[0]=r[2]; tag[1]=r[3];
+              if (v4) clib_memcpy(tag+2,ip+2,4);
+              else {
+                clib_memcpy(tag+2,ip+4,2);
+                tag[4]=ip[1]&15;
+                clib_memcpy(tag+5,ip+2,2);
+              }
+              if (r[3] == 6) {
+                tag[7]=l4[13];
+                clib_memcpy(tag+8,l4+4,8);
+              } else if (r[3] == 17) {
+                if (avail>=20 && ((!l4[0] && l4[1]==53) || (!l4[2] && l4[3]==53))) {
+                  clib_memcpy(tag+8,l4+8,2);
+                  tag[10]=l4[10]&128;
+                }
+              } else {
+                clib_memcpy(tag+8,l4,2);
+                clib_memcpy(tag+10,l4+6,2);
+              }
+            }
           // Never interpret an unknown fragment or extension as a wildcard permit.
           if (egress[r[1]].head &&
               ((v4 && ((ip[6]&63) || ip[7])) ||
@@ -178,7 +205,12 @@ show_audit (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
       vnet_feature_is_enabled ("interface-output", "gfw-audit", wan) != 1 ||
       vnet_feature_is_enabled ("interface-output", "gfw-audit", lan) != 1)
     return clib_error_return (0, "missing GFW output feature");
-  vlib_cli_output (vm, "GFW audit wan %u lan %u", egress[0].count, egress[1].count);
+  if (unformat(input, "images"))
+    vlib_cli_output (vm, "GFW images wan %s lan %s",
+                     egress[0].count ? egress[0].digest : "-",
+                     egress[1].count ? egress[1].digest : "-");
+  else
+    vlib_cli_output (vm, "GFW audit wan %u lan %u", egress[0].count, egress[1].count);
   return 0;
 }
 VLIB_CLI_COMMAND (gfw_show_audit_command, static) = {

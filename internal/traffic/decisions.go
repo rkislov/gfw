@@ -3,7 +3,6 @@ package traffic
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"mime/multipart"
@@ -14,35 +13,30 @@ import (
 // VPP workers can publish out of order. Rule and L7 events also share
 // their sequence with conntrack. Never infer one decision from a range.
 type decisionSet struct {
-	data        []byte
-	count       int
-	first, last int64
+	data           []byte
+	rules, vpp, l7 int
+	count          int
+	first, last    int64
 }
 
-func (d *decisionSet) add(e *Event) {
+// Use the very bytes sent to INSERT. Nullable counters must distinguish
+// an absent value from a measured zero, including on the reply leg.
+func (d *decisionSet) add(e *Event, row []byte) {
 	if d.count == 0 || e.At < d.first {
 		d.first = e.At
 	}
 	d.last = max(d.last, e.At)
 	d.count++
-	for _, s := range []string{e.EventID, e.Kind, e.Rule, e.Action, e.Direction, e.FlowID, e.Source, e.Destination, e.ReplySource, e.ReplyDestination} {
-		d.data = binary.AppendUvarint(d.data, uint64(len(s)))
-		d.data = append(d.data, s...)
-	}
-	for _, v := range []uint16{e.SourcePort, e.DestinationPort, e.ReplySourcePort, e.ReplyDestinationPort, e.Zone} {
-		d.data = binary.LittleEndian.AppendUint16(d.data, v)
-	}
-	d.data = append(d.data, e.Protocol)
-	if e.NAT {
-		d.data = append(d.data, 1)
-	} else {
-		d.data = append(d.data, 0)
-	}
-	d.data = binary.LittleEndian.AppendUint32(d.data, e.In)
-	d.data = binary.LittleEndian.AppendUint32(d.data, e.Out)
-	d.data = binary.LittleEndian.AppendUint64(d.data, uint64(e.Revision))
-	d.data = binary.LittleEndian.AppendUint64(d.data, uint64(e.At))
+	d.data = append(d.data, row...)
 }
+
+const expectedSchema = "id String, device String, boot String, namespace String, at_ms Int64, kind String, flow_id String, zone UInt16, src String, dst String, sport UInt16, dport UInt16, reply_src String, reply_dst String, reply_sport UInt16, reply_dport UInt16, proto UInt8, nat UInt8, bytes Nullable(UInt64), packets Nullable(UInt64), reply_bytes Nullable(UInt64), reply_packets Nullable(UInt64), rule String, revision Int64, action String, direction String, in_ifindex UInt32, out_ifindex UInt32"
+
+const receiptFields = `device,boot,namespace,at_ms,toString(kind),flow_id,zone,src,dst,sport,dport,
+ reply_src,reply_dst,reply_sport,reply_dport,proto,toUInt8(nat),
+ isNull(bytes),ifNull(bytes,0),isNull(packets),ifNull(packets,0),
+ isNull(reply_bytes),ifNull(reply_bytes,0),isNull(reply_packets),ifNull(reply_packets,0),
+ rule,revision,toString(action),toString(direction),in_ifindex,out_ifindex`
 
 // Send the expected keys as a request-scoped binary table, never as SQL
 // literals. Count rows outside the tuple comparison to catch a duplicate
@@ -60,10 +54,10 @@ func (c *ClickHouse) verifyDecisions(ctx context.Context, d *decisionSet) error 
 	if err = writer.Close(); err != nil {
 		return err
 	}
-	params := url.Values{"expected_format": {"RowBinary"}, "expected_structure": {"id String, k String, r String, a String, dir String, flow String, s String, d String, rs String, rd String, sp UInt16, dp UInt16, rsp UInt16, rdp UInt16, z UInt16, p UInt8, translated UInt8, input UInt32, output UInt32, rev Int64, ts Int64"},
+	params := url.Values{"expected_format": {"RowBinary"}, "expected_structure": {expectedSchema},
 		"param_start": {strconv.FormatInt(d.first, 10)}, "param_end": {strconv.FormatInt(d.last, 10)}, "max_threads": {"2"}, "max_execution_time": {"6"}}
 	raw, err := c.post(ctx, `SELECT count() AS rows, uniqExact(event_id) AS ids,
- countIf((event_id,kind,rule,action,direction,flow_id,src,dst,reply_src,reply_dst,sport,dport,reply_sport,reply_dport,zone,proto,toUInt8(nat),in_ifindex,out_ifindex,revision,at_ms) IN (SELECT * FROM expected)) AS verified
+ countIf((event_id,`+receiptFields+`) IN (SELECT id,`+receiptFields+` FROM expected)) AS verified
  FROM gfw_traffic_v1 WHERE at_ms BETWEEN {start:Int64} AND {end:Int64}
  AND event_id IN (SELECT id FROM expected) FORMAT JSONEachRow`, &body, params, 4096, writer.FormDataContentType())
 	if err != nil {

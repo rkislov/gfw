@@ -2,6 +2,7 @@ package dataplane
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -140,7 +141,7 @@ func attachFabric(ctx context.Context, p Plan) error {
 		}
 	}
 	if len(p.Bindings) == 2 {
-		if err := checkModule(ctx, p); err != nil {
+		if err := checkModule(ctx, expectedModule(p)); err != nil {
 			return err
 		}
 	}
@@ -154,15 +155,39 @@ func attachFabric(ctx context.Context, p Plan) error {
 
 // Only dpdk-inline has two physical egress policies. Verify before
 // activation and during service, including after the operator confirms it.
-func checkModule(ctx context.Context, p Plan) error {
+type moduleState struct{ counts, images string }
+
+func expectedModule(p Plan) moduleState {
 	if len(p.Bindings) != 2 || len(p.Bindings[0].image) == 0 || len(p.Bindings[1].image) == 0 {
+		return moduleState{}
+	}
+	wan, lan := p.Bindings[1].image, p.Bindings[0].image
+	return moduleState{counts: fmt.Sprintf("GFW audit wan %d lan %d", (len(wan)-8)/entrySize, (len(lan)-8)/entrySize), images: moduleImages(wan, lan)}
+}
+
+func checkModule(ctx context.Context, want moduleState) error {
+	if want.images == "" {
 		return fmt.Errorf("неполная политика выходного аудита VPP")
 	}
 	out, err := ctl(ctx, "show gfw audit")
-	if err != nil || out != fmt.Sprintf("GFW audit wan %d lan %d", (len(p.Bindings[1].image)-8)/entrySize, (len(p.Bindings[0].image)-8)/entrySize) {
+	if err != nil || out != want.counts {
 		return fmt.Errorf("не подтверждены выходной аудит и обе ACL модуля GFW. Проверьте версию gfw_audit_plugin.so")
 	}
+	out, err = ctl(ctx, "show gfw audit images")
+	if err != nil || out != want.images {
+		return fmt.Errorf("содержимое или порядок выходных правил VPP не совпадает с политикой GFW")
+	}
 	return nil
+}
+
+func moduleImages(wan, lan []byte) string {
+	digest := func(a []byte) string {
+		if len(a) == 0 {
+			return "-"
+		}
+		return fmt.Sprintf("%x", sha256.Sum256(a))
+	}
+	return "GFW images wan " + digest(wan) + " lan " + digest(lan)
 }
 
 func loadModuleACL(ctx context.Context, side string, image []byte) error {
@@ -237,10 +262,71 @@ func verifyPlacement(raw string, workers int) error {
 	return nil
 }
 
-func checkPlacement(ctx context.Context, n int) error {
+func checkPlacement(ctx context.Context, c Config) error {
 	raw, err := ctl(ctx, "show interface rx-placement")
 	if err != nil {
 		return err
 	}
-	return verifyPlacement(raw, n)
+	if err := verifyPlacement(raw, len(c.Inline.Workers)); err != nil {
+		return err
+	}
+	threads, err := ctl(ctx, "show threads")
+	if err != nil {
+		return err
+	}
+	return verifyPins(threads, c.CPU, c.Inline.Workers, os.ReadFile)
+}
+
+// Compare live Linux CPU masks with the reserved plan, not just VPP's
+// configured lcore numbers. A cpuset change can invalidate a running plan.
+func verifyPins(threads string, main int, workers []int, read func(string) ([]byte, error)) error {
+	pending := map[int]bool{}
+	for _, cpu := range workers {
+		pending[cpu] = true
+	}
+	seen := map[string]bool{}
+	for _, line := range strings.Split(threads, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 {
+			continue
+		}
+		name := f[1]
+		index := 2
+		if strings.HasPrefix(name, "vpp_wk_") {
+			index = 3
+			i, e := strconv.Atoi(strings.TrimPrefix(name, "vpp_wk_"))
+			if e != nil || i < 0 || i >= len(workers) || name != "vpp_wk_"+strconv.Itoa(i) {
+				return fmt.Errorf("неожиданный поток %s", name)
+			}
+		} else if name != "vpp_main" {
+			continue
+		}
+		if seen[name] || len(f) <= index {
+			return fmt.Errorf("неоднозначный поток VPP %s", name)
+		}
+		seen[name] = true
+		tid, err := strconv.Atoi(f[index])
+		if err != nil || tid <= 0 {
+			return fmt.Errorf("неверный TID %s", name)
+		}
+		raw, err := read(fmt.Sprintf("/proc/%d/status", tid))
+		if err != nil {
+			return err
+		}
+		mask := ""
+		for _, field := range strings.Split(string(raw), "\n") {
+			if v, ok := strings.CutPrefix(field, "Cpus_allowed_list:"); ok {
+				mask = strings.TrimSpace(v)
+			}
+		}
+		cpu, err := strconv.Atoi(mask)
+		if err != nil || name == "vpp_main" && cpu != main || name != "vpp_main" && !pending[cpu] {
+			return fmt.Errorf("привязка %s к CPU %q нарушает план DPDK", name, mask)
+		}
+		delete(pending, cpu)
+	}
+	if !seen["vpp_main"] || len(pending) != 0 {
+		return fmt.Errorf("не подтверждены все потоки VPP")
+	}
+	return nil
 }

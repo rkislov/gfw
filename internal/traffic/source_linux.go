@@ -164,6 +164,9 @@ func (c *Collector) receive(ctx context.Context, logging bool) error {
 					seenSeq, logSeq = true, current
 				}
 				if event, ok := c.parseLog(attrs, at); ok {
+					if c.AuditReady() && (event.Direction == "forward" || event.Direction == "reply" || event.Direction == "nat") {
+						event.Trace = HeaderTrace(attrs[9])
+					}
 					c.enqueue(event)
 				} else {
 					c.nflogInvalid.Add(1)
@@ -502,7 +505,7 @@ func (c *Collector) ConnectionAttributes(data []byte) (Event, bool) {
 // PacketObservation records the actual tuple at FORWARD, after DNAT and
 // before SNAT. The conntrack ID links it to the independent translation log.
 func (c *Collector) PacketObservation(data, ct []byte, reply bool, in, out uint32) (Event, bool) {
-	e := Event{At: time.Now().UnixMilli(), Direction: "original", In: in, Out: out}
+	e := Event{Trace: HeaderTrace(data), At: time.Now().UnixMilli(), Direction: "original", In: in, Out: out}
 	if reply {
 		e.Direction = "reply"
 	}

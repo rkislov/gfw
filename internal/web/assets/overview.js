@@ -561,6 +561,7 @@ const [syncOverview, resetOverview] = (() => {
         ['Решения / неизвестные',format.format(s.classified)+' / '+format.format(s.unknown),'analytics'],
         ['Пакеты / из кеша',format.format(s.packets)+' / '+format.format(s.hits),'traffic'],
         ['Отброшено / из них сверх лимита',format.format(s.denied)+' / '+format.format(s.limited),'traffic'],
+        ['Ожидания очереди / таймауты nDPI',format.format(s.backpressure||0)+' / '+format.format(s.timeouts||0),'traffic'],
         ['Ошибки',format.format(s.errors),'firewall']
       ]:[['Анализ L7',data.firewall?'Выключен':'Нет данных','ndpi']]);
     }

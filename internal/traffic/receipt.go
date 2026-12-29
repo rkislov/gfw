@@ -10,10 +10,17 @@ import (
 
 // Receipt describes one confirmed INSERT flight, not all packets since boot.
 type Receipt struct {
-	At       int64  `json:"at_ms"`
-	Original uint64 `json:"original"`
-	Reply    uint64 `json:"reply"`
-	Windows  int    `json:"windows"`
+	Rows       int    `json:"rows"`
+	Rules      int    `json:"rules"`
+	VPP        int    `json:"vpp"`
+	L7         int    `json:"l7"`
+	Replay     bool   `json:"replay"`
+	Resent     int    `json:"resent"`
+	DurationMS int64  `json:"duration_ms"`
+	At         int64  `json:"at_ms"`
+	Original   uint64 `json:"original"`
+	Reply      uint64 `json:"reply"`
+	Windows    int    `json:"windows"`
 }
 
 type span struct {
@@ -37,7 +44,8 @@ func collectSpans(b Bulk, decisions *decisionSet) ([]span, error) {
 	var spans []span
 	var current *span
 	for range b.Count {
-		e, next, err := scanRow(b.Body, false, true)
+		raw := b.Body
+		e, next, err := scanRow(raw, false, true)
 		if err != nil {
 			return nil, err
 		}
@@ -52,7 +60,15 @@ func collectSpans(b Bulk, decisions *decisionSet) ([]span, error) {
 				}
 				seen[e.EventID] = struct{}{}
 			}
-			decisions.add(&e)
+			decisions.add(&e, raw[:len(raw)-len(next)])
+			switch e.Kind {
+			case "rule":
+				decisions.rules++
+			case "vpp":
+				decisions.vpp++
+			case "l7":
+				decisions.l7++
+			}
 		}
 		if e.Kind != "packet" {
 			continue
@@ -100,6 +116,7 @@ func (c *ClickHouse) InsertParallel(ctx context.Context, b Bulk) error {
 	if b.Replay && !b.Protected {
 		return errRow
 	}
+	start := time.Now()
 	var decisions decisionSet
 	spans, err := collectSpans(b, &decisions)
 	if err != nil {
@@ -114,6 +131,7 @@ func (c *ClickHouse) InsertParallel(ctx context.Context, b Bulk) error {
 	// A lost SELECT response must not resubmit a successful INSERT, even
 	// after the ClickHouse deduplication window has advanced.
 	key := sha256.Sum256(b.Body)
+	resent := 0
 	if w.pending == nil || *w.pending != key {
 		send := b
 		if b.Replay {
@@ -122,6 +140,7 @@ func (c *ClickHouse) InsertParallel(ctx context.Context, b Bulk) error {
 				return err
 			}
 			w.confirmed = nil
+			resent = send.Count
 		}
 		if send.Count > 0 {
 			if err = c.insertParts(ctx, send); err != nil {
@@ -130,7 +149,7 @@ func (c *ClickHouse) InsertParallel(ctx context.Context, b Bulk) error {
 		}
 		w.pending = &key
 	}
-	receipt := Receipt{Windows: len(spans)}
+	receipt := Receipt{Windows: len(spans), Rows: b.Count, Rules: decisions.rules, VPP: decisions.vpp, L7: decisions.l7, Replay: b.Replay, Resent: resent}
 	for _, s := range spans {
 		// One exact tuple per unique ID proves both sequence and direction.
 		// Old agents still require the serial range query.
@@ -159,6 +178,7 @@ func (c *ClickHouse) InsertParallel(ctx context.Context, b Bulk) error {
 		}
 	}
 	receipt.At = time.Now().UnixMilli()
+	receipt.DurationMS = time.Since(start).Milliseconds()
 	w.pending = nil
 	if len(spans) > 0 {
 		c.receipt.Store(&receipt)

@@ -22,6 +22,8 @@ func decodeVPP(b []byte, at int64) ([]Event, error) {
 	width := vppRow
 	if len(b) > 0 && b[0] == 2 {
 		width = 112
+	} else if len(b) > 0 && b[0] == 3 {
+		width = 128
 	}
 	if len(b) == 0 || len(b)%width != 0 || len(b) > 256*width {
 		return nil, errRow
@@ -29,7 +31,7 @@ func decodeVPP(b []byte, at int64) ([]Event, error) {
 	events := make([]Event, len(b)/width)
 	for i := range events {
 		r := b[i*width:][:width]
-		if r[7] != b[7] || r[0] != b[0] || (r[0] != 1 && r[0] != 2) || r[1] > 1 || r[2] != 4 && r[2] != 6 || r[0] == 1 && (r[6] != 0 || r[7] != 0) || r[6] > 2 || r[7] > 32 {
+		if r[7] != b[7] || r[0] != b[0] || (r[0] != 1 && r[0] != 2 && r[0] != 3) || r[1] > 1 || r[2] != 4 && r[2] != 6 || r[0] == 1 && (r[6] != 0 || r[7] != 0) || r[6] > 2 || r[7] > 32 {
 			return nil, errRow
 		}
 		size, minLen := 4, 20
@@ -44,8 +46,14 @@ func decodeVPP(b []byte, at int64) ([]Event, error) {
 		src, _ := netip.AddrFromSlice(r[8 : 8+size])
 		dst, _ := netip.AddrFromSlice(r[24 : 24+size])
 		events[i] = Event{At: at, Kind: "vpp", Action: "egress", Direction: [2]string{"wan", "lan"}[r[1]], Protocol: r[3], Source: src.String(), Destination: dst.String(), SourcePort: be.Uint16(r[40:]), DestinationPort: be.Uint16(r[42:]), Out: be.Uint32(r[44:]), Bytes: &length, Packets: &one}
-		if r[0] == 2 {
-			id := string(bytes.TrimRight(r[48:], "\x00"))
+		if r[0] == 3 && r[112] != 0 {
+			if r[112] != r[2] || r[113] != r[3] {
+				return nil, errRow
+			}
+			events[i].Trace = traceDigest(r[112:128])
+		}
+		if r[0] >= 2 {
+			id := string(bytes.TrimRight(r[48:112], "\x00"))
 			if r[6] == 0 && id != "" || r[6] != 0 && !exportRuleID.MatchString(id) && !(r[6] == 2 && (id == "@default" || id == "@unsupported")) {
 				return nil, errRow
 			}
@@ -108,7 +116,7 @@ func (c *Collector) ServeVPP(dir string) (func(), error) {
 
 func (c *Collector) receiveVPP(ctx context.Context, conn *net.UnixConn, frames chan<- vppFrame) {
 	result := make(chan error, 1)
-	buf := make([]byte, 256*112+1)
+	buf := make([]byte, 256*128+1)
 	for {
 		n, err := conn.Read(buf)
 		if err != nil {
@@ -131,8 +139,8 @@ func (c *Collector) receiveVPP(ctx context.Context, conn *net.UnixConn, frames c
 			} else {
 				c.audit.vppCommitted.Add(1)
 			}
-			if buf[0] == 2 {
-				c.audit.workers[buf[i*112+7]].Add(1)
+			if buf[0] >= 2 {
+				c.audit.workers[buf[i*(n/len(events))+7]].Add(1)
 			}
 		}
 		if _, err = conn.Write([]byte{1}); err != nil {

@@ -109,6 +109,16 @@ func TestFabricParity(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+	threads, err := ctl(ctx, "show threads")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = verifyPins(threads, 1, []int{2, 3}, os.ReadFile); err != nil {
+		t.Fatal(threads, err)
+	}
+	if err = verifyPins(threads, 1, []int{0, 3}, os.ReadFile); err == nil {
+		t.Fatal("panel CPU accepted")
+	}
 	ctlOK := func(line, want string) {
 		out, e := ctl(ctx, line)
 		if e != nil || out != want {
@@ -140,6 +150,7 @@ func TestFabricParity(t *testing.T) {
 	}
 	ctlOK("set interface state host-fast0 up", "")
 	check("GFW module")
+	ctlOK("show gfw audit images", moduleImages(image, nil))
 	ctlOK("show gfw audit", fmt.Sprintf("GFW audit wan %d lan 0", (len(image)-8)/entrySize))
 	ctlOK("set interface state host-fast0 down", "")
 	plan.Bindings = []ACLStep{{Side: "host-fast0", Create: acl.VPP(), Count: acl.count(), Attach: "set acl-plugin interface host-fast0 input acl 0"}}
@@ -160,6 +171,22 @@ func TestRXPlacement(t *testing.T) {
 	for _, bad := range []string{"", strings.Replace(raw, "wk_1", "wk_0", 1), strings.Replace(raw, "gfw1", "gfw0", 1), strings.Replace(raw, "polling", "interrupt", 1), strings.Replace(raw, "gfw1", "other", 1)} {
 		if verifyPlacement(bad, 2) == nil {
 			t.Fatal(bad)
+		}
+	}
+}
+
+func TestLivePins(t *testing.T) {
+	threads := "0 vpp_main 66 other (0) 1\n1 vpp_wk_0 workers 69 other (0) 2\n2 vpp_wk_1 workers 70 other (0) 3"
+	for _, mask := range []string{"3", "2", "0", "2-3", "", "1,3"} {
+		read := func(path string) ([]byte, error) {
+			cpu := map[string]string{"/proc/66/status": "1", "/proc/69/status": "2", "/proc/70/status": mask}[path]
+			return []byte("Name: vpp\nCpus_allowed_list:\t" + cpu + "\n"), nil
+		}
+		if err := verifyPins(threads, 1, []int{3, 2}, read); (err == nil) != (mask == "3") {
+			t.Fatalf("mask %s: %v", mask, err)
+		}
+		if verifyPins(threads+"\n"+threads, 1, []int{2, 3}, read) == nil {
+			t.Fatal("duplicate worker")
 		}
 	}
 }

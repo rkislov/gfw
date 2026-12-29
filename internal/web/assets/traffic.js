@@ -112,9 +112,11 @@ async function renderDelivery(state,session,seq) {
   $('queue-allocated').replaceChildren();
   if(metrics)$('queue-allocated').append('Выделено · ',dataUnits.bytes(a.disk_allocated_bytes));
   if (metrics && a.outage_rows>0) {
-    const tight=a.outage_rows>capacity-a.queued || a.outage_bytes>a.disk_mib*2**20-a.disk_used_bytes;
+    const minutes=Number($('audit-outage').value);
+    const rows=Math.ceil(a.outage_rows*minutes/5), bytes=Math.ceil(a.outage_bytes*minutes/5);
+    const tight=rows>capacity-a.queued || bytes>a.disk_mib*2**20-a.disk_used_bytes;
     const reserve=node('span','',tight?'block text-amber-700':'block');
-    reserve.append('Если ClickHouse недоступен 5 мин, при текущем потоке потребуется ещё около ',trafficNumber(a.outage_rows),' событий и ',dataUnits.bytes(a.outage_bytes),' без учёта индексов.',tight?' Лимита очереди может не хватить.':'');
+    reserve.append('Если ClickHouse недоступен '+minutes+' мин, при текущем потоке потребуется ещё около ',trafficNumber(rows),' событий и ',dataUnits.bytes(bytes),' без учёта индексов.',tight?' Лимита очереди может не хватить.':'');
     $('queue-allocated').append(reserve);
   }
   $('queue-rate').textContent=metrics ? rate(a.write_rate) : 'Нет данных';
@@ -222,6 +224,7 @@ async function refreshTraffic() {
     }
     const agent = state.agent;
     const parts = [];
+    renderTransitAudit(state);
     void renderDelivery(state,session,seq);
     if (!state.agent_error) {
       parts.push(`conntrack ${agent.conntrack ? 'активен' : 'неактивен'}`, `NFLOG ${agent.nflog ? 'активен' : 'неактивен'}`);
@@ -235,7 +238,6 @@ async function refreshTraffic() {
           'Отклонено при записи ' + trafficNumber(a.rejected),
           'Потери NFQUEUE аудита ' + trafficNumber(a.kernel_drops),
           'Ошибки аудита ' + trafficNumber(a.errors));
-        if(state.receipt) parts.push(lastDelivery(state.receipt));
         if (a.vpp_egress || a.vpp_errors || a.vpp_denied) parts.push(
           'На выходе VPP ' + trafficNumber(a.vpp_egress) + ' (отдельный счётчик)',
           'Отброшено ACL модуля GFW '+trafficNumber(a.vpp_denied||0),
@@ -275,7 +277,7 @@ const trafficFields = {
   port:'Порт (оба направления)',sport:'Порт источника',dport:'Порт назначения',
   rule:'Правило',proto:'Протокол',action:'Действие',direction:'Направление',
   user:'Пользователь портала',application:'Приложение nDPI',category:'Категория nDPI',group:'Группа L7',master:'Базовый протокол L7',
-  nat:'NAT',kind:'Событие',event_id:'ID события',flow_id:'ID соединения',device:'Устройство'
+  nat:'NAT',kind:'Событие',event_id:'ID события',flow_id:'ID соединения',trace:'Отпечаток заголовка',device:'Устройство'
 };
 const trafficChoices = {
   kind:{flow:'Все соединения',...trafficKinds},action:{observed:'До фильтрации',allow:'Разрешено L7',log:'Наблюдение',limit:'Ограничение скорости',...trafficActions,...natActions},proto:trafficProtocols,
@@ -417,6 +419,7 @@ function trafficDetails(event) {
     ['Ответ, пакеты / объём',packetVolume(event.reply_packets,event.reply_bytes)],
     ...(event.rule?.startsWith('@nat-') ? [['Правило NAT',trafficNATName(event)]] : []),
     ...(event.kind==='l7' ? [['Пользователь',event.user||'—'],['Приложение',event.application],['Базовый протокол',event.master],['Категория',event.category],['Группа',event.group]] : []),
+    ...(event.trace ? [['Отпечаток заголовка',event.trace]] : []),
     ['ID правила',event.rule],['Ревизия',event.revision],['ID соединения',event.flow_id],['ID события',event.event_id]
   ];
   for (const [label,value] of values) {
@@ -437,6 +440,15 @@ function trafficDetails(event) {
       else filterTraffic({kind:'flow',ip:event.src,port:event.dport,proto:event.proto,device:event.device});
     };
     fields.append(related);
+  }
+  if (event.trace) {
+    const similar=node('button','Найти совпадающие заголовки','control');
+    similar.type='button';
+    similar.onclick=()=>{
+      $('traffic-detail').close();
+      filterTraffic({trace:event.trace,device:event.device});
+    };
+    fields.append(similar,node('small','У разных пакетов могут совпадать заголовки. Сравните время, направление и ID события.'));
   }
   $('traffic-detail').showModal();
 }
@@ -604,6 +616,13 @@ $('traffic-clear').onclick = () => {
 function resetTraffic() {
   resetConnections();
   trafficSession++;
+  renderTransitAudit({});
+  $('audit-history').replaceChildren();
+  $('audit-history-panel').hidden=true;
+  $('traffic-check-result').textContent='';
+  $('audit-segment').replaceChildren();
+  $('audit-outage').value='5';
+  $('audit-verify').disabled=true;
   previousTraffic=null;
   $('queue-history').replaceChildren();
   for (const id of ['queue-form','retention-form']) {
@@ -749,30 +768,35 @@ $('connections-all').addEventListener('change',event=>{
  $('connections-delete').disabled=!$('connections-rows').querySelector('input:checked');
 });
 
+$('audit-outage').onchange=()=>void refreshTraffic();
 const auditSelect=$('audit-segment');
 let auditBefore=0;
 async function auditSegments(before){
+  const session=trafficSession;
   const out=$('traffic-check-result');
   for(const id of ['audit-latest','audit-older','audit-verify']) $(id).disabled=true;
   try {
     const {segments}=await api('/traffic/audit-check?before='+before);
+    if(session!==trafficSession)return;
     if(!segments.length){out.textContent='Более ранних диапазонов нет';return;}
     auditSelect.replaceChildren(...segments.map(({id,run,window:w})=>
       new Option(new Date(w.min_ms).toLocaleString('ru-RU')+' · '+run.slice(0,8)+' · № '+w.first+'–'+w.last,id)));
     auditBefore=segments.at(-1).id;
     $('audit-older').disabled=segments.length<32;
     out.textContent='';
-  } catch(e) {out.textContent=e.message;}
+  } catch(e) {if(session===trafficSession)out.textContent=e.message;}
   finally {$('audit-latest').disabled=false;$('audit-verify').disabled=!auditSelect.value;}
 }
 $('audit-latest').onclick=()=>auditSegments(0);
 $('audit-older').onclick=()=>auditSegments(auditBefore);
 $('traffic-check-audit').onclick=$('audit-verify').onclick=async function(){
   const out=$('traffic-check-result');
+  const session=trafficSession;
   this.disabled=true;
   out.textContent='Сверяем журнал агента и ClickHouse…';
   try {
     const {result:r,audit:a,queued}=await api('/traffic/audit-check'+(this.id==='audit-verify'?'?segment='+auditSelect.value:''));
+    if(session!==trafficSession)return;
     const w=r.window;
     const label=r.matched?'Диапазон совпадает':queued?'Есть расхождение, очередь ещё обрабатывается':'Есть расхождение';
     out.textContent=[label,'№ '+w.first+'–'+w.last,
@@ -782,9 +806,46 @@ $('traffic-check-audit').onclick=$('audit-verify').onclick=async function(){
       'Уникальные ID '+trafficNumber(r.ids)+' из '+trafficNumber(r.rows)+' строк',
       'Отсутствует '+trafficNumber(r.missing)+', повторов '+trafficNumber(r.duplicates),
       'С запуска агента · отклонено '+trafficNumber(a.rejected)+', потери NFQUEUE '+trafficNumber(a.kernel_drops)+', ошибки '+trafficNumber(a.errors)].join(' · ');
-  } catch(e) {out.textContent=e.message;}
-  finally {this.disabled=false;}
+    const history=$('audit-history');
+    const line=node('li',new Date().toLocaleString('ru-RU')+' · '+label+' · № '+w.first+'–'+w.last+
+      ' · прямых / ответных '+trafficNumber(r.original)+' / '+trafficNumber(r.reply)+
+      ' · пропуски '+trafficNumber(r.missing)+' · повторы '+trafficNumber(r.duplicates)+
+      (r.directions_checked ? (r.directions_match?' · направления совпали':' · ошибка направлений'):' · только суммы'),
+      r.matched?'mt-2':'mt-2 text-red-700');
+    history.prepend(line);
+    if(history.childElementCount>10)history.lastElementChild.remove();
+    $('audit-history-panel').hidden=false;
+  } catch(e) {if(session===trafficSession)out.textContent=e.message;}
+  finally {this.disabled=this.id==='audit-verify'&&!auditSelect.value;}
 };
+
+function renderTransitAudit(state){
+  const summary=$('audit-summary'), receipt=$('audit-receipt'), workers=$('audit-workers');
+  summary.replaceChildren();
+  receipt.textContent=workers.textContent='';
+  const a=state.agent?.audit;
+  if (!a || state.agent_error) {
+    if(state.agent_error)receipt.textContent='Нет данных агента для сверки';
+    return;
+  }
+  const r=state.receipt;
+  const metric=(label,value,note)=>{
+    const card=node('div');
+    card.append(node('small',label),node('strong',value),node('small',note));
+    summary.append(card);
+  };
+  const pair=v=>trafficNumber(v.original||0)+' / '+trafficNumber(v.reply||0);
+  metric('На диске с запуска агента',pair(a),'Прямые / ответные');
+  metric('NFQUEUE с запуска',trafficNumber(a.kernel_drops||0)+' / '+trafficNumber(a.rejected||0),'Потери ядра / отказы записи');
+  if (r) {
+    metric('Сверено в ClickHouse',pair(r),'Прямые / ответные в последней партии с пакетами');
+    if(r.rows)metric('Связанные типы записей', [r.rules,r.l7,r.vpp].map(trafficNumber).join(' / '),'Правила / L7 / VPP в этой партии');
+    receipt.textContent='Сверка партии · '+new Date(r.at_ms).toLocaleString('ru-RU')+
+      (r.rows?' · '+trafficNumber(r.rows)+' строк · '+trafficNumber(r.duration_ms)+' мс':'')+
+      (r.replay?' · восстановление, дослано '+trafficNumber(r.resent):'');
+  } else receipt.textContent='Пока нет подтверждённой партии с пакетами';
+  if(a.workers)workers.textContent='Записи по потокам VPP · '+Object.entries(a.workers).map(([id,count])=>'№ '+id+' — '+trafficNumber(count)).join(' · ');
+}
 
 function lastDelivery(r){
   return 'Последняя сверенная партия · '+new Date(r.at_ms).toLocaleString('ru-RU')+' · прямых '+trafficNumber(r.original)+' · ответных '+trafficNumber(r.reply);

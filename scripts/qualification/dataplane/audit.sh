@@ -179,6 +179,7 @@ SINK
     total=4; if [ "$side" = wan ]; then total=$((GFW_ACL_SIZE+3));fi
     ctl gfw policy "$side" | tr -d '\r' | grep -Fx "GFW policy $side $total"
    done
+   ctl show gfw audit images | tr -d '\r' | grep -Fx "GFW images wan $(sha256sum /tmp/policy-wan | cut -d' ' -f1) lan $(sha256sum /tmp/policy-lan | cut -d' ' -f1)"
    ctl show gfw audit | tr -d '\r' | grep -Fx "GFW audit wan $((GFW_ACL_SIZE+3)) lan 4"
   else
   index=0
