@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"strconv"
 	"strings"
 )
 
@@ -77,8 +78,19 @@ func traceDigest(tag []byte) string {
 	return hex.EncodeToString(sum[:16])
 }
 
+// SetKernelStamp reads an optional NFQUEUE or NFLOG timeval in network order.
+func (e *Event) SetKernelStamp(stamp []byte) {
+	if len(stamp) != 16 {
+		return
+	}
+	sec, us := binary.BigEndian.Uint64(stamp), binary.BigEndian.Uint64(stamp[8:])
+	if sec > 0 && sec < 1<<33 && us < 1_000_000 {
+		e.KernelUS = int64(sec*1_000_000 + us)
+	}
+}
+
 // Preserve the 28-column RowBinary ABI and existing L7 field positions.
-// Store only a derived header key. Join session/NAT state on the original ID.
+// Store only a derived header key and optional kernel time.
 func (e *Event) wireFlow() string {
 	if e.Trace == "" {
 		return e.FlowID
@@ -87,17 +99,24 @@ func (e *Event) wireFlow() string {
 	if fields > 5 {
 		return e.FlowID
 	}
-	return e.FlowID + strings.Repeat("|", 6-fields) + e.Trace
+	v := e.FlowID + strings.Repeat("|", 6-fields) + e.Trace
+	if e.KernelUS > 0 {
+		v += "|" + strconv.FormatInt(e.KernelUS, 10)
+	}
+	return v
 }
 
 func (e *Event) unpackFlow() {
 	if !strings.Contains(e.FlowID, "|") {
 		return
 	}
-	v := strings.SplitN(e.FlowID, "|", 7)
-	if len(v) == 7 && len(v[6]) == 32 {
+	v := strings.SplitN(e.FlowID, "|", 8)
+	if len(v) >= 7 && len(v[6]) == 32 {
 		if _, err := hex.DecodeString(v[6]); err == nil {
 			e.Trace = v[6]
+			if len(v) == 8 {
+				e.KernelUS, _ = strconv.ParseInt(v[7], 10, 64)
+			}
 			e.FlowID = v[0]
 		}
 	}

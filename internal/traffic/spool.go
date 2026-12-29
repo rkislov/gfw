@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -42,6 +43,7 @@ const (
 var errAwaitExport = errors.New("waiting for traffic ACK")
 
 type Collector struct {
+	owner     *os.File
 	walDir    string
 	segmented bool
 	workerWAL bool
@@ -98,6 +100,18 @@ func Open(dir string) (*Collector, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
+	owner, err := os.OpenFile(filepath.Join(dir, "collector.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if owner != nil {
+			owner.Close()
+		}
+	}()
+	if err = syscall.Flock(int(owner.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return nil, err
+	}
 	device, err := deviceID(dir)
 	if err != nil {
 		return nil, err
@@ -127,6 +141,7 @@ func Open(dir string) (*Collector, error) {
 		return nil, err
 	}
 	c.startWriter()
+	c.owner, owner = owner, nil
 	c.startSources(ctx)
 	return c, nil
 }
@@ -178,6 +193,21 @@ func (c *Collector) startWriter() {
 	go c.write(ctx)
 }
 
+// WaitForNFLOG prevents a new strict queue from releasing traffic before
+// the kernel has acknowledged the matching rule log subscription.
+func (c *Collector) WaitForNFLOG(ctx context.Context) error {
+	t := time.NewTicker(10 * time.Millisecond)
+	defer t.Stop()
+	for !c.nflog.Load() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+	return nil
+}
+
 func (c *Collector) Close() error {
 	c.stop()
 	c.sources.Wait()
@@ -188,6 +218,9 @@ func (c *Collector) Close() error {
 	defer timer.Stop()
 	c.writer.Wait()
 	c.cancelWriter()
+	if c.owner != nil {
+		defer c.owner.Close()
+	}
 	return errors.Join(c.writerErr, c.reader.Close(), c.db.Close())
 }
 
@@ -372,9 +405,10 @@ func (c *Collector) appendBatch(ctx context.Context, batch []Event, protect bool
 var errDiskLimit = errors.New("traffic queue disk limit exceeded")
 
 type walBlock struct {
-	data  []byte
-	count int
-	at    int64
+	worker uint8
+	data   []byte
+	count  int
+	at     int64
 }
 
 // Encode protected rows and seal their checksums before acquiring SQLite's
@@ -402,7 +436,7 @@ func encodeLanes(batch []Event, lanes bool) []walBlock {
 			data = appendRow(data, &batch[i])
 		}
 		sealBlock(data)
-		blocks = append(blocks, walBlock{data, n, batch[0].At})
+		blocks = append(blocks, walBlock{batch[0].worker, data, n, batch[0].At})
 		batch = batch[n:]
 	}
 	return blocks
@@ -779,6 +813,26 @@ func (c *Collector) Status(ctx context.Context) (Status, error) {
 		NFLOGInvalid: c.nflogInvalid.Load(), Conntrack: c.conntrack.Load(), NFLOG: c.nflog.Load(),
 		NFLOGConntrack: c.nflogConntrack.Load(), Lost: c.lost.Load(), IncompleteSnapshots: c.incompleteSnapshots.Load(),
 		Error: message, Accounting: strings.TrimSpace(string(acct)) == "1",
+	}
+	if c.workerWAL {
+		rows, e := c.reader.QueryContext(ctx, "SELECT worker,rows,bytes FROM worker_depth WHERE rows>0")
+		if e != nil {
+			return s, e
+		}
+		s.WorkerQueues = make(map[int]WorkerDepth)
+		for rows.Next() {
+			var id int
+			var d WorkerDepth
+			if e = rows.Scan(&id, &d.Rows, &d.Bytes); e != nil {
+				rows.Close()
+				return s, e
+			}
+			s.WorkerQueues[id] = d
+		}
+		rows.Close()
+		if e = rows.Err(); e != nil {
+			return s, e
+		}
 	}
 	err := c.reader.QueryRowContext(ctx, "SELECT "+queueSize+`,
  COALESCE((SELECT at FROM spool ORDER BY seq LIMIT 1),0),evicted,capacity,limit_mib,

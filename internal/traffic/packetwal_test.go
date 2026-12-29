@@ -141,6 +141,10 @@ func TestWorkerWALAtomic(t *testing.T) {
 		t.Fatal(err)
 	}
 	count(2)
+	status, err := c.Status(ctx)
+	if err != nil || status.WorkerQueues[1].Rows != 2 || status.WorkerQueues[2].Bytes != 4096 {
+		t.Fatal(status.WorkerQueues, err)
+	}
 	b, err := c.ExportBulk(ctx)
 	if err != nil || !b.Protected || b.Count != 3 {
 		t.Fatal(err, b.Count)
@@ -163,6 +167,9 @@ func TestWorkerWALAtomic(t *testing.T) {
 		t.Fatal(err)
 	}
 	count(0)
+	if status, err = c.Status(ctx); err != nil || len(status.WorkerQueues) != 0 {
+		t.Fatal(status.WorkerQueues, err)
+	}
 }
 
 func TestAllocationMigration(t *testing.T) {
@@ -185,5 +192,30 @@ func TestAllocationMigration(t *testing.T) {
 	var n int
 	if err := c.db.QueryRow("SELECT " + fileBytes).Scan(&n); err != nil || n != 16384 {
 		t.Fatal(n, err)
+	}
+}
+
+func TestReplayDigest(t *testing.T) {
+	c, _ := testSpool(t)
+	if err := c.CommitPackets(t.Context(), []Event{{At: 123, Direction: "reply"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ExportBulk(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.db.Exec("UPDATE export_digest SET digest=zeroblob(32)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ExportBulk(t.Context()); err == nil {
+		t.Fatal("changed flight accepted")
+	}
+}
+func TestKernelStamp(t *testing.T) {
+	e := Event{Trace: strings.Repeat("a", 32), FlowID: "flow"}
+	e.SetKernelStamp([]byte{0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 12})
+	d := Event{FlowID: e.wireFlow()}
+	d.unpackFlow()
+	if d.FlowID != "flow" || d.Trace != e.Trace || d.KernelUS != 5000012 {
+		t.Fatal(d)
 	}
 }

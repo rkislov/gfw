@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -54,7 +55,7 @@ func decodeVPP(b []byte, at int64) ([]Event, error) {
 		}
 		if r[0] >= 2 {
 			id := string(bytes.TrimRight(r[48:112], "\x00"))
-			if r[6] == 0 && id != "" || r[6] != 0 && !exportRuleID.MatchString(id) && !(r[6] == 2 && (id == "@default" || id == "@unsupported")) {
+			if r[6] == 0 && id != "" || r[6] != 0 && !exportRuleID.MatchString(id) && !(r[6] == 2 && (id == "@default" || id == "@unsupported" || id == "@clock")) {
 				return nil, errRow
 			}
 			events[i].Rule = id
@@ -77,6 +78,20 @@ func (c *Collector) ServeVPP(dir string) (func(), error) {
 		return nil, errors.New("VPP audit requires private directory")
 	}
 	path := filepath.Join(dir, "vpp.sock")
+	// A crashed process leaves its seqpacket pathname in a shared runtime
+	// directory. Never unlink a live listener, symlink or ordinary file.
+	if existing, e := os.Lstat(path); e == nil && existing.Mode()&os.ModeSocket != 0 {
+		conn, probe := net.DialTimeout("unixpacket", path, 250*time.Millisecond)
+		if probe == nil {
+			conn.Close()
+			return nil, errors.New("VPP audit already running")
+		}
+		if errors.Is(probe, syscall.ECONNREFUSED) {
+			if err = os.Remove(path); err != nil {
+				return nil, err
+			}
+		}
+	}
 	l, err := net.ListenUnix("unixpacket", &net.UnixAddr{Name: path, Net: "unixpacket"})
 	if err != nil {
 		return nil, err

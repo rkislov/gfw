@@ -3,9 +3,10 @@
 #include <fcntl.h>
 #include <vppinfra/crypto/sha2.h>
 #include <sys/stat.h>
+#include <time.h>
 #define ACL_WIDTH 104
 typedef struct {
-  u32 *head, *next, count;
+  u32 *head, *next, count, width;
   u8 *rules;
   char digest[65];
 } gfw_acl_t;
@@ -19,6 +20,26 @@ in_prefix (const u8 *ip, const u8 *net, u8 bits)
          (!rem || !((ip[n] ^ net[n]) & (0xff << (8-rem))));
 }
 
+static u64
+gfw_be64 (const u8 *p)
+{
+  u64 v = 0;
+  for (int i=0; i<8; i++) v = (v << 8) | p[i];
+  return v;
+}
+
+// UTC only. Overnight intervals belong to the day they started on.
+static int
+gfw_active (const u8 *r, u64 now)
+{
+  if (now < gfw_be64(r+108) || now >= gfw_be64(r+116)) return 0;
+  u32 start = 256*r[104]+r[105], end = 256*r[106]+r[107];
+  u32 day = (now/86400+4)%7, minute = (now/60)%1440;
+  if (end > start) return (r[5] & (1<<day)) && minute>=start && minute<end;
+  return ((r[5] & (1<<day)) && minute>=start) ||
+         ((r[5] & (1<<((day+6)%7))) && minute<end);
+}
+
 // Bucket zero holds wildcard ports. Merge both lists by source ordinal,
 // so a later exact port can never override an earlier wildcard deny.
 static int
@@ -27,6 +48,7 @@ decide (u8 *row)
   gfw_acl_t *a = &egress[row[1]];
   if (!a->head)
     return 0;
+  time_t now = 0;
   u32 port = row[42]*256 + row[43];
   // TCP and UDP have distinct buckets. A wildcard protocol still competes
   // with both exact and wildcard ports, in the original policy order.
@@ -37,13 +59,21 @@ decide (u8 *row)
     {
       u32 i = x < y ? x : y;
       if (z < i) i = z;
-      const u8 *r = a->rules + ACL_WIDTH*i;
+      const u8 *r = a->rules + a->width*i;
       if (r[0] == row[2] && (!r[1] || r[1] == row[3]) &&
           in_prefix (row+8, r+8, r[2]) && in_prefix (row+24, r+24, r[3]))
         {
+          if (r[5]) {
+            if (!now && (now=time(0))<=0) {
+              clib_memcpy(row+48,"@clock",6);
+              return 2;
+            }
+            if (!gfw_active(r,now)) goto advance;
+          }
           clib_memcpy (row+48,r+40,64);
           return r[4] ? 1 : 2;
         }
+advance:
       if (i == x) x = a->next[x];
       else if (i == y) y = a->next[y];
       else z = a->next[z];
@@ -66,7 +96,7 @@ load_policy (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
   struct stat st;
   u8 *buf=0;
   if (f<0 || fstat(f,&st) || !S_ISREG(st.st_mode) || st.st_uid!=0 ||
-      (st.st_mode&077) || st.st_size<8+ACL_WIDTH || st.st_size>8+100003*ACL_WIDTH)
+      (st.st_mode&077) || st.st_size<8+ACL_WIDTH || st.st_size>8+100003*128)
     goto invalid;
   vec_validate(buf, st.st_size-1);
   for (int off=0;off<st.st_size;){
@@ -75,13 +105,16 @@ load_policy (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
     off+=got;
   }
   u32 n = (u32)buf[4]<<24 | buf[5]<<16 | buf[6]<<8 | buf[7];
-  if (memcmp(buf,"GFW1",4) || !n || n>100003 || st.st_size!=8+n*ACL_WIDTH)
+  u32 width=!memcmp(buf,"GFW2",4) ? 128 : ACL_WIDTH;
+  if ((width==ACL_WIDTH && memcmp(buf,"GFW1",4)) || !n || n>100003 || st.st_size!=8+n*width)
     goto invalid;
   for (u32 i=0;i<n;i++){
-    u8 *r=buf+8+i*ACL_WIDTH;
+    u8 *r=buf+8+i*width;
     u8 bits=r[0]==4 ? 32 : 128;
     if ((r[0]!=4 && r[0]!=6) || r[2]>bits || r[3]>bits || r[4]>1 ||
-        r[5] || !r[40] || ((r[6]||r[7]) && r[1]!=6 && r[1]!=17))
+        (r[5] && (width!=128 || r[5]>127 || r[104]*256+r[105]>=1440 ||
+          r[106]*256+r[107]>1440 || !memcmp(r+104,r+106,2) ||
+          gfw_be64(r+108)>gfw_be64(r+116))) || !r[40] || ((r[6]||r[7]) && r[1]!=6 && r[1]!=17))
       goto invalid;
   }
   close(f);
@@ -98,8 +131,9 @@ load_policy (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
   vec_validate(a.next,n-1);
   a.rules=buf+8;
   a.count=n;
+  a.width=width;
   for (int i=n-1;i>=0;i--){
-    u8 *r=a.rules+i*ACL_WIDTH;
+    u8 *r=a.rules+i*width;
     int port=r[6]*256+r[7];
     port += r[1]==6 ? 1 : r[1]==17 ? 65537 : 0;
     a.next[i]=a.head[port];

@@ -77,7 +77,12 @@ func registerPortal(mux *http.ServeMux, m *Manager) {
 				return
 			}
 		}
-		if m.traffic != nil {
+		if m.auditSocket != "" {
+			if m.auditCall("POST", "users", users, nil) != nil {
+				http.Error(w, "collector unavailable", 503)
+				return
+			}
+		} else if m.traffic != nil {
 			m.traffic.SetPortalUsers(users)
 		}
 		jsonResponse(w, 200, users)

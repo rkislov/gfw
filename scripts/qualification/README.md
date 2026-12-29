@@ -117,6 +117,10 @@ GFW_QUALIFICATION_LAB=1 python3 scripts/qualification/upgrade-auth.py /packages/
 
 Запустите `bash scripts/qualification/dataplane/audit-strict.sh dist/strict-new short` из корня проекта в подготовленной изолированной среде. Режим `full` дополнительно проверяет 100 000 правил и недоступность приёмника на 5, 15 и 60 минут. Каждый сценарий получает отдельный журнал. [Подготовка, ограничения и результаты](../../docs/dev148.md).
 
+## Строгий аудит dev.160
+
+[Порядок запуска и ограничения](../../docs/dev160.md). На Linux сценарий `audit-compare.sh` дополнительно отключает API управления и проверяет, что сборщик сохранил 16 проб с тем же идентификатором запуска. Проверка отклоняет дефицит и избыток записей правил. Отдельно изучите `StampMismatch`, `Ambiguous` и `SharedTrace`. Запускайте тяжёлые профили последовательно.
+
 ## Строгий аудит dev.154
 
 [Инструкция, результаты и ограничения](../../docs/dev154.md) описывают проверку обеих сторон с `GFW_PACKET_WAL=workers`. В полной серии `audit-strict.sh` выдерживает паузы 300, 900 и 3 600 секунд. Для отдельной ускоренной проверки объёма используйте `GFW_AUDIT_COMPRESS_TIME=1 GFW_AUDIT_OUTAGE_SECONDS=3600 GFW_PACKET_WAL=workers bash scripts/qualification/dataplane/audit-rate.sh`. Такой запуск не измеряет час реального простоя.

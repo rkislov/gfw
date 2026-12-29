@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/rkislov/gfw/internal/policy"
 )
@@ -110,9 +111,29 @@ func CompileEgress(list EgressRules) (*PortACL, error) {
 		if !r.Enabled {
 			continue
 		}
-		want := policy.Rule{ID: r.ID, Name: r.Name, Enabled: true, Chain: "forward", Family: r.Family, Protocol: r.Protocol, Source: r.Source, Destination: r.Destination, DestinationPort: r.DestinationPort, SourceGroup: r.SourceGroup, DestinationGroup: r.DestinationGroup, Service: r.Service, SourceInvert: r.SourceInvert, DestinationInvert: r.DestinationInvert, Action: r.Action, LogRequired: true, Groups: r.Groups, Separator: r.Separator}
+		want := policy.Rule{ID: r.ID, Name: r.Name, Enabled: true, Chain: "forward", Family: r.Family, Protocol: r.Protocol, Source: r.Source, Destination: r.Destination, DestinationPort: r.DestinationPort, SourceGroup: r.SourceGroup, DestinationGroup: r.DestinationGroup, Service: r.Service, SourceInvert: r.SourceInvert, DestinationInvert: r.DestinationInvert, Action: r.Action, LogRequired: true, Groups: r.Groups, Separator: r.Separator, Schedule: r.Schedule}
 		if !reflect.DeepEqual(r, want) || r.Action == "reject" || !aclID.MatchString(r.ID) {
 			return nil, fmt.Errorf("правило %s несовместимо с выходной ACL", r.ID)
+		}
+		if s := r.Schedule; s != nil {
+			if s.Timezone != "UTC" || s.ResetStates {
+				return nil, fmt.Errorf("правило %s: для выходной ACL требуется UTC без сброса состояний", r.ID)
+			}
+			if a.schedules == nil {
+				a.schedules = map[string]policy.Schedule{}
+			}
+			snapshot := *s
+			snapshot.Days = slices.Clone(s.Days)
+			if s.Expires != nil {
+				t := *s.Expires
+				snapshot.Expires = &t
+			}
+			if s.NotBefore != nil {
+				t := *s.NotBefore
+				snapshot.NotBefore = &t
+			}
+			a.schedules[r.ID] = snapshot
+			r.Schedule = nil
 		}
 		// Expand at the original position, never partition by family or action.
 		families := []string{r.Family}
@@ -161,6 +182,9 @@ func CompileEgress(list EgressRules) (*PortACL, error) {
 }
 
 func (a *PortACL) LookupPacket(src, dst netip.Addr, proto uint8, port uint16) (string, string) {
+	return a.LookupPacketAt(src, dst, proto, port, time.Now())
+}
+func (a *PortACL) LookupPacketAt(src, dst netip.Addr, proto uint8, port uint16, now time.Time) (string, string) {
 	if len(a.entries) == 0 {
 		if proto == 17 && src.Is4() && dst.Is4() {
 			return a.Lookup(src, dst, port)
@@ -169,6 +193,9 @@ func (a *PortACL) LookupPacket(src, dst netip.Addr, proto uint8, port uint16) (s
 	}
 	for _, e := range a.entries {
 		if (e.proto == 0 || proto == e.proto) && (e.port == 0 || port == e.port) && e.src.Contains(src) && e.dst.Contains(dst) {
+			if s, ok := a.schedules[e.id]; ok && !s.Active(now) {
+				continue
+			}
 			return e.id, e.action
 		}
 	}
@@ -180,7 +207,9 @@ func (a *PortACL) orderedVPP() string {
 	b.WriteString("set acl-plugin acl ")
 	for _, e := range a.entries {
 		action := "deny"
-		if e.action == "accept" {
+		// The static input filter must allow both outcomes to reach the
+		// mandatory output module. Only that module can evaluate UTC time.
+		if _, timed := a.schedules[e.id]; timed || e.action == "accept" {
 			action = "permit"
 		}
 		fmt.Fprintf(&b, "%s src %s dst %s", action, e.src, e.dst)

@@ -89,7 +89,11 @@ func TestScheduledPrimaryPreserved(t *testing.T) {
 			t.Fatal(engine, err)
 		}
 	}
-	if _, err := CompileEgress(EgressRules{Rules: c.Rules}); err == nil {
+	acl, err := CompileEgress(EgressRules{Rules: c.Rules})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = acl.NFT("lan0"); err == nil {
 		t.Fatal("scheduled condition stripped from static ACL")
 	}
 }

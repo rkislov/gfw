@@ -153,6 +153,7 @@ func TestAuditLoad(t *testing.T) {
 	t.Logf("verified rows, IDs, original, reply, first, last: %s", raw)
 	verifyReceiptFields(t, ctx, db)
 	verifyPath(t, ctx, db)
+	verifyPacketLookup(t, ctx, db)
 }
 func drainRate(ctx context.Context, c *Collector, db *ClickHouse, total int) error {
 	// Include a half-second ClickHouse pause before starting each drain.
@@ -295,7 +296,58 @@ func verifyPath(t *testing.T, ctx context.Context, db *ClickHouse) {
 		t.Fatal(err)
 	}
 	v, err := db.CheckPath(ctx, run, AuditWindow{First: 1, Last: 6, MinMS: now, MaxMS: now})
-	if err != nil || v != (PathReport{Packets: 6, TupleMismatch: 1, Rules: 1, SharedTrace: 2, VPP: 1, L7: 1, WrongDirection: 1, NoTrace: 1, MissingRule: 1, Ambiguous: 1}) {
+	if err != nil || v != (PathReport{Packets: 6, RuleDeficit: 2, TupleMismatch: 1, Rules: 1, SharedTrace: 2, VPP: 1, L7: 1, WrongDirection: 1, NoTrace: 1, MissingRule: 1, Ambiguous: 1}) {
 		t.Fatal(v, err)
 	}
+}
+
+func verifyPacketLookup(t *testing.T, ctx context.Context, db *ClickHouse) {
+	t.Helper()
+	run := strings.Repeat("c", 32)
+	at := time.Now().UnixMilli()
+	key := run + "-p-1"
+	add := func(id, kind, dir string, stamp int64) {
+		e := Event{EventID: run + "-" + id, At: at, Protocol: 17, Kind: kind, Direction: dir, KernelUS: stamp, Trace: traceDigest([]byte("repeat"))}
+		if err := db.InsertBulk(ctx, Bulk{Body: appendRow(nil, &e), Count: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("p-1", "packet", "original", 100)
+	add("1", "rule", "forward", 100)
+	add("2", "l7", "forward", 100)
+	add("3", "rule", "nat", 100)
+	add("p-2", "packet", "original", 101)
+	add("4", "rule", "forward", 101)
+	check := func(n int) {
+		t.Helper()
+		events, err := db.Search(ctx, url.Values{"hours": {"1"}, "packet_id": {key}})
+		if err != nil || len(events) != n {
+			t.Fatal(n, len(events), err)
+		}
+		for _, e := range events {
+			if e.KernelUS != 100 || e.Kind == "packet" && e.EventID != key {
+				t.Fatal(e)
+			}
+		}
+	}
+	check(4)
+	w := AuditWindow{First: 1, Last: 2, MinMS: at, MaxMS: at}
+	report, err := db.CheckPath(ctx, run, w)
+	if err != nil || report.KernelPairs != 2 || report.Rules != 2 || report.Ambiguous != 0 {
+		t.Fatal(report, err)
+	}
+	add("p-3", "packet", "original", 100)
+	check(1)
+	report, err = db.CheckPath(ctx, run, AuditWindow{First: 1, Last: 3, MinMS: at, MaxMS: at})
+	if err != nil || report.KernelPairs != 1 || report.Ambiguous != 2 || report.RuleDeficit != 1 {
+		t.Fatal(report, err)
+	}
+	run = strings.Repeat("d", 32)
+	add("p-1", "packet", "original", 200)
+	add("1", "rule", "forward", 201)
+	report, err = db.CheckPath(ctx, run, w)
+	if err != nil || report.StampMismatch != 1 || report.Ambiguous != 1 || report.Rules != 0 || report.RuleDeficit != 0 {
+		t.Fatal(report, err)
+	}
+	t.Log("verified repeated headers, packet lookup and ambiguous kernel timestamp")
 }

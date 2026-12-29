@@ -228,7 +228,7 @@ func (m *Manager) FlowState() FlowState {
 		config = p.FirewallConfig
 	}
 	out.PacketAudit = config != nil && config.PacketAudit
-	out.AuditReady = out.PacketAudit && m.traffic.AuditReady()
+	out.AuditReady = out.PacketAudit && m.auditState().Audit.Ready
 	out.Available = m.flow != nil
 	if out.Interfaces == nil {
 		out.Interfaces = []string{}

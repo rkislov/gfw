@@ -132,6 +132,8 @@ type Manager struct {
 	xdpRetry     time.Time
 	capture      *capture.Manager
 	stopAudit    func()
+	dpiExpected  bool
+	auditSocket  string
 	traffic      *traffic.Collector
 	ips          Backend
 	ipsConfirmed *Snapshot
@@ -223,10 +225,10 @@ func (m *Manager) plan(c policy.Config, revision int64) (Plan, error) {
 	}
 	var text string
 	var err error
-	if c.PacketAudit && m.traffic == nil {
+	if c.PacketAudit && !m.hasTraffic() {
 		return Plan{}, errors.New("для аудита пакетов нужен сборщик трафика")
 	}
-	if m.traffic != nil {
+	if m.hasTraffic() {
 		text, err = policy.CompileLogged(c, m.safety, revision)
 	} else {
 		text, err = policy.CompileManaged(c, m.safety)
@@ -235,10 +237,10 @@ func (m *Manager) plan(c policy.Config, revision int64) (Plan, error) {
 		return Plan{}, err
 	}
 	if len(c.L7Bindings(m.safety, revision)) != 0 {
-		if m.traffic == nil {
+		if !m.hasTraffic() {
 			return Plan{}, errors.New("L7 требует включённый сбор трафика")
 		}
-		if m.dpi == nil || !m.dpi.Status().Running {
+		if !m.l7Running() {
 			if err = l7.Probe(); err != nil {
 				return Plan{}, err
 			}
@@ -667,7 +669,7 @@ func (m *Manager) confirm(id string) (Record, error) {
 		drift = current != p.Observed
 		if err == nil && !drift && p.FirewallConfig != nil {
 			err = m.checkInspections(p.FirewallConfig)
-			if err == nil && len(p.FirewallConfig.L7Bindings(m.safety, p.Record.Revision)) > 0 && (m.dpi == nil || !m.dpi.Status().Running) {
+			if err == nil && len(p.FirewallConfig.L7Bindings(m.safety, p.Record.Revision)) > 0 && !m.l7Running() {
 				err = errors.New("Очередь nDPI недоступна")
 			}
 		}

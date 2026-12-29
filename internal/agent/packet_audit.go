@@ -15,13 +15,21 @@ func (m *Manager) closeAudit() {
 	}
 }
 func (m *Manager) ensureAudit() error {
+	if m.auditSocket != "" {
+		if !m.auditState().Audit.Ready {
+			return errors.New("служба аудита недоступна")
+		}
+		return nil
+	}
 	if m.traffic == nil {
 		return errors.New("аудит пакетов требует сборщика трафика")
 	}
 	if m.traffic.AuditReady() {
 		return nil
 	}
-	m.closeAudit()
+	if m.stopAudit != nil {
+		return errors.New("восстановление NFQUEUE аудита")
+	}
 	stop, err := l7.StartAudit(m.traffic)
 	if err != nil {
 		return err

@@ -23,7 +23,16 @@ func StartAudit(c *traffic.Collector) (func(), error) {
 // StartAnnotatedAudit attaches a read-only policy prediction to observed
 // packets before the durable commit. It never grants a firewall verdict.
 func StartAnnotatedAudit(c *traffic.Collector, annotate func(*traffic.Event)) (func(), error) {
-	fd, err := listenQueue(AuditQueue)
+	var pending [][]byte
+	bind := func(ctx context.Context) (int, error) {
+		ready, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if err := c.WaitForNFLOG(ready); err != nil {
+			return -1, errors.New("NFLOG не подтвердил готовность службы аудита")
+		}
+		return openQueue(AuditQueue, &pending)
+	}
+	fd, err := bind(context.Background())
 	if err != nil {
 		return nil, err
 	}
@@ -32,16 +41,35 @@ func StartAnnotatedAudit(c *traffic.Collector, annotate func(*traffic.Event)) (f
 	c.SetAuditReady(true)
 	go func() {
 		defer close(done)
-		defer unix.Close(fd)
-		defer c.SetAuditReady(false)
-		if err := auditLoop(ctx, fd, c, annotate); err != nil && ctx.Err() == nil {
+		for {
+			_ = auditLoop(ctx, fd, c, annotate, &pending)
+			c.SetAuditReady(false)
+			unix.Close(fd)
+			if ctx.Err() != nil {
+				return
+			}
 			c.AuditError()
+			for delay := 50 * time.Millisecond; ; delay = min(time.Second, delay*2) {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(delay):
+				}
+				pending = nil
+				next, e := bind(ctx)
+				if e == nil {
+					fd = next
+					c.AuditRebound()
+					c.SetAuditReady(true)
+					break
+				}
+			}
 		}
 	}()
 	return func() { cancel(); <-done }, nil
 }
 
-func auditLoop(ctx context.Context, fd int, c *traffic.Collector, annotate func(*traffic.Event)) error {
+func auditLoop(ctx context.Context, fd int, c *traffic.Collector, annotate func(*traffic.Event), pending *[][]byte) error {
 	buf := make([]byte, 128<<10)
 	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 	// Drain an existing burst without waiting for more packets. Keep half
@@ -71,31 +99,50 @@ func auditLoop(ctx context.Context, fd int, c *traffic.Collector, annotate func(
 			}
 			next = time.Now().Add(time.Second)
 		}
-		n, err := unix.Poll(poll, 200)
-		if err == unix.EINTR || err == nil && n == 0 {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		size := 0
-		for size < len(batch) {
-			n, from, err := unix.Recvfrom(fd, buf, unix.MSG_DONTWAIT)
-			if err == unix.EAGAIN {
-				break
-			}
-			if err == unix.EINTR {
-				continue
-			}
-			if err == unix.ENOBUFS {
-				c.AuditError()
+		if len(*pending) == 0 {
+			n, err := unix.Poll(poll, 200)
+			if err == unix.EINTR || err == nil && n == 0 {
 				continue
 			}
 			if err != nil {
 				return err
 			}
-			if from.(*unix.SockaddrNetlink).Pid != 0 {
-				continue
+		}
+		size := 0
+		for size < len(batch) {
+			var n int
+			if len(*pending) > 0 {
+				n = copy(buf, (*pending)[0])
+				(*pending)[0] = nil
+				*pending = (*pending)[1:]
+			} else {
+				var from unix.Sockaddr
+				var err error
+				n, from, err = unix.Recvfrom(fd, buf, unix.MSG_DONTWAIT)
+				if err == unix.EAGAIN {
+					break
+				}
+				if err == unix.EINTR {
+					continue
+				}
+				if err == unix.ENOBUFS {
+					c.AuditError()
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				if from.(*unix.SockaddrNetlink).Pid != 0 {
+					continue
+				}
+				// An asynchronous verdict error (e.g. queue flushed on table
+				// replacement) is not a new packet. Keep the remaining batch.
+				if n >= 20 && native.Uint16(buf[4:]) == unix.NLMSG_ERROR {
+					if native.Uint32(buf[16:]) != 0 {
+						c.AuditError()
+					}
+					continue
+				}
 			}
 			if n < 20 || native.Uint16(buf[4:]) != packetMsg || network.Uint16(buf[18:]) != AuditQueue || int(native.Uint32(buf)) > n {
 				return errors.New("invalid audit message")
@@ -120,6 +167,7 @@ func auditLoop(ctx context.Context, fd int, c *traffic.Collector, annotate func(
 				}
 				continue
 			}
+			e.SetKernelStamp(a[4])
 			if annotate != nil {
 				annotate(&e)
 			}
@@ -131,8 +179,15 @@ func auditLoop(ctx context.Context, fd int, c *traffic.Collector, annotate func(
 		}
 		pass := c.CommitPackets(ctx, batch[:size]) == nil
 		for start := 0; start < size; start += 256 {
+			var err error
 			messages := auditVerdicts(verdicts[:], ids[start:min(start+256, size)], pass)
-			if err := unix.Sendto(fd, messages, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
+			for {
+				err = unix.Sendto(fd, messages, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK})
+				if err != unix.EINTR {
+					break
+				}
+			}
+			if err != nil {
 				return err
 			}
 		}

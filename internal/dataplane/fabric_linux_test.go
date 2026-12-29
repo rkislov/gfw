@@ -141,6 +141,22 @@ func TestFabricParity(t *testing.T) {
 	check("nftables")
 	run("ip", "netns", "exec", "a", "nft", "delete", "table", "inet", "audit_acl")
 	ctlOK("set interface state host-fast0 down", "")
+	// Feed VPP a currently active deny and a future deny that would
+	// suppress DNS-like UDP probes if its schedule were dropped.
+	future := time.Now().UTC().Truncate(time.Second).Add(24 * time.Hour)
+	for i := range rules.Rules {
+		if rules.Rules[i].Action == "drop" {
+			rules.Rules[i].Schedule = &policy.Schedule{Timezone: "UTC", EndMinute: 1440}
+		}
+	}
+	skip := rules.Rules[0]
+	skip.ID, skip.Name, skip.DestinationPort = "future", "future", 8000
+	skip.Schedule = &policy.Schedule{Timezone: "UTC", EndMinute: 1440, NotBefore: &future}
+	rules.Rules = append([]policy.Rule{skip}, rules.Rules...)
+	acl, err = CompileEgress(rules)
+	if err != nil {
+		t.Fatal(err)
+	}
 	image, err := acl.policyImage()
 	if err != nil {
 		t.Fatal(err)
@@ -151,7 +167,7 @@ func TestFabricParity(t *testing.T) {
 	ctlOK("set interface state host-fast0 up", "")
 	check("GFW module")
 	ctlOK("show gfw audit images", moduleImages(image, nil))
-	ctlOK("show gfw audit", fmt.Sprintf("GFW audit wan %d lan 0", (len(image)-8)/entrySize))
+	ctlOK("show gfw audit", fmt.Sprintf("GFW audit wan %d lan 0", imageCount(image)))
 	ctlOK("set interface state host-fast0 down", "")
 	plan.Bindings = []ACLStep{{Side: "host-fast0", Create: acl.VPP(), Count: acl.count(), Attach: "set acl-plugin interface host-fast0 input acl 0"}}
 	if err = attachFabric(ctx, plan); err != nil {
@@ -167,6 +183,10 @@ func TestRXPlacement(t *testing.T) {
 	raw := "Thread 1 (vpp_wk_0):\n    host-fast0 queue 0 (interrupt)\n  node dpdk-input:\n    gfw0 queue 0 (polling)\n    gfw1 queue 0 (polling)\nThread 2 (vpp_wk_1):\n    host-fast1 queue 0 (interrupt)\n    gfw0 queue 1 (polling)\n    gfw1 queue 1 (polling)\n"
 	if e := verifyPlacement(raw, 2); e != nil {
 		t.Fatal(e)
+	}
+	multi := strings.Replace(raw, "Thread 2", "    gfw0 queue 2 (polling)\n    gfw1 queue 2 (polling)\nThread 2", 1) + "    gfw0 queue 3 (polling)\n    gfw1 queue 3 (polling)\n"
+	if verifyQueues(multi, 2, 4) != nil || verifyQueues(multi, 2, 2) == nil || verifyQueues(strings.Replace(multi, "queue 2", "queue 3", 1), 2, 4) == nil {
+		t.Fatal("RX fanout")
 	}
 	for _, bad := range []string{"", strings.Replace(raw, "Thread 1", "Thread 3", 1), strings.Replace(raw, "host-fast1", "host-fast0", 1), strings.Replace(raw, "wk_1", "wk_0", 1), strings.Replace(raw, "gfw1", "gfw0", 1), strings.Replace(raw, "polling", "interrupt", 1), strings.Replace(raw, "gfw1", "other", 1)} {
 		if verifyPlacement(bad, 2) == nil {

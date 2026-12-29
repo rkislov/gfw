@@ -22,6 +22,18 @@ import (
 // Charge at least one 4 KiB block per segment, including small worker frames.
 const fileSchema = `
  CREATE TABLE IF NOT EXISTS packet_files(tail INTEGER PRIMARY KEY, size INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS packet_workers(tail INTEGER PRIMARY KEY,worker INTEGER NOT NULL CHECK(worker BETWEEN 0 AND 32), rows INTEGER NOT NULL,bytes INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS worker_depth(worker INTEGER PRIMARY KEY, rows INTEGER NOT NULL, bytes INTEGER NOT NULL);
+ CREATE TRIGGER IF NOT EXISTS worker_add AFTER INSERT ON packet_workers BEGIN
+  INSERT INTO worker_depth VALUES(NEW.worker,NEW.rows,NEW.bytes)
+  ON CONFLICT(worker) DO UPDATE SET rows=rows+NEW.rows,bytes=bytes+NEW.bytes;
+ END;
+ CREATE TRIGGER IF NOT EXISTS worker_drop AFTER DELETE ON packet_files BEGIN
+  UPDATE worker_depth SET rows=rows-(SELECT rows FROM packet_workers WHERE tail=OLD.tail),
+   bytes=bytes-(SELECT bytes FROM packet_workers WHERE tail=OLD.tail)
+   WHERE worker=(SELECT worker FROM packet_workers WHERE tail=OLD.tail);
+  DELETE FROM packet_workers WHERE tail=OLD.tail;
+ END;
  CREATE TABLE IF NOT EXISTS packet_allocation(id INTEGER PRIMARY KEY CHECK(id=1), bytes INTEGER NOT NULL CHECK(bytes>=0));
  CREATE TRIGGER IF NOT EXISTS packet_alloc_add AFTER INSERT ON packet_files BEGIN
   UPDATE packet_allocation SET bytes=bytes+((NEW.size+4095)/4096)*4096 WHERE id=1;
@@ -272,6 +284,10 @@ func (c *Collector) stageWorkers(ctx context.Context, tx *sql.Tx, blocks []walBl
 		return errDiskLimit
 	}
 	for i, tail := range tails {
+		b := blocks[i]
+		if _, err := tx.ExecContext(ctx, "INSERT INTO packet_workers VALUES(?,?,?,?)", tail, b.worker, b.count, segmentCharge(int64(len(b.data)))); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, "INSERT INTO packet_files VALUES(?,?)", tail, len(blocks[i].data)); err != nil {
 			return err
 		}

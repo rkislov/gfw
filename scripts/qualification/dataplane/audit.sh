@@ -74,6 +74,12 @@ NFT
  nft list counter inet fault_lab attempts |grep 'packets 3 '
  nft list counter inet fault_lab passed |grep 'packets 1 '
  python3 -I -c 'import urllib.request; assert urllib.request.urlopen("http://127.0.0.1:8123/",b"SELECT count(),uniqExact(event_id) FROM recovery.gfw_traffic_v1").read().split()==[b"20000",b"20000"]'
+ GFW_PHASE=ownership /lab/audit.test -test.run '^TestCollectorOwnership$' -test.v & worker=$!
+ wait_ready ownership
+ for i in {1..16}; do send_probe; done
+ touch /tmp/probes-sent
+ wait "$worker"
+ nft list counter inet fault_lab passed |grep 'packets 17 '
  nft delete table inet fault_lab
 fi
 /lab/audit.test -test.timeout 25h -test.run '^TestInlineAudit$' -test.v >/tmp/collector.log 2>&1 & collector=$!

@@ -14,6 +14,14 @@ import (
 	"github.com/rkislov/gfw/internal/l7"
 )
 
+func imageCount(data []byte) int {
+	width := entrySize
+	if len(data) >= 8 && string(data[:4]) == "GFW2" {
+		width = 128
+	}
+	return (len(data) - 8) / width
+}
+
 // Require an unconditional FORWARD audit before bringing up physical
 // ports. No fallback to a permissive queue or to standalone VPP routing.
 func strictHook(raw []byte) bool {
@@ -162,7 +170,7 @@ func expectedModule(p Plan) moduleState {
 		return moduleState{}
 	}
 	wan, lan := p.Bindings[1].image, p.Bindings[0].image
-	return moduleState{counts: fmt.Sprintf("GFW audit wan %d lan %d", (len(wan)-8)/entrySize, (len(lan)-8)/entrySize), images: moduleImages(wan, lan)}
+	return moduleState{counts: fmt.Sprintf("GFW audit wan %d lan %d", imageCount(wan), imageCount(lan)), images: moduleImages(wan, lan)}
 }
 
 func checkModule(ctx context.Context, want moduleState) error {
@@ -214,7 +222,7 @@ func loadModuleACL(ctx context.Context, side string, image []byte) error {
 	}
 	defer os.Remove(path)
 	out, err := ctl(ctx, "gfw policy "+side)
-	if err != nil || out != fmt.Sprintf("GFW policy %s %d", side, (len(image)-8)/entrySize) {
+	if err != nil || out != fmt.Sprintf("GFW policy %s %d", side, imageCount(image)) {
 		return fmt.Errorf("VPP не подтвердил ACL модуля GFW %s: %.120s", side, out)
 	}
 	return nil
@@ -223,7 +231,10 @@ func loadModuleACL(ctx context.Context, side string, image []byte) error {
 // A requested queue count in startup.conf does not prove that the PMD
 // created these queues. Require one polling worker per queue on both NICs.
 func verifyPlacement(raw string, workers int) error {
-	if workers < 1 || workers > 32 {
+	return verifyQueues(raw, workers, workers)
+}
+func verifyQueues(raw string, workers, queues int) error {
+	if workers < 1 || workers > 32 || queues < workers || queues > 64 || queues%workers != 0 {
 		return fmt.Errorf("неверное число рабочих потоков VPP")
 	}
 	seen := make(map[string]bool)
@@ -264,13 +275,13 @@ func verifyPlacement(raw string, workers int) error {
 		}
 		n, e := strconv.Atoi(f[2])
 		key := fmt.Sprintf("%s/%d", f[0], n)
-		if e != nil || n < 0 || n >= workers || n != worker || seen[key] {
+		if e != nil || n < 0 || n >= queues || n%workers != worker || seen[key] {
 			return fmt.Errorf("некорректная привязка RX %s", key)
 		}
 		seen[key] = true
 	}
-	if len(seen) != 2*workers+2 {
-		return fmt.Errorf("подтверждено %d из %d очередей транзита", len(seen), 2*workers+2)
+	if len(seen) != 2*queues+2 {
+		return fmt.Errorf("подтверждено %d из %d очередей транзита", len(seen), 2*queues+2)
 	}
 	return nil
 }
@@ -280,7 +291,7 @@ func checkPlacement(ctx context.Context, c Config) error {
 	if err != nil {
 		return err
 	}
-	if err := verifyPlacement(raw, len(c.Inline.Workers)); err != nil {
+	if err := verifyQueues(raw, len(c.Inline.Workers), c.Inline.queues()); err != nil {
 		return err
 	}
 	threads, err := ctl(ctx, "show threads")

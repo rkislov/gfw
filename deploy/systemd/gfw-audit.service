@@ -1,0 +1,28 @@
+[Unit]
+Description=GFW independent packet audit and traffic collector
+After=network.target systemd-modules-load.service
+Before=gfw-agent.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+Group=gfw
+UMask=0077
+EnvironmentFile=/etc/gfw/agent.env
+StateDirectory=gfw-agent
+StateDirectoryMode=0700
+RuntimeDirectory=gfw-agent gfw-audit
+RuntimeDirectoryMode=0750
+ExecStart=/usr/sbin/gfw-agent audit
+Restart=always
+RestartSec=1
+TimeoutStopSec=110
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_PACKET AF_NETLINK AF_INET AF_INET6

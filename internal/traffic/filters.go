@@ -11,9 +11,11 @@ import (
 // Only fixed column names and operators enter the query. All user input is
 // passed separately as typed ClickHouse parameters.
 var trafficFields = map[string][]string{
-	"trace": {"splitByChar('|',flow_id)[7]"},
-	"ip":    {"src", "dst", "reply_src", "reply_dst"},
-	"src":   {"src"}, "dst": {"dst"},
+	"packet_id": {"event_id"},
+	"kernel_us": {"splitByChar('|',flow_id)[8]"},
+	"trace":     {"splitByChar('|',flow_id)[7]"},
+	"ip":        {"src", "dst", "reply_src", "reply_dst"},
+	"src":       {"src"}, "dst": {"dst"},
 	"port":  {"sport", "dport", "reply_sport", "reply_dport"},
 	"sport": {"sport"}, "dport": {"dport"},
 	"proto": {"proto"}, "rule": {"rule"}, "action": {"action"}, "kind": {"kind"},
@@ -46,6 +48,21 @@ func searchCondition(field, op, value, key string, params url.Values) (string, e
 	var parts []string
 	param := "{" + key + ":String}"
 	switch {
+	case field == "packet_id":
+		if substring || len(value) < 36 || !runPattern.MatchString(value[:32]) || value[32:35] != "-p-" || value[35] == '0' {
+			return "", errors.New("Укажите полный ID транзитного пакета")
+		}
+		if _, err := strconv.ParseUint(value[35:], 10, 63); err != nil {
+			return "", errors.New("Некорректный номер пакета")
+		}
+		// Limit candidates to a single collector run. Neither a header digest
+		// nor a wall clock alone identifies a retransmission. Require a unique
+		// packet with the same kernel timestamp. No FINAL in the uniqueness test.
+		const signature = "(device,boot,namespace,proto,splitByChar('|',flow_id)[7],splitByChar('|',flow_id)[8])"
+		scope := "at_ms >= {since:Int64} AND startsWith(event_id,substring(" + param + ",1,33))"
+		target := "SELECT " + signature + " FROM gfw_traffic_v1 WHERE " + scope + " AND kind='packet' AND event_id=" + param + " AND length(splitByChar('|',flow_id)[7])=32 AND toUInt64OrZero(splitByChar('|',flow_id)[8])>0"
+		unique := "SELECT " + signature + " FROM gfw_traffic_v1 WHERE " + scope + " AND kind='packet' AND " + signature + " IN (" + target + ") GROUP BY " + signature + " HAVING count()=1"
+		parts = []string{"event_id=" + param, "(" + scope + " AND kind IN ('rule','l7') AND " + signature + " IN (" + unique + "))"}
 	case field == "nat":
 		condition, ok := natConditions[strings.ToLower(value)]
 		if !ok || substring {
@@ -108,7 +125,7 @@ func searchFilters(input, params url.Values) ([]string, error) {
 		return nil, errors.New("Неизвестный способ объединения условий")
 	}
 	// Preserve links from the rule editor and existing API clients.
-	for _, field := range []string{"kind", "user", "application", "category", "group", "ip", "port", "proto", "action", "event_id", "flow_id", "trace", "device", "nat"} {
+	for _, field := range []string{"kind", "user", "application", "category", "group", "ip", "port", "proto", "action", "event_id", "packet_id", "kernel_us", "flow_id", "trace", "device", "nat"} {
 		if value := input.Get(field); value != "" {
 			if field == "kind" && value != "vpp" && value != "packet" && value != "l7" && value != "flow" && value != "rule" {
 				return nil, errors.New("Неизвестный вид события")

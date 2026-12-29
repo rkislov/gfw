@@ -48,11 +48,22 @@ func TestVPPCommitFence(t *testing.T) {
 	defer db.Close()
 	defer reader.Close()
 	c := Collector{db: db, reader: reader, run: "test"}
+	// Simulate the filesystem entry left by a killed collector.
+	stale, err := net.ListenUnix("unixpacket", &net.UnixAddr{Name: filepath.Join(dir, "vpp.sock"), Net: "unixpacket"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale.SetUnlinkOnClose(false)
+	stale.Close()
 	stop, err := c.ServeVPP(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer stop()
+	if second, err := c.ServeVPP(dir); err == nil {
+		second()
+		t.Fatal("replaced a live listener")
+	}
 	send := func(row []byte, ok bool) {
 		t.Helper()
 		conn, e := net.Dial("unixpacket", filepath.Join(dir, "vpp.sock"))

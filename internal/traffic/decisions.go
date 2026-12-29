@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"mime/multipart"
 	"net/url"
 	"strconv"
+	"sync"
 )
 
 // VPP workers can publish out of order. Rule and L7 events also share
@@ -73,4 +75,38 @@ func (c *ClickHouse) verifyDecisions(ctx context.Context, d *decisionSet) error 
 		return fmt.Errorf("решения ClickHouse: ожидается %d, строк %d, уникальных %d, совпало %d", d.count, v.Rows, v.IDs, v.Verified)
 	}
 	return nil
+}
+
+// collectSpans has checked ID uniqueness across the whole protected flight.
+// Use the same time bounds for every part so duplicates across parts remain
+// visible. Never advance the single ACK cursor after a partial verification.
+func (c *ClickHouse) verifyFlight(ctx context.Context, d *decisionSet, protected bool) (int, error) {
+	if !protected || d.count <= partRows {
+		return 1, c.verifyDecisions(ctx, d)
+	}
+	n := min(4, (d.count+partRows-1)/partRows)
+	parts := make([]decisionSet, n)
+	rest := d.data
+	for i := range parts {
+		start := rest
+		count := d.count*(i+1)/n - d.count*i/n
+		for range count {
+			_, tail, err := parseRow(rest, false)
+			if err != nil {
+				return 0, err
+			}
+			rest = tail
+		}
+		parts[i] = decisionSet{data: start[:len(start)-len(rest)], count: count, first: d.first, last: d.last}
+	}
+	if len(rest) > 0 {
+		return 0, errRow
+	}
+	var wg sync.WaitGroup
+	issues := make([]error, n)
+	for i := range parts {
+		wg.Go(func() { issues[i] = c.verifyDecisions(ctx, &parts[i]) })
+	}
+	wg.Wait()
+	return n, errors.Join(issues...)
 }

@@ -225,7 +225,7 @@ table inet lab_ips {
 				t.Fatalf("path %+v %v", path, err)
 			}
 			t.Logf("paths %+v", path)
-			if path.MissingRule+path.WrongDirection+path.TupleMismatch != 0 {
+			if path.MissingRule+path.WrongDirection+path.TupleMismatch+path.NoTrace+path.RuleDeficit+path.RuleSurplus != 0 {
 				t.Fatal("unpaired firewall observation", path)
 			}
 			if plan.Startup != "" && os.Getenv("GFW_MULTI_WORKER") == "1" {

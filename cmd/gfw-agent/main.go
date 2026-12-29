@@ -41,6 +41,16 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "audit" {
+		cpus := tuning.ReservePanelCPU()
+		slog.Info("audit CPU allocation", "workers", cpus.Workers, "warning", cpus.Warning)
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer cancel()
+		if err := agent.RunAuditService(ctx, "/var/lib/gfw-agent/traffic", "/run/gfw-audit/control.sock"); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "inline-plan" {
 		if len(os.Args) != 3 {
 			log.Fatal("usage: gfw-agent inline-plan linux|vpp|dpdk < request.json")
@@ -323,7 +333,9 @@ func run() error {
 				defer backend.Close()
 			}
 		}
-		if *trafficEnabled {
+		if *trafficEnabled && os.Getenv("GFW_AUDIT_SERVICE") == "1" {
+			manager.SetAuditSocket("/run/gfw-audit/control.sock")
+		} else if *trafficEnabled {
 			collector, e := traffic.Open(filepath.Join(*stateDir, "traffic"))
 			if e != nil {
 				slog.Error("traffic collection unavailable", "error", e)

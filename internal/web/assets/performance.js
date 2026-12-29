@@ -177,7 +177,7 @@ const performanceView = (() => {
   $('logout').addEventListener('click',()=>{
     dpProfile.oninput();
     $('dp-policy').value=$('dp-policy').defaultValue;
-    for(const id of ['dp-lan','dp-wan','dp-workers']) $(id).value=$(id).defaultValue;
+    for(const id of ['dp-lan','dp-wan','dp-workers','dp-queues','dp-buffers']) $(id).value=$(id).defaultValue;
     dpZones.forEach(el=>el.replaceChildren());
   });
   $('dp-check').onclick=async()=>{
@@ -190,7 +190,7 @@ const performanceView = (() => {
       const payload=JSON.stringify(inline?{
         ...common,pci:text('pci').split(/\s+/),
         policy:{stateful:true,packet_audit:true,default_input:'drop',default_forward:'drop',zones:JSON.parse($('dp-policy').defaultValue).zones.map(z=>({...z,interfaces:[]})),rules:[]},
-        inline:{workers:text('workers').split(/\s+/).map(Number),lan:JSON.parse(text('lan')),wan:JSON.parse(text('wan'))}
+        inline:{rx_queues:Number(text('queues')),buffers_per_numa:Number(text('buffers')),workers:text('workers').split(/\s+/).map(Number),lan:JSON.parse(text('lan')),wan:JSON.parse(text('wan'))}
       }:{...common,inside:text('in'),outside:text('out'),
         pci:text('mode')==='dpdk'?text('pci').split(/\s+/):[],mirror:$('dp-mirror').checked,
         routes:text('routes').split('\n').filter(Boolean).map(row=>{
@@ -251,7 +251,41 @@ const performanceView = (() => {
     labels.append(node('span','−2 мин'),node('span','−1 мин'),node('span','Сейчас'));
     box.append(legend,svg,labels);
   }
-  let auditGeneration=0, auditLoading=false;
+  let auditGeneration=0, auditLoading=false, latestAudit=null;
+  const comparisons=[];
+  function resetAuditSample(){
+    latestAudit=null;
+    $('dp-snapshot').disabled=true;
+    $('dp-interval').textContent='';
+    for(const id of ['dp-audit-queues','dp-audit-graphs'])$(id).replaceChildren();
+  }
+  $('dp-clear').onclick=()=>{
+    comparisons.length=0;
+    $('dp-comparison').replaceChildren();
+    $('dp-clear').hidden=true;
+  };
+  $('dp-snapshot').onclick=()=>{
+    if(!latestAudit)return;
+    comparisons.unshift(latestAudit);
+    comparisons.length=Math.min(6,comparisons.length);
+    grid($('dp-comparison'),['Режим в конце замера','Время','Отсчёты','Прямые, пак/с','Ответные, пак/с','VPP, пак/с','ClickHouse, соб/с','Пик очереди','Отклонено / потери NFQUEUE'],comparisons);
+    $('dp-clear').hidden=false;
+  };
+  function auditGraphs(agent){
+    const points=agent.history||[];
+    renderQueueCharts(points,$('dp-audit-graphs'),true);
+    const queues=Object.entries(agent.worker_queues||{}).map(([id,q])=>[id,trafficNumber(q.rows),dataUnits.bytes(q.bytes)]);
+    if(queues.length)grid($('dp-audit-queues'),['Очередь потока VPP','Записей на диске','Занято'],queues);
+    if(!points.length)return;
+    const sum=k=>points.reduce((s,p)=>s+(p[k]||0),0);
+    const mean=k=>trafficNumber(Math.round(sum(k)/points.length));
+    const time=new Date(points.at(-1).at_ms).toLocaleTimeString('ru-RU');
+    const engine=dpView?.Live?.Engine|| (dpView&&!dpView.Trial?'Linux':'Не определён');
+    latestAudit=[engine,time,points.length,mean('original'),mean('reply'),mean('egress'),mean('delivered'),
+      trafficNumber(Math.max(...points.map(p=>p.depth||0))),trafficNumber(sum('rejected'))+' / '+trafficNumber(sum('drops'))];
+    $('dp-interval').textContent='Средние за '+points.length+' отсч. до '+time+'. До шести замеров в этой вкладке.';
+    $('dp-snapshot').disabled=false;
+  }
   async function auditStatus(){
     if(auditLoading||document.hidden||$('page-accelerators').hidden||!$('login').hidden||!isAdmin())return;
     const generation=auditGeneration;
@@ -269,16 +303,20 @@ const performanceView = (() => {
       if(!active())return;
       summary.replaceChildren();
       table.replaceChildren();
+      resetAuditSample();
       const a=state.agent?.audit;
       if(state.agent_error||!a){summary.textContent='Статус агента недоступен';return;}
-      card('Аудит FORWARD',a.ready?'Готов':'Не готов','Прямые / ответные с запуска · '+number(a.original)+' / '+number(a.reply));
+      auditGraphs(state.agent);
+      card('Обработчик FORWARD',a.ready?'Готов':'Не готов','Прямые / ответные с запуска · '+number(a.original)+' / '+number(a.reply));
       card('Очередь ClickHouse',number(state.agent.queued),'Запись / подтверждение в секунду · '+number(state.agent.write_rate)+' / '+number(state.agent.ack_rate));
       card('Отказы и потери',number(a.rejected)+' / '+number(a.kernel_drops),'Отказы записи / потери NFQUEUE с запуска');
       card('Выход VPP',number(a.vpp_egress),'Запреты ACL / ошибки аудита · '+number(a.vpp_denied)+' / '+number(a.vpp_errors));
+      card('Ошибки NFQUEUE / переподключения',number(a.errors)+' / '+number(a.rebinds??0),'С запуска обработчика');
+      if(state.receipt)card('Последняя сверка',number(state.receipt.rows)+' соб.',number(state.receipt.checks??1)+' проверок · '+number(state.receipt.duration_ms)+' мс');
       const rows=Object.entries(a.worker_details||{}).map(([id,d])=>[id,number(d.lan),number(d.wan),number(d.denied)]);
       if(rows.length)grid(table,['Поток VPP','К LAN','К WAN','Из них отклонено'],rows);
     }catch(e){
-      if(active()){summary.textContent='Состояние аудита недоступно';table.replaceChildren();}
+      if(active()){resetAuditSample();summary.textContent='Состояние аудита недоступно';table.replaceChildren();}
     }finally{auditLoading=false;}
   }
   async function dataplane(){
@@ -421,6 +459,8 @@ const performanceView = (() => {
     auditGeneration++;
     $('dp-audit').replaceChildren();
     $('dp-audit-workers').replaceChildren();
+    resetAuditSample();
+    $('dp-clear').onclick();
     if(name==='accelerators'){
       transitZones();void hardware();
       const poll=()=>{void dataplane();void auditStatus();};

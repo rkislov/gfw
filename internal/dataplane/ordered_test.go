@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rkislov/gfw/internal/policy"
 	"github.com/rkislov/gfw/internal/tuning"
@@ -147,5 +148,48 @@ func TestDualStackFirstMatch(t *testing.T) {
 	data[0] = 0
 	if p.Egress[0].AuditImage()[0] != 'G' {
 		t.Fatal("mutable module policy")
+	}
+}
+
+func TestTimedFabricOrder(t *testing.T) {
+	c := fabricFixture()
+	rule := c.Inline.WAN.Rules[0]
+	rule.ID, rule.Name, rule.Action = "closed", "closed", "drop"
+	rule.Schedule = &policy.Schedule{Timezone: "UTC", Days: []int{1}, StartMinute: 1380, EndMinute: 60}
+	c.Inline.WAN.Rules = append([]policy.Rule{rule}, c.Inline.WAN.Rules...)
+	a, err := CompileEgress(c.Inline.WAN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := a.policyImage()
+	if err != nil || string(raw[:4]) != "GFW2" || len(raw) != 8+2*128 || raw[13] != 2 {
+		t.Fatal(err, raw)
+	}
+	for _, test := range []struct {
+		hour int
+		want string
+	}{{22, "echo"}, {23, "closed"}, {24, "closed"}, {25, "echo"}} {
+		id, _ := a.LookupPacketAt(netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("198.51.100.1"), 17, 53, time.Date(2026, 1, 5, test.hour, 0, 0, 0, time.UTC))
+		if id != test.want {
+			t.Fatal(test, id)
+		}
+	}
+	rule.Schedule.Timezone = "Europe/Moscow"
+	if _, err = CompileEgress(c.Inline.WAN); err == nil {
+		t.Fatal("unsupported timezone accepted")
+	}
+}
+func TestRSSPlan(t *testing.T) {
+	c := fabricFixture()
+	c.Inline.RXQueues, c.Inline.Buffers = 4, 65536
+	p, e := Compile(c)
+	if e != nil || !strings.Contains(p.Startup, "buffers-per-numa 65536") || !strings.Contains(p.Startup, "num-rx-queues 4 num-tx-queues 2") || !strings.Contains(strings.Join(p.Commands, "\n"), "gfw1 queue 3 worker 1") {
+		t.Fatal(e, p)
+	}
+	for _, q := range []int{-1, 1, 3, 18, 65} {
+		c.Inline.RXQueues = q
+		if _, e = Compile(c); e == nil {
+			t.Fatal(q)
+		}
 	}
 }

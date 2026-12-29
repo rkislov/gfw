@@ -71,6 +71,10 @@ contents:
       mode: 0755
   - src: ./deploy/systemd/gfw-update.service
     dst: /usr/lib/systemd/system/gfw-update.service
+  - src: ./deploy/systemd/gfw-audit.service
+    dst: /usr/lib/systemd/system/gfw-audit.service
+  - src: ./deploy/systemd/60-independent-audit.conf
+    dst: /usr/share/gfw/60-independent-audit.conf
   - src: ./deploy/systemd/gfw-backup.service
     dst: /usr/lib/systemd/system/gfw-backup.service
   - src: ./deploy/systemd/gfwd.service

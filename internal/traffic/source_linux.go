@@ -75,12 +75,13 @@ func (c *Collector) receive(ctx context.Context, logging bool) error {
 	if err = unix.Bind(fd, sa); err != nil {
 		return err
 	}
+	var early [][]byte
 	if logging {
 		withConntrack := true
-		err = bindLog(fd, withConntrack)
+		err = bindLog(fd, withConntrack, &early)
 		if errors.Is(err, unix.EOPNOTSUPP) {
 			withConntrack = false
-			err = bindLog(fd, withConntrack)
+			err = bindLog(fd, withConntrack, &early)
 		}
 		if err != nil {
 			return fmt.Errorf("NFLOG: %w", err)
@@ -116,7 +117,17 @@ func (c *Collector) receive(ctx context.Context, logging bool) error {
 				c.incompleteSnapshots.Add(1)
 			}
 		}
-		n, _, flags, addr, e := unix.Recvmsg(fd, buffer, nil, 0)
+		var n, flags int
+		var addr unix.Sockaddr
+		var e error
+		if len(early) > 0 {
+			n = copy(buffer, early[0])
+			early[0] = nil
+			early = early[1:]
+			addr = &unix.SockaddrNetlink{}
+		} else {
+			n, _, flags, addr, e = unix.Recvmsg(fd, buffer, nil, 0)
+		}
 		if errors.Is(e, unix.EAGAIN) || errors.Is(e, unix.EINTR) {
 			continue
 		}
@@ -166,6 +177,16 @@ func (c *Collector) receive(ctx context.Context, logging bool) error {
 				if event, ok := c.parseLog(attrs, at); ok {
 					if c.AuditReady() && (event.Direction == "forward" || event.Direction == "reply" || event.Direction == "nat") {
 						event.Trace = HeaderTrace(attrs[9])
+						event.SetKernelStamp(attrs[3])
+						// Compare the tuple at FORWARD, including DNAT. The separate
+						// NAT record and conntrack ID retain the original addresses.
+						if event.Direction == "forward" {
+							var wire Event
+							packetTuple(&wire, attrs[9])
+							if wire.Source != "" {
+								event.Source, event.SourcePort, event.Destination, event.DestinationPort, event.Protocol = wire.Source, wire.SourcePort, wire.Destination, wire.DestinationPort, wire.Protocol
+							}
+						}
 					}
 					c.enqueue(event)
 				} else {
@@ -241,13 +262,18 @@ func logBindRequest(withConntrack bool) []byte {
 	return request
 }
 
-func bindLog(fd int, withConntrack bool) error {
+func bindLog(fd int, withConntrack bool, early *[][]byte) error {
 	if err := unix.Sendto(fd, logBindRequest(withConntrack), 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
 		return err
 	}
-	buffer := make([]byte, 4096)
+	// Events can arrive before the subscription ACK when rules already exist.
+	buffer := make([]byte, 256<<10)
+	total := 0
 	for {
-		n, _, _, addr, err := unix.Recvmsg(fd, buffer, nil, 0)
+		n, _, flags, addr, err := unix.Recvmsg(fd, buffer, nil, 0)
+		if flags&unix.MSG_TRUNC != 0 {
+			return unix.ENOBUFS
+		}
 		if err != nil {
 			return err
 		}
@@ -258,7 +284,16 @@ func bindLog(fd int, withConntrack bool) error {
 		if err != nil {
 			return err
 		}
+		saved := false
 		for _, m := range messages {
+			if !saved && m.Header.Type == nflogSubsystem<<8 {
+				total += n
+				if total > 32<<20 {
+					return unix.ENOBUFS
+				}
+				*early = append(*early, append([]byte(nil), buffer[:n]...))
+				saved = true
+			}
 			if m.Header.Seq == 1 && m.Header.Type == unix.NLMSG_ERROR && len(m.Data) >= 4 {
 				errno := int32(binary.NativeEndian.Uint32(m.Data))
 				if errno == 0 {

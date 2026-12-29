@@ -76,7 +76,7 @@ func registerMonitor(mux *http.ServeMux, m *Manager) {
 func (m *Manager) monitorState() MonitorState {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s := MonitorState{Pending: m.stopping || m.j.Pending != nil, Collector: m.traffic != nil}
+	s := MonitorState{Pending: m.stopping || m.j.Pending != nil, Collector: m.hasTraffic()}
 	if s.Pending && (m.stopping || m.j.Pending.Record.Kind != "firewall") {
 		return s
 	}
@@ -100,10 +100,11 @@ func (m *Manager) monitorState() MonitorState {
 		return s
 	}
 	if fw := m.j.FirewallConfig; fw != nil && fw.PacketAudit {
-		ready := m.traffic.AuditReady()
+		a := m.auditState().Audit
+		ready := a.Ready
 		detail := "Обработчик недоступен. Транзит закрыт"
-		if m.traffic != nil {
-			a := m.traffic.PacketAuditStats()
+		if m.hasTraffic() {
+
 			if a.VPPEgress != 0 || a.VPPErrors != 0 {
 				s.Checks = append(s.Checks, monitor.Loss("audit-vpp", "Ошибки записи на выходе VPP", a.VPPErrors))
 			}

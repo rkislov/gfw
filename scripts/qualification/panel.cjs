@@ -885,12 +885,18 @@ await p.route('**/api/v1/sysctl/dataplane',r=>r.fulfill({json:{
  Ports:[{Name:'eth0',Driver:'virtio_net',PCI:'0000:01:00.0',NUMA:'0',IOMMU:'1',RX:4,TX:4,MaxVFs:0}],
  Trial:'test',Live:{Engine:'af-xdp',Confirmed:false,Started:10,Ports:[{Name:'gfw0',RX:122,TX:32,RXBytes:59372,TXBytes:14578,Drops:1},{Name:"gfw1",RX:32,TX:121,RXBytes:14578,TXBytes:59372,Drops:0}]}
 }}));
-const dpStatus=r=>r.fulfill({json:{agent:{...agentQueue,audit:{...audit,worker_details:{1:{lan:28,wan:0,denied:1},2:{lan:0,wan:14,denied:2}},vpp_egress:39,vpp_denied:3,vpp_errors:0}}}});
+const dpStatus=r=>r.fulfill({json:{agent:{...agentQueue,history:[{at_ms:Date.now(),input:110,delivered:108,original:60,reply:50,depth:2}],worker_queues:{1:{rows:2,bytes:4096}},audit:{...audit,worker_details:{1:{lan:28,wan:0,denied:1},2:{lan:0,wan:14,denied:2}},vpp_egress:39,vpp_denied:3,vpp_errors:0}}}});
 await p.route('**/api/v1/traffic/status',dpStatus);
 await go('accelerators');await click('#hw-run');
 await p.locator('#dp-audit-workers tbody tr').nth(1).waitFor();
 assert.deepEqual(await p.locator('#dp-audit-workers tbody tr').nth(1).locator('td').allTextContents(),['2','0','14','2']);
 assert.match(await p.innerText('#dp-audit'),/22 \/ 20/);
+assert.equal(await p.locator('#dp-audit-graphs svg').count(),2);
+await click('#dp-snapshot');
+assert.match(await p.innerText('#dp-comparison'),/108/);
+assert.match(await p.innerText('#dp-audit-queues'),/2/);
+await click('#dp-clear');
+assert.equal(await p.locator('#dp-comparison tbody tr').count(),0);
 await p.unroute('**/api/v1/traffic/status',dpStatus);
 await p.waitForSelector('#hw-rates tbody tr');
 await p.waitForSelector('#dp-counters tbody tr');

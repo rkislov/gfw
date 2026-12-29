@@ -277,7 +277,7 @@ const trafficFields = {
   port:'Порт (оба направления)',sport:'Порт источника',dport:'Порт назначения',
   rule:'Правило',proto:'Протокол',action:'Действие',direction:'Направление',
   user:'Пользователь портала',application:'Приложение nDPI',category:'Категория nDPI',group:'Группа L7',master:'Базовый протокол L7',
-  nat:'NAT',kind:'Событие',event_id:'ID события',flow_id:'ID соединения',trace:'Отпечаток заголовка',device:'Устройство'
+  nat:'NAT',kind:'Событие',event_id:'ID события',flow_id:'ID соединения',trace:'Отпечаток заголовка',packet_id:'ID пакета и связанные решения',kernel_us:'Метка ядра, мкс',device:'Устройство'
 };
 const trafficChoices = {
   kind:{flow:'Все соединения',...trafficKinds},action:{observed:'До фильтрации',allow:'Разрешено L7',log:'Наблюдение',limit:'Ограничение скорости',...trafficActions,...natActions},proto:trafficProtocols,
@@ -420,6 +420,7 @@ function trafficDetails(event) {
     ...(event.rule?.startsWith('@nat-') ? [['Правило NAT',trafficNATName(event)]] : []),
     ...(event.kind==='l7' ? [['Пользователь',event.user||'—'],['Приложение',event.application],['Базовый протокол',event.master],['Категория',event.category],['Группа',event.group]] : []),
     ...(event.trace ? [['Отпечаток заголовка',event.trace]] : []),
+    ...(event.kernel_us ? [['Метка ядра, мкс',String(event.kernel_us)]] : []),
     ['ID правила',event.rule],['Ревизия',event.revision],['ID соединения',event.flow_id],['ID события',event.event_id]
   ];
   for (const [label,value] of values) {
@@ -440,6 +441,15 @@ function trafficDetails(event) {
       else filterTraffic({kind:'flow',ip:event.src,port:event.dport,proto:event.proto,device:event.device});
     };
     fields.append(related);
+  }
+  if(event.kind==='packet' && event.kernel_us && event.trace){
+    const related=node('button','Показать пакет и связанные решения','control');
+    related.type='button';
+    related.onclick=()=>{
+      $('traffic-detail').close();
+      filterTraffic({packet_id:event.event_id});
+    };
+    fields.append(related,node('small','По отметке ядра и отпечатку в пределах одного запуска. При совпадении нескольких пакетов выводится только выбранный.'));
   }
   if (event.trace) {
     const similar=node('button','Найти совпадающие заголовки','control');
@@ -843,8 +853,12 @@ $('traffic-check-audit').onclick=$('audit-verify').onclick=async function(){
     path.textContent=p?[
       'По отпечатку · из '+trafficNumber(p.packets)+' пакетов',
       'совпало с правилом '+trafficNumber(p.rules),
+      'из них по метке времени ядра '+trafficNumber(p.kernel_pairs||0),
+      'дефицит / избыток записей правил в полных группах '+trafficNumber(p.rule_deficit||0)+' / '+trafficNumber(p.rule_surplus||0),
+      'с событием NAT '+trafficNumber(p.nat||0),
       'без записи правила '+trafficNumber(p.missing_rule),
       'неоднозначно '+trafficNumber(p.ambiguous),
+      'из них с разными метками времени '+trafficNumber(p.stamp_mismatch||0),
       'без отпечатка '+trafficNumber(p.no_trace),
       'другое направление '+trafficNumber(p.wrong_direction),
       'разные адреса или порты '+trafficNumber(p.tuple_mismatch||0),

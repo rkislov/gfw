@@ -10,6 +10,11 @@ import (
 // Fingerprints are observations, never ACK identities. Count neighbouring
 // packets too, so a collision across a segment boundary remains ambiguous.
 type PathReport struct {
+	StampMismatch  uint64 `json:"stamp_mismatch"`
+	KernelPairs    uint64 `json:"kernel_pairs"`
+	NAT            uint64 `json:"nat"`
+	RuleDeficit    uint64 `json:"rule_deficit"`
+	RuleSurplus    uint64 `json:"rule_surplus"`
 	Packets        uint64 `json:"packets"`
 	Rules          uint64 `json:"rules"`
 	MissingRule    uint64 `json:"missing_rule"`
@@ -35,6 +40,11 @@ func (c *ClickHouse) CheckPath(ctx context.Context, run string, w AuditWindow) (
  (total_p=1 AND total_r=1 AND absent=1) AS different_tuple
  SELECT sum(n) AS packets,
  sumIf(paired,tagged) AS rules,
+ sumIf(stamped,tagged) AS kernel_pairs,
+ sumIf(changed,tagged) AS stamp_mismatch,
+ sumIf(n,unique_path AND total_nat>0) AS nat,
+ sumIf(deficit,tagged) AS rule_deficit,
+ sumIf(surplus,tagged) AS rule_surplus,
  sumIf(reversed,tagged) AS wrong_direction,
  sumIf(absent,tagged AND different_tuple) AS tuple_mismatch,
  sumIf(absent,tagged AND NOT different_tuple) AS missing_rule,
@@ -45,20 +55,30 @@ func (c *ClickHouse) CheckPath(ctx context.Context, run string, w AuditWindow) (
  sumIf(n,unique_path AND total_v=1) AS vpp
  FROM (
  SELECT tag,proto,sum(target) AS n,
- sum(np) AS total_p,sum(nr) AS total_r,sum(nl) AS total_l,sum(nv) AS total_v,
- sumIf(target,np=1 AND nr=1 AND pr=rr) AS paired,
+ sum(nn) AS total_nat,sum(np) AS total_p,sum(nr) AS total_r,sum(nl) AS total_l,sum(nv) AS total_v,
+ sumIf(target,np=1 AND nr=1 AND pr=rr AND NOT conflict) + sumIf(same_stamp,np>1 OR nr>1) AS paired,
+ sum(same_stamp) AS stamped,
+ sumIf(target,np=1 AND nr=1 AND pr=rr AND conflict) AS changed,
+ sumIf(if(np>nr,np-nr,0),target>0 AND target=np) AS deficit,
+ sumIf(if(nr>np,nr-np,0),target>0 AND target=np) AS surplus,
  sumIf(target,np=1 AND nr=1 AND pr!=rr) AS reversed,
  sumIf(target,np=1 AND nr=0) AS absent,
- sumIf(target,np>1 OR nr>1) AS uncertain
+ sumIf(target-same_stamp,np>1 OR nr>1 OR (np=1 AND nr=1 AND pr=rr AND conflict)) AS uncertain
  FROM (
- SELECT splitByChar('|',flow_id)[7] AS tag,proto,
- countIf(kind='packet' AND startsWith(event_id,concat({run:String},'p-')) AND toUInt64OrZero(substring(event_id,36)) BETWEEN {low:UInt64} AND {high:UInt64}) AS target,
- countIf(kind='packet') AS np,countIf(kind='packet' AND direction='reply') AS pr,
- countIf(kind='rule') AS nr,countIf(kind='rule' AND direction='reply') AS rr,
- countIf(kind='l7') AS nl,countIf(kind='vpp') AS nv
+ SELECT tag,proto,sum(is_target) AS target,sum(packets_at) AS np,sum(rules_at) AS nr,
+ sum(packet_reply) AS pr,sum(rule_reply) AS rr,sum(l7_at) AS nl,sum(vpp_at) AS nv,sum(nat_at) AS nn,
+ sumIf(is_target,stamp>0 AND packets_at=1 AND rules_at=1 AND packet_reply=rule_reply) AS same_stamp,
+ (maxIf(stamp,packets_at>0)>0 AND maxIf(stamp,rules_at>0)>0 AND maxIf(stamp,packets_at>0)!=maxIf(stamp,rules_at>0)) AS conflict
+ FROM (
+ SELECT splitByChar('|',flow_id)[7] AS tag,proto,src,dst,sport,dport,toUInt64OrZero(splitByChar('|',flow_id)[8]) AS stamp,
+ countIf(kind='packet' AND startsWith(event_id,concat({run:String},'p-')) AND toUInt64OrZero(substring(event_id,36)) BETWEEN {low:UInt64} AND {high:UInt64}) AS is_target,
+ countIf(kind='packet') AS packets_at,countIf(kind='packet' AND direction='reply') AS packet_reply,
+ countIf(kind='rule' AND direction!='nat') AS rules_at,countIf(kind='rule' AND direction='reply') AS rule_reply,countIf(kind='rule' AND direction='nat') AS nat_at,
+ countIf(kind='l7') AS l7_at,countIf(kind='vpp') AS vpp_at
  FROM gfw_traffic_v1 WHERE at_ms BETWEEN {start:Int64} AND {end:Int64}
- AND startsWith(event_id,{run:String}) AND (kind IN ('packet','l7','vpp') OR (kind='rule' AND direction IN ('forward','reply')))
- GROUP BY tag,proto,src,dst,sport,dport
+ AND startsWith(event_id,{run:String}) AND (kind IN ('packet','l7','vpp') OR (kind='rule' AND direction IN ('forward','reply','nat')))
+ GROUP BY tag,proto,src,dst,sport,dport,stamp
+ ) GROUP BY tag,proto,src,dst,sport,dport
  ) GROUP BY tag,proto HAVING n>0
  ) FORMAT JSONEachRow`, nil, params)
 	if err != nil {

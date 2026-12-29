@@ -1,7 +1,9 @@
 package traffic
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"strconv"
@@ -16,7 +18,9 @@ CREATE TABLE IF NOT EXISTS packet_ranges (
  orig INTEGER NOT NULL, reply INTEGER NOT NULL, earliest INTEGER NOT NULL, latest INTEGER NOT NULL, reply_sum INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS packet_directions (id INTEGER PRIMARY KEY, bits BLOB NOT NULL);
 CREATE TRIGGER IF NOT EXISTS expire_directions AFTER DELETE ON packet_ranges BEGIN DELETE FROM packet_directions WHERE id=old.id; END;
+CREATE TABLE IF NOT EXISTS export_digest(id INTEGER PRIMARY KEY CHECK(id=1), digest BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS export_flight (id INTEGER PRIMARY KEY CHECK(id=1),begin_seq INTEGER NOT NULL,end_seq INTEGER NOT NULL);
+CREATE TRIGGER IF NOT EXISTS clear_digest AFTER DELETE ON export_flight BEGIN DELETE FROM export_digest WHERE id=old.id; END;
 `
 
 type AuditSegment struct {
@@ -118,7 +122,8 @@ func (c *Collector) ExportBulk(ctx context.Context) (Bulk, error) {
 	c.exportMu.Lock()
 	defer c.exportMu.Unlock()
 	var begin, end int64
-	err := c.reader.QueryRowContext(ctx, "SELECT begin_seq,end_seq FROM export_flight WHERE id=1").Scan(&begin, &end)
+	var digest []byte
+	err := c.reader.QueryRowContext(ctx, "SELECT begin_seq,end_seq,(SELECT digest FROM export_digest WHERE id=1) FROM export_flight WHERE id=1").Scan(&begin, &end, &digest)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return Bulk{}, err
 	}
@@ -130,7 +135,9 @@ func (c *Collector) ExportBulk(ctx context.Context) (Bulk, error) {
 	if end != 0 {
 		b.Protected = true
 		b.Replay = true
-		if b.Cursor != end || start != begin {
+		sum := sha256.Sum256(b.Body)
+		// Older exports have no digest. Preserve their existing replay protocol.
+		if b.Cursor != end || start != begin || digest != nil && !bytes.Equal(sum[:], digest) {
 			return Bulk{}, errors.New("changed traffic export segment")
 		}
 		return b, nil
@@ -147,12 +154,24 @@ func (c *Collector) ExportBulk(ctx context.Context) (Bulk, error) {
 	}
 	b.Protected = true
 	// Reject stale read snapshots if a trim raced with the initial selection.
-	res, err := c.db.ExecContext(ctx, `INSERT INTO export_flight SELECT 1,?,? WHERE (SELECT seq-n+1 FROM spool ORDER BY seq LIMIT 1)=?`, start, b.Cursor, start)
+	sum := sha256.Sum256(b.Body)
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Bulk{}, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `INSERT INTO export_flight SELECT 1,?,? WHERE (SELECT seq-n+1 FROM spool ORDER BY seq LIMIT 1)=?`, start, b.Cursor, start)
 	if err != nil {
 		return Bulk{}, err
 	}
 	if n, err := res.RowsAffected(); err != nil || n != 1 {
 		return Bulk{}, errors.New("traffic queue changed before export")
+	}
+	if _, err = tx.ExecContext(ctx, "INSERT INTO export_digest VALUES(1,?)", sum[:]); err != nil {
+		return Bulk{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return Bulk{}, err
 	}
 	return b, nil
 }

@@ -13,6 +13,7 @@ import (
 // PortACL is a second, stateless, ordered filter on a routed egress leg.
 // Its inputs are post-translation tuples. It cannot replace conntrack or IPS.
 type PortACL struct {
+	schedules    map[string]policy.Schedule
 	entries      []entry
 	src          netip.Prefix
 	bits         int
@@ -116,6 +117,9 @@ func (a *PortACL) NFT(iface string) (string, error) {
 		return "", fmt.Errorf("ACL: интерфейс")
 	}
 	if len(a.entries) > 0 {
+		if len(a.schedules) > 0 {
+			return "", fmt.Errorf("расписание выходной ACL требует модуля GFW VPP. Для Linux задайте расписание в основной политике")
+		}
 		return a.orderedNFT(iface), nil
 	}
 	// Index the first matching rule per port. A linear traversal of 50k

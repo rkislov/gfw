@@ -66,3 +66,17 @@ func TestEventIDFilter(t *testing.T) {
 		}
 	}
 }
+
+func TestPacketFilter(t *testing.T) {
+	id := strings.Repeat("d", 32) + "-p-125"
+	p := url.Values{}
+	parts, err := searchFilters(url.Values{"filter": {"packet_id:eq:" + id}}, p)
+	if err != nil || len(parts) != 1 || strings.Contains(parts[0], id) || p.Get("param_f0") != id {
+		t.Fatal(parts, p, err)
+	}
+	for _, filter := range []string{"packet_id:eq:xx", "packet_id:has:" + id, "packet_id:eq:" + id + " OR 1", "packet_id:eq:" + id[:35] + "0"} {
+		if _, err = searchFilters(url.Values{"filter": {filter}}, p); err == nil {
+			t.Fatal(filter)
+		}
+	}
+}

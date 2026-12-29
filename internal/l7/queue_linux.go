@@ -40,22 +40,29 @@ func send(fd int, b []byte) error {
 	native.PutUint32(b, uint32(len(b)))
 	return unix.Sendto(fd, b, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK})
 }
-func listen() (int, error) { return listenQueue(Queue) }
-func listenQueue(queue uint16) (int, error) {
+func listen() (int, error)                  { return listenQueue(Queue) }
+func listenQueue(queue uint16) (int, error) { return openQueue(queue, nil) }
+func openQueue(queue uint16, pending *[][]byte) (int, error) {
 	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_NETFILTER)
 	if err != nil {
 		return -1, err
 	}
-	if err = configureQueue(fd, queue); err != nil {
+	if err = configurePending(fd, queue, pending); err != nil {
 		unix.Close(fd)
 		return -1, fmt.Errorf("NFQUEUE %d: %w", queue, err)
 	}
 	return fd, nil
 }
-func configure(fd int) error { return configureQueue(fd, Queue) }
-func configureQueue(fd int, queue uint16) error {
+func configure(fd int) error                    { return configureQueue(fd, Queue) }
+func configureQueue(fd int, queue uint16) error { return configurePending(fd, queue, nil) }
+func configurePending(fd int, queue uint16, pending *[][]byte) error {
 	if err := unix.Bind(fd, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
 		return err
+	}
+	// Ask the kernel for ingress timestamps while strict auditing is
+	// active. Some drivers do not supply one. Never synthesize a join key.
+	if queue == AuditQueue {
+		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_TIMESTAMPNS, 1)
 	}
 	if queue != AuditQueue || unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, 32<<20) != nil {
 		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, 4<<20)
@@ -74,18 +81,37 @@ func configureQueue(fd int, queue uint16) error {
 	if err := send(fd, b); err != nil {
 		return err
 	}
-	var ack [4096]byte
-	n, from, err := unix.Recvfrom(fd, ack[:], 0)
-	if err != nil {
-		return err
+	// An already installed hook can deliver packets between BIND and
+	// its ACK. Preserve their order and process them before polling the fd.
+	ack := make([]byte, 128<<10)
+	bytes := 0
+	for {
+		n, from, err := unix.Recvfrom(fd, ack, 0)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if n < 20 || from.(*unix.SockaddrNetlink).Pid != 0 || int(native.Uint32(ack)) > n {
+			return errors.New("invalid queue ACK")
+		}
+		if pending != nil && native.Uint16(ack[4:]) == packetMsg && network.Uint16(ack[18:]) == queue {
+			bytes += n
+			if bytes > 32<<20 || len(*pending) >= 4096 {
+				return errors.New("NFQUEUE startup buffer full")
+			}
+			*pending = append(*pending, append([]byte(nil), ack[:n]...))
+			continue
+		}
+		if native.Uint16(ack[4:]) != unix.NLMSG_ERROR {
+			return errors.New("invalid queue ACK")
+		}
+		if code := int32(native.Uint32(ack[16:])); code != 0 {
+			return syscall.Errno(-code)
+		}
+		return nil
 	}
-	if n < 20 || from.(*unix.SockaddrNetlink).Pid != 0 || native.Uint16(ack[4:]) != unix.NLMSG_ERROR {
-		return errors.New("invalid queue ACK")
-	}
-	if code := int32(native.Uint32(ack[16:])); code != 0 {
-		return syscall.Errno(-code)
-	}
-	return nil
 }
 func verdict(fd int, id uint32, pass bool, marks ...uint32) error {
 	return verdictQueue(fd, Queue, id, pass, marks...)
@@ -155,6 +181,7 @@ func decode(c *traffic.Collector, b []byte) (f frame, ok bool) {
 	}
 	f.label = native.Uint64(ct[22])
 	f.event, ok = c.ConnectionAttributes(a[11])
+	f.event.SetKernelStamp(a[4])
 	if len(a[5]) == 4 {
 		f.event.In = network.Uint32(a[5])
 	}

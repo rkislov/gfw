@@ -11,6 +11,10 @@ import (
 func (m *Manager) SetTraffic(c *traffic.Collector) { m.traffic = c }
 
 func registerTraffic(mux *http.ServeMux, m *Manager) {
+	if m != nil && m.auditSocket != "" {
+		registerAuditProxy(mux, m.auditSocket)
+		return
+	}
 	if m == nil || m.traffic == nil {
 		return
 	}

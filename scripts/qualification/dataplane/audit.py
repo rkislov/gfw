@@ -307,6 +307,20 @@ def verify():
         GROUP BY src,dst,sport,dport,proto,reverse,splitByChar('|',flow_id)[7]
         HAVING observed != decisions)""")
     print("Firewall tuple mismatches", gaps)
+    stamps=query("""SELECT proto, count() AS pairs, countIf(p=r AND p>0) AS stamped,
+      countIf(p=0 OR r=0) AS unavailable,
+      countIf(p!=r AND p>0 AND r>0) AS changed,
+      countIf(p!=r AND p>0 AND r>0 AND cf=rf AND notEmpty(cf)) AS same_flow,
+      minIf(p,p!=r AND p>0) AS example_packet, argMinIf(r,p,p!=r AND p>0) AS example_rule
+      FROM (SELECT proto,anyIf(toUInt64OrZero(splitByChar('|',flow_id)[8]),kind='packet') AS p,
+       anyIf(toUInt64OrZero(splitByChar('|',flow_id)[8]),kind='rule') AS r,
+       anyIf(splitByChar('|',flow_id)[1],kind='packet') AS cf,
+       anyIf(splitByChar('|',flow_id)[1],kind='rule') AS rf
+       FROM gfw_traffic_v1 WHERE kind='packet' OR (kind='rule' AND direction IN ('forward','reply'))
+       GROUP BY src,dst,sport,dport,proto,direction='reply',splitByChar('|',flow_id)[7]
+       HAVING countIf(kind='packet')=1 AND countIf(kind='rule')=1)
+      GROUP BY proto""")
+    print("Kernel timestamps",stamps)
     assert int(gaps[0]["mismatches"]) == 0
     sequence = query("""SELECT count() AS n, uniqExact(event_id) AS ids,
         min(toUInt64(splitByString('-p-',event_id)[2])) AS first_id,

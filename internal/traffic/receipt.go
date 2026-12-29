@@ -10,6 +10,7 @@ import (
 
 // Receipt describes one confirmed INSERT flight, not all packets since boot.
 type Receipt struct {
+	Checks     int    `json:"checks"`
 	Rows       int    `json:"rows"`
 	Rules      int    `json:"rules"`
 	VPP        int    `json:"vpp"`
@@ -185,7 +186,8 @@ func (c *ClickHouse) InsertParallel(ctx context.Context, b Bulk) error {
 		receipt.Reply += v.Reply
 	}
 	if decisions.count > 0 {
-		if err := c.verifyDecisions(ctx, &decisions); err != nil {
+		receipt.Checks, err = c.verifyFlight(ctx, &decisions, b.Protected)
+		if err != nil {
 			if b.Protected && w.pendingReplay {
 				w.uncertain = &key
 				w.pending = nil

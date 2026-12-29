@@ -12,15 +12,47 @@ import (
 // Traffic enters Linux on lan0/wan0. No command connects the PCI ports to
 // each other. Linux remains the only owner of the primary firewall policy.
 type InlineHardware struct {
-	Workers []int       `json:"workers"`
-	LAN     EgressRules `json:"lan"`
-	WAN     EgressRules `json:"wan"`
+	RXQueues int         `json:"rx_queues,omitempty"`
+	Buffers  int         `json:"buffers_per_numa,omitempty"`
+	Workers  []int       `json:"workers"`
+	LAN      EgressRules `json:"lan"`
+	WAN      EgressRules `json:"wan"`
 }
 
+func (h *InlineHardware) queues() int {
+	if h.RXQueues == 0 {
+		return len(h.Workers)
+	}
+	return h.RXQueues
+}
+func (h *InlineHardware) buffers() int {
+	if h.Buffers == 0 {
+		b := 32768
+		for b < 524288 && b < h.queues()*4096 {
+			b *= 2
+		}
+		return b
+	}
+	return h.Buffers
+}
+func (h *InlineHardware) validateResources() error {
+	n := len(h.Workers)
+	if n < 1 || n > 32 || h.queues() < n || h.queues() > 64 || h.queues()%n != 0 {
+		return fmt.Errorf("число RX-очередей должно быть кратно числу потоков и не превышать 64")
+	}
+	b := h.buffers()
+	if b < 32768 || b > 524288 || b&(b-1) != 0 || b < h.queues()*4096 {
+		return fmt.Errorf("число буферов NUMA должно быть степенью двойки от 32768 до 524288, минимум 4096 на пару очередей")
+	}
+	return nil
+}
 func (c Config) fabricPlan() (Plan, error) {
 	h := c.Inline
 	if h == nil || len(h.Workers) < 1 || len(h.Workers) > 32 || c.Mirror || len(c.Routes) != 0 || c.Inside != "" || c.Outside != "" {
 		return Plan{}, fmt.Errorf("dpdk-inline требует рабочие CPU и обе выходные ACL. Адреса и маршруты остаются в Linux")
+	}
+	if err := h.validateResources(); err != nil {
+		return Plan{}, err
 	}
 	if !c.Policy.PacketAudit || len(c.Policy.Rules) != 0 || len(c.Policy.NAT) != 0 || len(c.Policy.AddressGroups) != 0 || len(c.Policy.ServiceGroups) != 0 || c.Policy.SecurityFeed != nil || c.Policy.Quarantine != nil {
 		return Plan{}, fmt.Errorf("выберите строгий аудит. Основные правила задаются только в МСЭ Linux")
@@ -48,9 +80,10 @@ func (c Config) fabricPlan() (Plan, error) {
 	var startup strings.Builder
 	fmt.Fprintf(&startup, "unix { nodaemon cli-listen %s runtime-dir %s }\n", Socket, Dir)
 	fmt.Fprintf(&startup, "cpu { main-core %d corelist-workers %s }\n", c.CPU, workerList(h.Workers))
-	startup.WriteString("buffers { buffers-per-numa 32768 page-size 2M }\nplugins { plugin default { disable } plugin dpdk_plugin.so { enable } plugin af_packet_plugin.so { enable } plugin acl_plugin.so { enable } plugin gfw_audit_plugin.so { enable } }\ndpdk {")
+	fmt.Fprintf(&startup, "buffers { buffers-per-numa %d page-size 2M }", h.buffers())
+	startup.WriteString("\nplugins { plugin default { disable } plugin dpdk_plugin.so { enable } plugin af_packet_plugin.so { enable } plugin acl_plugin.so { enable } plugin gfw_audit_plugin.so { enable } }\ndpdk {")
 	for i, id := range c.PCI {
-		fmt.Fprintf(&startup, " dev %s { name gfw%d num-rx-queues %d num-tx-queues %d }", id, i, len(h.Workers), len(h.Workers))
+		fmt.Fprintf(&startup, " dev %s { name gfw%d num-rx-queues %d num-tx-queues %d }", id, i, h.queues(), len(h.Workers))
 	}
 	startup.WriteString(" }\n")
 	p.Startup = startup.String()
@@ -69,8 +102,8 @@ func (c Config) fabricPlan() (Plan, error) {
 		p.Bindings = append(p.Bindings, step)
 	}
 	for _, port := range p.Ports {
-		for worker := range h.Workers {
-			p.Commands = append(p.Commands, fmt.Sprintf("set interface rx-placement %s queue %d worker %d", port, worker, worker))
+		for queue := range h.queues() {
+			p.Commands = append(p.Commands, fmt.Sprintf("set interface rx-placement %s queue %d worker %d", port, queue, queue%len(h.Workers)))
 		}
 	}
 	p.Commands = append(p.Commands, "gfw audit gfw1 gfw0")
@@ -111,6 +144,9 @@ func (a Inventory) checkFabric(c Config) error {
 	if !a.CPU.Active || len(a.CPU.Panel) == 0 || c.Inline == nil {
 		return fmt.Errorf("резерв CPU панели не подтверждён")
 	}
+	if err := c.Inline.validateResources(); err != nil {
+		return err
+	}
 	numa := ""
 	for _, pci := range c.PCI {
 		for _, d := range a.Adapters {
@@ -126,8 +162,9 @@ func (a Inventory) checkFabric(c Config) error {
 		if n.Name != "node"+numa {
 			continue
 		}
-		if n.Free2M < 256 {
-			return fmt.Errorf("нужно не менее 256 свободных HugePages по 2 МиБ на %s", n.Name)
+		need := 256 + (c.Inline.buffers()-32768)/512
+		if int(n.Free2M) < need {
+			return fmt.Errorf("нужно не менее %d свободных HugePages по 2 МиБ на %s", need, n.Name)
 		}
 		for _, id := range append([]int{c.CPU}, c.Inline.Workers...) {
 			if err := a.CheckCPU(id); err != nil {

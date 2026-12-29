@@ -14,6 +14,7 @@ type WorkerStats struct {
 	Denied uint64 `json:"denied"`
 }
 type AuditStats struct {
+	Rebinds       uint64              `json:"rebinds"`
 	WorkerDetails map[int]WorkerStats `json:"worker_details,omitempty"`
 	VPPDenied     uint64              `json:"vpp_denied"`
 	Workers       map[int]uint64      `json:"workers,omitempty"`
@@ -29,6 +30,7 @@ type AuditStats struct {
 	KernelDrops   uint64              `json:"kernel_drops"`
 }
 type auditState struct {
+	rebinds                                    atomic.Uint64
 	vppDenied                                  atomic.Uint64
 	workers, lan, denied                       [33]atomic.Uint64
 	commitMu                                   sync.Mutex
@@ -41,6 +43,7 @@ type auditState struct {
 
 func (c *Collector) SetAuditReady(ready bool) { c.audit.ready.Store(ready) }
 func (c *Collector) AuditReady() bool         { return c != nil && c.audit.ready.Load() }
+func (c *Collector) AuditRebound()            { c.audit.rebinds.Add(1) }
 func (c *Collector) AuditError()              { c.audit.errors.Add(1) }
 func (c *Collector) AuditRejected()           { c.audit.rejected.Add(1) }
 func (c *Collector) AuditDrops(n uint64)      { c.audit.drops.Add(n) }
@@ -59,7 +62,7 @@ func (c *Collector) PacketAuditStats() AuditStats {
 			details[i] = WorkerStats{LAN: lan, WAN: n - lan, Denied: min(n, a.denied[i].Load())}
 		}
 	}
-	return AuditStats{WorkerDetails: details, Workers: workers, VPPDenied: a.vppDenied.Load(), VPPEgress: a.vppCommitted.Load(), VPPErrors: a.vppErrors.Load(), Ready: a.ready.Load(), Committed: a.committed.Load(), Rejected: a.rejected.Load(), Errors: a.errors.Load(), KernelDrops: a.drops.Load(), Original: a.original.Load(), Reply: a.reply.Load(), Batches: a.batches.Load()}
+	return AuditStats{Rebinds: a.rebinds.Load(), WorkerDetails: details, Workers: workers, VPPDenied: a.vppDenied.Load(), VPPEgress: a.vppCommitted.Load(), VPPErrors: a.vppErrors.Load(), Ready: a.ready.Load(), Committed: a.committed.Load(), Rejected: a.rejected.Load(), Errors: a.errors.Load(), KernelDrops: a.drops.Load(), Original: a.original.Load(), Reply: a.reply.Load(), Batches: a.batches.Load()}
 }
 func (c *Collector) CommitPackets(ctx context.Context, batch []Event) error {
 	if len(batch) == 0 {

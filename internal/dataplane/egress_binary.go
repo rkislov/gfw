@@ -14,14 +14,18 @@ func (a *PortACL) policyImage() ([]byte, error) {
 	if len(a.entries) == 0 || len(a.entries) > maxEntries+3 {
 		return nil, fmt.Errorf("пустая или слишком большая ACL GFW")
 	}
-	data := make([]byte, 8+entrySize*len(a.entries))
-	copy(data, "GFW1")
+	width, version := entrySize, "GFW1"
+	if len(a.schedules) > 0 {
+		width, version = 128, "GFW2"
+	}
+	data := make([]byte, 8+width*len(a.entries))
+	copy(data, version)
 	binary.BigEndian.PutUint32(data[4:], uint32(len(a.entries)))
 	for i, e := range a.entries {
 		if !aclID.MatchString(e.id) || e.src.Addr().BitLen() != e.dst.Addr().BitLen() || e.action != "accept" && e.action != "drop" {
 			return nil, fmt.Errorf("некорректная запись ACL %d", i)
 		}
-		row := data[8+i*entrySize:][:entrySize]
+		row := data[8+i*width:][:width]
 		row[0] = 4
 		if e.src.Addr().Is6() {
 			row[0] = 6
@@ -33,7 +37,25 @@ func (a *PortACL) policyImage() ([]byte, error) {
 		binary.BigEndian.PutUint16(row[6:], e.port)
 		copy(row[8:24], e.src.Addr().AsSlice())
 		copy(row[24:40], e.dst.Addr().AsSlice())
-		copy(row[40:], e.id)
+		copy(row[40:104], e.id)
+		if s, ok := a.schedules[e.id]; ok {
+			if len(s.Days) == 0 {
+				row[5] = 127
+			}
+			for _, d := range s.Days {
+				row[5] |= 1 << d
+			}
+			binary.BigEndian.PutUint16(row[104:], uint16(s.StartMinute))
+			binary.BigEndian.PutUint16(row[106:], uint16(s.EndMinute))
+			if s.NotBefore != nil {
+				binary.BigEndian.PutUint64(row[108:], uint64(s.NotBefore.Unix()))
+			}
+			until := uint64(1<<63 - 1)
+			if s.Expires != nil {
+				until = uint64(s.Expires.Unix())
+			}
+			binary.BigEndian.PutUint64(row[116:], until)
+		}
 	}
 	return data, nil
 }
