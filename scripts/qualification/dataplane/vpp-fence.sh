@@ -58,7 +58,7 @@ PY
 if probe;then echo "forwarded without agent"; exit 1;fi
 ctl show errors |grep 'GFW audit unavailable'
 python3 -I - <<'PY' &
-import socket, time
+import socket, time, mmap, os, struct, array
 s = socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET)
 s.bind('/run/gfw-agent/vpp-audit/vpp.sock')
 s.listen()
@@ -68,13 +68,26 @@ s.settimeout(8)
 for action,expected in [("no",(0,)),("timeout",(0,)),("slow",(0,1))]:
     with s.accept()[0] as c:
         c.settimeout(4)
+        hello=c.recv(9)
+        assert len(hello)==8 and hello[:7]==b'GFWring'
+        fd=os.memfd_create('test')
+        os.ftruncate(fd,4*32768)
+        ring=mmap.mmap(fd,4*32768)
+        c.sendmsg([bytes([1])],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[fd]))])
+        os.close(fd)
+        expected_seq=0
         for side in expected:
             while True:
-                data = c.recv(32769)
+                desc=c.recv(9)
+                seq,length=struct.unpack("!II",desc)
+                expected_seq+=1
+                assert seq==expected_seq and 0<length<=32768
+                off=((seq-1)%4)*32768
+                data=ring[off:off+length]
                 assert data and len(data) % 128 == 0
                 ipv4 = [data[i:i+4] for i in range(0,len(data),128) if data[i+2]==4]
                 if ipv4: break
-                c.send(b'\x01')
+                c.send(desc)
             assert ipv4 == [bytes((3,side,4,17))]
             if action == "timeout":
                 c.settimeout(6)
@@ -82,7 +95,7 @@ for action,expected in [("no",(0,)),("timeout",(0,)),("slow",(0,1))]:
                 continue
             if action == "slow" and side == 0:
                 time.sleep(1.25)
-            c.send(bytes([int(action=="slow")]))
+            c.send(desc if action=="slow" else bytes(8))
 PY
 worker=$!
 sleep .15

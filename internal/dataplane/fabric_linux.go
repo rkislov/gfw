@@ -148,6 +148,11 @@ func attachFabric(ctx context.Context, p Plan) error {
 			}
 		}
 	}
+	if p.ReturnOnly != "" {
+		if out, e := ctl(ctx, "gfw return-only "+p.ReturnOnly); e != nil || out != "GFW return "+p.ReturnOnly {
+			return fmt.Errorf("VPP не включил проверку ответного трафика")
+		}
+	}
 	if len(p.Bindings) == 2 {
 		if err := checkModule(ctx, expectedModule(p)); err != nil {
 			return err
@@ -163,19 +168,24 @@ func attachFabric(ctx context.Context, p Plan) error {
 
 // Only dpdk-inline has two physical egress policies. Verify before
 // activation and during service, including after the operator confirms it.
-type moduleState struct{ counts, images string }
+type moduleState struct{ counts, images, guard string }
 
 func expectedModule(p Plan) moduleState {
 	if len(p.Bindings) != 2 || len(p.Bindings[0].image) == 0 || len(p.Bindings[1].image) == 0 {
 		return moduleState{}
 	}
 	wan, lan := p.Bindings[1].image, p.Bindings[0].image
-	return moduleState{counts: fmt.Sprintf("GFW audit wan %d lan %d", imageCount(wan), imageCount(lan)), images: moduleImages(wan, lan)}
+	return moduleState{guard: p.ReturnOnly, counts: fmt.Sprintf("GFW audit wan %d lan %d", imageCount(wan), imageCount(lan)), images: moduleImages(wan, lan)}
 }
 
 func checkModule(ctx context.Context, want moduleState) error {
 	if want.images == "" {
 		return fmt.Errorf("неполная политика выходного аудита VPP")
+	}
+	if want.guard != "" {
+		if out, e := ctl(ctx, "show gfw audit return-only"); e != nil || out != "GFW return "+want.guard {
+			return fmt.Errorf("VPP не подтвердил проверку ответного трафика")
+		}
 	}
 	out, err := ctl(ctx, "show gfw audit")
 	if err != nil || out != want.counts {

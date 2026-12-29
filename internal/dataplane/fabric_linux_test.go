@@ -165,6 +165,9 @@ func TestFabricParity(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctlOK("set interface state host-fast0 up", "")
+	ctlOK("gfw return-only lan", "GFW return lan")
+	ctlOK("show gfw audit return-only", "GFW return lan")
+	run("ip", "netns", "exec", "a", "python3", "-I", "/lab/fabric.py", "unsolicited")
 	check("GFW module")
 	ctlOK("show gfw audit images", moduleImages(image, nil))
 	ctlOK("show gfw audit", fmt.Sprintf("GFW audit wan %d lan 0", imageCount(image)))
@@ -174,7 +177,7 @@ func TestFabricParity(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("VPP")
-	if st := c.PacketAuditStats(); st.VPPEgress == 0 || st.VPPErrors != 0 {
+	if st := c.PacketAuditStats(); st.VPPEgress == 0 || st.RingFrames == 0 || st.RingRows != st.VPPEgress+st.VPPDenied || st.VPPErrors != 0 {
 		t.Fatal(st)
 	}
 }

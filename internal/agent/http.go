@@ -231,6 +231,23 @@ func Handler(m *Manager) http.Handler {
 			jsonResponse(w, 200, []ids.Alert{})
 			return
 		}
+		if r.URL.Query().Has("at_ms") {
+			query, e := ids.ParsePacketQuery(r.URL.Query())
+			if e != nil {
+				jsonResponse(w, 400, map[string]string{"error": e.Error()})
+				return
+			}
+			source, ok := m.ids.(interface {
+				PacketAlerts(ids.PacketQuery) ([]ids.Alert, error)
+			})
+			if !ok {
+				jsonResponse(w, 503, map[string]string{"error": "Поиск по пакету недоступен"})
+				return
+			}
+			v, e := source.PacketAlerts(query)
+			call(w, v, e)
+			return
+		}
 		if raw := r.URL.Query().Get("after"); raw != "" {
 			after, err := strconv.ParseInt(raw, 10, 64)
 			if err != nil || after < 0 || r.URL.Query().Has("before") {

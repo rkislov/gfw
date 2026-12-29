@@ -177,6 +177,7 @@ const performanceView = (() => {
   $('logout').addEventListener('click',()=>{
     dpProfile.oninput();
     $('dp-policy').value=$('dp-policy').defaultValue;
+    $('dp-return').value='';
     for(const id of ['dp-lan','dp-wan','dp-workers','dp-queues','dp-buffers']) $(id).value=$(id).defaultValue;
     dpZones.forEach(el=>el.replaceChildren());
   });
@@ -190,7 +191,7 @@ const performanceView = (() => {
       const payload=JSON.stringify(inline?{
         ...common,pci:text('pci').split(/\s+/),
         policy:{stateful:true,packet_audit:true,default_input:'drop',default_forward:'drop',zones:JSON.parse($('dp-policy').defaultValue).zones.map(z=>({...z,interfaces:[]})),rules:[]},
-        inline:{rx_queues:Number(text('queues')),buffers_per_numa:Number(text('buffers')),workers:text('workers').split(/\s+/).map(Number),lan:JSON.parse(text('lan')),wan:JSON.parse(text('wan'))}
+        inline:{return_only:text('return'),rx_queues:Number(text('queues')),buffers_per_numa:Number(text('buffers')),workers:text('workers').split(/\s+/).map(Number),lan:JSON.parse(text('lan')),wan:JSON.parse(text('wan'))}
       }:{...common,inside:text('in'),outside:text('out'),
         pci:text('mode')==='dpdk'?text('pci').split(/\s+/):[],mirror:$('dp-mirror').checked,
         routes:text('routes').split('\n').filter(Boolean).map(row=>{
@@ -202,7 +203,7 @@ const performanceView = (() => {
       const plan=await api('/sysctl/dataplane/preview',{method:'POST',body:payload});
       if(dpJSON!==payload)return;
       $('dp-plan').textContent=[plan.startup,...(plan.interfaces||[]),...plan.commands,
-        ...(plan.Bindings||[]).flatMap(b=>[b.Create,b.Attach]),...(plan.Activate||[])].join('\n');
+        ...(plan.Bindings||[]).flatMap(b=>[b.Create,b.Attach]),...(plan.return_only?['gfw return-only '+plan.return_only]:[]),...(plan.Activate||[])].join('\n');
       $('dp-save').disabled=false;
     }catch(e){$('dp-plan').textContent=e.message;}
   };
@@ -311,6 +312,16 @@ const performanceView = (() => {
       card('Очередь ClickHouse',number(state.agent.queued),'Запись / подтверждение в секунду · '+number(state.agent.write_rate)+' / '+number(state.agent.ack_rate));
       card('Отказы и потери',number(a.rejected)+' / '+number(a.kernel_drops),'Отказы записи / потери NFQUEUE с запуска');
       card('Выход VPP',number(a.vpp_egress),'Запреты ACL / ошибки аудита · '+number(a.vpp_denied)+' / '+number(a.vpp_errors));
+      if(a.ring_frames)card('Общая память VPP',number(a.ring_rows)+' событий',number(a.ring_frames)+' блоков подтверждено на диске');
+      if(state.sample){
+        const {state:status,run,check,path,at_ms}=state.sample;
+        const verdict={paired:'Пакеты и правила совпали',errors:'Есть ошибки сбора',mismatch:'Есть расхождения',uncertain:'Есть неоднозначные связи',idle:'Нет наблюдений',pending:'Ожидание выгрузки',unavailable:'Сверка недоступна'};
+        const stale=Date.now()-at_ms>90000||run&&run!==state.agent.run;
+        const details=[new Date(at_ms).toLocaleTimeString('ru')];
+        if(check)details.push('ID '+number(check.ids)+' · пропуски / повторы '+number(check.missing)+' / '+number(check.duplicates));
+        if(path)details.push('По метке ядра '+number(path.kernel_pairs)+' из '+number(path.packets)+' · L7 '+number(path.l7)+' · VPP '+number(path.vpp));
+        card('Автосверка диапазона',stale?'Данные устарели':verdict[status]||'Нет данных',details.join(' · '));
+      }
       card('Ошибки NFQUEUE / переподключения',number(a.errors)+' / '+number(a.rebinds??0),'С запуска обработчика');
       if(state.receipt)card('Последняя сверка',number(state.receipt.rows)+' соб.',number(state.receipt.checks??1)+' проверок · '+number(state.receipt.duration_ms)+' мс');
       const rows=Object.entries(a.worker_details||{}).map(([id,d])=>[id,number(d.lan),number(d.wan),number(d.denied)]);

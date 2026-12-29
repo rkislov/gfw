@@ -32,6 +32,7 @@ type Route struct {
 	Via    string `json:"via"`
 }
 type Plan struct {
+	ReturnOnly string    `json:"return_only,omitempty"`
 	Bindings   []ACLStep `json:",omitempty"`
 	Activate   []string  `json:",omitempty"`
 	Startup    string    `json:"startup"`

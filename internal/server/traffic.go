@@ -21,6 +21,7 @@ import (
 const ackError = "ClickHouse принял события. Агент не подтвердил удаление партии из очереди."
 
 type trafficManager struct {
+	sample     *auditSample
 	geoMu      sync.Mutex // Serializes GeoIP activation and destination changes. Acquire before mu.
 	geo        geoState
 	geoRunning bool
@@ -90,6 +91,7 @@ func (s *Server) trafficStatus(w http.ResponseWriter, r *http.Request) {
 	if m.client != nil {
 		receipt = m.client.LastReceipt()
 	}
+	sample := m.sample
 	pending, failures := m.pendingID != "", m.ackFailures
 	conf, reason, last, ready := m.config, m.lastError, m.lastWrite, m.initialized
 	m.mu.Unlock()
@@ -105,7 +107,7 @@ func (s *Server) trafficStatus(w http.ResponseWriter, r *http.Request) {
 	} else {
 		agentError = "Linux-агент не подключён"
 	}
-	respond(w, 200, map[string]any{"receipt": receipt, "config": conf, "error": reason, "last_write": last, "ready": ready, "ack_pending": pending, "ack_failures": failures, "agent": agent, "agent_error": agentError})
+	respond(w, 200, map[string]any{"sample": sample, "receipt": receipt, "config": conf, "error": reason, "last_write": last, "ready": ready, "ack_pending": pending, "ack_failures": failures, "agent": agent, "agent_error": agentError})
 }
 
 func (s *Server) trafficConfig(w http.ResponseWriter, r *http.Request) {
@@ -161,6 +163,7 @@ func (s *Server) trafficConfig(w http.ResponseWriter, r *http.Request) {
 	m.pendingID = ""
 	m.ackFailures = 0
 	m.config = conf
+	m.sample = nil
 	old := m.client
 	m.client = nil
 	m.initialized = false
@@ -300,6 +303,10 @@ func (s *Server) RunTraffic(ctx context.Context) {
 		m.mu.Unlock()
 		c.Close()
 	}()
+	watchCtx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); s.watchTraffic(watchCtx) }()
+	defer func() { stop(); <-done }()
 	// Drain large backlogs immediately. Coalesce smaller inserts between polls.
 	timer := time.NewTimer(0)
 	defer timer.Stop()

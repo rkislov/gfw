@@ -293,3 +293,31 @@ func TestAuditPathDoesNotReplaceDeliveryProof(t *testing.T) {
 		})
 	}
 }
+
+func TestBackgroundPacketSample(t *testing.T) {
+	run := strings.Repeat("a", 32)
+	st := traffic.Status{Run: run, Audit: traffic.AuditStats{Ready: true}, AuditWindow: traffic.AuditWindow{First: 1, Last: 2, Original: 2, MinMS: 10000, MaxMS: 11000, Directions: "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"}}
+	noWrite := func(w http.ResponseWriter, r *http.Request) { t.Error("unexpected write"); w.WriteHeader(500) }
+	for _, pending := range []int{0, 3, 5} {
+		previous := traffic.AuditSegment{Run: run, Window: st.AuditWindow}
+		if pending == 5 {
+			st.Oldest = time.Now().UnixMilli()
+			st.AuditWindow.MaxMS = st.Oldest
+		}
+		st.Queued = pending
+		s := deliveryWithStatus(t, func(w http.ResponseWriter, r *http.Request) {
+			if pending == 3 {
+				t.Error("queried unconfirmed rows")
+			}
+			if r.URL.Query().Get("param_prefix") == run+"-p-" {
+				io.WriteString(w, `{"rows":2,"ids":2,"original":2}`)
+				return
+			}
+			io.WriteString(w, `{"packets":2,"rules":2,"kernel_pairs":2}`)
+		}, noWrite, noWrite, st)
+		sample := s.sampleTraffic(t.Context(), s.traffic.client, &previous)
+		if pending != 3 && sample.State != "paired" || pending == 3 && sample.State != "pending" {
+			t.Fatalf("%+v %+v", sample, sample.Check)
+		}
+	}
+}

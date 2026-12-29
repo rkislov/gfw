@@ -449,6 +449,15 @@ func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, 
 	if audit {
 		blocks = encodeLanes(batch, c.workerWAL && batch[0].Kind == "vpp")
 	}
+	var staged stagedWorkers
+	if c.workerWAL && batch[0].Kind == "vpp" {
+		var err error
+		staged, err = c.prepareWorkers(ctx, blocks)
+		if err != nil {
+			return err
+		}
+		defer staged.cleanup()
+	}
 	var payloadBytes int64
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -523,7 +532,7 @@ func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, 
 				}
 			}
 		}()
-		if err = c.stageWorkers(ctx, tx, blocks, last); err != nil {
+		if err = c.publishWorkers(ctx, tx, blocks, last, staged); err != nil {
 			return err
 		}
 	} else if c.segmented && (audit || durable && c.workerWAL) && written >= 512 {

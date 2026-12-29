@@ -8,6 +8,8 @@ const (
 )
 
 type Event struct {
+	PacketID             string `json:"packet_id,omitempty"` // query-only, never an ACK key
+	PacketCandidate      string `json:"packet_candidate,omitempty"`
 	sessionStart         bool
 	worker               uint8   // VPP producer, local WAL routing only
 	KernelUS             int64   `json:"kernel_us,omitempty"`

@@ -61,6 +61,27 @@ func nativeInput(b Bulk) (proto.Input, error) {
 	if b.Count <= 0 || b.Count > BulkSize || len(b.Body) > BulkBytes {
 		return nil, errRow
 	}
+	// Reserve bounded column storage once per part, without retaining
+	// addresses or other customer data in a process-wide pool.
+	n := b.Count
+	for _, col := range []*proto.ColStr{&event, &device, &boot, &ns, &flow, &src, &dst, &rs, &rd, &rule} {
+		col.Pos = make([]proto.Position, 0, n)
+	}
+	// Estimate the common case only. Untrusted string lengths never
+	// determine a capacity before validation.
+	event.Buf = make([]byte, 0, n*48)
+	device.Buf = make([]byte, 0, n*32)
+	boot.Buf = make([]byte, 0, n*36)
+	ns.Buf = make([]byte, 0, n*16)
+	flow.Buf = make([]byte, 0, n*64)
+	src.Buf = make([]byte, 0, n*16)
+	dst.Buf = make([]byte, 0, n*16)
+	for _, col := range []*proto.ColUInt16{&zone, &sp, &dp, &rsp, &rdp} {
+		*col = make(proto.ColUInt16, 0, n)
+	}
+	at, rev = make(proto.ColInt64, 0, n), make(proto.ColInt64, 0, n)
+	in, out = make(proto.ColUInt32, 0, n), make(proto.ColUInt32, 0, n)
+	protocol, nat = make(proto.ColUInt8, 0, n), make(proto.ColBool, 0, n)
 	for range b.Count {
 		e, next, err := readRow(b.Body)
 		if err != nil {

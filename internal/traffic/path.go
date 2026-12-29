@@ -10,6 +10,8 @@ import (
 // Fingerprints are observations, never ACK identities. Count neighbouring
 // packets too, so a collision across a segment boundary remains ambiguous.
 type PathReport struct {
+	FlowCandidates uint64 `json:"flow_candidates"`
+	FlowConflicts  uint64 `json:"flow_conflicts"`
 	StampMismatch  uint64 `json:"stamp_mismatch"`
 	KernelPairs    uint64 `json:"kernel_pairs"`
 	NAT            uint64 `json:"nat"`
@@ -42,6 +44,8 @@ func (c *ClickHouse) CheckPath(ctx context.Context, run string, w AuditWindow) (
  sumIf(paired,tagged) AS rules,
  sumIf(stamped,tagged) AS kernel_pairs,
  sumIf(changed,tagged) AS stamp_mismatch,
+ sumIf(candidates,tagged) AS flow_candidates,
+ sumIf(conflicts,tagged) AS flow_conflicts,
  sumIf(n,unique_path AND total_nat>0) AS nat,
  sumIf(deficit,tagged) AS rule_deficit,
  sumIf(surplus,tagged) AS rule_surplus,
@@ -59,6 +63,8 @@ func (c *ClickHouse) CheckPath(ctx context.Context, run string, w AuditWindow) (
  sumIf(target,np=1 AND nr=1 AND pr=rr AND NOT conflict) + sumIf(same_stamp,np>1 OR nr>1) AS paired,
  sum(same_stamp) AS stamped,
  sumIf(target,np=1 AND nr=1 AND pr=rr AND conflict) AS changed,
+ sumIf(target,np=1 AND nr=1 AND pr=rr AND conflict AND pf!='' AND pf=rf) AS candidates,
+ sumIf(target,np=1 AND nr=1 AND pr=rr AND pf!='' AND rf!='' AND pf!=rf) AS conflicts,
  sumIf(if(np>nr,np-nr,0),target>0 AND target=np) AS deficit,
  sumIf(if(nr>np,nr-np,0),target>0 AND target=np) AS surplus,
  sumIf(target,np=1 AND nr=1 AND pr!=rr) AS reversed,
@@ -66,12 +72,14 @@ func (c *ClickHouse) CheckPath(ctx context.Context, run string, w AuditWindow) (
  sumIf(target-same_stamp,np>1 OR nr>1 OR (np=1 AND nr=1 AND pr=rr AND conflict)) AS uncertain
  FROM (
  SELECT tag,proto,sum(is_target) AS target,sum(packets_at) AS np,sum(rules_at) AS nr,
- sum(packet_reply) AS pr,sum(rule_reply) AS rr,sum(l7_at) AS nl,sum(vpp_at) AS nv,sum(nat_at) AS nn,
+ max(pflow) AS pf,max(rflow) AS rf,sum(packet_reply) AS pr,sum(rule_reply) AS rr,sum(l7_at) AS nl,sum(vpp_at) AS nv,sum(nat_at) AS nn,
  sumIf(is_target,stamp>0 AND packets_at=1 AND rules_at=1 AND packet_reply=rule_reply) AS same_stamp,
  (maxIf(stamp,packets_at>0)>0 AND maxIf(stamp,rules_at>0)>0 AND maxIf(stamp,packets_at>0)!=maxIf(stamp,rules_at>0)) AS conflict
  FROM (
  SELECT splitByChar('|',flow_id)[7] AS tag,proto,src,dst,sport,dport,toUInt64OrZero(splitByChar('|',flow_id)[8]) AS stamp,
  countIf(kind='packet' AND startsWith(event_id,concat({run:String},'p-')) AND toUInt64OrZero(substring(event_id,36)) BETWEEN {low:UInt64} AND {high:UInt64}) AS is_target,
+ maxIf(splitByChar('|',flow_id)[1],kind='packet') AS pflow,
+ maxIf(splitByChar('|',flow_id)[1],kind='rule' AND direction!='nat') AS rflow,
  countIf(kind='packet') AS packets_at,countIf(kind='packet' AND direction='reply') AS packet_reply,
  countIf(kind='rule' AND direction!='nat') AS rules_at,countIf(kind='rule' AND direction='reply') AS rule_reply,countIf(kind='rule' AND direction='nat') AS nat_at,
  countIf(kind='l7') AS l7_at,countIf(kind='vpp') AS vpp_at

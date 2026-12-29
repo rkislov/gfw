@@ -50,6 +50,7 @@ const fileBytes = "(SELECT bytes FROM packet_allocation WHERE id=1)"
 
 func segmentCharge(size int64) int64 { return (size + 4095) &^ 4095 }
 
+var stagedName = regexp.MustCompile("^gfw-stage-[0-9]+$")
 var segmentName = regexp.MustCompile("^packet-[0-9]{20}\\.wal$")
 
 func segmentPath(dir string, tail int64) string {
@@ -96,7 +97,7 @@ func (c *Collector) initFiles(dir string) error {
 	}
 	// A crash before publishing a transaction or after an ACK leaves an orphan.
 	for _, f := range files {
-		if f.Type().IsRegular() && segmentName.MatchString(f.Name()) && !keep[f.Name()] {
+		if f.Type().IsRegular() && (segmentName.MatchString(f.Name()) || stagedName.MatchString(f.Name())) && !keep[f.Name()] {
 			if err = os.Remove(filepath.Join(dir, f.Name())); err != nil {
 				return err
 			}
@@ -154,17 +155,26 @@ func (c *Collector) writeSegment(ctx context.Context, blocks []walBlock, tail, s
 			os.Remove(path)
 		}
 	}()
-	if err = reserveSegment(f, size); err != nil {
+	if err = syncSegment(ctx, f, blocks, size); err != nil {
+		return err
+	}
+	referenceSegment(blocks, tail)
+	return nil
+}
+
+func syncSegment(ctx context.Context, f *os.File, blocks []walBlock, size int64) error {
+	if err := reserveSegment(f, size); err != nil {
 		return errors.Join(err, f.Close())
 	}
 	// Disjoint extents may complete out of order. Publish their references
 	// in the original order only after all writes succeeded.
-	if err = writeExtents(ctx, f, blocks); err != nil {
+	if err := writeExtents(ctx, f, blocks); err != nil {
 		return errors.Join(err, f.Close())
 	}
-	if err = errors.Join(f.Sync(), f.Close()); err != nil {
-		return err
-	}
+	return errors.Join(f.Sync(), f.Close())
+}
+
+func referenceSegment(blocks []walBlock, tail int64) {
 	var off uint64
 	for i, b := range blocks {
 		ref := []byte{2}
@@ -175,7 +185,6 @@ func (c *Collector) writeSegment(ctx context.Context, blocks []walBlock, tail, s
 		blocks[i].data = ref
 		off += uint64(len(b.data))
 	}
-	return nil
 }
 
 func (c *Collector) syncDir() error {
@@ -263,51 +272,94 @@ func writeExtents(ctx context.Context, w io.WriterAt, blocks []walBlock) error {
 	return errors.Join(errs...)
 }
 
-// No goroutine accesses the SQLite transaction. Each lane gets a separate
-// file named by its FIFO tail, so prefix ACKs can reclaim lanes independently.
-func (c *Collector) stageWorkers(ctx context.Context, tx *sql.Tx, blocks []walBlock, last int64) error {
-	if len(blocks) == 0 || len(blocks) > 33 {
-		return errRow
+// workers is a staging area, never a second ACK cursor. The exclusive
+// collector lock spans staging, publication and crash recovery. Slow data
+// fsyncs do not occupy SQLite's only writer or stall another packet source.
+type stagedWorkers struct {
+	paths  []string
+	charge int64
+}
+
+func (s stagedWorkers) cleanup() {
+	for _, p := range s.paths {
+		if p != "" {
+			os.Remove(p)
+		}
 	}
-	tails := make([]int64, len(blocks))
-	var size int64
-	for i, b := range blocks {
-		last += int64(b.count)
-		tails[i] = last
-		size += segmentCharge(int64(len(b.data)))
+}
+
+const fitsWorkers = "SELECT page_count*page_size+" + fileBytes + "+? <= limit_mib*1048576 FROM pragma_page_count,pragma_page_size,queue_disk WHERE id=1"
+
+func (c *Collector) prepareWorkers(ctx context.Context, blocks []walBlock) (stagedWorkers, error) {
+	var s stagedWorkers
+	if len(blocks) == 0 || len(blocks) > 33 {
+		return s, errRow
+	}
+	for _, b := range blocks {
+		s.charge += segmentCharge(int64(len(b.data)))
 	}
 	var fits bool
-	if err := tx.QueryRowContext(ctx, "SELECT page_count*page_size+"+fileBytes+"+? <= limit_mib*1048576 FROM pragma_page_count,pragma_page_size,queue_disk WHERE id=1", size).Scan(&fits); err != nil {
-		return err
+	if err := c.reader.QueryRowContext(ctx, fitsWorkers, s.charge).Scan(&fits); err != nil {
+		return s, err
 	}
 	if !fits {
-		return errDiskLimit
+		return s, errDiskLimit
 	}
-	for i, tail := range tails {
-		b := blocks[i]
-		if _, err := tx.ExecContext(ctx, "INSERT INTO packet_workers VALUES(?,?,?,?)", tail, b.worker, b.count, segmentCharge(int64(len(b.data)))); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO packet_files VALUES(?,?)", tail, len(blocks[i].data)); err != nil {
-			return err
-		}
-	}
+	s.paths = make([]string, len(blocks))
 	errs := make([]error, len(blocks))
 	var wg sync.WaitGroup
 	width := min(len(blocks), runtime.GOMAXPROCS(0), 4)
 	for lane := range width {
 		wg.Go(func() {
 			for i := lane; i < len(blocks); i += width {
-				errs[i] = c.writeSegment(ctx, blocks[i:i+1], tails[i], int64(len(blocks[i].data)))
+				f, err := os.CreateTemp(c.walDir, "gfw-stage-")
+				if err != nil {
+					errs[i] = err
+					return
+				}
+				s.paths[i] = f.Name()
+				errs[i] = syncSegment(ctx, f, blocks[i:i+1], int64(len(blocks[i].data)))
 				if errs[i] != nil {
-					break
+					return
 				}
 			}
 		})
 	}
 	wg.Wait()
 	if err := errors.Join(errs...); err != nil {
+		s.cleanup()
+		return stagedWorkers{}, err
+	}
+	return s, nil
+}
+
+func (c *Collector) publishWorkers(ctx context.Context, tx *sql.Tx, blocks []walBlock, last int64, s stagedWorkers) error {
+	// Recheck the budget after acquiring the writer, including concurrent commits.
+	var fits bool
+	if err := tx.QueryRowContext(ctx, fitsWorkers, s.charge).Scan(&fits); err != nil {
 		return err
+	}
+	if !fits {
+		return errDiskLimit
+	}
+	for i, b := range blocks {
+		last += int64(b.count)
+		size := int64(len(b.data))
+		if _, err := tx.ExecContext(ctx, "INSERT INTO packet_workers VALUES(?,?,?,?)", last, b.worker, b.count, segmentCharge(size)); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO packet_files VALUES(?,?)", last, size); err != nil {
+			return err
+		}
+		// link instead of rename: never replace an existing committed segment.
+		if err := os.Link(s.paths[i], segmentPath(c.walDir, last)); err != nil {
+			return err
+		}
+		referenceSegment(blocks[i:i+1], last)
+		if err := os.Remove(s.paths[i]); err != nil {
+			return err
+		}
+		s.paths[i] = ""
 	}
 	return c.syncDir()
 }

@@ -44,6 +44,7 @@ func collectSpans(b Bulk, decisions *decisionSet) ([]span, error) {
 		seen = make(map[string]struct{}, b.Count)
 		// A protected flight verifies every row. Reuse its immutable buffer.
 		decisions.data = b.Body
+		decisions.offsets = make([]int, 1, b.Count+1)
 	}
 	var spans []span
 	var current *span
@@ -66,6 +67,7 @@ func collectSpans(b Bulk, decisions *decisionSet) ([]span, error) {
 			}
 			if b.Protected {
 				decisions.add(&e, nil)
+				decisions.offsets = append(decisions.offsets, len(decisions.data)-len(next))
 			} else {
 				decisions.add(&e, raw[:len(raw)-len(next)])
 			}
@@ -158,7 +160,11 @@ func (c *ClickHouse) InsertParallel(ctx context.Context, b Bulk) error {
 			if b.Protected {
 				w.uncertain = &key
 			}
-			if err = c.insertParts(ctx, send); err != nil {
+			var offsets []int
+			if !w.pendingReplay {
+				offsets = decisions.offsets
+			}
+			if err = c.insertIndexed(ctx, send, offsets); err != nil {
 				return err
 			}
 		}

@@ -55,7 +55,7 @@ func decodeVPP(b []byte, at int64) ([]Event, error) {
 		}
 		if r[0] >= 2 {
 			id := string(bytes.TrimRight(r[48:112], "\x00"))
-			if r[6] == 0 && id != "" || r[6] != 0 && !exportRuleID.MatchString(id) && !(r[6] == 2 && (id == "@default" || id == "@unsupported" || id == "@clock")) {
+			if r[6] == 0 && id != "" || r[6] != 0 && !exportRuleID.MatchString(id) && !(r[6] == 2 && (id == "@default" || id == "@unsupported" || id == "@clock" || id == "@state")) {
 				return nil, errRow
 			}
 			events[i].Rule = id
@@ -129,16 +129,60 @@ func (c *Collector) ServeVPP(dir string) (func(), error) {
 	return sync.OnceFunc(func() { cancel(); l.Close(); <-done }), nil
 }
 
+const ringSlot = 256 * 128
+const ringSize = 4 * ringSlot
+
+// Descriptors are big endian (sequence, byte length). Sequence zero
+// and wrap are forbidden. Never interpret a ring descriptor as legacy rows.
+func ringFrame(mem, desc []byte, seq uint32) ([]byte, error) {
+	if len(mem) != ringSize || len(desc) != 8 || seq == 0 || binary.BigEndian.Uint32(desc) != seq {
+		return nil, errRow
+	}
+	size := binary.BigEndian.Uint32(desc[4:])
+	if size == 0 || size > ringSlot || size%128 != 0 {
+		return nil, errRow
+	}
+	off := ((seq - 1) % 4) * ringSlot
+	if mem[off] != 3 {
+		return nil, errRow
+	}
+	return mem[off : off+size], nil
+}
+
 func (c *Collector) receiveVPP(ctx context.Context, conn *net.UnixConn, frames chan<- vppFrame) {
 	result := make(chan error, 1)
 	worker := -1
-	buf := make([]byte, 256*128+1)
+	buf := make([]byte, ringSlot+1)
+	var mem []byte
+	var seq uint32
+	ack := []byte{1}
 	for {
 		n, err := conn.Read(buf)
 		if err != nil {
 			return
 		}
-		events, err := decodeVPP(buf[:n], time.Now().UnixMilli())
+		data := buf[:n]
+		if worker < 0 && n == 8 && string(data[:7]) == "GFWring" && data[7] <= 32 {
+			worker = int(data[7])
+			var release func()
+			mem, release, err = offerRing(conn)
+			if err != nil {
+				c.audit.vppErrors.Add(1)
+				return
+			}
+			defer release()
+			continue
+		}
+		if mem != nil {
+			seq++
+			data, err = ringFrame(mem, data, seq)
+			if err != nil {
+				c.audit.vppErrors.Add(1)
+				return
+			}
+			ack = buf[:8]
+		}
+		events, err := decodeVPP(data, time.Now().UnixMilli())
 		if err != nil || !c.AuditReady() || worker >= 0 && worker != int(events[0].worker) {
 			c.audit.vppErrors.Add(1)
 			return
@@ -156,7 +200,7 @@ func (c *Collector) receiveVPP(ctx context.Context, conn *net.UnixConn, frames c
 			} else {
 				c.audit.vppCommitted.Add(1)
 			}
-			if buf[0] >= 2 {
+			if data[0] >= 2 {
 				if e.Direction == "lan" {
 					c.audit.lan[e.worker].Add(1)
 				}
@@ -166,7 +210,11 @@ func (c *Collector) receiveVPP(ctx context.Context, conn *net.UnixConn, frames c
 				c.audit.workers[e.worker].Add(1)
 			}
 		}
-		if _, err = conn.Write([]byte{1}); err != nil {
+		if mem != nil {
+			c.audit.ringFrames.Add(1)
+			c.audit.ringRows.Add(uint64(len(events)))
+		}
+		if n, err := conn.Write(ack); err != nil || n != len(ack) {
 			c.audit.vppErrors.Add(1)
 			return
 		}

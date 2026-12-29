@@ -325,7 +325,7 @@ func verifyPacketLookup(t *testing.T, ctx context.Context, db *ClickHouse) {
 			t.Fatal(n, len(events), err)
 		}
 		for _, e := range events {
-			if e.KernelUS != 100 || e.Kind == "packet" && e.EventID != key {
+			if e.PacketID != key || e.KernelUS != 100 || e.Kind == "packet" && e.EventID != key {
 				t.Fatal(e)
 			}
 		}
@@ -349,5 +349,21 @@ func verifyPacketLookup(t *testing.T, ctx context.Context, db *ClickHouse) {
 	if err != nil || report.StampMismatch != 1 || report.Ambiguous != 1 || report.Rules != 0 || report.RuleDeficit != 0 {
 		t.Fatal(report, err)
 	}
-	t.Log("verified repeated headers, packet lookup and ambiguous kernel timestamp")
+	run = strings.Repeat("e", 32)
+	key = run + "-p-1"
+	add("p-1", "packet", "original", 100)
+	add("1", "rule", "reply", 100)
+	add("v-1", "vpp", "wan", 0)
+	events, e := db.Search(ctx, url.Values{"hours": {"1"}, "packet_id": {key}})
+	if e != nil || len(events) != 2 {
+		t.Fatal(events, e)
+	}
+	for _, event := range events {
+		if event.Kind == "rule" || event.Kind == "vpp" && (event.PacketID != "" || event.PacketCandidate != key) {
+			t.Fatal(event)
+		}
+	}
+	add("v-2", "vpp", "wan", 0)
+	check(1)
+	t.Log("verified repeated headers, packet lookup, VPP ambiguity, reply mismatch and ambiguous kernel timestamp")
 }

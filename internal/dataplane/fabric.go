@@ -12,11 +12,12 @@ import (
 // Traffic enters Linux on lan0/wan0. No command connects the PCI ports to
 // each other. Linux remains the only owner of the primary firewall policy.
 type InlineHardware struct {
-	RXQueues int         `json:"rx_queues,omitempty"`
-	Buffers  int         `json:"buffers_per_numa,omitempty"`
-	Workers  []int       `json:"workers"`
-	LAN      EgressRules `json:"lan"`
-	WAN      EgressRules `json:"wan"`
+	ReturnOnly string      `json:"return_only,omitempty"`
+	RXQueues   int         `json:"rx_queues,omitempty"`
+	Buffers    int         `json:"buffers_per_numa,omitempty"`
+	Workers    []int       `json:"workers"`
+	LAN        EgressRules `json:"lan"`
+	WAN        EgressRules `json:"wan"`
 }
 
 func (h *InlineHardware) queues() int {
@@ -36,6 +37,9 @@ func (h *InlineHardware) buffers() int {
 	return h.Buffers
 }
 func (h *InlineHardware) validateResources() error {
+	if h.ReturnOnly != "" && h.ReturnOnly != "lan" && h.ReturnOnly != "wan" {
+		return fmt.Errorf("неверная сторона для ответного трафика")
+	}
 	n := len(h.Workers)
 	if n < 1 || n > 32 || h.queues() < n || h.queues() > 64 || h.queues()%n != 0 {
 		return fmt.Errorf("число RX-очередей должно быть кратно числу потоков и не превышать 64")
@@ -76,6 +80,7 @@ func (c Config) fabricPlan() (Plan, error) {
 		seen[id] = true
 	}
 	var p Plan
+	p.ReturnOnly = h.ReturnOnly
 	p.Ports = [2]string{"gfw0", "gfw1"}
 	var startup strings.Builder
 	fmt.Fprintf(&startup, "unix { nodaemon cli-listen %s runtime-dir %s }\n", Socket, Dir)

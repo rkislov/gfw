@@ -60,9 +60,24 @@ func searchCondition(field, op, value, key string, params url.Values) (string, e
 		// packet with the same kernel timestamp. No FINAL in the uniqueness test.
 		const signature = "(device,boot,namespace,proto,splitByChar('|',flow_id)[7],splitByChar('|',flow_id)[8])"
 		scope := "at_ms >= {since:Int64} AND startsWith(event_id,substring(" + param + ",1,33))"
-		target := "SELECT " + signature + " FROM gfw_traffic_v1 WHERE " + scope + " AND kind='packet' AND event_id=" + param + " AND length(splitByChar('|',flow_id)[7])=32 AND toUInt64OrZero(splitByChar('|',flow_id)[8])>0"
-		unique := "SELECT " + signature + " FROM gfw_traffic_v1 WHERE " + scope + " AND kind='packet' AND " + signature + " IN (" + target + ") GROUP BY " + signature + " HAVING count()=1"
-		parts = []string{"event_id=" + param, "(" + scope + " AND kind IN ('rule','l7') AND " + signature + " IN (" + unique + "))"}
+		// A forwarding decision must also match both endpoints and the
+		// conntrack direction. NAT can rewrite the tuple at another hook.
+		// VPP lacks a Linux timestamp. Expose a candidate only for a unique
+		// header AND unchanged tuple in this run, never for a shared trace.
+		const tuple = "src,dst,sport,dport"
+		const tag = "(device,boot,namespace,proto,splitByChar('|',flow_id)[7])"
+		packets := " FROM gfw_traffic_v1 WHERE " + scope + " AND kind='packet' AND match(splitByChar('|',flow_id)[7],'^[0-9a-f]{32}$')"
+		target := packets + " AND event_id=" + param
+		onlyTag := " AND " + tag + " IN (SELECT " + tag + target + ")"
+		single := func(sig, extra string) string {
+			return "SELECT " + sig + packets + extra + onlyTag + " GROUP BY " + sig + " HAVING count()=1 AND any(event_id)=" + param
+		}
+		stamp := single(signature, " AND toUInt64OrZero(splitByChar('|',flow_id)[8])>0")
+		const forwardTuple = tuple + ",direction='reply',zone,splitByChar('|',flow_id)[1]"
+		sameHook := "(" + forwardTuple + ") IN (SELECT " + forwardTuple + target + ")"
+		linux := "(" + signature + " IN (" + stamp + ") AND (kind='l7' OR (kind='rule' AND (direction='nat' OR (direction IN ('forward','reply') AND " + sameHook + ")))))"
+		candidate := "(kind='vpp' AND " + tag + " IN (" + single(tag, "") + ") AND (" + tuple + ") IN (SELECT " + tuple + target + ") AND " + tag + " IN (SELECT " + tag + " FROM gfw_traffic_v1 WHERE " + scope + " AND kind='vpp'" + onlyTag + " GROUP BY " + tag + " HAVING count()=1))"
+		parts = []string{"event_id=" + param, "(" + scope + " AND (" + linux + " OR " + candidate + "))"}
 	case field == "nat":
 		condition, ok := natConditions[strings.ToLower(value)]
 		if !ok || substring {

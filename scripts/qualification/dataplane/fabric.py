@@ -7,7 +7,16 @@ import sys
 endpoints = [(socket.AF_INET, "192.0.2.2"), (socket.AF_INET6, "2001:db8::2")]
 tests = [(kind, port) for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM)
          for port in (8000, 8001, 8002)]
-if sys.argv[1] == "server":
+if sys.argv[1] == "unsolicited":
+    # Send from the WAN without an initiating packet from LAN.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("192.0.2.1", 8200))
+        s.settimeout(.45)
+        import subprocess
+        subprocess.run(["ip", "netns", "exec", "b", "python3", "-c",
+                        "import socket; socket.socket(2,2).sendto(b'test',('192.0.2.1',8200))"], check=True)
+        assert not select.select([s], [], [], .45)[0]
+elif sys.argv[1] == "server":
     sockets = []
     for family, address in endpoints:
         for kind, port in tests:

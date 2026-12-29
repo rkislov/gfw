@@ -15,6 +15,7 @@ import (
 // VPP workers can publish out of order. Rule and L7 events also share
 // their sequence with conntrack. Never infer one decision from a range.
 type decisionSet struct {
+	offsets        []int // validated RowBinary boundaries shared by INSERT and receipt
 	data           []byte
 	rules, vpp, l7 int
 	count          int
@@ -86,21 +87,12 @@ func (c *ClickHouse) verifyFlight(ctx context.Context, d *decisionSet, protected
 	}
 	n := min(4, (d.count+partRows-1)/partRows)
 	parts := make([]decisionSet, n)
-	rest := d.data
-	for i := range parts {
-		start := rest
-		count := d.count*(i+1)/n - d.count*i/n
-		for range count {
-			_, tail, err := parseRow(rest, false)
-			if err != nil {
-				return 0, err
-			}
-			rest = tail
-		}
-		parts[i] = decisionSet{data: start[:len(start)-len(rest)], count: count, first: d.first, last: d.last}
-	}
-	if len(rest) > 0 {
+	if len(d.offsets) != d.count+1 || d.offsets[0] != 0 || d.offsets[d.count] != len(d.data) {
 		return 0, errRow
+	}
+	for i := range parts {
+		lo, hi := d.count*i/n, d.count*(i+1)/n
+		parts[i] = decisionSet{data: d.data[d.offsets[lo]:d.offsets[hi]], count: hi - lo, first: d.first, last: d.last}
 	}
 	var wg sync.WaitGroup
 	issues := make([]error, n)

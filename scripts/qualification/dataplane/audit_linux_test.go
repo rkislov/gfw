@@ -225,10 +225,13 @@ table inet lab_ips {
 				t.Fatalf("path %+v %v", path, err)
 			}
 			t.Logf("paths %+v", path)
-			if path.MissingRule+path.WrongDirection+path.TupleMismatch+path.NoTrace+path.RuleDeficit+path.RuleSurplus != 0 {
+			if path.MissingRule+path.WrongDirection+path.TupleMismatch+path.NoTrace+path.FlowConflicts+path.RuleDeficit+path.RuleSurplus != 0 {
 				t.Fatal("unpaired firewall observation", path)
 			}
 			if plan.Startup != "" && os.Getenv("GFW_MULTI_WORKER") == "1" {
+				if st.Audit.RingFrames == 0 || st.Audit.RingRows != st.Audit.VPPEgress+st.Audit.VPPDenied {
+					t.Fatal("incomplete VPP ring", st.Audit)
+				}
 				if st.Audit.WorkerDetails[1].LAN == 0 || st.Audit.WorkerDetails[2].WAN == 0 {
 					t.Fatal("inactive exit worker", st.Audit.WorkerDetails)
 				}

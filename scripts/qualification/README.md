@@ -124,3 +124,7 @@ GFW_QUALIFICATION_LAB=1 python3 scripts/qualification/upgrade-auth.py /packages/
 ## Строгий аудит dev.154
 
 [Инструкция, результаты и ограничения](../../docs/dev154.md) описывают проверку обеих сторон с `GFW_PACKET_WAL=workers`. В полной серии `audit-strict.sh` выдерживает паузы 300, 900 и 3 600 секунд. Для отдельной ускоренной проверки объёма используйте `GFW_AUDIT_COMPRESS_TIME=1 GFW_AUDIT_OUTAGE_SECONDS=3600 GFW_PACKET_WAL=workers bash scripts/qualification/dataplane/audit-rate.sh`. Такой запуск не измеряет час реального простоя.
+
+## Строгий аудит dev.166
+
+[Порядок запуска и измеренные результаты](../../docs/dev166.md). Для проверки общей памяти пересоберите модуль VPP и используйте сборщик этой версии. В `fabric.sh` проверяется условие «Только ответы», в `vpp-fence.sh` проверяются ответы на дескрипторы слотов. Нагрузочные тесты запускайте последовательно.

@@ -179,6 +179,12 @@ func (c *ClickHouse) Search(ctx context.Context, input url.Values) ([]Event, err
 		return nil, err
 	}
 	out := []Event{}
+	packetID := params.Get("param_packet_id")
+	if packetID == "" && len(input["filter"]) == 1 {
+		if strings.HasPrefix(input.Get("filter"), "packet_id:eq:") {
+			packetID = params.Get("param_f0")
+		}
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	for {
 		var e Event
@@ -190,6 +196,13 @@ func (c *ClickHouse) Search(ctx context.Context, input url.Values) ([]Event, err
 			return nil, errors.New("ClickHouse вернул некорректные события")
 		}
 		e.unpackFlow()
+		if e.Kind == "packet" {
+			e.PacketID = e.EventID
+		} else if e.Kind == "vpp" {
+			e.PacketCandidate = packetID
+		} else {
+			e.PacketID = packetID
+		}
 		out = append(out, e)
 	}
 	return out, nil

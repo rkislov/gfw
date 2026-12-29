@@ -801,3 +801,5 @@ func (r *Runtime) Close() error {
 	return errors.Join(r.db.Close(), r.lock.Close())
 }
 func (r *Runtime) TLSLog() []TLSEvent { return r.tlsLog.list() }
+
+func (r *Runtime) PacketAlerts(p PacketQuery) ([]Alert, error) { return packetAlerts(r.db, p) }

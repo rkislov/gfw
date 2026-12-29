@@ -239,6 +239,13 @@ func (s *Server) idsApply(w http.ResponseWriter, r *http.Request) {
 func (s *Server) idsAlerts(w http.ResponseWriter, r *http.Request) {
 	path := "/v1/ids/alerts"
 	q := url.Values{}
+	if r.URL.Query().Has("at_ms") {
+		q = r.URL.Query()
+		if _, err := ids.ParsePacketQuery(q); err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+	}
 	if cursor := r.URL.Query().Get("before"); cursor != "" {
 		n, err := strconv.ParseInt(cursor, 10, 64)
 		if err != nil || n < 1 {

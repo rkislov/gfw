@@ -419,6 +419,8 @@ function trafficDetails(event) {
     ['Ответ, пакеты / объём',packetVolume(event.reply_packets,event.reply_bytes)],
     ...(event.rule?.startsWith('@nat-') ? [['Правило NAT',trafficNATName(event)]] : []),
     ...(event.kind==='l7' ? [['Пользователь',event.user||'—'],['Приложение',event.application],['Базовый протокол',event.master],['Категория',event.category],['Группа',event.group]] : []),
+    ...(event.packet_id ? [['ID пакета',event.packet_id]] : []),
+    ...(event.packet_candidate ? [['Возможная связь с пакетом',event.packet_candidate]] : []),
     ...(event.trace ? [['Отпечаток заголовка',event.trace]] : []),
     ...(event.kernel_us ? [['Метка ядра, мкс',String(event.kernel_us)]] : []),
     ['ID правила',event.rule],['Ревизия',event.revision],['ID соединения',event.flow_id],['ID события',event.event_id]
@@ -442,14 +444,14 @@ function trafficDetails(event) {
     };
     fields.append(related);
   }
-  if(event.kind==='packet' && event.kernel_us && event.trace){
+  if(event.kind==='packet' && event.trace){
     const related=node('button','Показать пакет и связанные решения','control');
     related.type='button';
     related.onclick=()=>{
       $('traffic-detail').close();
       filterTraffic({packet_id:event.event_id});
     };
-    fields.append(related,node('small','По отметке ядра и отпечатку в пределах одного запуска. При совпадении нескольких пакетов выводится только выбранный.'));
+    fields.append(related,node('small','Для Linux сверяются отметка ядра и отпечаток. Для VPP показана возможная связь по уникальному заголовку, адресам и портам.'));
   }
   if (event.trace) {
     const similar=node('button','Найти совпадающие заголовки','control');
@@ -462,20 +464,21 @@ function trafficDetails(event) {
   }
   if (event.kind==='packet' && [6,17].includes(event.proto)) {
     const find=node('button','Сопоставить с Suricata','control');
-    const note=node('small','По адресам, портам, протоколу и времени ±2 с в последних 100 оповещениях.');
+    const note=node('small','По адресам, портам, протоколу и времени ±2 с в сохранённом журнале. До 100 совпадений.');
     const session=trafficSession;
     find.type='button';
     find.onclick=async()=>{
       find.disabled=true;
       try {
-        const alerts=await api('/ids/alerts');
+        const params=new URLSearchParams({at_ms:event.at_ms,src:event.src,dst:event.dst,sport:event.sport||0,dport:event.dport||0,proto:trafficProtocols[event.proto]});
+        const alerts=await api('/ids/alerts?'+params);
         if(session!==trafficSession || !note.isConnected)return;
         const matches=alerts.filter(a=>Math.abs(Date.parse(a.at)-event.at_ms)<=2000 &&
           a.protocol?.toUpperCase()===trafficProtocols[event.proto] &&
           ((a.src===event.src && a.dst===event.dst && a.src_port===event.sport && a.dst_port===event.dport) ||
            (a.src===event.dst && a.dst===event.src && a.src_port===event.dport && a.dst_port===event.sport)));
         note.textContent=matches.length ? 'Возможные совпадения без общего ID пакета · '+matches.map(a=>'SID '+a.sid+' · '+a.action).join(', ') :
-          'В последних 100 оповещениях совпадений нет. По этому результату нельзя судить о прохождении IPS.';
+          'В сохранённом журнале совпадений нет. По этому результату нельзя судить о прохождении IPS.';
       } catch(e){note.textContent=e.message;}
       finally {find.disabled=false;}
     };
@@ -542,7 +545,7 @@ function trafficRow(event) {
   }
   const rule = row.insertCell();
   if (event.kind==='vpp' && event.rule) {
-    const title = event.rule==='@default' ? 'Запрет по умолчанию' : event.rule==='@unsupported' ? 'Неподдерживаемый пакет' : event.rule;
+    const title = event.rule==='@default' ? 'Запрет по умолчанию' : event.rule==='@unsupported' ? 'Неподдерживаемый пакет' : event.rule==='@state' ? 'Нет состояния для ответа' : event.rule==='@clock' ? 'Ошибка часов VPP' : event.rule;
     rule.append(filter('rule',event.rule,'VPP · '+title));
   } else if (event.rule) {
     const current = !dirty && snapshot?.revision === event.revision;
@@ -859,6 +862,8 @@ $('traffic-check-audit').onclick=$('audit-verify').onclick=async function(){
       'без записи правила '+trafficNumber(p.missing_rule),
       'неоднозначно '+trafficNumber(p.ambiguous),
       'из них с разными метками времени '+trafficNumber(p.stamp_mismatch||0),
+      'при этом совпал ID соединения '+trafficNumber(p.flow_candidates||0),
+      'конфликты ID соединений '+trafficNumber(p.flow_conflicts||0),
       'без отпечатка '+trafficNumber(p.no_trace),
       'другое направление '+trafficNumber(p.wrong_direction),
       'разные адреса или порты '+trafficNumber(p.tuple_mismatch||0),

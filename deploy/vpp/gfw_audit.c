@@ -2,6 +2,7 @@
 // This second, independent record proves arrival at the VPP output arc.
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <vlib/vlib.h>
 #include <vnet/vnet.h>
@@ -19,6 +20,38 @@ VLIB_PLUGIN_REGISTER () = {
 static u32 wan = ~0, lan = ~0;
 #include "gfw_policy.h"
 static __thread int fd = -1;
+#define GFW_SLOT (256*128)
+#define GFW_RING (4*GFW_SLOT)
+static __thread u8 *ring;
+static __thread u32 serial;
+
+static int
+open_ring (u8 worker)
+{
+  u8 hello[8] = {'G','F','W','r','i','n','g',worker}, result = 0;
+  struct iovec vec = { .iov_base = &result, .iov_len = 1 };
+  union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control;
+  struct msghdr msg = { .msg_iov = &vec, .msg_iovlen = 1,
+                        .msg_control = control.bytes, .msg_controllen = sizeof control };
+  if (send(fd, hello, 8, MSG_NOSIGNAL)!=8 ||
+      recvmsg(fd, &msg, MSG_CMSG_CLOEXEC)!=1)
+    return 0;
+  struct cmsghdr *h = CMSG_FIRSTHDR(&msg);
+  if (!h || h->cmsg_level!=SOL_SOCKET || h->cmsg_type!=SCM_RIGHTS)
+    return 0;
+  int mapped;
+  clib_memcpy(&mapped,CMSG_DATA(h),sizeof mapped);
+  struct stat st;
+  int valid = result==1 && !(msg.msg_flags & (MSG_TRUNC|MSG_CTRUNC)) &&
+              h->cmsg_len==CMSG_LEN(sizeof(int)) &&
+              !fstat(mapped,&st) && st.st_size==GFW_RING;
+  void *addr = valid ? mmap(0,GFW_RING,PROT_READ|PROT_WRITE,MAP_SHARED,mapped,0) : MAP_FAILED;
+  close(mapped);
+  if (addr==MAP_FAILED) return 0;
+  ring=addr;
+  serial=0;
+  return 1;
+}
 static int
 commit_frame (u8 *rows, int bytes)
 {
@@ -34,18 +67,84 @@ commit_frame (u8 *rows, int bytes)
         return 0;
       if (setsockopt (fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) ||
           setsockopt (fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) ||
-          connect (fd, (void *) &sa, sizeof sa))
+          connect (fd, (void *) &sa, sizeof sa) || !open_ring(rows[7]))
         goto fail;
     }
-  u8 ack;
-  if (send (fd, rows, bytes, MSG_NOSIGNAL) == bytes &&
-      recv (fd, &ack, 1, MSG_TRUNC) == 1 && ack == 1)
+  if (++serial==0 || bytes<=0 || bytes>GFW_SLOT) goto fail;
+  u32 desc[2] = { clib_host_to_net_u32(serial), clib_host_to_net_u32(bytes) }, ack[2];
+  clib_memcpy(ring + ((serial-1)%4)*GFW_SLOT,rows,bytes);
+  if (send(fd,desc,sizeof desc,MSG_NOSIGNAL)==sizeof desc &&
+      recv(fd,ack,sizeof ack,MSG_TRUNC)==sizeof ack &&
+      ack[0]==desc[0] && ack[1]==desc[1])
     return 1;
 fail:
+  if (ring) { munmap(ring,GFW_RING); ring=0; }
   close (fd);
   fd = -1;
   return 0;
 }
+
+// Optional additional restriction for routed, untranslated TCP/UDP.
+// Only a durably audited, ACL-permitted initiator can open a return path.
+// The reverse ACL still runs for every packet. Linux owns full conntrack.
+static int return_side = -1;
+typedef struct { u8 tuple[38]; u64 until; } gfw_state;
+typedef struct { u8 lock; gfw_state ways[4]; } gfw_bucket;
+static gfw_bucket states[16384];
+
+static int
+state_match (const u8 *r, int learn)
+{
+  u8 key[38] = {r[2],r[3]};
+  int reverse = !learn;
+  for (int i=0;i<2;i++) {
+    clib_memcpy(key+2+i*16,r+8+(i^reverse)*16,16);
+    clib_memcpy(key+34+i*2,r+40+(i^reverse)*2,2);
+  }
+  u32 hash=2166136261u;
+  for (int i=0;i<sizeof key;i++) hash=(hash^key[i])*16777619u;
+  gfw_bucket *b=&states[hash%ARRAY_LEN(states)];
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC,&ts)) return 0;
+  u64 now=ts.tv_sec;
+  u8 flags=r[119];
+  int tcp=r[3]==6;
+  // Only an initial SYN creates TCP state. A reverse bare SYN is never a reply.
+  if (tcp && reverse && !(flags & (16|4))) return 0;
+  while (__atomic_test_and_set(&b->lock,__ATOMIC_ACQUIRE)) {}
+  gfw_state *slot=b->ways;
+  int hit=0;
+  for (int i=0;i<4;i++) {
+    gfw_state *s=b->ways+i;
+    if (s->until>now && !memcmp(s->tuple,key,sizeof key)) {
+      slot=s; hit=1; break;
+    }
+    if (s->until<slot->until) slot=s;
+  }
+  if (learn && (hit || !tcp || (flags & (2|16|4|1))==2)) {
+    clib_memcpy(slot->tuple,key,sizeof key);
+    slot->until=tcp && (flags&4) ? 0 : now+(tcp ? 300 : 60);
+  }
+  __atomic_clear(&b->lock,__ATOMIC_RELEASE);
+  return hit;
+}
+
+static clib_error_t *
+set_return_side (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  int side;
+  if (unformat(input,"wan")) side=0;
+  else if (unformat(input,"lan")) side=1;
+  else return clib_error_return(0,"expected wan or lan");
+  if (return_side!=-1 || wan==~0u)
+    return clib_error_return(0,"configure once after gfw audit");
+  return_side=side;
+  vlib_cli_output(vm,"GFW return %s",side?"lan":"wan");
+  return 0;
+}
+VLIB_CLI_COMMAND(gfw_guard_command,static) = {
+  .path="gfw return-only", .short_help="gfw return-only <wan|lan>", .function=set_return_side,
+};
 
 static char *errors[] = { "GFW audit unavailable", "GFW unsupported frame", "GFW policy deny" };
 VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
@@ -125,7 +224,7 @@ VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
               }
             }
           // Never interpret an unknown fragment or extension as a wildcard permit.
-          if (egress[r[1]].head &&
+          if ((egress[r[1]].head || return_side!=-1) &&
               ((v4 && ((ip[6]&63) || ip[7])) ||
                (!v4 && (r[3]==0 || r[3]==43 || r[3]==44 || r[3]==51 || r[3]==60))))
             {
@@ -134,6 +233,13 @@ VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
             }
           else
             r[6] = decide (r);
+          if (r[6]!=2 && return_side==r[1] && (r[3]==6 || r[3]==17) &&
+              (!tag[0] || !state_match(r,0)))
+            {
+              r[6]=2;
+              clib_memset(r+48,0,64);
+              clib_memcpy(r+48,"@state",6);
+            }
           if (r[6] == 2)
             {
               b->error = node->errors[2];
@@ -152,6 +258,13 @@ invalid:
         int i = slots[j];
         vlib_get_buffer (vm, ids[i])->error = node->errors[0];
         next[i] = 0;
+      }
+  else if (return_side!=-1)
+    for (int j=0;j<n;j++)
+      {
+        u8 *r=rows+j*width;
+        if (r[1]!=return_side && r[6]!=2 && r[112] && (r[3]==6 || r[3]==17))
+          state_match(r,1);
       }
   vlib_buffer_enqueue_to_next (vm, node, ids, next, frame->n_vectors);
   return frame->n_vectors;
@@ -203,7 +316,9 @@ show_audit (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
       vnet_feature_is_enabled ("interface-output", "gfw-audit", wan) != 1 ||
       vnet_feature_is_enabled ("interface-output", "gfw-audit", lan) != 1)
     return clib_error_return (0, "missing GFW output feature");
-  if (unformat(input, "images"))
+  if (unformat(input,"return-only"))
+    vlib_cli_output(vm,"GFW return %s",return_side==-1?"off":return_side?"lan":"wan");
+  else if (unformat(input, "images"))
     vlib_cli_output (vm, "GFW images wan %s lan %s",
                      egress[0].count ? egress[0].digest : "-",
                      egress[1].count ? egress[1].digest : "-");

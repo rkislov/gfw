@@ -14,6 +14,8 @@ type WorkerStats struct {
 	Denied uint64 `json:"denied"`
 }
 type AuditStats struct {
+	RingFrames    uint64              `json:"ring_frames"`
+	RingRows      uint64              `json:"ring_rows"`
 	Rebinds       uint64              `json:"rebinds"`
 	WorkerDetails map[int]WorkerStats `json:"worker_details,omitempty"`
 	VPPDenied     uint64              `json:"vpp_denied"`
@@ -30,6 +32,7 @@ type AuditStats struct {
 	KernelDrops   uint64              `json:"kernel_drops"`
 }
 type auditState struct {
+	ringFrames, ringRows                       atomic.Uint64
 	rebinds                                    atomic.Uint64
 	vppDenied                                  atomic.Uint64
 	workers, lan, denied                       [33]atomic.Uint64
@@ -62,7 +65,7 @@ func (c *Collector) PacketAuditStats() AuditStats {
 			details[i] = WorkerStats{LAN: lan, WAN: n - lan, Denied: min(n, a.denied[i].Load())}
 		}
 	}
-	return AuditStats{Rebinds: a.rebinds.Load(), WorkerDetails: details, Workers: workers, VPPDenied: a.vppDenied.Load(), VPPEgress: a.vppCommitted.Load(), VPPErrors: a.vppErrors.Load(), Ready: a.ready.Load(), Committed: a.committed.Load(), Rejected: a.rejected.Load(), Errors: a.errors.Load(), KernelDrops: a.drops.Load(), Original: a.original.Load(), Reply: a.reply.Load(), Batches: a.batches.Load()}
+	return AuditStats{RingFrames: a.ringFrames.Load(), RingRows: a.ringRows.Load(), Rebinds: a.rebinds.Load(), WorkerDetails: details, Workers: workers, VPPDenied: a.vppDenied.Load(), VPPEgress: a.vppCommitted.Load(), VPPErrors: a.vppErrors.Load(), Ready: a.ready.Load(), Committed: a.committed.Load(), Rejected: a.rejected.Load(), Errors: a.errors.Load(), KernelDrops: a.drops.Load(), Original: a.original.Load(), Reply: a.reply.Load(), Batches: a.batches.Load()}
 }
 func (c *Collector) CommitPackets(ctx context.Context, batch []Event) error {
 	if len(batch) == 0 {

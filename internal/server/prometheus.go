@@ -190,6 +190,13 @@ func (e exposition) health(s *monitorMetrics, now time.Time) {
 		e.set("vpp_egress_committed_total", a.VPPEgress)
 		e.set("vpp_egress_errors_total", a.VPPErrors)
 		e.set("vpp_policy_denied_total", a.VPPDenied)
+		e.set("vpp_ring_frames_total", a.RingFrames)
+		e.set("vpp_ring_rows_total", a.RingRows)
+		for _, id := range slices.Sorted(maps.Keys(t.WorkerQueues)) {
+			q := t.WorkerQueues[id]
+			e.set("vpp_worker_queue_events", q.Rows, "worker", strconv.Itoa(id))
+			e.set("vpp_worker_queue_bytes", q.Bytes, "worker", strconv.Itoa(id))
+		}
 		for _, id := range slices.Sorted(maps.Keys(a.Workers)) {
 			e.set("vpp_worker_observations_total", a.Workers[id], "worker", strconv.Itoa(id))
 		}

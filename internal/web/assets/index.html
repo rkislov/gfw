@@ -366,6 +366,8 @@
                 </div>
                 <p class="text-sm my-3">Очереди распределяются поровну между потоками. Расписания выходных правил задаются в UTC. Состояния соединений ведёт основной МСЭ Linux.</p>
                 <div class="grid md:grid-cols-2 gap-3">
+                  <label>Только ответы TCP и UDP на выходе<select id="dp-return"><option value="">По правилам МСЭ</option><option value="lan">В LAN</option><option value="wan">В WAN</option></select></label>
+                  <p class="text-sm">Для симметричных маршрутов без NAT. Оба направления проходят правила. После запуска VPP нужны новые соединения.</p>
                   <label>Выход в LAN · JSON<textarea id="dp-lan" rows="10" spellcheck="false"></textarea></label>
                   <label>Выход в WAN · JSON<textarea id="dp-wan" rows="10" spellcheck="false"></textarea></label>
                 </div>
