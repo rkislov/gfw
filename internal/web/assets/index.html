@@ -325,6 +325,11 @@
               <h3 class="font-semibold">Производительность аудита</h3>
               <a class="text-link" href="#logsettings">Очередь и сверка пакетов</a>
             </div>
+            <section class="my-3" aria-labelledby="dp-integrity-title">
+              <h3 id="dp-integrity-title" class="font-semibold">Целостность аудита транзита</h3>
+              <p class="text-sm" id="dp-integrity-note">Ожидание сверки ClickHouse</p>
+              <div id="dp-integrity" class="table-wrap mt-3"></div>
+            </section>
             <div id="dp-audit" class="delivery-grid"></div>
             <div id="dp-audit-graphs" class="grid md:grid-cols-2 gap-3 mt-3" aria-label="Доставка и аудит за две минуты"></div>
             <div class="flex flex-wrap items-center gap-3 mt-3">
@@ -360,6 +365,7 @@
                 <p class="text-sm">Основные правила, маршруты и NAT остаются в Linux. Здесь задаются дополнительные выходные ACL после NAT. Пример пропускает только ICMP между двумя тестовыми сетями. Остальной IP-трафик будет заблокирован.</p>
                 <p class="text-sm">До начала пробы нужны два выделенных порта VFIO, пары fast0 ↔ lan0 и fast1 ↔ wan0, резерв CPU панели, обработчик VPP и строгий аудит в МСЭ. Проверка JSON не проверяет оборудование.</p>
                 <div class="grid md:grid-cols-3 gap-3">
+                  <div><button type="button" class="control" id="dp-auto">Подобрать CPU, очереди и RSS</button><small class="block" id="dp-auto-info">Для двух выделенных портов VFIO на одном узле NUMA.</small></div>
                   <label>Рабочие CPU VPP через пробел<input id="dp-workers" value="2 3"></label>
                   <label>Очереди RX на порт<input id="dp-queues" type="number" min="1" max="64" placeholder="По числу потоков"></label>
                   <label><input id="dp-rotate" type="checkbox"> Смещать очереди WAN на один рабочий поток относительно LAN</label>

@@ -16,7 +16,7 @@ def row(root, size, mode, strict=True):
         return found[0]
 
     match(r"^--- PASS: TestInlineAudit ")
-    match(r"^verified Linux deny rules %d$" % {5000: 5000, 20000: 5000, 50000: 9996}.get(size, 2000))
+    match(r"^verified Linux deny rules %d$" % {5000: 5000, 20000: 5000, 10000: 9996, 50000: 9996, 100000: 9996}.get(size, 2000))
     match(r"NFLOG \d+, lost 0, invalid 0, overflow 0")
     if mode == "linux":
         match(r"replayed 20000 events, resumed transit")
@@ -29,7 +29,12 @@ def row(root, size, mode, strict=True):
     match(r"^ACL coverage .*'ports': %d, 'wrong': 0}" % (size-1))
     elapsed = match(r"^echoes 20000 elapsed_s ([0-9.]+)")
     original, reply, total = map(int, match(
-        r"audit \{(?:Reloadable:(?:true|false) Reloads:\d+ )?(?:RingFrames:\d+ RingRows:\d+ )?(?:Rebinds:\d+ WorkerDetails:map\[[^\]]*\] )?VPPDenied:\d+ Workers:map\[[^\]]*\] VPPEgress:\d+ VPPErrors:0 Original:(\d+) Reply:(\d+) Batches:[1-9]\d* Ready:true Committed:(\d+) Rejected:0 Errors:0 KernelDrops:0}"))
+        r"audit \{(?:QueueSeen:\d+ QueueBreaks:0 QueueLast:\d+ GSO:\d+ )?(?:Reloadable:(?:true|false) Reloads:\d+ )?(?:RingFrames:\d+ RingRows:\d+ )?(?:Rebinds:\d+ WorkerDetails:map\[[^\]]*\] )?VPPDenied:\d+ Workers:map\[[^\]]*\] VPPEgress:\d+ VPPErrors:0 Original:(\d+) Reply:(\d+) Batches:[1-9]\d* Ready:true Committed:(\d+) Rejected:0 Errors:0 KernelDrops:0}"))
+    if "QueueSeen:" in log:
+        expected = (total, 1, 0, original, reply)
+        observed = tuple(map(int, match(r"NFQUEUE IDs (\d+) offsets (\d+) breaks (\d+), pairs (\d+) \+ (\d+)")))
+        if int(match(r"audit \{QueueSeen:(\d+) ")) != total or observed != expected:
+            raise ValueError(f"{path}: inconsistent queue IDs or paired directions")
     ch = ast.literal_eval(match(r"^ClickHouse (\{.*\})$"))
     if ("AssertionError" in log or "FAIL:" in log or original + reply != total or
             ch["packet", "original", "", "observed"] != original or

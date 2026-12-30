@@ -7,6 +7,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func diskAvailable(dir string) (uint64, error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(dir, &st); err != nil {
+		return 0, err
+	}
+	return st.Bavail * uint64(st.Bsize), nil
+}
+
 // Reserve backing blocks before publishing any segment references. Sparse
 // truncation cannot guarantee space. Unsupported filesystems keep the
 // write + fsync path, but ENOSPC and quota errors must reach the caller.

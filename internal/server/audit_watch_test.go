@@ -8,8 +8,8 @@ import (
 
 func TestSampleState(t *testing.T) {
 	st := traffic.Status{}
-	check := traffic.AuditCheck{Rows: 10, Matched: true, DirectionsChecked: true, DirectionsMatch: true}
-	p := traffic.PathReport{Packets: 10, Rules: 10, KernelPairs: 10}
+	check := traffic.AuditCheck{Rows: 10, Original: 7, Reply: 3, Matched: true, DirectionsChecked: true, DirectionsMatch: true}
+	p := traffic.PathReport{Packets: 10, Rules: 10, KernelPairs: 10, OriginalPairs: 7, ReplyPairs: 3}
 	want := func(w string) {
 		t.Helper()
 		if got := sampleState(st, check, p); got != w {
@@ -17,6 +17,23 @@ func TestSampleState(t *testing.T) {
 		}
 	}
 	want("paired")
+	check.QueueIDs, check.QueueOffsets = 10, 1
+	want("paired")
+	check.QueueIDs--
+	want("uncertain")
+	check.QueueIDs++
+	check.QueueOffsets++
+	want("mismatch")
+	check.QueueOffsets--
+	st.Audit.QueueBreaks++
+	want("errors")
+	st.Audit.QueueBreaks--
+	p.OriginalPairs, p.ReplyPairs = 6, 4
+	want("mismatch")
+	p.OriginalPairs, p.ReplyPairs = 7, 3
+	p.InvalidRules++
+	want("mismatch")
+	p.InvalidRules--
 	p.SharedTrace = 1
 	want("linux_paired")
 	p.KernelPairs--

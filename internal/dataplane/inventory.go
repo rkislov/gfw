@@ -29,6 +29,7 @@ type Request struct {
 	ID string `json:"id"`
 }
 type Inventory struct {
+	Suggestions                            map[string]*FabricSuggestion `json:",omitempty"`
 	Live                                   *metrics.Transit
 	Trial, Ready, Note                     string
 	Ports                                  []Port
@@ -132,6 +133,16 @@ func inventory(root string, cpu tuning.CPUAllocation) Inventory {
 			}
 		}
 		a.Adapters = append(a.Adapters, d)
+	}
+	for _, node := range a.Nodes {
+		if plan := a.suggestFabric(node, func(id int) string {
+			return read(fmt.Sprintf("sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", id))
+		}); plan != nil {
+			if a.Suggestions == nil {
+				a.Suggestions = make(map[string]*FabricSuggestion)
+			}
+			a.Suggestions[node.Name] = plan
+		}
 	}
 	return a
 }

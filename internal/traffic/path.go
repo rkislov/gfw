@@ -10,6 +10,10 @@ import (
 // Fingerprints are observations, never ACK identities. Count neighbouring
 // packets too, so a collision across a segment boundary remains ambiguous.
 type PathReport struct {
+	OriginalPairs uint64 `json:"original_pairs"`
+	ReplyPairs    uint64 `json:"reply_pairs"`
+	InvalidRules  uint64 `json:"invalid_rules"`
+
 	FlowCandidates uint64 `json:"flow_candidates"`
 	FlowConflicts  uint64 `json:"flow_conflicts"`
 	StampMismatch  uint64 `json:"stamp_mismatch"`
@@ -47,6 +51,9 @@ func (c *ClickHouse) CheckPath(ctx context.Context, run string, w AuditWindow) (
  SELECT sum(n) AS packets,
  sumIf(paired,tagged) AS rules,
  sumIf(stamped,tagged) AS kernel_pairs,
+ sumIf(stamped-replies,tagged) AS original_pairs,
+ sumIf(replies,tagged) AS reply_pairs,
+ sumIf(invalid,tagged) AS invalid_rules,
  sumIf(tickets,tagged) AS ticket_pairs,
  sumIf(changed,tagged) AS stamp_mismatch,
  sumIf(candidates,tagged) AS flow_candidates,
@@ -66,7 +73,7 @@ func (c *ClickHouse) CheckPath(ctx context.Context, run string, w AuditWindow) (
  SELECT device,boot,namespace,tag,proto,sum(target) AS n,
  sum(nn) AS total_nat,sum(np) AS total_p,sum(nr) AS total_r,sum(nl) AS total_l,sum(nv) AS total_v,
  sumIf(target,np=1 AND nr=1 AND pr=rr AND pf=rf AND NOT conflict) + sumIf(same_stamp,np>1 OR nr>1) AS paired,
- sum(same_stamp) AS stamped, sum(same_ticket) AS tickets,
+ sum(same_stamp) AS stamped,sum(same_reply) AS replies,sum(bad) AS invalid, sum(same_ticket) AS tickets,
  sumIf(target,np=1 AND nr=1 AND pr=rr AND conflict) AS changed,
  sumIf(target,np=1 AND nr=1 AND pr=rr AND conflict AND tupleElement(pf,2)!='' AND pf=rf) AS candidates,
  sumIf(target,np=1 AND nr=1 AND pr=rr AND pf!=rf) + sumIf(flow_errors,np>1 OR nr>1) AS conflicts,
@@ -79,6 +86,8 @@ func (c *ClickHouse) CheckPath(ctx context.Context, run string, w AuditWindow) (
  SELECT device,boot,namespace,tag,proto,sum(is_target) AS target,sum(packets_at) AS np,sum(rules_at) AS nr,
  max(pflow) AS pf,max(rflow) AS rf,sum(packet_reply) AS pr,sum(rule_reply) AS rr,sum(l7_at) AS nl,sum(vpp_at) AS nv,sum(nat_at) AS nn,
  sumIf(is_target,stamp>0 AND packets_at=1 AND rules_at=1 AND packet_reply=rule_reply AND pflow=rflow) AS same_stamp,
+ sumIf(is_target,stamp>0 AND packets_at=1 AND rules_at=1 AND packet_reply=1 AND rule_reply=1 AND pflow=rflow) AS same_reply,
+ sumIf(is_target,bad_rules>0) AS bad,
  sumIf(is_target,stamp>=9223372036854775808 AND packets_at=1 AND rules_at=1 AND packet_reply=rule_reply AND pflow=rflow) AS same_ticket,
  sumIf(is_target,stamp>0 AND packets_at=1 AND rules_at=1 AND pflow!=rflow) AS flow_errors,
  ((max(stamp)>=9223372036854775808 OR (maxIf(stamp,packets_at>0)>0 AND maxIf(stamp,rules_at>0)>0)) AND maxIf(stamp,packets_at>0)!=maxIf(stamp,rules_at>0)) AS conflict
@@ -87,6 +96,7 @@ func (c *ClickHouse) CheckPath(ctx context.Context, run string, w AuditWindow) (
  countIf(kind='packet' AND startsWith(event_id,concat({run:String},'p-')) AND toUInt64OrZero(substring(event_id,36)) BETWEEN {low:UInt64} AND {high:UInt64}) AS is_target,
  maxIf(tuple(zone,splitByChar('|',flow_id)[1]),kind='packet') AS pflow,
  maxIf(tuple(zone,splitByChar('|',flow_id)[1]),kind='rule' AND direction!='nat') AS rflow,
+ countIf(kind='rule' AND direction!='nat' AND (empty(rule) OR action NOT IN ('accept','drop','reject'))) AS bad_rules,
  countIf(kind='packet') AS packets_at,countIf(kind='packet' AND direction='reply') AS packet_reply,
  countIf(kind='rule' AND direction!='nat') AS rules_at,countIf(kind='rule' AND direction='reply') AS rule_reply,countIf(kind='rule' AND direction='nat') AS nat_at,
  countIf(kind='l7') AS l7_at,countIf(kind='vpp') AS vpp_at

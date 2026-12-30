@@ -69,6 +69,10 @@ decide (u8 *row)
     {
       u32 i = x < y ? x : y;
       if (z < i) i = z;
+      u32 next_rule;
+      // Each chain is built in descending order and traversed in
+      // ascending order. Never spin in a worker on a damaged link.
+      if (i >= a->count) goto bad_index;
       const u8 *r = a->rules + a->width*i;
       if (r[0] == row[2] && (!r[1] || r[1] == row[3]) &&
           in_prefix (row+8, r+8, r[2]) && in_prefix (row+24, r+24, r[3]))
@@ -84,11 +88,19 @@ decide (u8 *row)
           return r[4] ? 1 : 2;
         }
 advance:
-      if (i == x) x = a->next[x];
-      else if (i == y) y = a->next[y];
-      else z = a->next[z];
+      next_rule = a->next[i];
+      if (next_rule != ~0u) {
+        if (next_rule <= i || next_rule >= a->count) goto bad_index;
+        __builtin_prefetch(a->rules + a->width*next_rule,0,1);
+      }
+      if (i == x) x = next_rule;
+      else if (i == y) y = next_rule;
+      else z = next_rule;
     }
   clib_memcpy (row+48,"@default",8);
+  return 2;
+bad_index:
+  clib_memcpy (row+48,"@unsupported",12);
   return 2;
 }
 

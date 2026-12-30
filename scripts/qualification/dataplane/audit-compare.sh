@@ -51,7 +51,7 @@ for path in ${GFW_AUDIT_PATHS:-linux vpp dpdk};do
  docker exec "$db" clickhouse-client -q 'SELECT version()'
  docker run --rm --network "container:$db" "${limits[@]}" -e GFW_AUDIT_PROFILE="$profile" -e GFW_ACL_SIZE="$size" \
    --cap-add=NET_ADMIN --cap-add=SYS_ADMIN --cap-add=NET_RAW \
-   -e GFW_STREAM_SECONDS="${GFW_STREAM_SECONDS:-0}" -e GFW_STREAM_PPS="${GFW_STREAM_PPS:-256}" \
+   -e GFW_LIVE_OUTAGE="${GFW_LIVE_OUTAGE:-0}" -e GFW_STREAM_SECONDS="${GFW_STREAM_SECONDS:-0}" -e GFW_STREAM_PPS="${GFW_STREAM_PPS:-256}" \
    -e GFW_TRACE_PROBES="${GFW_TRACE_PROBES:-0}" -e GFW_MODULE_ACL="${GFW_MODULE_ACL:-0}" -e GFW_TEST_NATIVE_PORT="${GFW_TEST_NATIVE_PORT:-}" -e GFW_PACKET_WAL="${GFW_PACKET_WAL:-sqlite}" -e GFW_PACKET_MIX="${GFW_PACKET_MIX:-0}" -e GFW_MULTI_WORKER="${GFW_MULTI_WORKER:-0}" -e GFW_HANDOFF_ONLY="${GFW_HANDOFF_ONLY:-0}" -e GFW_AUDIT_LAB=isolated -v "$lab:/lab:ro" \
    --entrypoint /bin/bash "$image" /lab/audit.sh "$path"
  docker stop -t 2 "$db" >/dev/null

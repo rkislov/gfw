@@ -66,6 +66,12 @@ func TestAuditLoad(t *testing.T) {
 		cases = []scenario{{7200, 1500}} // offer 600k/s, leaving headroom for the final drain
 		t.Log("continuous writer, no artificial ClickHouse pause")
 	}
+	if os.Getenv("GFW_AUDIT_TARGETS") == "1" {
+		if !continuous || matrix {
+			t.Fatal("target sweep requires continuous mode only")
+		}
+		cases = []scenario{{1200, 1500}, {3000, 1500}, {6000, 1500}, {7200, 1500}}
+	}
 	if matrix {
 		cases = nil
 		for _, size := range []int{64, 128, 512, 1500} {
@@ -137,7 +143,7 @@ func TestAuditLoad(t *testing.T) {
 		if e != nil || !check.Matched {
 			t.Fatal(check, e)
 		}
-		t.Logf("target=%d Mbps length=%d events=%d WAL=%.0f/s delivered=%.0f/s sampled_peak=%d drain=%v", rate, length, total, float64(total)/write.Seconds(), float64(total)/elapsed.Seconds(), peak, elapsed-write)
+		t.Logf("target=%d Mbps length=%d events=%d offered=%d/s WAL=%.0f/s delivered=%.0f/s sampled_peak=%d drain=%v", rate, length, total, rate*1000000/(8*length), float64(total)/write.Seconds(), float64(total)/elapsed.Seconds(), peak, elapsed-write)
 	}
 	s := c.PacketAuditStats()
 	sql := "SELECT count(),uniqExact(event_id),countIf(direction='original'),countIf(direction='reply'),min(toUInt64(substring(event_id,36))),max(toUInt64(substring(event_id,36))) FROM gfw_traffic_v1 WHERE kind='packet'"
@@ -294,6 +300,13 @@ func verifyPath(t *testing.T, ctx context.Context, db *ClickHouse) {
 			tag = traceDigest([]byte(tag))
 		}
 		e := Event{At: now, EventID: run + "-" + id, Protocol: 6, Kind: kind, Direction: dir, Trace: tag}
+		// Include one valid verdict, one missing rule and one unknown action.
+		if id == "1" || id == "5" {
+			e.Rule, e.Action = "allow-lan", "accept"
+		}
+		if id == "5" {
+			e.Action = "unknown"
+		}
 		if id == "5" || id == "p-8" || id == "6" {
 			e.SourcePort = 1234
 		}
@@ -319,7 +332,7 @@ func verifyPath(t *testing.T, ctx context.Context, db *ClickHouse) {
 		t.Fatal(err)
 	}
 	v, err := db.CheckPath(ctx, run, AuditWindow{First: 1, Last: 6, MinMS: now, MaxMS: now})
-	if err != nil || v != (PathReport{Packets: 6, RuleDeficit: 2, TupleMismatch: 1, Rules: 1, SharedTrace: 2, VPP: 1, L7: 1, WrongDirection: 1, NoTrace: 1, MissingRule: 1, Ambiguous: 1}) {
+	if err != nil || v != (PathReport{Packets: 6, InvalidRules: 2, RuleDeficit: 2, TupleMismatch: 1, Rules: 1, SharedTrace: 2, VPP: 1, L7: 1, WrongDirection: 1, NoTrace: 1, MissingRule: 1, Ambiguous: 1}) {
 		t.Fatal(v, err)
 	}
 }

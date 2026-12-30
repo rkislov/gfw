@@ -169,6 +169,13 @@ VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
   int n = 0;
   for (int i = 0; i < frame->n_vectors; i++)
     {
+      // Prefetch only within this frame. Every packet still traverses the
+      // ordered ACL and the frame cannot leave before durable confirmation.
+      if (i + 4 < frame->n_vectors) {
+        vlib_buffer_t *ahead = vlib_get_buffer(vm,ids[i+4]);
+        vlib_prefetch_buffer_header(ahead,LOAD);
+        __builtin_prefetch(vlib_buffer_get_current(ahead),0,1);
+      }
       vlib_buffer_t *b = vlib_get_buffer (vm, ids[i]);
       u32 tx = vnet_buffer (b)->sw_if_index[VLIB_TX];
       u8 *eth = vlib_buffer_get_current (b);

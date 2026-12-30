@@ -313,7 +313,7 @@ func TestBackgroundPacketSample(t *testing.T) {
 				io.WriteString(w, `{"rows":2,"ids":2,"original":2}`)
 				return
 			}
-			io.WriteString(w, `{"packets":2,"rules":2,"kernel_pairs":2}`)
+			io.WriteString(w, `{"packets":2,"rules":2,"kernel_pairs":2,"original_pairs":2}`)
 		}, noWrite, noWrite, st)
 		sample := s.sampleTraffic(t.Context(), s.traffic.client, &previous)
 		if pending != 3 && sample.State != "paired" || pending == 3 && sample.State != "pending" {

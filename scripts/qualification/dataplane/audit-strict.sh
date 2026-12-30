@@ -7,14 +7,14 @@ mode=${2:-short}
 case "$mode" in
  virtual) pauses=(300); sizes=(50000);;
  short) pauses=(5); sizes=(10000);;
- release) pauses=(900 3600); sizes=(2000 10000 50000);;
+ release) pauses=(900 3600); sizes=(10000 50000 100000);;
  full) pauses=(300 900 3600); sizes=(2000 5000 10000 20000 50000 100000);;
  *) echo 'Use virtual, short, full or release' >&2;exit 2;;
 esac
 : "${GFW_AUDIT_IMAGE:?}" "${GFW_VPP_AUDIT_PLUGIN:?}" "${GFW_AUDIT_RULES:?}"
 mkdir "$out"
 q=scripts/qualification/dataplane
-unset GFW_HOT_RECOVERY GFW_PACKET_MIX GFW_AUDIT_BATCH GFW_AUDIT_RATE_MATRIX GFW_HANDOFF_ONLY GFW_AUDIT_CONTINUOUS GFW_AUDIT_COMPRESS_TIME GFW_STREAM_SECONDS GFW_ACL_SIZE GFW_AUDIT_OUTAGE_SECONDS
+unset GFW_LIVE_OUTAGE GFW_AUDIT_TARGETS GFW_HOT_RECOVERY GFW_PACKET_MIX GFW_AUDIT_BATCH GFW_AUDIT_RATE_MATRIX GFW_HANDOFF_ONLY GFW_AUDIT_CONTINUOUS GFW_AUDIT_COMPRESS_TIME GFW_STREAM_SECONDS GFW_ACL_SIZE GFW_AUDIT_OUTAGE_SECONDS
 export GFW_MULTI_WORKER=1 GFW_PACKET_WAL=workers GFW_TEST_NATIVE_PORT=9000
 export GFW_TRACE_PROBES=1 GFW_MODULE_ACL=1 GFW_AUDIT_PROFILE=dns
 arch=$(docker image inspect "$GFW_AUDIT_IMAGE" --format '{{.Architecture}}')
@@ -35,7 +35,8 @@ for size in "${sizes[@]}";do
  for path in linux vpp dpdk;do
   log="$out/$path$size.log"
   echo "$log"
-  GFW_ACL_SIZE="$size" GFW_AUDIT_PATHS="$path" bash "$q/audit-compare.sh" >"$log" 2>&1
+  GFW_LIVE_OUTAGE=5 GFW_ACL_SIZE="$size" GFW_AUDIT_PATHS="$path" bash "$q/audit-compare.sh" >"$log" 2>&1
+  grep -F "ClickHouse isolated for 5s" "$log"
   grep -F 'nDPI policy includes' "$log"
   grep -F 'TCP at origin' "$log"
   grep -F 'UDP at origin' "$log"
@@ -51,7 +52,7 @@ python3 -I "$q/report.py" "$out" "${sizes[@]}" |tee "$out/results.md"
 if [ "$mode" != short ];then
  for width in 2048 8192;do
   log="$out/continuous-$width.log"
-  GFW_AUDIT_BATCH="$width" GFW_AUDIT_CONTINUOUS=1 bash "$q/audit-rate.sh" >"$log" 2>&1
+  GFW_AUDIT_TARGETS=1 GFW_AUDIT_BATCH="$width" GFW_AUDIT_CONTINUOUS=1 bash "$q/audit-rate.sh" >"$log" 2>&1
   grep -F 'delivered=' "$log"
   grep -F 'verified selective repair' "$log"
  done

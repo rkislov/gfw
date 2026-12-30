@@ -16,6 +16,7 @@ import (
 
 func TestPrometheusGFW(t *testing.T) {
 	now := time.Unix(1800000000, 0)
+	free := uint64(90000000)
 	e := exposition{}
 	e.host(metrics.Sample{Interfaces: []metrics.Interface{{Name: "eth0", RXDrops: 4}}, XDP: &metrics.XDP{Ports: []metrics.XDPPort{{Name: "eth0", Passed: 100, Manual: 2, Feed: 30}}}})
 	e.geo(geoState{GeoSnapshot: traffic.GeoSnapshot{Prefixes: 123, Edition: "secret"}, Error: "secret", Updated: now}, false)
@@ -25,7 +26,7 @@ func TestPrometheusGFW(t *testing.T) {
 		feed:      store.FeedStatus{SuccessAt: now.Format(time.RFC3339), Error: "secret", Entries: []feed.Entry{{Name: "iocs.json", Count: 55, Source: "secret"}}},
 		sources:   []store.SourceStatus{{Name: "https://secret", Error: "secret"}},
 		checks:    []monitor.Check{{ID: "ids", State: "ok", Detail: "secret"}, {ID: "gateway/secret", State: "off"}},
-		collector: &traffic.Status{Audit: traffic.AuditStats{Ready: true, Original: 101, Reply: 83, VPPEgress: 175, RingFrames: 7, RingRows: 180}, WorkerQueues: map[int]traffic.WorkerDepth{2: {Rows: 4, Bytes: 4096}}, NFLOGReceived: 9821, NFLOGLoss: 2, ConntrackLoss: 3, OutageRows: 2500, OutageBytes: 600000, ConntrackReceived: 120, Lost: 1},
+		collector: &traffic.Status{DiskFree: &free, Audit: traffic.AuditStats{Ready: true, QueueSeen: 184, QueueBreaks: 2, GSO: 8, Original: 101, Reply: 83, VPPEgress: 175, RingFrames: 7, RingRows: 180}, WorkerQueues: map[int]traffic.WorkerDepth{2: {Rows: 4, Bytes: 4096}}, NFLOGReceived: 9821, NFLOGLoss: 2, ConntrackLoss: 3, OutageRows: 2500, OutageBytes: 600000, ConntrackReceived: 120, Lost: 1},
 	}
 	e.health(m, now)
 	b := string(e.render())
@@ -43,6 +44,10 @@ func TestPrometheusGFW(t *testing.T) {
 		"gfw_traffic_queue_outage_5m_events 2500", "gfw_traffic_queue_outage_5m_bytes 600000",
 		`gfw_audit_committed_total{direction="original"} 101`,
 		`gfw_audit_committed_total{direction="reply"} 83`,
+		`gfw_audit_nfqueue_messages_total 184`,
+		`gfw_audit_nfqueue_sequence_breaks_total 2`,
+		`gfw_audit_nfqueue_gso_total 8`,
+		`gfw_traffic_queue_disk_free_bytes 90000000`,
 		`gfw_vpp_egress_committed_total 175`,
 		`gfw_vpp_ring_rows_total 180`,
 		`gfw_vpp_ring_frames_total 7`,

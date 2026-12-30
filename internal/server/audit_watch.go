@@ -20,14 +20,17 @@ type auditSample struct {
 
 func sampleState(st traffic.Status, c traffic.AuditCheck, p traffic.PathReport) string {
 	a := st.Audit
-	if a.Errors != 0 || a.Rejected != 0 || a.KernelDrops != 0 || a.VPPErrors != 0 || st.ConntrackLoss != 0 || st.NFLOGLoss != 0 || st.NFLOGInvalid != 0 || st.Lost != 0 || st.Evicted != 0 || st.BufferOverflow != 0 {
+	if a.QueueBreaks != 0 || a.Errors != 0 || a.Rejected != 0 || a.KernelDrops != 0 || a.VPPErrors != 0 || st.ConntrackLoss != 0 || st.NFLOGLoss != 0 || st.NFLOGInvalid != 0 || st.Lost != 0 || st.Evicted != 0 || st.BufferOverflow != 0 {
 		return "errors"
 	}
-	if !c.Matched || !c.DirectionsChecked || !c.DirectionsMatch || p.Packets == 0 || p.Packets != c.Rows || p.RuleDeficit != 0 || p.RuleSurplus != 0 || p.WrongDirection != 0 || p.TupleMismatch != 0 || p.MissingRule != 0 || p.FlowConflicts != 0 {
+	if c.QueueOffsets > 1 || !c.Matched || !c.DirectionsChecked || !c.DirectionsMatch || p.Packets == 0 || p.Packets != c.Rows || p.InvalidRules != 0 || p.RuleDeficit != 0 || p.RuleSurplus != 0 || p.WrongDirection != 0 || p.TupleMismatch != 0 || p.MissingRule != 0 || p.FlowConflicts != 0 {
 		return "mismatch"
 	}
-	if p.Ambiguous != 0 || p.NoTrace != 0 || p.Rules != p.Packets || p.KernelPairs != p.Packets {
+	if (c.QueueIDs != 0 && (c.QueueIDs != c.Rows || c.QueueOffsets != 1)) || p.Ambiguous != 0 || p.NoTrace != 0 || p.Rules != p.Packets || p.KernelPairs != p.Packets {
 		return "uncertain"
+	}
+	if p.OriginalPairs != c.Original || p.ReplyPairs != c.Reply {
+		return "mismatch"
 	}
 	// Shared headers only limit attribution to other hooks.
 	if p.SharedTrace != 0 {

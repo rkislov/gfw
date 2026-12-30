@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"sort"
 	"sync"
 )
 
@@ -40,9 +41,10 @@ func (c *ClickHouse) insertIndexed(ctx context.Context, b Bulk, offsets []int) e
 	// Protected flights are frozen. Balance large/wide rows across at
 	// most four connections. Ordinary growing FIFO prefixes keep exact
 	// fixed boundaries so a retry cannot repackage a committed part.
+	capParts := partCount(b)
 	rows := partRows
 	if b.Protected {
-		n := partCount(b)
+		n := capParts
 		rows = (b.Count + n - 1) / n
 	}
 	if b.Count < 2*rows && (!b.Protected || b.Count <= rows) {
@@ -56,6 +58,15 @@ func (c *ClickHouse) insertIndexed(ctx context.Context, b Bulk, offsets []int) e
 	pos := 0
 	for b.Count >= rows || b.Protected && b.Count > 0 {
 		n := min(rows, b.Count)
+		// Wide mixed flights skew badly by row count. Split at the nearest
+		// complete row boundary, keeping the same FIFO and a single ACK.
+		if b.Protected && offsets != nil && len(parts) < capParts-1 {
+			left := capParts - len(parts)
+			target := offsets[pos] + len(b.Body)/left
+			n = 1 + sort.Search(b.Count-left, func(i int) bool { return offsets[pos+i+1] >= target })
+		} else if b.Protected && offsets != nil {
+			n = b.Count
+		}
 		data := b.Body
 		if offsets != nil {
 			b.Body = b.Body[offsets[pos+n]-offsets[pos]:]

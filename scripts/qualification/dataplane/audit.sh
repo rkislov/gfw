@@ -35,11 +35,11 @@ for side in lan wan;do
  # the kernel's unresolved-neighbour queue while VPP learns the peers.
  mac=$(ip -n "$side" -o link show eth0 |awk '{for(i=1;i<NF;i++) if($i=="link/ether")print $(i+1)}')
  ip neigh replace "$net.2" lladdr "$mac" nud permanent dev "${side}0"
- if [ "$side" = wan ] && [ "${GFW_ACL_SIZE:-0}" -ge 50000 ];then
+ if [ "$side" = wan ] && [ "${GFW_ACL_SIZE:-0}" -ge 10000 ];then
   ip neigh replace "$net.3" lladdr "$mac" nud permanent dev wan0
  fi
 done
-if [ "${GFW_ACL_SIZE:-0}" -ge 50000 ];then ip -n wan addr add 198.51.100.3/32 dev eth0;fi
+if [ "${GFW_ACL_SIZE:-0}" -ge 10000 ];then ip -n wan addr add 198.51.100.3/32 dev eth0;fi
 export GFW_PATH="$1"
 if [ "$1" = linux ];then
  nft -f - <<'NFT'
@@ -88,6 +88,10 @@ fi
 /lab/audit.test -test.timeout 25h -test.run '^TestInlineAudit$' -test.v >/tmp/collector.log 2>&1 & collector=$!
 dump_failure(){
  if [ -S /tmp/audit.sock ];then
+  for task in /proc/"$vpp"/task/*;do
+   [ -r "$task/comm" ] || continue
+   printf '%s wait=%s\n' "$(cat "$task/comm")" "$(cat "$task/wchan")"
+  done
   for query in "show errors" "show interface" "show memif" "show buffers";do
    timeout 3 vppctl -s /tmp/audit.sock "$query" || true
   done

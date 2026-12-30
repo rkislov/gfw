@@ -14,7 +14,7 @@ PROFILE = os.getenv("GFW_AUDIT_PROFILE", "smoke")
 DNS = PROFILE == "dns"
 PORT = 53 if DNS else 9000
 ACL = int(os.getenv("GFW_ACL_SIZE") or 0)
-PRIMARY = {5000:5000, 20000:5000, 50000:9996}.get(ACL, 2000) if PROFILE in ("dns", "udp") else 0
+PRIMARY = {5000:5000, 20000:5000, 10000:9996, 50000:9996, 100000:9996}.get(ACL, 2000) if PROFILE in ("dns", "udp") else 0
 SCALE = ACL - 1 if ACL else 0
 TRACE = os.getenv("GFW_TRACE_PROBES")=="1"
 DURATION = int(os.getenv("GFW_STREAM_SECONDS", "0"))
@@ -200,8 +200,12 @@ def client():
         print("echoes", COUNT, "elapsed_s", round(time.monotonic() - start, 3))
 
     with socket.create_connection((WAN, 8443), timeout=6) as conn:
+        # sendall has one deadline for the entire MiB. Keep the connect
+        # and peer idle limits independent on a slow virtual audit disk.
+        conn.settimeout(60)
         conn.sendall(PAYLOAD)
         conn.shutdown(socket.SHUT_WR)
+        conn.settimeout(6)
         assert conn.recv(2, socket.MSG_WAITALL) == b"ok"
 
 

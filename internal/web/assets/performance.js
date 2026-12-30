@@ -119,6 +119,7 @@ const performanceView = (() => {
   $('dp-lan').defaultValue=egressExample('lan','198.51.100.0/24','192.0.2.0/24');
   $('dp-wan').defaultValue=egressExample('wan','192.0.2.0/24','198.51.100.0/24');
   dpProfile.oninput=()=>{
+    $('dp-auto-info').textContent='';
     $('dp-save').disabled=true;dpJSON='';
     $('dp-plan').textContent='';
     const inline=$('dp-mode').value==='dpdk-inline';
@@ -152,6 +153,20 @@ const performanceView = (() => {
       return;
     }
     $('dp-pci').value=inside+' '+outside;
+  };
+  $('dp-auto').onclick=()=>{
+    dpProfile.oninput();
+    const ids=$('dp-pci').value.trim().split(/\s+/);
+    const ports=ids.map(id=>dpView?.Adapters?.find(p=>p.PCI===id&&!p.Reason&&p.Driver==='vfio-pci'));
+    const note=$('dp-auto-info');
+    if(ids.length!==2||ids[0]===ids[1]||!ports.every(Boolean)||ports[0].NUMA!==ports[1].NUMA){
+      note.textContent='Выберите два выделенных порта на одном узле NUMA и подставьте пару PCI.';return;
+    }
+    const numa=ports[0].NUMA, plan=dpView?.Suggestions?.['node'+numa];
+    if(!plan||!dpView.CPU.active){note.textContent='Автоподбор недоступен. Проверьте резерв CPU панели, топологию ядер и свободные HugePages.';return;}
+    for(const [id,value] of Object.entries({cpu:plan.Main,workers:plan.Workers.join(' '),queues:plan.RX,descriptors:plan.Descriptors,buffers:plan.Buffers,rss:plan.RSS}))$('dp-'+id).value=value;
+    $('dp-rotate').checked=false;
+    note.textContent='Черновик · NUMA '+numa+' · RX / TX '+plan.RX+' / '+plan.TX+' · HugePages '+plan.Pages+' × 2 МиБ. Проверьте поддержку очередей и RSS на обоих портах.';
   };
   const dpZones=[$('dp-zone-in'),$('dp-zone-out')];
   function transitZones(){
@@ -293,6 +308,28 @@ const performanceView = (() => {
     $('dp-interval').textContent='Средние за '+points.length+' отсч. до '+time+'. До шести замеров в этой вкладке.';
     $('dp-snapshot').disabled=false;
   }
+  function showIntegrity(state){
+    const target=$('dp-integrity'),note=$('dp-integrity-note');
+    target.replaceChildren();
+    note.textContent='Ожидание сверки ClickHouse';
+    const s=state?.sample,a=state?.agent;
+    if(!s||!a)return;
+    if(!s.run||s.run!==a.run||!s.at_ms||Date.now()-s.at_ms>90000){note.textContent='Для текущего запуска нет свежей сверки.';return;}
+    if(!s.check?.window||!s.path){note.textContent=s.state==='pending'?'Ожидание выгрузки очереди':'Нет завершённой сверки.';return;}
+    const c=s.check,p=s.path,w=c.window;
+    const fmt=v=>Number.isSafeInteger(v)?v.toLocaleString('ru-RU'):'—';
+    const row=(name,total,actual,pairs)=>[name,fmt(total),fmt(actual),fmt(pairs)];
+    grid(target,['Направление','В локальном журнале','В ClickHouse','Точных пар с решением МСЭ'],[
+      row('Прямое',w.original,c.original,p.original_pairs),
+      row('Ответное',w.reply,c.reply,p.reply_pairs),
+      row('Всего',w.last-w.first+1,c.rows,p.kernel_pairs)
+    ]);
+    note.textContent='Диапазон '+w.first+'–'+w.last+' · '+new Date(s.at_ms).toLocaleTimeString('ru')+
+      ' · Пропуски / дубли '+fmt(c.missing)+' / '+fmt(c.duplicates)+' · Без правила '+fmt(p.missing_rule)+
+      ' · Неоднозначно '+fmt(p.ambiguous)+' · Некорректные решения '+fmt(p.invalid_rules)+
+      ' · ID ядра '+fmt(c.queue_ids)+' · '+(!c.queue_ids?'Нумерация недоступна':c.queue_offsets!==1?'Разрыв нумерации NFQUEUE':c.queue_ids!==c.rows?'Частичная нумерация':'Порядок номеров сохранён')+
+      (s.state==='pending'?' · Ожидание выгрузки':'')+'. Сверка охватывает FORWARD. Пакеты до него и доставка до клиента не учитываются.';
+  }
   async function auditStatus(){
     if(auditLoading||document.hidden||$('page-accelerators').hidden||!$('login').hidden||!isAdmin())return;
     const generation=auditGeneration;
@@ -311,12 +348,15 @@ const performanceView = (() => {
       summary.replaceChildren();
       table.replaceChildren();
       resetAuditSample();
+      showIntegrity(state.agent_error?null:state);
       const a=state.agent?.audit;
       if(state.agent_error||!a){summary.textContent='Статус агента недоступен';return;}
       auditGraphs(state.agent);
       card('Обработчик FORWARD',a.ready?'Готов':'Не готов','Прямые / ответные с запуска · '+number(a.original)+' / '+number(a.reply));
       card('Очередь ClickHouse',number(state.agent.queued),'Запись / подтверждение в секунду · '+number(state.agent.write_rate)+' / '+number(state.agent.ack_rate));
       card('Отказы и потери',number(a.rejected)+' / '+number(a.kernel_drops),'Отказы записи / потери NFQUEUE с запуска');
+      if(a.queue_seen!=null)card('Номера NFQUEUE',number(a.queue_seen),'Разрывы / сообщения с флагом GSO · '+number(a.queue_breaks)+' / '+number(a.gso));
+      if(state.agent.disk_free_bytes!=null)card('Свободно на диске',dataUnits.bytes(state.agent.disk_free_bytes),'Резерв перед записью аудита · 64 МиБ');
       card('Выход VPP',number(a.vpp_egress),'Запреты ACL / ошибки аудита · '+number(a.vpp_denied)+' / '+number(a.vpp_errors));
       if(a.reloadable||a.reloads)card('Перезагрузки сборщика',number(a.reloads||0),a.reloadable?'С сохранением очередей ядра':'Смена процесса сейчас недоступна');
       if(a.ring_frames)card('Общая память VPP',number(a.ring_rows)+' событий',number(a.ring_frames)+' блоков подтверждено на диске');
@@ -329,7 +369,7 @@ const performanceView = (() => {
         if(path?.flow_conflicts)details.push('Разные соединения или зоны '+number(path.flow_conflicts));
         if(path?.stamp_mismatch)details.push('Расхождение номеров или времени ядра '+number(path.stamp_mismatch)+' · совпало по соединению '+number(path.flow_candidates));
         if(path?.shared_trace)details.push('Повторяющиеся отпечатки '+number(path.shared_trace));
-        if(path)details.push('Точных пар '+number(path.kernel_pairs)+' (по номеру '+number(path.ticket_pairs||0)+')'+' из '+number(path.packets)+' · L7 '+number(path.l7)+' · VPP '+number(path.vpp));
+        if(path)details.push('Точных пар '+number(path.kernel_pairs)+' (по номеру '+number(path.ticket_pairs||0)+')'+' из '+number(path.packets)+' · возможные связи с L7 '+number(path.l7)+' · VPP '+number(path.vpp));
         card('Автосверка диапазона',stale?'Данные устарели':verdict[status]||'Нет данных',details.join(' · '));
       }
       card('Ошибки NFQUEUE / переподключения',number(a.errors)+' / '+number(a.rebinds??0),'С запуска обработчика');
@@ -340,7 +380,7 @@ const performanceView = (() => {
       const rows=workers.map(([id,d])=>[id,number(d.lan),number(d.wan),share(d.lan+d.wan),number(d.denied)]);
       if(rows.length)grid(table,['Поток VPP','К LAN','К WAN','Доля событий с запуска','Из них отклонено'],rows);
     }catch(e){
-      if(active()){resetAuditSample();summary.textContent='Состояние аудита недоступно';table.replaceChildren();}
+      if(active()){showIntegrity(null);resetAuditSample();summary.textContent='Состояние аудита недоступно';table.replaceChildren();}
     }finally{auditLoading=false;}
   }
   async function dataplane(){
@@ -481,6 +521,7 @@ const performanceView = (() => {
   function page(name){
     clearInterval(dpTimer);
     auditGeneration++;
+    showIntegrity(null);
     $('dp-audit').replaceChildren();
     $('dp-audit-workers').replaceChildren();
     resetAuditSample();

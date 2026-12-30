@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
@@ -83,7 +84,7 @@ func TestInlineAudit(t *testing.T) {
 		limit := 2000
 		if size := os.Getenv("GFW_ACL_SIZE"); size == "5000" || size == "20000" {
 			limit = 5000
-		} else if size == "50000" {
+		} else if size == "50000" || size == "100000" || size == "10000" {
 			// Reserve the four service rules below within the policy limit.
 			limit = 10000 - 4
 		}
@@ -173,7 +174,7 @@ table inet lab_ips {
 		}
 		deadline += time.Duration(seconds)*time.Second + 30*time.Minute
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), deadline)
+	ctx, cancel := context.WithTimeout(context.Background(), deadline+time.Hour)
 	defer cancel()
 	col, err := traffic.Open(t.TempDir())
 	if err != nil {
@@ -203,6 +204,27 @@ table inet lab_ips {
 	if err = db.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
+	outage, err := strconv.Atoi("0" + os.Getenv("GFW_LIVE_OUTAGE"))
+	if err != nil || outage > 3600 {
+		t.Fatal("invalid ClickHouse outage")
+	}
+	// Removing a base chain unregisters a hook and can invalidate
+	// outstanding FORWARD verdicts (ENOENT). Install once at setup and
+	// modify only the set, leaving every hook registered during traffic.
+	if outage > 0 {
+		fw += `
+table inet gfw_ch_test {
+ set unavailable { type inet_service; }
+ chain block_db {
+  type filter hook output priority -10; policy accept;
+  oifname "lo" ip daddr 127.0.0.1 tcp dport @unavailable reject with tcp reset
+ }
+}
+`
+	}
+	var outageStart time.Time
+	var cursor int64
+	var failed bool
 	ready := false
 	for ctx.Err() == nil {
 		st, e := col.Status(ctx)
@@ -232,6 +254,38 @@ table inet lab_ips {
 			t.Fatal(e)
 		}
 		if batch.Count > 0 {
+			// Exercise the same destination and protected cursor while forwarding.
+			// The test namespace is shared only with its private ClickHouse container.
+			if outage > 0 && batch.Protected && st.Audit.Committed > 0 {
+				if outageStart.IsZero() {
+					cmd := exec.CommandContext(ctx, "nft", "-f", "-")
+					cmd.Stdin = strings.NewReader("add element inet gfw_ch_test unavailable { 8123, 9000 }\n")
+					if out, e := cmd.CombinedOutput(); e != nil {
+						t.Fatalf("isolate storage %s %v", out, e)
+					}
+					outageStart = time.Now()
+					cursor = batch.Cursor
+				}
+				if cursor != batch.Cursor {
+					t.Fatal("advanced cursor while offline")
+				}
+				if time.Since(outageStart) < time.Duration(outage)*time.Second {
+					if db.InsertParallel(ctx, batch) == nil {
+						t.Fatal("storage unexpectedly available")
+					}
+					failed = true
+					time.Sleep(200 * time.Millisecond)
+					continue
+				}
+				if e := exec.CommandContext(ctx, "nft", "flush", "set", "inet", "gfw_ch_test", "unavailable").Run(); e != nil {
+					t.Fatal(e)
+				}
+				if !failed {
+					t.Fatal("no failed insert")
+				}
+				t.Logf("ClickHouse isolated for %ds during forwarding, queued=%d cursor=%d", outage, st.Queued, cursor)
+				outage = 0
+			}
 			if e = db.InsertParallel(ctx, batch); e != nil {
 				t.Fatal(e)
 			}
@@ -241,6 +295,9 @@ table inet lab_ips {
 			continue
 		}
 		if _, e = os.Stat("/tmp/done"); e == nil && st.Buffered == 0 && st.Queued == 0 {
+			if outage != 0 {
+				t.Fatal("outage not exercised")
+			}
 			check, err := db.CheckAudit(ctx, st.Run, st.AuditWindow)
 			if err != nil || !check.Matched {
 				t.Fatalf("audit reconciliation %+v %v", check, err)
@@ -250,6 +307,10 @@ table inet lab_ips {
 				t.Fatalf("path %+v %v", path, err)
 			}
 			t.Logf("paths %+v", path)
+			t.Logf("NFQUEUE IDs %d offsets %d breaks %d, pairs %d + %d", check.QueueIDs, check.QueueOffsets, st.Audit.QueueBreaks, path.OriginalPairs, path.ReplyPairs)
+			if check.QueueIDs != check.Rows || check.QueueOffsets != 1 || st.Audit.QueueBreaks != 0 || path.InvalidRules != 0 || path.OriginalPairs != check.Original || path.ReplyPairs != check.Reply {
+				t.Fatal("inconsistent kernel IDs or direction", check, path)
+			}
 			if path.TicketPairs != path.Packets || path.Ambiguous != 0 {
 				t.Fatal("missing or ambiguous packet ticket", path)
 			}
@@ -276,12 +337,23 @@ table inet lab_ips {
 				}
 				for _, seg := range segments {
 					v, err := db.CheckAudit(ctx, seg.Run, seg.Window)
-					if err != nil || !v.Matched || !v.DirectionsMatch {
+					if err != nil || !v.Matched || !v.DirectionsMatch || v.QueueIDs != v.Rows || v.QueueOffsets != 1 {
 						t.Fatalf("segment reconciliation %+v %v", v, err)
+					}
+					// A long run outlives the two hot ledger blocks. Reconcile
+					// every sealed segment rather than extrapolating its tail.
+					if st.Audit.Committed > check.Rows {
+						segmentPath, err := db.CheckPath(ctx, seg.Run, seg.Window)
+						if err != nil || segmentPath.OriginalPairs != v.Original || segmentPath.ReplyPairs != v.Reply || segmentPath.InvalidRules != 0 || segmentPath.TicketPairs != v.Rows || segmentPath.RuleSurplus != 0 || segmentPath.RuleDeficit != 0 {
+							t.Fatalf("segment path %+v, %v", segmentPath, err)
+						}
 					}
 					total += v.Unique
 					before = seg.ID
 				}
+			}
+			if st.Audit.QueueSeen != st.Audit.Committed {
+				t.Fatalf("NFQUEUE %d, committed %d", st.Audit.QueueSeen, st.Audit.Committed)
 			}
 			if total != st.Audit.Committed {
 				t.Fatalf("verified %d of %d", total, st.Audit.Committed)

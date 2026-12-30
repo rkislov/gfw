@@ -85,7 +85,8 @@ func searchCondition(field, op, value, key string, params url.Values) (string, e
 		// in the reply tuple. Never link an unresolved rewrite by time alone.
 		natTuple := "(src,if(action='dnat',reply_src,dst),sport,if(action='dnat',reply_sport,dport),zone) IN (SELECT " + tuple + ",zone" + target + " AND direction='original')"
 		natMatch := "(kind='rule' AND direction='nat' AND " + byTime + " AND " + natTuple + ")"
-		l7Match := "(kind='l7' AND " + sameFlow + " AND (" + byTicket + " OR (splitByChar('|',flow_id)[9]='' AND " + byTime + ")))"
+		l7Tuple := "(" + tuple + ") IN (SELECT " + tuple + target + ")"
+		l7Match := "(kind='l7' AND " + l7Tuple + " AND " + sameFlow + " AND (" + byTicket + " OR (splitByChar('|',flow_id)[9]='' AND " + byTime + ")))"
 		forwardMatch := "(kind='rule' AND direction IN ('forward','reply') AND " + sameHook + " AND (" + byTicket + " OR (" + noTicket + ")))"
 		linux := "(" + natMatch + " OR " + l7Match + " OR " + forwardMatch + ")"
 		// At WAN egress the source can already be translated. A resolved

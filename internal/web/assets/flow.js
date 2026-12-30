@@ -147,7 +147,9 @@ function renderAuditCounters(state) {
       ['Прямое направление', audit.original], ['Ответное направление', audit.reply],
       ['Записано в очередь', audit.committed], ['Потери ядра', audit.kernel_drops],
       ['Отказы', audit.rejected], ['Ошибки', audit.errors],
-      ['Выход VPP', audit.vpp_egress], ['Запрещено VPP', audit.vpp_denied]
+      ['Выход VPP', audit.vpp_egress], ['Запрещено VPP', audit.vpp_denied],
+      ['Сообщения NFQUEUE', audit.queue_seen], ['Разрывы нумерации', audit.queue_breaks],
+      ['Сообщения с флагом GSO', audit.gso], ['Переподключения NFQUEUE', audit.rebinds]
     ]);
   }
   box.append(node('p', (state.audit_tickets ? 'Нумерация FORWARD включена.' : 'Нумерация FORWARD выключена.')+

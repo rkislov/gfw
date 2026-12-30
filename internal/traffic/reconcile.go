@@ -98,6 +98,9 @@ func (l *auditLedger) snapshot() AuditWindow {
 }
 
 type AuditCheck struct {
+	QueueIDs     uint64 `json:"queue_ids"`
+	QueueOffsets uint64 `json:"queue_offsets"`
+
 	DirectionsChecked bool        `json:"directions_checked"`
 	DirectionsMatch   bool        `json:"directions_match"`
 	ReplySum          uint64      `json:"reply_sum"`
@@ -126,8 +129,10 @@ func (c *ClickHouse) CheckAudit(ctx context.Context, run string, w AuditWindow) 
 		return v, errors.New("Нет диапазона пакетов для сверки с ClickHouse")
 	}
 	params := url.Values{"param_prefix": {run + "-p-"}, "param_low": {strconv.FormatUint(w.First, 10)}, "param_high": {strconv.FormatUint(w.Last, 10)}, "param_start": {strconv.FormatInt(w.MinMS, 10)}, "param_end": {strconv.FormatInt(w.MaxMS, 10)}, "max_threads": {"2"}, "max_execution_time": {"6"}, "max_bytes_to_read": {"536870912"}}
-	raw, err := c.request(ctx, `WITH toUInt64OrZero(substring(event_id,36)) AS serial
- SELECT count() AS rows, uniqExact(serial) AS ids, countIf(direction='original') AS original, countIf(direction='reply') AS reply, sumIf(bitAnd(serial,4294967295),direction='reply') AS reply_sum,
+	raw, err := c.request(ctx, `WITH toUInt64OrZero(substring(event_id,36)) AS serial, toUInt64OrZero(splitByChar('|',flow_id)[10]) AS q
+ SELECT countIf(q BETWEEN 1 AND 4294967296) AS queue_ids,
+ uniqExactIf(toUInt32(q-serial),q BETWEEN 1 AND 4294967296) AS queue_offsets,
+ count() AS rows, uniqExact(serial) AS ids, countIf(direction='original') AS original, countIf(direction='reply') AS reply, sumIf(bitAnd(serial,4294967295),direction='reply') AS reply_sum,
  groupArrayIf(262144)(toUInt32(serial-{low:UInt64}),direction='reply') AS offsets,
  countIf(event_id!=concat({prefix:String},toString(serial))) AS malformed
  FROM gfw_traffic_v1

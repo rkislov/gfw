@@ -20,7 +20,8 @@ import (
 // hook and egress ACL. Never count them again as ingress packet attempts.
 const vppRow = 48
 
-func decodeVPP(b []byte, at int64) ([]Event, error) {
+func decodeVPP(b []byte, at int64) ([]Event, error) { return decodeVPPInto(nil, b, at) }
+func decodeVPPInto(reuse []Event, b []byte, at int64) ([]Event, error) {
 	width := vppRow
 	if len(b) > 0 && b[0] == 2 {
 		width = 112
@@ -30,7 +31,12 @@ func decodeVPP(b []byte, at int64) ([]Event, error) {
 	if len(b) == 0 || len(b)%width != 0 || len(b) > 256*width {
 		return nil, errRow
 	}
-	events := make([]Event, len(b)/width)
+	events := reuse
+	if cap(events) < len(b)/width {
+		events = make([]Event, len(b)/width)
+	} else {
+		events = events[:len(b)/width]
+	}
 	for i := range events {
 		r := b[i*width:][:width]
 		if r[7] != b[7] || r[0] != b[0] || (r[0] != 1 && r[0] != 2 && r[0] != 3) || r[1] > 1 || r[2] != 4 && r[2] != 6 || r[0] == 1 && (r[6] != 0 || r[7] != 0) || r[6] > 2 || r[7] > 32 {
@@ -157,6 +163,7 @@ func (c *Collector) receiveVPP(ctx context.Context, conn *net.UnixConn, frames c
 	var mem []byte
 	var seq uint32
 	ack := []byte{1}
+	var reuse []Event
 	failure := func(stage string, started time.Time, err error) {
 		// Record isolated failures and sample repeated ones. Never log the frame.
 		if n := c.audit.vppErrors.Add(1); n <= 4 || n&(n-1) == 0 {
@@ -190,7 +197,7 @@ func (c *Collector) receiveVPP(ctx context.Context, conn *net.UnixConn, frames c
 			}
 			ack = buf[:8]
 		}
-		events, err := decodeVPP(data, time.Now().UnixMilli())
+		events, err := decodeVPPInto(reuse, data, time.Now().UnixMilli())
 		if err != nil || !c.AuditReady() || worker >= 0 && worker != int(events[0].worker) {
 			failure("decode-or-readiness", started, err)
 			return
@@ -222,6 +229,8 @@ func (c *Collector) receiveVPP(ctx context.Context, conn *net.UnixConn, frames c
 			c.audit.ringFrames.Add(1)
 			c.audit.ringRows.Add(uint64(len(events)))
 		}
+		// The writer has acknowledged this frame and holds no live row references.
+		reuse = events
 		if n, err := conn.Write(ack); err != nil || n != len(ack) {
 			failure("ack", started, err)
 			return

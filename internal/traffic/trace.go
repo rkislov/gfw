@@ -115,9 +115,9 @@ func (e *Event) SetTicket(mark uint32) {
 }
 
 // Preserve the 28-column RowBinary ABI and existing L7 field positions.
-// Append the header key, optional kernel time and optional FORWARD ticket.
+// Append the header key, kernel time, FORWARD ticket and optional NFQUEUE ID + 1.
 func (e *Event) wireFlow() string {
-	if e.Trace == "" {
+	if e.Trace == "" && e.QueueIDPlusOne == 0 {
 		return e.FlowID
 	}
 	fields := strings.Count(e.FlowID, "|")
@@ -125,11 +125,17 @@ func (e *Event) wireFlow() string {
 		return e.FlowID
 	}
 	v := e.FlowID + strings.Repeat("|", 6-fields) + e.Trace
-	if e.KernelUS > 0 || e.Ticket != 0 {
+	if e.KernelUS > 0 || e.Ticket != 0 || e.QueueIDPlusOne > 0 {
 		v += "|" + strconv.FormatInt(e.KernelUS, 10)
 	}
 	if e.Ticket != 0 {
 		v += "|" + strconv.FormatUint(uint64(e.Ticket), 10)
+	}
+	if e.QueueIDPlusOne > 0 {
+		if e.Ticket == 0 {
+			v += "|"
+		}
+		v += "|" + strconv.FormatUint(e.QueueIDPlusOne, 10)
 	}
 	return v
 }
@@ -138,11 +144,23 @@ func (e *Event) unpackFlow() {
 	if !strings.Contains(e.FlowID, "|") {
 		return
 	}
-	v := strings.SplitN(e.FlowID, "|", 9)
+	v := strings.SplitN(e.FlowID, "|", 10)
+	if len(v) == 10 && e.Kind == "packet" {
+		if n, err := strconv.ParseUint(v[9], 10, 64); err == nil && n > 0 && n <= 1<<32 {
+			e.QueueIDPlusOne = n
+			if v[6] == "" {
+				e.FlowID = v[0]
+				e.KernelUS, _ = strconv.ParseInt(v[7], 10, 64)
+				if ticket, err := strconv.ParseUint(v[8], 10, 32); err == nil {
+					e.SetTicket(uint32(ticket))
+				}
+			}
+		}
+	}
 	if len(v) >= 7 && len(v[6]) == 32 {
 		if _, err := hex.DecodeString(v[6]); err == nil {
 			e.Trace = v[6]
-			if len(v) == 9 {
+			if len(v) >= 9 {
 				if n, err := strconv.ParseUint(v[8], 10, 32); err == nil {
 					e.SetTicket(uint32(n))
 				}

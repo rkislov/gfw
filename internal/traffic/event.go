@@ -8,6 +8,7 @@ const (
 )
 
 type Event struct {
+	QueueIDPlusOne       uint64 `json:"queue_id_plus_one,omitempty"`
 	PacketID             string `json:"packet_id,omitempty"` // query-only, never an ACK key
 	PacketCandidate      string `json:"packet_candidate,omitempty"`
 	sessionStart         bool
@@ -70,6 +71,7 @@ type Status struct {
 	AuditWindow         AuditWindow         `json:"audit_window"`
 	Audit               AuditStats          `json:"audit"`
 	History             []QueuePoint        `json:"history,omitempty"`
+	DiskFree            *uint64             `json:"disk_free_bytes,omitempty"`
 	DiskMiB             int                 `json:"disk_mib"`
 	DiskUsedBytes       int64               `json:"disk_used_bytes"`
 	DiskAllocatedBytes  int64               `json:"disk_allocated_bytes"`

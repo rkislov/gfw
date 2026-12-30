@@ -29,7 +29,7 @@ test -n "$owner"
 ip netns exec wan python3 -I - <<'PY' &
 import socket
 s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
-s.settimeout(12)
+s.settimeout(60)
 s.bind(('198.51.100.2',9998))
 for i in range(1200):
     data,addr=s.recvfrom(1024)
@@ -41,10 +41,17 @@ ip netns exec lan python3 -I - <<'PY' &
 import os,socket,time,threading
 delay=.015 if os.path.isfile("/lab/recover.test") else .002
 s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
-s.settimeout(5)
+s.settimeout(60)
 s.connect(('198.51.100.2',9998))
 def send():
     for i in range(1200):
+        # Bound progress by completed recoveries on slower CI hosts. Keep
+        # 200 real probes for the three exec handoffs regardless of load.
+        if i and i%100==0 and i<=1000 and os.path.isfile("/lab/recover.test"):
+            end=time.monotonic()+50
+            while not os.path.exists(f"/tmp/recovered-{i//10}"):
+                assert time.monotonic()<end
+                time.sleep(.01)
         s.send(i.to_bytes(4,'big'))
         time.sleep(delay)
 th=threading.Thread(target=send)
@@ -64,6 +71,7 @@ if [ -x /lab/recover.test ];then
   kill -0 "$client"
   GFW_PHASE=hot-recovery /lab/recover.test -test.run '^TestHotRecoveryLinux$' >/tmp/recover.log || { cat /tmp/recover.log;exit 1; }
   grep -Fxq PASS /tmp/recover.log
+  if ((i%10==0)); then touch "/tmp/recovered-$i";fi
   test "$owner" = "$(port)"
  done
  echo '100 policy recoveries during forwarding'

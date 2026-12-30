@@ -111,7 +111,7 @@ func TestLiveHandoff(t *testing.T) {
 		var s traffic.Status
 		must(agentclient.Call(ctx, sock, "GET", "/v1/traffic/status", nil, &s))
 		a := s.Audit
-		if a.Reloads != 3 || a.Committed != 2400 || a.Original != 1200 || a.Reply != 1200 || a.KernelDrops+a.Rebinds+a.Errors+a.Rejected+s.Lost+s.BufferOverflow+s.NFLOGInvalid+s.Evicted > 0 {
+		if a.QueueSeen != 2400 || a.QueueBreaks != 0 || a.Reloads != 3 || a.Committed != 2400 || a.Original != 1200 || a.Reply != 1200 || a.KernelDrops+a.Rebinds+a.Errors+a.Rejected+s.Lost+s.BufferOverflow+s.NFLOGInvalid+s.Evicted > 0 {
 			t.Fatal(a, s.Lost, s.NFLOGInvalid)
 		}
 		res, err := agentclient.Open(ctx, sock, "GET", "/v1/traffic/batch?format=rowbinary-v1", nil)
@@ -143,7 +143,7 @@ func TestLiveHandoff(t *testing.T) {
 		p, err := db.CheckPath(ctx, s.Run, segs[0].Window)
 		must(err)
 		t.Logf("reloads=%d rows=%d original=%d reply=%d path=%+v", a.Reloads, v.Rows, v.Original, v.Reply, p)
-		if s.AuditWindow.First != 1 || s.AuditWindow.Last != 2400 || s.AuditWindow.Directions != segs[0].Window.Directions || !v.Matched || !v.DirectionsMatch || v.Unique != 2400 || p.Rules != 2400 || p.KernelPairs != 2400 || s.NFLOGReceived != 2400 {
+		if v.QueueIDs != 2400 || v.QueueOffsets != 1 || p.OriginalPairs != 1200 || p.ReplyPairs != 1200 || s.AuditWindow.First != 1 || s.AuditWindow.Last != 2400 || s.AuditWindow.Directions != segs[0].Window.Directions || !v.Matched || !v.DirectionsMatch || v.Unique != 2400 || p.Rules != 2400 || p.KernelPairs != 2400 || s.NFLOGReceived != 2400 {
 			t.Fatal("incomplete handoff")
 		}
 		return

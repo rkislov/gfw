@@ -188,6 +188,12 @@ func (e exposition) health(s *monitorMetrics, now time.Time) {
 		e.set("audit_rejected_total", a.Rejected)
 		e.set("audit_kernel_drops_total", a.KernelDrops)
 		e.set("audit_errors_total", a.Errors)
+		e.set("audit_nfqueue_messages_total", a.QueueSeen)
+		e.set("audit_nfqueue_sequence_breaks_total", a.QueueBreaks)
+		e.set("audit_nfqueue_gso_total", a.GSO)
+		if t.DiskFree != nil {
+			e.set("traffic_queue_disk_free_bytes", *t.DiskFree)
+		}
 		e.set("vpp_egress_committed_total", a.VPPEgress)
 		e.set("vpp_egress_errors_total", a.VPPErrors)
 		e.set("vpp_policy_denied_total", a.VPPDenied)

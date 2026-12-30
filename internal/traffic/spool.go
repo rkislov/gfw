@@ -475,6 +475,13 @@ func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, 
 			blocks = encodeLanes(batch, c.workerWAL && batch[0].Kind == "vpp")
 		}
 	}
+	// Leave room for SQLite checkpoints and ACKs when the host disk is
+	// almost full. The quota and fallocate checks still guard publication.
+	if audit && c.walDir != "" {
+		if free, err := diskAvailable(c.walDir); err == nil && !fitsAuditDisk(free, blocks) {
+			return errAwaitExport
+		}
+	}
 	var staged stagedWorkers
 	if c.workerWAL && batch[0].Kind == "vpp" {
 		var err error
@@ -861,6 +868,9 @@ func (c *Collector) Status(ctx context.Context) (Status, error) {
 		NFLOGInvalid: c.nflogInvalid.Load(), Conntrack: c.conntrack.Load(), NFLOG: c.nflog.Load(),
 		NFLOGConntrack: c.nflogConntrack.Load(), Lost: c.lost.Load(), IncompleteSnapshots: c.incompleteSnapshots.Load(),
 		Error: message, Accounting: strings.TrimSpace(string(acct)) == "1",
+	}
+	if free, err := diskAvailable(c.walDir); err == nil {
+		s.DiskFree = &free
 	}
 	if c.workerWAL {
 		rows, e := c.reader.QueryContext(ctx, "SELECT worker,rows,bytes FROM worker_depth WHERE rows>0")

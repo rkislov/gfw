@@ -116,6 +116,10 @@ func (c *Collector) restoreHandoff() {
 	a.ledger.previous, a.ledger.current = h.Previous, h.Current
 	a.ledger.prevBits, a.ledger.bits = h.PrevBits, h.Bits
 	a.serial.Store(h.Serial)
+	a.queueSeen.Store(s.QueueSeen)
+	a.queueBreaks.Store(s.QueueBreaks)
+	a.queueLast.Store(s.QueueLast)
+	a.gso.Store(s.GSO)
 	a.committed.Store(s.Committed)
 	a.original.Store(s.Original)
 	a.reply.Store(s.Reply)

@@ -166,6 +166,8 @@ func auditLoop(ctx context.Context, fd int, c *traffic.Collector, annotate func(
 				}
 				return 0
 			}
+			// NFQA_SKB_INFO, NFQA_SKB_GSO. Absence does not rule out prior segmentation.
+			queueID := c.ObserveQueueID(id, number(a[14])&2 != 0)
 			ctInfo := number(a[12])
 			e, ok := c.PacketObservation(a[10], a[11], ctInfo == 3 || ctInfo == 4, number(a[5]), number(a[6]))
 			if !ok || int(number(a[13])) > len(a[10]) {
@@ -175,6 +177,7 @@ func auditLoop(ctx context.Context, fd int, c *traffic.Collector, annotate func(
 				}
 				continue
 			}
+			e.QueueIDPlusOne = queueID
 			e.SetKernelStamp(a[4])
 			e.SetTicket(number(a[3])) // NFQA_MARK
 			if annotate != nil {

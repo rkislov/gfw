@@ -422,6 +422,7 @@ function trafficDetails(event) {
     ...(event.packet_id ? [['ID пакета',event.packet_id]] : []),
     ...(event.packet_candidate ? [['Возможная связь с пакетом',event.packet_candidate]] : []),
     ...(event.trace ? [['Отпечаток заголовка',event.trace]] : []),
+    ...(event.queue_id_plus_one ? [['ID ядра NFQUEUE',String(event.queue_id_plus_one-1)]] : []),
     ...(event.audit_ticket ? [['Номер пакета FORWARD',String(event.audit_ticket)]] : []),
     ...(event.kernel_us ? [['Метка ядра, мкс',String(event.kernel_us)]] : []),
     ['ID правила',event.rule],['Ревизия',event.revision],['ID соединения',event.flow_id],['ID события',event.event_id]
@@ -478,7 +479,11 @@ function trafficDetails(event) {
           a.protocol?.toUpperCase()===trafficProtocols[event.proto] &&
           ((a.src===event.src && a.dst===event.dst && a.src_port===event.sport && a.dst_port===event.dport) ||
            (a.src===event.dst && a.dst===event.src && a.src_port===event.dport && a.dst_port===event.sport)));
-        note.textContent=matches.length ? 'Возможные совпадения без общего ID пакета · '+matches.map(a=>'SID '+a.sid+' · '+a.action).join(', ') :
+        const origin=event.packet_id||event.event_id;
+        note.textContent=matches.length ? 'Пакет '+origin+' · возможные события соединения без общего ID EVE · '+matches.sort((a,b)=>Math.abs(Date.parse(a.at)-event.at_ms)-Math.abs(Date.parse(b.at)-event.at_ms)).map(a=>{
+          const delta=Date.parse(a.at)-event.at_ms;
+          return 'SID '+a.sid+' · '+a.action+' · '+(a.src===event.src&&a.src_port===event.sport?'совпадает направление':'обратное направление')+' · '+(delta>0?'+':'')+delta+' мс';
+        }).join(', ') :
           'В сохранённом журнале совпадений нет. По этому результату нельзя судить о прохождении IPS.';
       } catch(e){note.textContent=e.message;}
       finally {find.disabled=false;}

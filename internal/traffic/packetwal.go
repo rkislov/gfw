@@ -417,3 +417,19 @@ func (c *Collector) publishWorkers(ctx context.Context, tx *sql.Tx, blocks []wal
 	}
 	return c.syncDir()
 }
+
+func fitsAuditDisk(free uint64, blocks []walBlock) bool {
+	const reserve = 64 << 20
+	if free < reserve {
+		return false
+	}
+	free -= reserve
+	for _, b := range blocks {
+		n := uint64(segmentCharge(int64(len(b.data))))
+		if free < n {
+			return false
+		}
+		free -= n
+	}
+	return true
+}
