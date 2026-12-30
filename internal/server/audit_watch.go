@@ -18,12 +18,44 @@ type auditSample struct {
 	Path  *traffic.PathReport `json:"path,omitempty"`
 }
 
+// Each point represents a separate check. Windows can overlap and must
+// never be summed as received traffic or used to advance a delivery cursor.
+type auditPoint struct {
+	At         int64  `json:"at_ms"`
+	State      string `json:"state"`
+	Original   uint64 `json:"original"`
+	Reply      uint64 `json:"reply"`
+	Missing    uint64 `json:"missing"`
+	Duplicates uint64 `json:"duplicates"`
+	Conflicts  uint64 `json:"conflicts"`
+	Complete   bool   `json:"complete"`
+}
+
+// Caller holds m.mu.
+func (m *trafficManager) recordSample(s auditSample) {
+	if m.sample == nil || s.Run == "" || s.Run != m.sample.Run || s.At <= m.sample.At {
+		m.integrity = nil
+	}
+	m.sample = &s
+	point := auditPoint{At: s.At, State: s.State}
+	if s.Check != nil && s.Path != nil && s.State != "pending" {
+		point.Complete = true
+		point.Original, point.Reply = s.Path.OriginalPairs, s.Path.ReplyPairs
+		point.Missing, point.Duplicates = s.Check.Missing, s.Check.Duplicates
+		point.Conflicts = s.Path.VPPConflicts
+	}
+	m.integrity = append(m.integrity, point)
+	if len(m.integrity) > 60 {
+		m.integrity = m.integrity[len(m.integrity)-60:]
+	}
+}
+
 func sampleState(st traffic.Status, c traffic.AuditCheck, p traffic.PathReport) string {
 	a := st.Audit
 	if a.QueueBreaks != 0 || a.Errors != 0 || a.Rejected != 0 || a.KernelDrops != 0 || a.VPPErrors != 0 || st.ConntrackLoss != 0 || st.NFLOGLoss != 0 || st.NFLOGInvalid != 0 || st.Lost != 0 || st.Evicted != 0 || st.BufferOverflow != 0 {
 		return "errors"
 	}
-	if c.QueueOffsets > 1 || !c.Matched || !c.DirectionsChecked || !c.DirectionsMatch || p.Packets == 0 || p.Packets != c.Rows || p.InvalidRules != 0 || p.RuleDeficit != 0 || p.RuleSurplus != 0 || p.WrongDirection != 0 || p.TupleMismatch != 0 || p.MissingRule != 0 || p.FlowConflicts != 0 {
+	if p.VPPConflicts != 0 || c.QueueOffsets > 1 || !c.Matched || !c.DirectionsChecked || !c.DirectionsMatch || p.Packets == 0 || p.Packets != c.Rows || p.InvalidRules != 0 || p.RuleDeficit != 0 || p.RuleSurplus != 0 || p.WrongDirection != 0 || p.TupleMismatch != 0 || p.MissingRule != 0 || p.FlowConflicts != 0 {
 		return "mismatch"
 	}
 	if (c.QueueIDs != 0 && (c.QueueIDs != c.Rows || c.QueueOffsets != 1)) || p.Ambiguous != 0 || p.NoTrace != 0 || p.Rules != p.Packets || p.KernelPairs != p.Packets {
@@ -125,7 +157,7 @@ func (s *Server) watchTraffic(ctx context.Context) {
 		if c == nil || !ready || s.AgentSocket == "" {
 			continue
 		}
-		op, cancel := context.WithTimeout(ctx, 16*time.Second)
+		op, cancel := context.WithTimeout(ctx, 27*time.Second)
 		if destination != c {
 			previous = auditWatch{}
 			destination = c
@@ -134,7 +166,7 @@ func (s *Server) watchTraffic(ctx context.Context) {
 		cancel()
 		m.mu.Lock()
 		if m.client == c {
-			m.sample = &result
+			m.recordSample(result)
 		}
 		m.mu.Unlock()
 	}

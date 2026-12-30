@@ -24,6 +24,10 @@ for side in lan wan;do
   ip -n fabric link set "${side}p" up promisc on
   ip -n fabric link set "${side}f" up promisc on
  fi
+ if [ "${GFW_PRIVATE_TICKETS:-0}" = 1 ] && [ "$1" != linux ];then
+  suffix=01; if [ "$side" = lan ];then suffix=02;fi
+  ip link set "${side}0" address "02:fe:00:00:00:$suffix"
+ fi
  ip -n "$side" link set eth0 up
  ip netns exec "$side" ethtool -K eth0 tx off >/dev/null
  ethtool -K "${side}0" tx off >/dev/null
@@ -133,6 +137,9 @@ while read -r -a command; do
  fi
 done </tmp/vpp.cli
 test -f /tmp/attached
+if [ "${GFW_PRIVATE_TICKETS:-0}" = 1 ];then
+ ctl gfw test-tickets fixed-veth | tr -d '\r' | grep -Fx "GFW private tickets"
+fi
 if [ "$1" = dpdk ];then
  # A connected memif socket does not mean the DPDK PMD has carrier yet.
  for i in {1..100};do
@@ -302,5 +309,9 @@ grep -q '1002001' /tmp/ips/fast.log
 sleep 1
 grep -q '3980003' /tmp/ioc/fast.log
 touch /tmp/done
-wait "$collector"
+# Still collect the independent sender/receiver proof on a failed
+# reconciliation. Neither verifier can override a failure of the other.
+collector_result=0
+wait "$collector" || collector_result=$?
 python3 -I -u /lab/audit.py verify
+exit "$collector_result"

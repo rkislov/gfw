@@ -328,7 +328,10 @@
             <section class="my-3" aria-labelledby="dp-integrity-title">
               <h3 id="dp-integrity-title" class="font-semibold">Целостность аудита транзита</h3>
               <p class="text-sm" id="dp-integrity-note">Ожидание сверки ClickHouse</p>
+              <p id="dp-integrity-hooks" class="text-sm mt-2"></p>
               <div id="dp-integrity" class="table-wrap mt-3"></div>
+              <div id="dp-integrity-plots" class="grid md:grid-cols-2 gap-3 mt-3"></div>
+              <p id="dp-integrity-caption" class="text-sm text-slate-500"></p>
             </section>
             <div id="dp-audit" class="delivery-grid"></div>
             <div id="dp-audit-graphs" class="grid md:grid-cols-2 gap-3 mt-3" aria-label="Доставка и аудит за две минуты"></div>
@@ -368,6 +371,7 @@
                   <div><button type="button" class="control" id="dp-auto">Подобрать CPU, очереди и RSS</button><small class="block" id="dp-auto-info">Для двух выделенных портов VFIO на одном узле NUMA.</small></div>
                   <label>Рабочие CPU VPP через пробел<input id="dp-workers" value="2 3"></label>
                   <label>Очереди RX на порт<input id="dp-queues" type="number" min="1" max="64" placeholder="По числу потоков"></label>
+                  <label>Очереди TX на порт<input id="dp-tx-queues" type="number" min="1" max="64" placeholder="По числу потоков"></label>
                   <label><input id="dp-rotate" type="checkbox"> Смещать очереди WAN на один рабочий поток относительно LAN</label>
                   <label>Распределение по очередям RSS<select id="dp-rss"><option value="">По умолчанию в VPP</option><option value="ip">Адреса IPv4 и IPv6</option><option value="ip-tcp-udp">IP и порты TCP/UDP</option></select></label>
                   <label>Дескрипторы RX и TX на очередь<select id="dp-descriptors"><option value="0">По умолчанию в VPP</option><option>512</option><option>1024</option><option>2048</option><option>4096</option></select></label>

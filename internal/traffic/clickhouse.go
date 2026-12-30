@@ -118,6 +118,9 @@ func (c *ClickHouse) postSized(ctx context.Context, query string, data io.Reader
 	}
 	response, err := c.client.Do(req)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, errors.New("Истекло время ожидания ответа ClickHouse")
+		}
 		return nil, errors.New("Не удалось подключиться к ClickHouse")
 	}
 	defer response.Body.Close()

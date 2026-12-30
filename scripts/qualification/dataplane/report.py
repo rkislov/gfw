@@ -29,11 +29,11 @@ def row(root, size, mode, strict=True):
     match(r"^ACL coverage .*'ports': %d, 'wrong': 0}" % (size-1))
     elapsed = match(r"^echoes 20000 elapsed_s ([0-9.]+)")
     original, reply, total = map(int, match(
-        r"audit \{(?:QueueSeen:\d+ QueueBreaks:0 QueueLast:\d+ GSO:\d+ )?(?:Reloadable:(?:true|false) Reloads:\d+ )?(?:RingFrames:\d+ RingRows:\d+ )?(?:Rebinds:\d+ WorkerDetails:map\[[^\]]*\] )?VPPDenied:\d+ Workers:map\[[^\]]*\] VPPEgress:\d+ VPPErrors:0 Original:(\d+) Reply:(\d+) Batches:[1-9]\d* Ready:true Committed:(\d+) Rejected:0 Errors:0 KernelDrops:0}"))
+        r"audit \{(?:Hooks:<nil> )?(?:QueueSeen:\d+ QueueBreaks:0 QueueLast:\d+ GSO:\d+ )?(?:Reloadable:(?:true|false) Reloads:\d+ )?(?:RingFrames:\d+ RingRows:\d+ )?(?:Rebinds:\d+ WorkerDetails:map\[[^\]]*\] )?VPPDenied:\d+ Workers:map\[[^\]]*\] VPPEgress:\d+ VPPErrors:0 Original:(\d+) Reply:(\d+) Batches:[1-9]\d* Ready:true Committed:(\d+) Rejected:0 Errors:0 KernelDrops:0}"))
     if "QueueSeen:" in log:
         expected = (total, 1, 0, original, reply)
         observed = tuple(map(int, match(r"NFQUEUE IDs (\d+) offsets (\d+) breaks (\d+), pairs (\d+) \+ (\d+)")))
-        if int(match(r"audit \{QueueSeen:(\d+) ")) != total or observed != expected:
+        if int(match(r"audit \{(?:Hooks:<nil> )?QueueSeen:(\d+) ")) != total or observed != expected:
             raise ValueError(f"{path}: inconsistent queue IDs or paired directions")
     ch = ast.literal_eval(match(r"^ClickHouse (\{.*\})$"))
     if ("AssertionError" in log or "FAIL:" in log or original + reply != total or
@@ -69,7 +69,8 @@ def row(root, size, mode, strict=True):
         exact, ambiguous = int(fields["KernelPairs"]), int(fields["Ambiguous"])
         tickets = int(fields["TicketPairs"])
         if (exact != total or tickets != total or ambiguous or int(fields["Packets"]) != total or
-                int(fields["Rules"]) != total or int(fields["RuleDeficit"]) or int(fields["RuleSurplus"])):
+                int(fields["Rules"]) != total or int(fields["RuleDeficit"]) or int(fields["RuleSurplus"]) or
+                int(fields.get("VPPConflicts", 0)) or int(fields.get("InvalidRules", 0))):
             raise ValueError(f"{path}: unmatched packet or firewall verdict")
     before, after = map(int, match(r"^FORWARD before and after queue (\d+) (\d+)$"))
     if before != total or after != total:

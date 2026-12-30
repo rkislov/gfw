@@ -61,6 +61,8 @@ func scanRow(b []byte, decode, audit bool) (Event, []byte, error) {
 // Only the Native converter borrows the slices. They point into the frozen
 // bulk and must be copied into the columns before the next row is read.
 type nativeStrings struct {
+	counts                                             [4]uint64
+	present                                            [4]bool
 	id, device, boot, ns, flow, src, dst, rs, rd, rule []byte
 }
 
@@ -128,7 +130,7 @@ func decodeRow(b []byte, decode, audit bool, columns *nativeStrings) (Event, []b
 	e.Protocol = b[4]
 	e.NAT = b[5] != 0
 	b = b[6:]
-	for _, p := range []**uint64{&e.Bytes, &e.Packets, &e.ReplyBytes, &e.ReplyPackets} {
+	for i, p := range []**uint64{&e.Bytes, &e.Packets, &e.ReplyBytes, &e.ReplyPackets} {
 		if len(b) == 0 || b[0] > 1 {
 			return e, nil, errRow
 		}
@@ -139,7 +141,9 @@ func decodeRow(b []byte, decode, audit bool, columns *nativeStrings) (Event, []b
 		if len(b) < 9 {
 			return e, nil, errRow
 		}
-		if decode {
+		if columns != nil {
+			columns.counts[i], columns.present[i] = le.Uint64(b[1:]), true
+		} else if decode {
 			v := le.Uint64(b[1:])
 			*p = &v
 		}

@@ -131,3 +131,19 @@ func TestVPPPolicyFrame(t *testing.T) {
 		}
 	}
 }
+
+func TestVPPPrivateTicketTrace(t *testing.T) {
+	r := append(vppFixture(), make([]byte, 80)...)
+	r[0] = 3
+	copy(r[112:], []byte{4, 17, 0, 48, 1, 2, 3, 4})
+	plain, e := decodeVPP(r, 1)
+	if e != nil {
+		t.Fatal(e)
+	}
+	r[0] = 4
+	binary.BigEndian.PutUint32(r[112:], TicketBase+77)
+	got, e := decodeVPP(r, 1)
+	if e != nil || got[0].Ticket != TicketBase+77 || got[0].Trace == "" || got[0].Trace != plain[0].Trace {
+		t.Fatal(e, got, plain)
+	}
+}

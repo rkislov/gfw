@@ -41,11 +41,11 @@ func (c *ClickHouse) Close() {
 	}
 }
 
-func nullable(v *uint64) proto.Nullable[uint64] {
-	if v == nil {
+func (r *nativeStrings) counter(i int) proto.Nullable[uint64] {
+	if !r.present[i] {
 		return proto.Null[uint64]()
 	}
-	return proto.NewNullable(*v)
+	return proto.NewNullable(r.counts[i])
 }
 
 func nativeInput(b Bulk) (proto.Input, error) {
@@ -107,10 +107,10 @@ func nativeInput(b Bulk) (proto.Input, error) {
 		rdp.Append(e.ReplyDestinationPort)
 		protocol.Append(e.Protocol)
 		nat.Append(e.NAT)
-		bytes.Append(nullable(e.Bytes))
-		packets.Append(nullable(e.Packets))
-		rb.Append(nullable(e.ReplyBytes))
-		rp.Append(nullable(e.ReplyPackets))
+		bytes.Append(raw.counter(0))
+		packets.Append(raw.counter(1))
+		rb.Append(raw.counter(2))
+		rp.Append(raw.counter(3))
 		rule.AppendBytes(raw.rule)
 		rev.Append(e.Revision)
 		action.Append(e.Action)

@@ -261,6 +261,9 @@ func registerQuarantine(mux *http.ServeMux, m *Manager) {
 // Never serialize relative timeouts in the rollback snapshot.
 func (m *Manager) replaceFirewall(s Snapshot, c *policy.Config) error {
 	m.banSync = false
+	if handled, err := m.updateAuditRules(s, false); handled {
+		return err
+	}
 	if _, ok := m.backend.(NFT); ok && s.Exists && c != nil && c.Quarantine != nil && len(m.bans.Active) > 0 {
 		now := m.now().UTC()
 		q := quarantineState{Active: slices.Clone(m.bans.Active)}

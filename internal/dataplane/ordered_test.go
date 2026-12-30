@@ -311,3 +311,23 @@ func TestWANRotation(t *testing.T) {
 		t.Fatal("single worker rotation")
 	}
 }
+
+func TestFabricTXPlan(t *testing.T) {
+	c := fabricFixture()
+	h := c.Inline
+	h.TXQueues = 4
+	p, err := Compile(c)
+	if err != nil || strings.Count(p.Startup, "num-rx-queues 2 num-tx-queues 4") != 2 {
+		t.Fatal(err, p)
+	}
+	for _, q := range []int{-1, 1, 65} {
+		h.TXQueues = q
+		if _, e := Compile(c); e == nil {
+			t.Fatalf("invalid TX %d", q)
+		}
+	}
+	h.TXQueues, h.Buffers = 64, 32768
+	if _, e := Compile(c); e == nil {
+		t.Fatal("insufficient TX buffers")
+	}
+}

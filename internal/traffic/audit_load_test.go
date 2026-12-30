@@ -179,6 +179,7 @@ func TestAuditLoad(t *testing.T) {
 	t.Logf("verified rows, IDs, original, reply, first, last: %s", raw)
 	verifyReceiptFields(t, ctx, db)
 	verifyPath(t, ctx, db)
+	verifyVPPTickets(t, ctx, db)
 	verifyPacketLookup(t, ctx, db)
 	verifyTranslatedLookup(t, ctx, db)
 	verifyShortReceipt(t, ctx, db)
@@ -529,4 +530,50 @@ func verifyTranslatedLookup(t *testing.T, ctx context.Context, db *ClickHouse) {
 	n.ReplyDestinationPort++
 	insert(n, "3", "rule", "nat")
 	check(false)
+}
+
+// A translated tuple is permitted only on the egress leg. Neither a
+// changed trace nor an extra VPP event may be counted as an exact match.
+func verifyVPPTickets(t *testing.T, ctx context.Context, db *ClickHouse) {
+	t.Helper()
+	run := strings.Repeat("8", 32)
+	at := time.Now().UnixMilli()
+	var b Bulk
+	for n := 1; n <= 4; n++ {
+		serial := strconv.Itoa(n)
+		e := Event{EventID: run + "-p-" + serial, At: at, Kind: "packet", Direction: "original", Action: "observed", Ticket: TicketBase + uint32(n), Protocol: 17, Source: "192.0.2.1", Trace: traceDigest([]byte(serial))}
+		if n == 2 {
+			e.Direction = "reply"
+		}
+		b.Body = appendRow(b.Body, &e)
+		b.Count++
+		e.Kind, e.Action, e.Rule, e.EventID = "rule", "accept", "test", run+"-"+serial
+		if n != 2 {
+			e.Direction = "forward"
+		}
+		b.Body = appendRow(b.Body, &e)
+		b.Count++
+		e.Kind, e.Action, e.Direction, e.Source, e.EventID = "vpp", "egress", "wan", "198.51.100.1", run+"-v-"+serial
+		if n == 2 {
+			e.Direction = "lan"
+		}
+		if n == 3 {
+			e.Trace = traceDigest([]byte("changed"))
+		}
+		b.Body = appendRow(b.Body, &e)
+		b.Count++
+		if n == 4 {
+			e.EventID = run + "-v-5"
+			b.Body = appendRow(b.Body, &e)
+			b.Count++
+		}
+	}
+	if err := db.InsertBulk(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	p, err := db.CheckPath(ctx, run, AuditWindow{MinMS: at, MaxMS: at, First: 1, Last: 4})
+	if err != nil || p.VPPOriginal != 1 || p.VPPReply != 1 || p.VPPMarked != 5 || p.VPPConflicts != 3 || p.TicketPairs != 4 {
+		t.Fatal(p, err)
+	}
+	t.Log("verified VPP tickets, translated tuple, corrupted trace and duplicate")
 }

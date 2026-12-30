@@ -65,6 +65,9 @@ decide (u8 *row)
   u32 y = proto ? a->head[gfw_acl_bucket(family,proto,0)] : ~0u;
   u32 z = (proto == 6 || proto == 17) && port ?
           a->head[gfw_acl_bucket(family,proto,port)] : ~0u;
+  // Each lookup reads only chains belonging to this packet. Never
+  // revisit a rule even if two bucket heads reference the same ordinal.
+  u32 previous = ~0u;
   while (x != ~0u || y != ~0u || z != ~0u)
     {
       u32 i = x < y ? x : y;
@@ -72,7 +75,8 @@ decide (u8 *row)
       u32 next_rule;
       // Each chain is built in descending order and traversed in
       // ascending order. Never spin in a worker on a damaged link.
-      if (i >= a->count) goto bad_index;
+      if (i >= a->count || (previous != ~0u && i <= previous)) goto bad_index;
+      previous = i;
       const u8 *r = a->rules + a->width*i;
       if (r[0] == row[2] && (!r[1] || r[1] == row[3]) &&
           in_prefix (row+8, r+8, r[2]) && in_prefix (row+24, r+24, r[3]))
@@ -161,9 +165,25 @@ load_policy (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
     a.next[i]=a.head[port];
     a.head[port]=i;
   }
+  // Publish only the fully validated, ordered image under the CLI
+  // worker barrier. A damaged bucket must never hide an earlier deny.
+  u32 linked=0;
+  for (u32 bucket=0;bucket<2*GFW_BUCKETS;bucket++) {
+    for (u32 i=a.head[bucket];i!=~0u;i=a.next[i]) {
+      if (i>=n || ++linked>n || (a.next[i]!=~0u && a.next[i]<=i))
+        goto corrupt;
+      u8 *r=a.rules+i*width;
+      if (gfw_acl_bucket(r[0],r[1],r[6]*256+r[7])!=bucket) goto corrupt;
+    }
+  }
+  if (linked!=n) goto corrupt;
   egress[side]=a;
   vlib_cli_output(vm,"GFW policy %s %u",side?"lan":"wan",n);
   return 0;
+corrupt:
+  vec_free(a.head);
+  vec_free(a.next);
+  f=-1;
 invalid:
   if (f>=0) close(f);
   vec_free(buf);

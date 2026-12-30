@@ -272,7 +272,7 @@ func (m *Manager) plan(c policy.Config, revision int64) (Plan, error) {
 			}
 		}
 	}
-	if err = m.backend.Check(Snapshot{true, text}); err != nil {
+	if err = m.checkFirewall(Snapshot{true, text}); err != nil {
 		return Plan{}, err
 	}
 	warnings := []string{"Доступ к панели через LAN защищён системным правилом перед пользовательскими правилами.", "Другие таблицы nftables и сетевые настройки могут ограничить доступ независимо от GFW.", "После применения подтвердите доступ до окончания таймера, иначе агент восстановит предыдущие правила."}
@@ -375,7 +375,7 @@ func (m *Manager) apply(req ApplyRequest) (Record, error) {
 	if err != nil {
 		return Record{}, err
 	}
-	if err = m.backend.Check(previous); err != nil {
+	if err = m.checkFirewall(previous); err != nil {
 		return Record{}, fmt.Errorf("rollback snapshot is not restorable: %w", err)
 	}
 	now := m.now()

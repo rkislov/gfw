@@ -22,6 +22,7 @@ const ackError = "ClickHouse принял события. Агент не под
 
 type trafficManager struct {
 	sample     *auditSample
+	integrity  []auditPoint
 	geoMu      sync.Mutex // Serializes GeoIP activation and destination changes. Acquire before mu.
 	geo        geoState
 	geoRunning bool
@@ -92,6 +93,7 @@ func (s *Server) trafficStatus(w http.ResponseWriter, r *http.Request) {
 		receipt = m.client.LastReceipt()
 	}
 	sample := m.sample
+	integrity := append([]auditPoint(nil), m.integrity...)
 	pending, failures := m.pendingID != "", m.ackFailures
 	conf, reason, last, ready := m.config, m.lastError, m.lastWrite, m.initialized
 	m.mu.Unlock()
@@ -107,7 +109,7 @@ func (s *Server) trafficStatus(w http.ResponseWriter, r *http.Request) {
 	} else {
 		agentError = "Linux-агент не подключён"
 	}
-	respond(w, 200, map[string]any{"sample": sample, "receipt": receipt, "config": conf, "error": reason, "last_write": last, "ready": ready, "ack_pending": pending, "ack_failures": failures, "agent": agent, "agent_error": agentError})
+	respond(w, 200, map[string]any{"sample": sample, "integrity": integrity, "receipt": receipt, "config": conf, "error": reason, "last_write": last, "ready": ready, "ack_pending": pending, "ack_failures": failures, "agent": agent, "agent_error": agentError})
 }
 
 func (s *Server) trafficConfig(w http.ResponseWriter, r *http.Request) {
@@ -164,6 +166,7 @@ func (s *Server) trafficConfig(w http.ResponseWriter, r *http.Request) {
 	m.ackFailures = 0
 	m.config = conf
 	m.sample = nil
+	m.integrity = nil
 	old := m.client
 	m.client = nil
 	m.initialized = false

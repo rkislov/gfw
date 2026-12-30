@@ -38,7 +38,7 @@ func (m *Manager) recoverFilter() error {
 		}
 	}
 	// Even nft -c stages deletion of live hooks. Avoid it on a match.
-	if err := m.backend.Check(*target); err != nil {
+	if err := m.checkFirewall(*target); err != nil {
 		return err
 	}
 	if err := m.replaceFirewall(*target, m.j.FirewallConfig); err != nil {

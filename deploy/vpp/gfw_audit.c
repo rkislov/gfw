@@ -25,6 +25,18 @@ static __thread int fd = -1;
 #define GFW_RING (4*GFW_SLOT)
 static __thread u8 *ring;
 static __thread u32 serial;
+// State contention must not stall an entire VPP worker indefinitely.
+static u64 state_contention;
+
+static int
+retry_receive (u8 worker, unsigned attempt, unsigned limit)
+{
+  if (errno!=EAGAIN && errno!=EINTR) return 0;
+  if (attempt>=limit-1) return 0;
+  // Let the dispatch loop honour a management barrier. A failed
+  // exchange always discards its channel and rejects its entire frame.
+  return !worker || !*vlib_worker_threads->wait_at_barrier;
+}
 
 static int
 open_ring (u8 worker)
@@ -34,9 +46,13 @@ open_ring (u8 worker)
   union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control;
   struct msghdr msg = { .msg_iov = &vec, .msg_iovlen = 1,
                         .msg_control = control.bytes, .msg_controllen = sizeof control };
-  if (send(fd, hello, 8, MSG_NOSIGNAL)!=8 ||
-      recvmsg(fd, &msg, MSG_CMSG_CLOEXEC)!=1)
-    return 0;
+  if (send(fd, hello, 8, MSG_NOSIGNAL)!=8) return 0;
+  for (unsigned tries=0;;tries++) {
+    msg.msg_controllen=sizeof control;
+    ssize_t rc=recvmsg(fd, &msg, MSG_CMSG_CLOEXEC);
+    if (rc==1) break;
+    if (rc>=0 || !retry_receive(worker,tries,40)) return 0;
+  }
   struct cmsghdr *h = CMSG_FIRSTHDR(&msg);
   if (!h || h->cmsg_level!=SOL_SOCKET || h->cmsg_type!=SCM_RIGHTS)
     return 0;
@@ -62,7 +78,10 @@ commit_frame (u8 *rows, int bytes)
                                 .sun_path = "/run/gfw-agent/vpp-audit/vpp.sock" };
       // Wait through transient fsync stalls, without retrying an ambiguous
       // transaction. Discard its socket on timeout to fence any late ACK.
-      struct timeval tv = { .tv_sec = 4 };
+      // VPP's release-build barrier deadline is one second. A worker
+      // blocked in the kernel cannot participate. Never enter a barrier
+      // in the middle of a frame, or release a frame without an ACK.
+      struct timeval tv = { .tv_usec = 100000 };
       fd = socket (AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
       if (fd < 0)
         return 0;
@@ -70,21 +89,19 @@ commit_frame (u8 *rows, int bytes)
           setsockopt (fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) ||
           connect (fd, (void *) &sa, sizeof sa) || !open_ring(rows[7]))
         goto fail;
-      // Only a connected collector may hold the egress frame through a
-      // storage stall. Keep connection setup and send bounds unchanged.
-      tv.tv_sec = 8;
-      if (setsockopt (fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv))
-        goto fail;
     }
   if (++serial==0 || bytes<=0 || bytes>GFW_SLOT) goto fail;
   u32 desc[2] = { clib_host_to_net_u32(serial), clib_host_to_net_u32(bytes) }, ack[2];
   clib_memcpy(ring + ((serial-1)%4)*GFW_SLOT,rows,bytes);
-  // A signal before a seqpacket write transfers no bytes. After the
-  // descriptor is sent, only retry the read, never the transaction.
+  // Retry only the read, never an ambiguous transaction.
   ssize_t rc;
-  do rc=send(fd,desc,sizeof desc,MSG_NOSIGNAL); while (rc<0 && errno==EINTR);
+  rc=send(fd,desc,sizeof desc,MSG_NOSIGNAL);
   if (rc!=sizeof desc) goto fail;
-  do rc=recv(fd,ack,sizeof ack,MSG_TRUNC); while (rc<0 && errno==EINTR);
+  for (unsigned tries=0;;tries++) {
+    rc=recv(fd,ack,sizeof ack,MSG_TRUNC);
+    if (rc>=0) break;
+    if (!retry_receive(rows[7],tries,80)) goto fail;
+  }
   if (rc==sizeof ack && ack[0]==desc[0] && ack[1]==desc[1])
     return 1;
 fail:
@@ -97,6 +114,23 @@ fail:
 // Optional additional restriction for routed, untranslated TCP/UDP.
 // Only a durably audited, ACL-permitted initiator can open a return path.
 // The reverse ACL still runs for every packet. Linux owns full conntrack.
+#ifdef GFW_TEST_TICKETS
+// Only enabled by the isolated, fixed-MAC qualification fabric.
+// This is transport metadata, never a permission or an ACK.
+static int private_veth;
+static clib_error_t *
+enable_test_tags (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  if (wan==~0u || private_veth || !unformat(input,"fixed-veth"))
+    return clib_error_return(0,"expected fixed-veth after gfw audit");
+  private_veth=1;
+  vlib_cli_output(vm,"GFW private tickets");
+  return 0;
+}
+VLIB_CLI_COMMAND(gfw_ticket_command,static) = {
+ .path="gfw test-tickets", .short_help="gfw test-tickets fixed-veth", .function=enable_test_tags,
+};
+#endif
 static int return_side = -1;
 typedef struct { u8 tuple[38]; u64 until; } gfw_state;
 typedef struct { u8 lock; gfw_state ways[4]; } gfw_bucket;
@@ -121,7 +155,14 @@ state_match (const u8 *r, int commit)
   int tcp=r[3]==6;
   // Only an initial SYN creates TCP state. A reverse bare SYN is never a reply.
   if (tcp && reverse && !(flags & (16|4))) return 0;
-  while (__atomic_test_and_set(&b->lock,__ATOMIC_ACQUIRE)) {}
+  for (unsigned spins=0; __atomic_test_and_set(&b->lock,__ATOMIC_ACQUIRE); spins++) {
+    if (spins == 4095) {
+      __atomic_fetch_add(&state_contention,1,__ATOMIC_RELAXED);
+      // A lookup fails closed, an update cannot create unaudited state.
+      return 0;
+    }
+    CLIB_PAUSE();
+  }
   gfw_state *slot=b->ways;
   int hit=0;
   for (int i=0;i<4;i++) {
@@ -270,6 +311,18 @@ VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
               next[i] = 0;
             }
         }
+#ifdef GFW_TEST_TICKETS
+      if (private_veth) {
+        r[0]=4;
+        if (eth[6]==2 && eth[7]==0xfe && (eth[8]>>4)==10) {
+          // The original trace prefix is family, protocol and IP length
+          // (IPv6 payload length). All are already in the row header.
+          if (r[112]) clib_memcpy(r+112,eth+8,4);
+          clib_memset(eth+8,0,3);
+          eth[11]=1+r[1];
+        }
+      }
+#endif
       slots[n++] = i;
       continue;
 invalid:
@@ -340,7 +393,10 @@ show_audit (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
       vnet_feature_is_enabled ("interface-output", "gfw-audit", wan) != 1 ||
       vnet_feature_is_enabled ("interface-output", "gfw-audit", lan) != 1)
     return clib_error_return (0, "missing GFW output feature");
-  if (unformat(input,"return-only"))
+  if (unformat(input,"contention"))
+    vlib_cli_output(vm,"GFW state contention %llu",
+        (unsigned long long)__atomic_load_n(&state_contention,__ATOMIC_RELAXED));
+  else if (unformat(input,"return-only"))
     vlib_cli_output(vm,"GFW return %s",return_side==-1?"off":return_side?"lan":"wan");
   else if (unformat(input, "images"))
     vlib_cli_output (vm, "GFW images wan %s lan %s",

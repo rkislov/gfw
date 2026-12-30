@@ -129,6 +129,17 @@ func TestInlineAudit(t *testing.T) {
 		annotate = prepareACL(t, &plan)
 	}
 	fw := plan.NFT
+	if plan.Startup != "" && os.Getenv("GFW_PRIVATE_TICKETS") == "1" {
+		privateTickets(t, "wan0")
+		privateTickets(t, "lan0")
+		// The private point-to-point links have no QoS or policy routing.
+		// Preserve only the unmarked ticket range for TC, restore all other marks.
+		const restore = "meta mark 2684354560-2818572287 meta mark set 0x00000000 return"
+		if strings.Count(fw, restore) != 1 {
+			t.Fatal("missing ticket restore")
+		}
+		fw = strings.Replace(fw, restore, "meta mark 2684354560-2818572287 return", 1)
+	}
 	for name, body := range map[string]string{"audit.conf": plan.Startup, "activate.cli": strings.Join(plan.Activate, "\n") + "\n", "vpp.cli": strings.Join(plan.Commands, "\n") + "\n"} {
 		if err := os.WriteFile("/tmp/"+name, []byte(body), 0600); err != nil {
 			t.Fatal(err)
@@ -286,8 +297,18 @@ table inet gfw_ch_test {
 				t.Logf("ClickHouse isolated for %ds during forwarding, queued=%d cursor=%d", outage, st.Queued, cursor)
 				outage = 0
 			}
-			if e = db.InsertParallel(ctx, batch); e != nil {
-				t.Fatal(e)
+			// A temporary receipt timeout must not tear down the reader.
+			// Retry the same frozen bytes. Never ACK a failed attempt.
+			for retries := 0; ; retries++ {
+				e = db.InsertParallel(ctx, batch)
+				if e == nil {
+					break
+				}
+				if !batch.Protected || retries >= 4 || ctx.Err() != nil {
+					t.Fatal(e)
+				}
+				t.Logf("retry frozen cursor %d after %v", batch.Cursor, e)
+				time.Sleep(time.Duration(1<<retries) * 250 * time.Millisecond)
 			}
 			if e = col.Ack(ctx, batch.Cursor); e != nil {
 				t.Fatal(e)
@@ -307,6 +328,9 @@ table inet gfw_ch_test {
 				t.Fatalf("path %+v %v", path, err)
 			}
 			t.Logf("paths %+v", path)
+			if plan.Startup != "" && os.Getenv("GFW_PRIVATE_TICKETS") == "1" && (path.VPPConflicts != 0 || path.VPPOriginal == 0 || path.VPPReply == 0) {
+				t.Fatal("private VPP ticket mismatch", path)
+			}
 			t.Logf("NFQUEUE IDs %d offsets %d breaks %d, pairs %d + %d", check.QueueIDs, check.QueueOffsets, st.Audit.QueueBreaks, path.OriginalPairs, path.ReplyPairs)
 			if check.QueueIDs != check.Rows || check.QueueOffsets != 1 || st.Audit.QueueBreaks != 0 || path.InvalidRules != 0 || path.OriginalPairs != check.Original || path.ReplyPairs != check.Reply {
 				t.Fatal("inconsistent kernel IDs or direction", check, path)

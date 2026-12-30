@@ -7,12 +7,13 @@ install -m 755 /lab/gfw-agent /usr/sbin/gfw-agent
 nft -f - <<'NFT'
 table inet gfw {
  comment "gfw-managed-v1"
- chain observe {
+ chain packet_audit {
   type filter hook forward priority -5; policy drop;
   counter queue to 43150
  }
  chain check {
   type filter hook forward priority 0; policy drop;
+  udp dport 9997 counter drop comment "gfw:hot-a"
   ct direction original udp dport 9998 counter log prefix "gfw:1:forward:accept:swap" group 43014 snaplen 128 accept
   ct direction reply udp sport 9998 counter log prefix "gfw:1:forward:reply:swap" group 43014 snaplen 128 accept
  }
@@ -75,6 +76,7 @@ if [ -x /lab/recover.test ];then
   test "$owner" = "$(port)"
  done
  echo '100 policy recoveries during forwarding'
+ echo '100 atomic filter changes during forwarding'
 fi
 for i in {1..3};do
  sleep .35
@@ -85,7 +87,7 @@ for i in {1..3};do
 done
 wait "$client" || { nft list table inet gfw;exit 1; }
 wait "$peer"
-nft list chain inet gfw observe |grep 'counter packets 2400 '
+nft list chain inet gfw packet_audit |grep 'counter packets 2400 '
 GFW_PHASE=handoff /lab/audit.test -test.run '^TestLiveHandoff$' -test.v
 kill -TERM "$pid"
 wait "$pid"

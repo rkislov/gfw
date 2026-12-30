@@ -14,7 +14,7 @@ esac
 : "${GFW_AUDIT_IMAGE:?}" "${GFW_VPP_AUDIT_PLUGIN:?}" "${GFW_AUDIT_RULES:?}"
 mkdir "$out"
 q=scripts/qualification/dataplane
-unset GFW_LIVE_OUTAGE GFW_AUDIT_TARGETS GFW_HOT_RECOVERY GFW_PACKET_MIX GFW_AUDIT_BATCH GFW_AUDIT_RATE_MATRIX GFW_HANDOFF_ONLY GFW_AUDIT_CONTINUOUS GFW_AUDIT_COMPRESS_TIME GFW_STREAM_SECONDS GFW_ACL_SIZE GFW_AUDIT_OUTAGE_SECONDS
+unset GFW_PRIVATE_TICKETS GFW_LIVE_OUTAGE GFW_AUDIT_TARGETS GFW_HOT_RECOVERY GFW_PACKET_MIX GFW_AUDIT_BATCH GFW_AUDIT_RATE_MATRIX GFW_HANDOFF_ONLY GFW_AUDIT_CONTINUOUS GFW_AUDIT_COMPRESS_TIME GFW_STREAM_SECONDS GFW_ACL_SIZE GFW_AUDIT_OUTAGE_SECONDS
 export GFW_MULTI_WORKER=1 GFW_PACKET_WAL=workers GFW_TEST_NATIVE_PORT=9000
 export GFW_TRACE_PROBES=1 GFW_MODULE_ACL=1 GFW_AUDIT_PROFILE=dns
 arch=$(docker image inspect "$GFW_AUDIT_IMAGE" --format '{{.Architecture}}')
@@ -26,9 +26,20 @@ docker run --network none --cap-add=NET_ADMIN --rm --entrypoint /lab/agent.test 
   -test.run '^TestTicketSpaceLinux$' -test.v >"$out/tickets.log" 2>&1
 grep -F -- '--- PASS: TestTicketSpaceLinux' "$out/tickets.log"
 GFW_AUDIT_PROFILE=smoke GFW_HOT_RECOVERY=1 GFW_HANDOFF_ONLY=1 GFW_AUDIT_PATHS=linux bash "$q/audit-compare.sh" >"$out/restarts.log" 2>&1
+grep -Fx '100 atomic filter changes during forwarding' "$out/restarts.log"
 grep -Fx '100 policy recoveries during forwarding' "$out/restarts.log"
 grep -F 'reloads=3 rows=2400 original=1200 reply=1200 ' "$out/restarts.log"
 grep -F -- '--- PASS: TestLiveHandoff' "$out/restarts.log"
+if [ -n "${GFW_TICKET_TEST_PLUGIN:-}" ];then
+ for path in vpp dpdk;do
+  log="$out/links-$path.log"
+  GFW_VPP_AUDIT_PLUGIN="$GFW_TICKET_TEST_PLUGIN" GFW_PRIVATE_TICKETS=1 GFW_TRACE_PROBES=0 \
+    GFW_AUDIT_PATHS="$path" GFW_AUDIT_PROFILE=smoke bash "$q/audit-compare.sh" >"$log" 2>&1
+  grep -F 'Private ID both directions' "$log"
+  grep -F 'VPPConflicts:0' "$log"
+  grep -F -- '--- PASS: TestInlineAudit' "$log"
+ done
+fi
 bash "$q/fabric.sh" >"$out/fabric.log" 2>&1
 bash "$q/vpp-fence.sh" >"$out/fence.log" 2>&1
 for size in "${sizes[@]}";do

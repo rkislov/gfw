@@ -49,27 +49,33 @@ function renderQueueCharts(points,box=$('queue-history'),compact=false) {
     box.append(node('p','Нет измерений за последние две минуты','text-sm text-slate-500'));
     return;
   }
-  const last=points.at(-1), start=last.at_ms-119000;
-  const svgNode=(tag,attrs)=>{
-    const el=document.createElementNS('http://www.w3.org/2000/svg',tag);
-    for(const [name,value] of Object.entries(attrs)) el.setAttribute(name,value);
-    return el;
-  };
-  const x=p=>Math.max(0,(p.at_ms-start)*400/119000);
-  for(const [title,unit,series] of [
+  const plots=[
     ['Скорость доставки','соб./с',[['input','Вход','#087d76'],['delivered','ClickHouse','#3565bf']]],
     ['Запись пакетов на диск','пак./с',[['original','Прямые','#087d76'],['reply','Ответные','#3565bf'],['egress','Выход VPP','#9952ac']]],
     ['Отказы аудита за интервал','пак.',[['rejected','Отклонено','#b72d51'],['drops','Потери NFQUEUE','#9e5a10']]],
     ['Очередь','соб.',[['depth','На диске и в памяти','#087d76']]],
     ['Возраст старейшего события','с',[['age_ms','На диске','#9e5a10']]],
     ['Потери и вытеснения','соб.',[['losses','За интервал','#b72d51']]]
-  ]) {
-    if(compact && !['input','original'].includes(series[0][0])) continue;
+  ];
+  trafficPlots(points,box,compact?plots.slice(0,2):plots,119000,2200,2);
+}
+
+function trafficPlots(points,box,plots,span,maxGap,minutes) {
+  const valid=points.filter(p=>p.complete!==false);
+  if(!valid.length)return;
+  const last=points.at(-1), start=last.at_ms-span;
+  const svgNode=(tag,attrs)=>{
+    const el=document.createElementNS('http://www.w3.org/2000/svg',tag);
+    for(const [name,value] of Object.entries(attrs)) el.setAttribute(name,value);
+    return el;
+  };
+  const x=p=>Math.max(0,(p.at_ms-start)*400/span);
+  for(const [title,unit,series] of plots) {
     const card=node('div','','queue-plot');
     const chart=svgNode('svg',{viewBox:'0 0 400 72',preserveAspectRatio:'none','aria-hidden':'true'});
     const legend=node('div','','queue-legend');
     const yValue=(p,k)=>k==='age_ms'?p[k]/1000:(p[k]??0);
-    const peak=Math.max(0,...points.flatMap(p=>series.map(([k])=>yValue(p,k))));
+    const peak=Math.max(0,...valid.flatMap(p=>series.map(([k])=>yValue(p,k))));
     const fmt=v=>trafficNumber(Math.round(v*100)/100);
     const head=node('div','','queue-plot-heading');
     head.append(node('strong',title),node('small','Пик '+fmt(peak)+' '+unit));
@@ -77,19 +83,20 @@ function renderQueueCharts(points,box=$('queue-history'),compact=false) {
     for(const [key,name,color] of series) {
       let d='',prev;
       for(const p of points) {
+        if(p.complete===false){prev=null;continue;}
         const y=67-62*yValue(p,key)/(peak||1);
-        d+=(!prev || p.at_ms-prev.at_ms>2200?'M':'L')+x(p).toFixed(1)+' '+y.toFixed(1);
-        if(!prev || p.at_ms-prev.at_ms>2200 || p===last) chart.append(svgNode('circle',{cx:x(p),cy:y,r:2.5,fill:color}));
+        d+=(!prev || p.at_ms-prev.at_ms>maxGap?'M':'L')+x(p).toFixed(1)+' '+y.toFixed(1);
+        if(!prev || p.at_ms-prev.at_ms>maxGap || p===last) chart.append(svgNode('circle',{cx:x(p),cy:y,r:2.5,fill:color}));
         prev=p;
       }
       chart.append(svgNode('path',{d,stroke:color,fill:'none','stroke-width':2,'vector-effect':'non-scaling-stroke'}));
       const label=node('span',name+' ');
-      label.append(node('b',fmt(yValue(last,key))+' '+unit));
+      label.append(node('b',last.complete===false?'—':fmt(yValue(last,key))+' '+unit));
       label.style.color=color;
       legend.append(label);
     }
     const axis=node('div','','queue-axis');
-    axis.append(node('small','−2 мин'),node('small','−1 мин'),node('small',new Date(last.at_ms).toLocaleTimeString('ru-RU')));
+    axis.append(node('small','−'+minutes+' мин'),node('small','−'+minutes/2+' мин'),node('small',new Date(last.at_ms).toLocaleTimeString('ru-RU')));
     card.append(head,legend,chart,axis);
     box.append(card);
   }

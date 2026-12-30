@@ -17,11 +17,19 @@ type InlineHardware struct {
 	ReturnOnly  string      `json:"return_only,omitempty"`
 	Descriptors int         `json:"descriptors,omitempty"`
 	RSS         string      `json:"rss,omitempty"`
+	TXQueues    int         `json:"tx_queues,omitempty"`
 	RXQueues    int         `json:"rx_queues,omitempty"`
 	Buffers     int         `json:"buffers_per_numa,omitempty"`
 	Workers     []int       `json:"workers"`
 	LAN         EgressRules `json:"lan"`
 	WAN         EgressRules `json:"wan"`
+}
+
+func (h *InlineHardware) txQueues() int {
+	if h.TXQueues == 0 {
+		return len(h.Workers)
+	}
+	return h.TXQueues
 }
 
 func (h *InlineHardware) queues() int {
@@ -34,7 +42,7 @@ func (h *InlineHardware) queues() int {
 // Per queue on both ports, reserve one buffer per RX descriptor and
 // enough spares for outstanding TX and the next burst on each worker.
 func (h *InlineHardware) minimumBuffers() int {
-	return h.queues() * max(4096, 2*h.Descriptors+2048)
+	return h.queues()*max(4096, 2*h.Descriptors+2048) + max(0, h.txQueues()-len(h.Workers))*2*max(h.Descriptors, 1024)
 }
 
 func (h *InlineHardware) buffers() int {
@@ -66,6 +74,9 @@ func (h *InlineHardware) validateResources() error {
 		}
 	default:
 		return fmt.Errorf("неизвестный профиль RSS")
+	}
+	if h.txQueues() < n || h.txQueues() > 64 {
+		return fmt.Errorf("нужно от %d до 64 очередей TX на порт", n)
 	}
 	switch h.Descriptors {
 	case 0, 512, 1024, 2048, 4096:
@@ -147,7 +158,7 @@ func (c Config) fabricPlan() (Plan, error) {
 		rings += " }"
 	}
 	for i, id := range c.PCI {
-		fmt.Fprintf(&startup, " dev %s { name gfw%d num-rx-queues %d num-tx-queues %d%s }", id, i, h.queues(), len(h.Workers), rings)
+		fmt.Fprintf(&startup, " dev %s { name gfw%d num-rx-queues %d num-tx-queues %d%s }", id, i, h.queues(), h.txQueues(), rings)
 	}
 	startup.WriteString(" }\n")
 	p.Startup = startup.String()

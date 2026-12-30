@@ -75,3 +75,30 @@ func TestAuditEvictionBaseline(t *testing.T) {
 	s.Evicted++
 	check(1)
 }
+
+func TestIntegritySamples(t *testing.T) {
+	var m trafficManager
+	s := auditSample{Run: "one", State: "paired", Check: &traffic.AuditCheck{Missing: 2}, Path: &traffic.PathReport{OriginalPairs: 4, ReplyPairs: 3, VPPConflicts: 1}}
+	if sampleState(traffic.Status{}, traffic.AuditCheck{Rows: 1, Original: 1, Matched: true, DirectionsChecked: true, DirectionsMatch: true}, traffic.PathReport{Packets: 1, Rules: 1, KernelPairs: 1, OriginalPairs: 1, VPPConflicts: 1}) != "mismatch" {
+		t.Fatal("VPP conflict hidden")
+	}
+	for i := int64(1); i <= 62; i++ {
+		s.At = i
+		m.recordSample(s)
+	}
+	if len(m.integrity) != 60 || m.integrity[0].At != 3 || m.integrity[0].Conflicts != 1 || m.integrity[0].Reply != 3 || m.integrity[0].Missing != 2 {
+		t.Fatal(m.integrity)
+	}
+	s.At++
+	s.State = "pending"
+	m.recordSample(s)
+	if m.integrity[59].Complete {
+		t.Fatal("pending sample rendered as complete")
+	}
+	s.Run = "new"
+	s.At++
+	m.recordSample(s)
+	if len(m.integrity) != 1 {
+		t.Fatal("cross-run sample")
+	}
+}

@@ -40,9 +40,9 @@ func collectSpans(b Bulk, decisions *decisionSet) ([]span, error) {
 	if b.Count < 1 || b.Count > BulkSize || len(b.Body) > BulkBytes {
 		return nil, errRow
 	}
-	var seen map[string]struct{}
+	var ids []string
 	if b.Protected {
-		seen = make(map[string]struct{}, b.Count)
+		ids = make([]string, 0, b.Count)
 		// A protected flight verifies every row. Reuse its immutable buffer.
 		decisions.data = b.Body
 		decisions.offsets = make([]int, 1, b.Count+1)
@@ -60,13 +60,8 @@ func collectSpans(b Bulk, decisions *decisionSet) ([]span, error) {
 			if e.EventID == "" || e.At <= 0 {
 				return nil, errRow
 			}
-			if seen != nil {
-				if _, exists := seen[e.EventID]; exists {
-					return nil, errRow
-				}
-				seen[e.EventID] = struct{}{}
-			}
 			if b.Protected {
+				ids = append(ids, e.EventID)
 				decisions.add(&e, nil)
 				decisions.offsets = append(decisions.offsets, len(decisions.data)-len(next))
 			} else {
@@ -118,6 +113,17 @@ func collectSpans(b Bulk, decisions *decisionSet) ([]span, error) {
 	if len(b.Body) != 0 {
 		return nil, errRow
 	}
+	// A single contiguous, canonical packet sequence is unique by
+	// construction. Mixed flights and restarts still require an exact set.
+	if b.Protected && (len(spans) != 1 || spans[0].Last-spans[0].First+1 != uint64(b.Count)) {
+		seen := make(map[string]struct{}, len(ids))
+		for _, id := range ids {
+			if _, ok := seen[id]; ok {
+				return nil, errRow
+			}
+			seen[id] = struct{}{}
+		}
+	}
 	return spans, nil
 }
 
@@ -156,7 +162,7 @@ func (c *ClickHouse) InsertParallel(ctx context.Context, b Bulk) error {
 			w.pendingResent = send.Count
 		}
 		if send.Count > 0 {
-			w.pendingParts = partCount(send)
+			w.pendingParts = c.insertWidth(send)
 			// Even a lost first INSERT response requires a read before retry.
 			if b.Protected {
 				w.uncertain = &key
@@ -196,7 +202,7 @@ func (c *ClickHouse) InsertParallel(ctx context.Context, b Bulk) error {
 		matched := false
 		if b.Protected && c.native != nil && b.Count >= partRows && len(spans) == 1 && spans[0].Last-spans[0].First+1 == uint64(b.Count) {
 			receipt.Checks++
-			matched, err = c.rangeReceipt(ctx, spans[0], b)
+			matched, err = c.rangeReceipt(ctx, spans[0], b, decisions.offsets)
 			if err != nil {
 				return err
 			}

@@ -60,7 +60,14 @@ func registerTraffic(mux *http.ServeMux, m *Manager) {
 			m.mu.Unlock()
 		}
 		if nft, ok := m.backend.(NFT); ok {
-			s.RateLimited = nft.trafficRateLimited()
+			if counts, err := nft.namedCounters("gfw"); err == nil {
+				s.RateLimited = trafficRateLimited(counts)
+				before, b := counts["gfw_audit_forward"]
+				after, a := counts["gfw_audit_reinjected"]
+				if a && b {
+					s.Audit.Hooks = &traffic.HookCounts{Before: before.Packets, After: after.Packets}
+				}
+			}
 		}
 		if r.URL.Query().Get("history") == "1" {
 			s.History = m.traffic.History()
@@ -135,11 +142,7 @@ func (n NFT) namedCounters(table string) (map[string]namedCounter, error) {
 	return counts, nil
 }
 
-func (n NFT) trafficRateLimited() *uint64 {
-	counts, err := n.namedCounters("gfw")
-	if err != nil {
-		return nil
-	}
+func trafficRateLimited(counts map[string]namedCounter) *uint64 {
 	seen, seenOK := counts[traffic.SeenCounter]
 	logged, loggedOK := counts[traffic.LoggedCounter]
 	if !seenOK || !loggedOK {

@@ -25,7 +25,7 @@ func decodeVPPInto(reuse []Event, b []byte, at int64) ([]Event, error) {
 	width := vppRow
 	if len(b) > 0 && b[0] == 2 {
 		width = 112
-	} else if len(b) > 0 && b[0] == 3 {
+	} else if len(b) > 0 && (b[0] == 3 || b[0] == 4) {
 		width = 128
 	}
 	if len(b) == 0 || len(b)%width != 0 || len(b) > 256*width {
@@ -39,7 +39,7 @@ func decodeVPPInto(reuse []Event, b []byte, at int64) ([]Event, error) {
 	}
 	for i := range events {
 		r := b[i*width:][:width]
-		if r[7] != b[7] || r[0] != b[0] || (r[0] != 1 && r[0] != 2 && r[0] != 3) || r[1] > 1 || r[2] != 4 && r[2] != 6 || r[0] == 1 && (r[6] != 0 || r[7] != 0) || r[6] > 2 || r[7] > 32 {
+		if r[7] != b[7] || r[0] != b[0] || (r[0] != 1 && r[0] != 2 && r[0] != 3 && r[0] != 4) || r[1] > 1 || r[2] != 4 && r[2] != 6 || r[0] == 1 && (r[6] != 0 || r[7] != 0) || r[6] > 2 || r[7] > 32 {
 			return nil, errRow
 		}
 		size, minLen := 4, 20
@@ -54,11 +54,21 @@ func decodeVPPInto(reuse []Event, b []byte, at int64) ([]Event, error) {
 		src, _ := netip.AddrFromSlice(r[8 : 8+size])
 		dst, _ := netip.AddrFromSlice(r[24 : 24+size])
 		events[i] = Event{worker: r[7], At: at, Kind: "vpp", Action: "egress", Direction: [2]string{"wan", "lan"}[r[1]], Protocol: r[3], Source: src.String(), Destination: dst.String(), SourcePort: be.Uint16(r[40:]), DestinationPort: be.Uint16(r[42:]), Out: be.Uint32(r[44:]), Bytes: &length, Packets: &one}
-		if r[0] == 3 && r[112] != 0 {
-			if r[112] != r[2] || r[113] != r[3] {
+		if r[0] >= 3 && r[112] != 0 {
+			tag := [16]byte(r[112:128])
+			if r[0] == 4 && tag[0]>>4 == 10 {
+				events[i].SetTicket(be.Uint32(tag[:4]))
+				tag[0], tag[1] = r[2], r[3]
+				size := uint16(length)
+				if r[2] == 6 {
+					size -= 40
+				}
+				be.PutUint16(tag[2:], size)
+			}
+			if tag[0] != r[2] || tag[1] != r[3] {
 				return nil, errRow
 			}
-			events[i].Trace = traceDigest(r[112:128])
+			events[i].Trace = traceDigest(tag[:])
 		}
 		if r[0] >= 2 {
 			id := string(bytes.TrimRight(r[48:112], "\x00"))
@@ -150,7 +160,7 @@ func ringFrame(mem, desc []byte, seq uint32) ([]byte, error) {
 		return nil, errRow
 	}
 	off := ((seq - 1) % 4) * ringSlot
-	if mem[off] != 3 {
+	if mem[off] != 3 && mem[off] != 4 {
 		return nil, errRow
 	}
 	return mem[off : off+size], nil

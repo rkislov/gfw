@@ -13,11 +13,17 @@ type WorkerStats struct {
 	WAN    uint64 `json:"wan"`
 	Denied uint64 `json:"denied"`
 }
+type HookCounts struct {
+	Before uint64 `json:"before"`
+	After  uint64 `json:"after"`
+}
+
 type AuditStats struct {
-	QueueSeen   uint64 `json:"queue_seen"`
-	QueueBreaks uint64 `json:"queue_breaks"`
-	QueueLast   uint64 `json:"queue_last_plus_one"`
-	GSO         uint64 `json:"gso"`
+	Hooks       *HookCounts `json:"hooks,omitempty"`
+	QueueSeen   uint64      `json:"queue_seen"`
+	QueueBreaks uint64      `json:"queue_breaks"`
+	QueueLast   uint64      `json:"queue_last_plus_one"`
+	GSO         uint64      `json:"gso"`
 
 	Reloadable    bool                `json:"reloadable,omitempty"`
 	Reloads       uint64              `json:"reloads"`

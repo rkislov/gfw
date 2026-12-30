@@ -22,7 +22,7 @@ PPS = int(os.getenv("GFW_STREAM_PPS", "256"))
 if DURATION:
     if not (1 <= DURATION <= 86400 and 32 <= PPS <= 4096 and PROFILE == "udp" and not TRACE):
         raise ValueError("continuous run requires UDP without unique port probes")
-COUNT = DURATION * PPS if DURATION else 20000
+COUNT = DURATION * PPS if DURATION else (1024 if PROFILE=="smoke" and os.getenv("GFW_PRIVATE_TICKETS")=="1" else 20000)
 WINDOW = 32
 # IP lengths including the 20-byte IPv4 and 8-byte UDP headers.
 SIZES = (64, 128, 512, 1500) if os.getenv("GFW_PACKET_MIX") == "1" else (540,)
@@ -262,7 +262,7 @@ def verify():
     assert 0 < counts["files"] < counts["web"] + counts["web_replies"]
     assert counts["delivered"] < counts["inspected"] + counts["files"] - 1
     def query(sql):
-        with urllib.request.urlopen("http://127.0.0.1:8123/", (sql+" FORMAT JSONEachRow").encode(), timeout=600 if DURATION else 6) as response:
+        with urllib.request.urlopen("http://127.0.0.1:8123/", (sql+" FORMAT JSONEachRow").encode(), timeout=600 if DURATION else (60 if ACL >= 50000 else 6)) as response:
             return [json.loads(line) for line in response]
     if ACL:
         expected = set(range(31, SCALE, 32))
@@ -297,6 +297,20 @@ def verify():
             FROM gfw_traffic_v1 WHERE kind='vpp' AND action='egress' AND proto IN (6,17)
             GROUP BY direction""")
         print("VPP egress", output)
+        if os.getenv("GFW_PRIVATE_TICKETS") == "1":
+            witness = query("""SELECT count() AS n, countIf(np=1 AND nr=1 AND nv=1 AND hints=1
+                  AND direct=right_side AND nr_reply=1-direct AND ticket BETWEEN 2684354560 AND 2952790015) AS exact
+                FROM (SELECT toUInt64OrZero(splitByChar('|',flow_id)[9]) AS ticket,
+                    countIf(kind='packet') AS np, countIf(kind='rule') AS nr, countIf(kind='vpp') AS nv,
+                    countIf(kind='packet' AND direction='original') AS direct,
+                    countIf(kind='vpp' AND direction='wan') AS right_side,
+                    countIf(kind='rule' AND direction='reply') AS nr_reply,
+                    uniqExact(splitByChar('|',flow_id)[7]) AS hints
+                  FROM gfw_traffic_v1 WHERE proto=17 AND (dport IN (53,9000) OR sport IN (53,9000))
+                    AND (kind IN ('packet','vpp') OR (kind='rule' AND direction IN ('forward','reply')))
+                  GROUP BY ticket)""")[0]
+            print("Private ID both directions",witness)
+            assert int(witness["n"])==int(witness["exact"])==2*COUNT
         assert all(r["n"] == r["ids"] and not int(r["wrong"]) and not int(r["forbidden"]) for r in output)
         dropped = SCALE-SCALE//32 if ACL else 0
         if ACL and os.environ.get("GFW_MODULE_ACL") == "1":

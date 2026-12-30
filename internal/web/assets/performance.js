@@ -164,7 +164,7 @@ const performanceView = (() => {
     }
     const numa=ports[0].NUMA, plan=dpView?.Suggestions?.['node'+numa];
     if(!plan||!dpView.CPU.active){note.textContent='Автоподбор недоступен. Проверьте резерв CPU панели, топологию ядер и свободные HugePages.';return;}
-    for(const [id,value] of Object.entries({cpu:plan.Main,workers:plan.Workers.join(' '),queues:plan.RX,descriptors:plan.Descriptors,buffers:plan.Buffers,rss:plan.RSS}))$('dp-'+id).value=value;
+    for(const [id,value] of Object.entries({cpu:plan.Main,workers:plan.Workers.join(' '),queues:plan.RX,'tx-queues':plan.TX,descriptors:plan.Descriptors,buffers:plan.Buffers,rss:plan.RSS}))$('dp-'+id).value=value;
     $('dp-rotate').checked=false;
     note.textContent='Черновик · NUMA '+numa+' · RX / TX '+plan.RX+' / '+plan.TX+' · HugePages '+plan.Pages+' × 2 МиБ. Проверьте поддержку очередей и RSS на обоих портах.';
   };
@@ -194,7 +194,7 @@ const performanceView = (() => {
     $('dp-policy').value=$('dp-policy').defaultValue;
     $('dp-rotate').checked=false;
     $('dp-return').value=$('dp-rss').value='';
-    for(const id of ['dp-lan','dp-wan','dp-workers','dp-queues','dp-descriptors','dp-buffers']) $(id).value=$(id).defaultValue;
+    for(const id of ['dp-lan','dp-wan','dp-workers','dp-queues','dp-tx-queues','dp-descriptors','dp-buffers']) $(id).value=$(id).defaultValue;
     dpZones.forEach(el=>el.replaceChildren());
   });
   $('dp-check').onclick=async()=>{
@@ -207,7 +207,7 @@ const performanceView = (() => {
       const payload=JSON.stringify(inline?{
         ...common,pci:text('pci').split(/\s+/),
         policy:{stateful:true,packet_audit:true,default_input:'drop',default_forward:'drop',zones:JSON.parse($('dp-policy').defaultValue).zones.map(z=>({...z,interfaces:[]})),rules:[]},
-        inline:{rotate_wan:$('dp-rotate').checked||undefined,return_only:text('return'),rss:text('rss')||undefined,rx_queues:Number(text('queues')),descriptors:Number(text('descriptors')),buffers_per_numa:Number(text('buffers')),workers:text('workers').split(/\s+/).map(Number),lan:JSON.parse(text('lan')),wan:JSON.parse(text('wan'))}
+        inline:{rotate_wan:$('dp-rotate').checked||undefined,return_only:text('return'),rss:text('rss')||undefined,rx_queues:Number(text('queues')),tx_queues:Number(text('tx-queues')),descriptors:Number(text('descriptors')),buffers_per_numa:Number(text('buffers')),workers:text('workers').split(/\s+/).map(Number),lan:JSON.parse(text('lan')),wan:JSON.parse(text('wan'))}
       }:{...common,inside:text('in'),outside:text('out'),
         pci:text('mode')==='dpdk'?text('pci').split(/\s+/):[],mirror:$('dp-mirror').checked,
         routes:text('routes').split('\n').filter(Boolean).map(row=>{
@@ -311,24 +311,42 @@ const performanceView = (() => {
   function showIntegrity(state){
     const target=$('dp-integrity'),note=$('dp-integrity-note');
     target.replaceChildren();
+    const plots=$('dp-integrity-plots'),caption=$('dp-integrity-caption'),hooks=$('dp-integrity-hooks');
+    plots.replaceChildren();
+    hooks.textContent=caption.textContent='';
     note.textContent='Ожидание сверки ClickHouse';
     const s=state?.sample,a=state?.agent;
     if(!s||!a)return;
     if(!s.run||s.run!==a.run||!s.at_ms||Date.now()-s.at_ms>90000){note.textContent='Для текущего запуска нет свежей сверки.';return;}
+    const fmt=v=>Number.isSafeInteger(v)?v.toLocaleString('ru-RU'):'—';
+    const h=a.audit?.hooks;
+    if(h){
+      const diff=h.after-h.before;
+      hooks.textContent='FORWARD до / после NFQUEUE · '+fmt(h.before)+' / '+fmt(h.after)+' · GSO · '+fmt(a.audit.gso)+
+        (diff?' · Разница '+fmt(diff)+'. Сравните счётчики после остановки тестового потока. Возможны пакеты в обработке, сегментация или отказы.':'');
+    }
+    const points=state.integrity||[];
+    if(points.some(p=>p.complete)){
+      trafficPlots(points,plots,[
+        ['Пакеты с решением МСЭ','пак.',[['original','Прямые','#087d76'],['reply','Ответные','#3565bf']]],
+        ['Расхождения при сверке','шт.',[['missing','Пропуски','#b72d51'],['duplicates','Дубли','#9e5a10'],['conflicts','Конфликты ID VPP','#9952ac']]]
+      ],1800000,45000,30);
+      caption.textContent='Каждая точка — отдельная сверка. Диапазоны могут пересекаться. Разрывы означают отсутствие завершённых проверок.';
+    }
     if(!s.check?.window||!s.path){note.textContent=s.state==='pending'?'Ожидание выгрузки очереди':'Нет завершённой сверки.';return;}
     const c=s.check,p=s.path,w=c.window;
-    const fmt=v=>Number.isSafeInteger(v)?v.toLocaleString('ru-RU'):'—';
+    const status={paired:'Пакеты и решения совпали',linux_paired:'Решения Linux подтверждены',uncertain:'Есть неоднозначные совпадения',mismatch:'Сверка выявила расхождения',errors:'Зафиксированы ошибки сборщика',pending:'Ожидание выгрузки'};
     const row=(name,total,actual,pairs)=>[name,fmt(total),fmt(actual),fmt(pairs)];
     grid(target,['Направление','В локальном журнале','В ClickHouse','Точных пар с решением МСЭ'],[
       row('Прямое',w.original,c.original,p.original_pairs),
       row('Ответное',w.reply,c.reply,p.reply_pairs),
       row('Всего',w.last-w.first+1,c.rows,p.kernel_pairs)
     ]);
-    note.textContent='Диапазон '+w.first+'–'+w.last+' · '+new Date(s.at_ms).toLocaleTimeString('ru')+
+    note.textContent=(status[s.state]||'Нет результата')+' · Диапазон '+w.first+'–'+w.last+' · '+new Date(s.at_ms).toLocaleTimeString('ru')+
       ' · Пропуски / дубли '+fmt(c.missing)+' / '+fmt(c.duplicates)+' · Без правила '+fmt(p.missing_rule)+
       ' · Неоднозначно '+fmt(p.ambiguous)+' · Некорректные решения '+fmt(p.invalid_rules)+
       ' · ID ядра '+fmt(c.queue_ids)+' · '+(!c.queue_ids?'Нумерация недоступна':c.queue_offsets!==1?'Разрыв нумерации NFQUEUE':c.queue_ids!==c.rows?'Частичная нумерация':'Порядок номеров сохранён')+
-      (s.state==='pending'?' · Ожидание выгрузки':'')+'. Сверка охватывает FORWARD. Пакеты до него и доставка до клиента не учитываются.';
+      (p.vpp_marked?' · Точные ID VPP туда / обратно '+fmt(p.vpp_original)+' / '+fmt(p.vpp_reply)+' · Конфликты '+fmt(p.vpp_conflicts):' · Сверка ID VPP недоступна')+'. Сверка охватывает FORWARD. Пакеты до него и доставка до клиента не учитываются.';
   }
   async function auditStatus(){
     if(auditLoading||document.hidden||$('page-accelerators').hidden||!$('login').hidden||!isAdmin())return;

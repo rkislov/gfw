@@ -25,6 +25,15 @@ func partCount(b Bulk) int {
 	return max(1, min(b.Count, 4, max(n, (len(b.Body)+(4<<20)-1)/(4<<20))))
 }
 
+// Reduce part creation on a local Native writer. Keep wide, mixed
+// flights parallel and the boundaries of ordinary retries unchanged.
+func (c *ClickHouse) insertWidth(b Bulk) int {
+	if b.Protected && c.native != nil && b.Count > 0 {
+		return min(4, b.Count, max((b.Count+16383)/16384, (len(b.Body)+(4<<20)-1)/(4<<20)))
+	}
+	return partCount(b)
+}
+
 type parallelWriter struct {
 	mu                          sync.Mutex
 	pending, uncertain          *[32]byte
@@ -41,7 +50,7 @@ func (c *ClickHouse) insertIndexed(ctx context.Context, b Bulk, offsets []int) e
 	// Protected flights are frozen. Balance large/wide rows across at
 	// most four connections. Ordinary growing FIFO prefixes keep exact
 	// fixed boundaries so a retry cannot repackage a committed part.
-	capParts := partCount(b)
+	capParts := c.insertWidth(b)
 	rows := partRows
 	if b.Protected {
 		n := capParts
