@@ -61,6 +61,18 @@ func HeaderTrace(ip []byte) string {
 			copy(tag[8:10], l4[8:10]) // DNS transaction ID
 			tag[10] = l4[10] & 128
 		}
+	case 89, 112:
+		// OSPF and VRRP have no ports. Keep version, type, and router
+		// ID / VRID and priority. Do not copy any authentication data.
+		if len(l4) < 8 {
+			return ""
+		}
+		copy(tag[8:10], l4[:2])
+		if tag[1] == 89 {
+			copy(tag[10:14], l4[4:8])
+		} else {
+			copy(tag[10:12], l4[2:4])
+		}
 	case 1, 58:
 		if len(l4) < 8 {
 			return ""

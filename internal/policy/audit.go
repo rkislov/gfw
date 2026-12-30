@@ -51,6 +51,13 @@ func (c Config) auditDrop(match string, revision *int64, chain, id string) strin
 // IPS and postrouting. The administrator must reserve 0xa0000000/4.
 // Keep the unconditional queue in its own fail-closed base chain.
 func emitAuditHooks(b *strings.Builder, c Config, revision *int64) {
+	// NFQUEUE can split a GSO packet. Count packets again after reinjection
+	// and before the filter so that both counters share a policy lifetime.
+	fmt.Fprintln(b, `  counter gfw_audit_reinjected { }
+  chain audit_reinjected {
+    type filter hook forward priority -4; policy accept;
+    counter name "gfw_audit_reinjected"
+  }`)
 	var restore strings.Builder
 	for _, hook := range []string{"input", "output", "forward"} {
 		fmt.Fprintf(b, "  counter gfw_audit_%s { }\n  chain audit_%s_seen {\n    type filter hook %s priority -6; policy accept;\n    counter name \"gfw_audit_%s\"\n", hook, hook, hook, hook)
@@ -94,4 +101,40 @@ func emitAuditHooks(b *strings.Builder, c Config, revision *int64) {
 		b.WriteString(restore.String())
 		b.WriteString("  }\n")
 	}
+}
+
+// A block can only be skipped when every rule requires a transport port
+// outside the packet's range. A jump (not goto) preserves fall-through,
+// first-match order, rule counters, schedules and per-rule NFLOG records.
+func auditPortBlocks(b *strings.Builder, c Config, tag string, revision *int64) map[int]int {
+	if !c.PacketAudit {
+		return nil
+	}
+	blocks := map[int]int{}
+	for i := 0; i < len(c.Rules); {
+		r := c.Rules[i]
+		eligible := func(p Rule) bool {
+			return p.Enabled && p.Chain == "forward" && p.Protocol == r.Protocol && p.Service == "" && p.DestinationPort != 0 && p.Action == "drop" && p.Limits == nil
+		}
+		if (r.Protocol != "tcp" && r.Protocol != "udp") || !eligible(r) {
+			i++
+			continue
+		}
+		end := i + 1
+		for end < len(c.Rules) && end-i < 128 && eligible(c.Rules[end]) && c.Rules[end].DestinationPort == r.DestinationPort+end-i {
+			end++
+		}
+		if end-i >= 16 {
+			blocks[i] = end
+			fmt.Fprintf(b, "  chain audit_ports_%d {\n", i)
+			for _, p := range c.Rules[i:end] {
+				for _, line := range ruleLines(c, p, tag, revision) {
+					fmt.Fprintf(b, "    %s\n", line)
+				}
+			}
+			b.WriteString("  }\n")
+		}
+		i = end
+	}
+	return blocks
 }

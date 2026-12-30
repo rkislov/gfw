@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"fmt"
 	"github.com/rkislov/gfw/internal/inspection"
 	"strings"
 	"testing"
@@ -105,5 +106,31 @@ func TestAuditObservationHooks(t *testing.T) {
 	nft, err = CompileLogged(c, Safety{LANInterface: "lan0", ManagementPort: 8443}, 42)
 	if err != nil || strings.Contains(nft, "numgen") || strings.Contains(nft, "@local") {
 		t.Fatal(err, nft)
+	}
+}
+
+func TestAuditPortBlocks(t *testing.T) {
+	c := Default()
+	c.PacketAudit = true
+	c.Zones[0].Interfaces = []string{"lan0"}
+	for i := 0; i < 34; i++ {
+		id := fmt.Sprintf("rule%d", i)
+		c.Rules = append(c.Rules, Rule{ID: id, Name: id, Enabled: true, Chain: "forward", Family: "ipv4", Protocol: "udp", DestinationPort: 4000 + i, Action: "drop"})
+	}
+	c.Rules[16].Action = "accept"
+	c.Rules[33].Enabled = false
+	nft, err := CompileLogged(c, Safety{LANInterface: "lan0", ManagementPort: 8443}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := strings.Index(nft, "udp dport 4000-4015 jump audit_ports_0")
+	b := strings.Index(nft, "gfw:1:forward:accept:rule16")
+	d := strings.Index(nft, "udp dport 4017-4032 jump audit_ports_17")
+	if a < 0 || b <= a || d <= b || strings.Contains(nft, ":rule33") || !strings.Contains(nft, "gfw_audit_reinjected") {
+		t.Fatalf("jumps %d %d %d", a, b, d)
+	}
+	c.PacketAudit = false
+	if blocks := auditPortBlocks(nil, c, "", nil); len(blocks) > 0 {
+		t.Fatal(blocks)
 	}
 }

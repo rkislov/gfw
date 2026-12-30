@@ -684,8 +684,8 @@ func (r *Runtime) start(c Config) error {
 		}
 	case <-s.done:
 		err = errors.New("Suricata завершился при запуске")
-	case <-time.After(20 * time.Second):
-		err = errors.New("Suricata не подтвердил готовность за 20 секунд")
+	case <-time.After(60 * time.Second):
+		err = errors.New("Suricata не подтвердил готовность за 60 секунд")
 	}
 	return errors.Join(err, r.stop())
 }

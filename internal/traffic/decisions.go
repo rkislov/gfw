@@ -36,6 +36,8 @@ func (d *decisionSet) add(e *Event, row []byte) {
 	}
 }
 
+var errIncompleteReceipt = errors.New("в ClickHouse отсутствует часть ожидаемых записей")
+
 const expectedSchema = "id String, device String, boot String, namespace String, at_ms Int64, kind String, flow_id String, zone UInt16, src String, dst String, sport UInt16, dport UInt16, reply_src String, reply_dst String, reply_sport UInt16, reply_dport UInt16, proto UInt8, nat UInt8, bytes Nullable(UInt64), packets Nullable(UInt64), reply_bytes Nullable(UInt64), reply_packets Nullable(UInt64), rule String, revision Int64, action String, direction String, in_ifindex UInt32, out_ifindex UInt32"
 
 const receiptFields = `device,boot,namespace,at_ms,toString(kind),flow_id,zone,src,dst,sport,dport,
@@ -70,12 +72,20 @@ func (c *ClickHouse) verifyDecisions(ctx context.Context, d *decisionSet) error 
 	if err != nil {
 		return fmt.Errorf("сверка решений ClickHouse: %w", err)
 	}
-	var v struct{ Rows, IDs, Verified int }
+	var v struct{ Rows, IDs, Verified *int }
 	if err = json.Unmarshal(raw, &v); err != nil {
 		return err
 	}
-	if v.Rows != d.count || v.IDs != d.count || v.Verified != d.count {
-		return fmt.Errorf("решения ClickHouse: ожидается %d, строк %d, уникальных %d, совпало %d", d.count, v.Rows, v.IDs, v.Verified)
+	if v.Rows == nil || v.IDs == nil || v.Verified == nil {
+		return errRow
+	}
+	// Only a confirmed short result triggers recovery. A timeout or malformed
+	// SELECT must not turn a successfully acknowledged INSERT into a resend.
+	if *v.Rows >= 0 && *v.Rows < d.count && *v.Rows == *v.IDs && *v.Rows == *v.Verified {
+		return fmt.Errorf("%w: %d из %d", errIncompleteReceipt, *v.Rows, d.count)
+	}
+	if *v.Rows != d.count || *v.IDs != d.count || *v.Verified != d.count {
+		return fmt.Errorf("решения ClickHouse: ожидается %d, строк %d, уникальных %d, совпало %d", d.count, *v.Rows, *v.IDs, *v.Verified)
 	}
 	return nil
 }
@@ -84,10 +94,14 @@ func (c *ClickHouse) verifyDecisions(ctx context.Context, d *decisionSet) error 
 // Use the same time bounds for every part so duplicates across parts remain
 // visible. Never advance the single ACK cursor after a partial verification.
 func (c *ClickHouse) verifyFlight(ctx context.Context, d *decisionSet, protected bool) (int, error) {
-	if !protected || d.count <= partRows {
+	// Every concurrent SELECT scans the whole flight range. For compact
+	// packet rows use larger parts, limiting repeated ClickHouse reads.
+	// Wide decision rows still use at most four parallel requests.
+	n := min(4, d.count, max((d.count+16383)/16384, (len(d.data)+(4<<20)-1)/(4<<20)))
+	if !protected || n <= 1 {
 		return 1, c.verifyDecisions(ctx, d)
 	}
-	n := min(4, (d.count+partRows-1)/partRows)
+
 	parts := make([]decisionSet, n)
 	if len(d.offsets) != d.count+1 || d.offsets[0] != 0 || d.offsets[d.count] != len(d.data) {
 		return 0, errRow

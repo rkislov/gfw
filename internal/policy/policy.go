@@ -75,7 +75,11 @@ func validCaption(value string, length int) bool {
 	return value != "" && strings.TrimSpace(value) == value && utf8.RuneCountInString(value) <= length && strings.IndexFunc(value, unicode.IsControl) == -1
 }
 
-func Validate(c Config) error {
+func Validate(c Config) error { return validateRules(c, 10000) }
+
+// The post-NAT VPP ACL is a separate, bounded list, never a Linux policy.
+func ValidateEgress(c Config) error { return validateRules(c, 50000) }
+func validateRules(c Config, limit int) error {
 	if c.AuditLocal && !c.PacketAudit {
 		return errors.New("наблюдение за подключениями к шлюзу требует аудита")
 	}
@@ -104,8 +108,8 @@ func Validate(c Config) error {
 	if c.DefaultInput != "drop" || c.DefaultForward != "drop" {
 		return errors.New("базовая политика input/forward должна быть drop")
 	}
-	if len(c.Rules) > 10000 {
-		return errors.New("не более 10000 правил")
+	if len(c.Rules) > limit {
+		return fmt.Errorf("не более %d правил", limit)
 	}
 	ids := map[string]bool{}
 	for i, r := range c.Rules {

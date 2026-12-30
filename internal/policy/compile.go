@@ -471,6 +471,7 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 	emitScheduleSets(&b, c, time.Now())
 	emitGateways(&b, c, tag)
 	feedSets := emitFeedSets(&b, c.SecurityFeed)
+	blocks := auditPortBlocks(&b, c, tag, revision)
 	for _, chain := range []string{"input", "forward", "output"} {
 		verdict := "drop"
 		if chain == "output" {
@@ -540,8 +541,14 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 			}
 		}
 
-		for _, r := range c.Rules {
+		for i := 0; i < len(c.Rules); i++ {
+			r := c.Rules[i]
 			if r.Enabled && r.Chain == chain {
+				if end := blocks[i]; end > i {
+					fmt.Fprintf(&b, "    %s dport %d-%d jump audit_ports_%d\n", r.Protocol, r.DestinationPort, c.Rules[end-1].DestinationPort, i)
+					i = end - 1
+					continue
+				}
 				for _, line := range ruleLines(c, r, tag, revision) {
 					fmt.Fprintf(&b, "    %s\n", line)
 				}

@@ -12,4 +12,4 @@ for size in 2000 10000 50000 100000; do
     bash "$q/audit-compare.sh" >"$out/$path$size.log" 2>&1 || { tail -n 40 "$out/$path$size.log"; exit 1; }
  done
 done
-python3 -I "$q/report.py" "$out" |tee "$out/results.md"
+python3 -I "$q/report.py" "$out" --udp |tee "$out/results.md"

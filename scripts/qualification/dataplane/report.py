@@ -5,7 +5,7 @@ import re
 import sys
 
 
-def row(root, size, mode):
+def row(root, size, mode, strict=True):
     path = root / f"{mode}{size}.log"
     log = path.read_text()
 
@@ -16,7 +16,7 @@ def row(root, size, mode):
         return found[0]
 
     match(r"^--- PASS: TestInlineAudit ")
-    match(r"^verified Linux deny rules %d$" % (5000 if size in (5000, 20000) else 2000))
+    match(r"^verified Linux deny rules %d$" % {5000: 5000, 20000: 5000, 50000: 9996}.get(size, 2000))
     match(r"NFLOG \d+, lost 0, invalid 0, overflow 0")
     if mode == "linux":
         match(r"replayed 20000 events, resumed transit")
@@ -35,33 +35,37 @@ def row(root, size, mode):
             ch["packet", "original", "", "observed"] != original or
             ch["packet", "reply", "", "observed"] != reply):
         raise ValueError(f"{path}: audit mismatch")
-    if size in (5000, 20000):
+    if strict and size in (5000, 20000, 50000):
         if mode == "linux":
             match(r"^--- PASS: TestLiveHandoff ")
             match(r"reloads=3 rows=2400 original=1200 reply=1200 ")
         if mode == "dpdk":
             rings = re.findall(r"ring-size (\d+) int-fd", log)
-            if len(rings) < 8 or set(rings) != {"4096"}:
+            if len(rings) < 8 or set(rings) != {"16384"}:
                 raise ValueError(f"{path}: unexpected memif capacity")
         match(r"^Per-packet path .*'witnesses': 40000, 'unique_packets': 40000, 'bad': 0}")
         match(r"^DNS coverage .*'flows': 20000, 'packets': 20000, 'bad': 0}")
         match(r"^Firewall tuple mismatches .*'mismatches': 0}")
     exact, tickets, ambiguous = "—", "—", "—"
-    if " paths {" in log or size in (5000, 20000):
+    if " paths {" in log or strict:
         fields = dict(re.findall(r"(\w+):(\d+)", match(r" paths \{([^}]+)}")))
         exact, ambiguous = int(fields["KernelPairs"]), int(fields["Ambiguous"])
         tickets = int(fields["TicketPairs"])
         if (exact != total or tickets != total or ambiguous or int(fields["Packets"]) != total or
                 int(fields["Rules"]) != total or int(fields["RuleDeficit"]) or int(fields["RuleSurplus"])):
             raise ValueError(f"{path}: unmatched packet or firewall verdict")
-        if size in (5000, 20000) and "UDP at origin" not in log:
+        if strict and size in (5000, 20000, 50000) and "UDP at origin" not in log:
             raise ValueError(f"{path}: incomplete path report")
+    before, after = map(int, match(r"^FORWARD before and after queue (\d+) (\d+)$"))
+    if before != total or after != total:
+        raise ValueError(f"{path}: inconsistent FORWARD counters")
     return (size, mode, original, reply, total, exact, tickets, ambiguous, elapsed)
 
 
 def main():
-    sizes = [int(arg) for arg in sys.argv[2:]] or (2000, 10000, 50000, 100000)
-    rows = [row(Path(sys.argv[1]), size, mode)
+    matrix = sys.argv[2:] == ["--udp"]
+    sizes = (2000, 10000, 50000, 100000) if matrix else [int(arg) for arg in sys.argv[2:]] or (2000, 10000, 50000, 100000)
+    rows = [row(Path(sys.argv[1]), size, mode, strict=not matrix)
             for size in sizes for mode in ("linux", "vpp", "dpdk")]
     print("| Правил | Путь | Прямые | Ответные | В ClickHouse | Точные пары | По номеру | Неоднозначно | Время UDP, с |")
     print("|---:|:---|---:|---:|---:|---:|---:|---:|---:|")

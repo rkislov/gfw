@@ -92,7 +92,7 @@ func CompileEgress(list EgressRules) (*PortACL, error) {
 	c := policy.Default()
 	c.PacketAudit = true
 	c.Rules, c.AddressGroups, c.ServiceGroups = list.Rules, list.Addresses, list.Services
-	if err := policy.Validate(c); err != nil {
+	if err := policy.ValidateEgress(c); err != nil {
 		return nil, err
 	}
 	get := func(group, direct string, v6, invert bool) ([]netip.Prefix, error) {
@@ -163,7 +163,7 @@ func CompileEgress(list EgressRules) (*PortACL, error) {
 				return nil, fmt.Errorf("после раскрытия групп более %d записей ACL", maxEntries)
 			}
 			for _, p := range ports {
-				proto, ok := map[string]uint8{"any": 0, "tcp": 6, "udp": 17, "icmp": 1, "icmpv6": 58}[p.Protocol]
+				proto, ok := map[string]uint8{"any": 0, "tcp": 6, "udp": 17, "icmp": 1, "icmpv6": 58, "ospf": 89, "vrrp": 112}[p.Protocol]
 				if !ok {
 					return nil, fmt.Errorf("протокол %s не поддерживается", p.Protocol)
 				}
@@ -178,7 +178,18 @@ func CompileEgress(list EgressRules) (*PortACL, error) {
 	if len(a.entries) == 0 {
 		return nil, fmt.Errorf("нет активных правил ACL")
 	}
+	a.candidates = make(map[packetKey][]int)
+	for i, e := range a.entries {
+		k := packetKey{e.src.Addr().Is6(), e.proto, e.port}
+		a.candidates[k] = append(a.candidates[k], i)
+	}
 	return a, nil
+}
+
+type packetKey struct {
+	v6    bool
+	proto uint8
+	port  uint16
 }
 
 func (a *PortACL) LookupPacket(src, dst netip.Addr, proto uint8, port uint16) (string, string) {
@@ -191,7 +202,29 @@ func (a *PortACL) LookupPacketAt(src, dst netip.Addr, proto uint8, port uint16, 
 		}
 		return "@primary", "accept"
 	}
-	for _, e := range a.entries {
+	// Merge the same three ordered lists as gfw_policy.h. An earlier
+	// wildcard must always take precedence over a later exact match.
+	v6 := src.Is6()
+	var lists [3][]int
+	lists[0] = a.candidates[packetKey{v6, 0, 0}]
+	if proto != 0 {
+		lists[1] = a.candidates[packetKey{v6, proto, 0}]
+	}
+	if port != 0 && (proto == 6 || proto == 17) {
+		lists[2] = a.candidates[packetKey{v6, proto, port}]
+	}
+	for {
+		best, which := len(a.entries), -1
+		for i, list := range lists {
+			if len(list) > 0 && list[0] < best {
+				best, which = list[0], i
+			}
+		}
+		if which < 0 {
+			break
+		}
+		lists[which] = lists[which][1:]
+		e := a.entries[best]
 		if (e.proto == 0 || proto == e.proto) && (e.port == 0 || port == e.port) && e.src.Contains(src) && e.dst.Contains(dst) {
 			if s, ok := a.schedules[e.id]; ok && !s.Active(now) {
 				continue

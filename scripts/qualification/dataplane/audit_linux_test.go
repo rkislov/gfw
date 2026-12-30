@@ -52,7 +52,7 @@ func TestInlineAudit(t *testing.T) {
 	port := 9000
 	deadline := 60 * time.Second
 	if profile == "udp" || profile == "dns" {
-		deadline = 7 * time.Minute
+		deadline = 20 * time.Minute
 		if profile == "dns" {
 			port = 53
 		}
@@ -70,14 +70,20 @@ func TestInlineAudit(t *testing.T) {
 		limit := 2000
 		if size := os.Getenv("GFW_ACL_SIZE"); size == "5000" || size == "20000" {
 			limit = 5000
+		} else if size == "50000" {
+			// Reserve the four service rules below within the policy limit.
+			limit = 10000 - 4
 		}
 		for i := range limit {
 			r := deny
 			r.ID = fmt.Sprintf("scale%04d", i)
 			r.Name = r.ID
-			r.DestinationPort = 60000 + i
+			r.DestinationPort = 60000 + i%5000
 			r.Source = "192.0.2.0/24"
 			r.Destination = "198.51.100.2/32"
+			if i >= 5000 {
+				r.Destination = "198.51.100.3/32"
+			}
 			c.Rules = append(c.Rules, r)
 		}
 	}

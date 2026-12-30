@@ -177,7 +177,7 @@ const performanceView = (() => {
   $('logout').addEventListener('click',()=>{
     dpProfile.oninput();
     $('dp-policy').value=$('dp-policy').defaultValue;
-    $('dp-return').value='';
+    $('dp-return').value=$('dp-rss').value='';
     for(const id of ['dp-lan','dp-wan','dp-workers','dp-queues','dp-descriptors','dp-buffers']) $(id).value=$(id).defaultValue;
     dpZones.forEach(el=>el.replaceChildren());
   });
@@ -191,7 +191,7 @@ const performanceView = (() => {
       const payload=JSON.stringify(inline?{
         ...common,pci:text('pci').split(/\s+/),
         policy:{stateful:true,packet_audit:true,default_input:'drop',default_forward:'drop',zones:JSON.parse($('dp-policy').defaultValue).zones.map(z=>({...z,interfaces:[]})),rules:[]},
-        inline:{return_only:text('return'),rx_queues:Number(text('queues')),descriptors:Number(text('descriptors')),buffers_per_numa:Number(text('buffers')),workers:text('workers').split(/\s+/).map(Number),lan:JSON.parse(text('lan')),wan:JSON.parse(text('wan'))}
+        inline:{return_only:text('return'),rss:text('rss')||undefined,rx_queues:Number(text('queues')),descriptors:Number(text('descriptors')),buffers_per_numa:Number(text('buffers')),workers:text('workers').split(/\s+/).map(Number),lan:JSON.parse(text('lan')),wan:JSON.parse(text('wan'))}
       }:{...common,inside:text('in'),outside:text('out'),
         pci:text('mode')==='dpdk'?text('pci').split(/\s+/):[],mirror:$('dp-mirror').checked,
         routes:text('routes').split('\n').filter(Boolean).map(row=>{
@@ -204,6 +204,7 @@ const performanceView = (() => {
       if(dpJSON!==payload)return;
       const placement=plan.rx?.length?[
         'План DPDK · минимум '+plan.huge_pages_2m+' страниц по 2 МиБ на одном узле NUMA',
+        'RSS · '+$('dp-rss').selectedOptions[0].textContent+' · подтвердите поддержку на обоих портах',
         ...plan.rx.map(r=>'Поток '+r.worker+' · CPU '+r.cpu+' · RX на обоих портах '+r.queues.join(', ')), ''
       ]:[];
       $('dp-plan').textContent=[...placement,plan.startup,...(plan.interfaces||[]),...plan.commands,

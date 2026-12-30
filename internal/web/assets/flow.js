@@ -96,13 +96,7 @@ async function refreshFlow() {
       (state.audit_ready ? 'Аудит транзита включён · обработчик готов' : 'Обработчик аудита недоступен · транзит заблокирован') :
       state.active ? `Ускорение работает · ревизия ${state.revision} · ${state.interfaces.join(', ')}` :
       state.configured ? 'Ускорение приостановлено' : state.available ? 'Ускорение выключено' : 'Нужен Linux-агент';
-    if (state.audit_hooks) {
-      const counts = Object.entries(state.audit_hooks).map(([hook,n]) => hook.toUpperCase()+' '+flowNumber.format(n));
-      $('flow-status').textContent += ' · С момента применения, пакетов · '+counts.join(' · ');
-    }
-    for (const port of state.audit_xdp || []) {
-      $('flow-status').textContent += ' · XDP '+port.name+' до FORWARD, с запуска программы · пропущено '+flowNumber.format(port.passed)+' · отброшено '+flowNumber.format(port.feed_drops+port.manual_drops);
-    }
+    renderAuditCounters(state);
     $('flow-reason').textContent = state.reason || '';
     $('flow-excluded').replaceChildren(...state.excluded.map(port => node('li', `${port.interface} · ${port.reason}`)));
     $('flow-counters').hidden = !state.active || !state.counters;
@@ -114,6 +108,7 @@ async function refreshFlow() {
   } catch (err) {
     if (session === flowSession) {
       $('flow-counters').hidden = true;
+      renderAuditCounters({});
       $('flow-reason').textContent = err.message;
     }
   } finally {
@@ -121,7 +116,63 @@ async function refreshFlow() {
   }
 }
 
+function renderAuditCounters(state) {
+  const box = $('flow-audit');
+  box.hidden = !state.packet_audit;
+  box.replaceChildren();
+  if (box.hidden) return;
+  const counts = state.audit_hooks || {}, audit = state.audit;
+  const fmt = value => value == null ? '—' : flowNumber.format(value);
+  function group(title, metrics) {
+    const grid = node('dl', '', 'grid gap-3 sm:grid-cols-2 lg:grid-cols-4');
+    for (const [label, value] of metrics) {
+      const field = node('div');
+      field.append(node('dt', label, 'text-xs text-slate-500'), node('dd', fmt(value), 'font-medium'));
+      grid.append(field);
+    }
+    box.append(node('h3', title, 'text-sm font-semibold'), grid);
+  }
+  group('С момента применения политики · пакеты', [
+    ['FORWARD до NFQUEUE', counts.forward], ['После NFQUEUE', counts.reinjected],
+    ['INPUT', counts.input], ['OUTPUT', counts.output]
+  ]);
+  if (counts.forward != null && counts.reinjected != null && counts.forward !== counts.reinjected) {
+    const diff = counts.reinjected - counts.forward;
+    box.append(node('p', 'После очереди на '+fmt(Math.abs(diff))+(diff>0 ?
+      ' больше. Проверьте сегментацию GSO и объединение GRO.' :
+      ' меньше. Проверьте пакеты в обработке, отказы и потери ядра.'), 'text-sm text-amber-700'));
+  }
+  if (audit) {
+    group('С запуска обработчика · аудит транзита', [
+      ['Прямое направление', audit.original], ['Ответное направление', audit.reply],
+      ['Записано в очередь', audit.committed], ['Потери ядра', audit.kernel_drops],
+      ['Отказы', audit.rejected], ['Ошибки', audit.errors],
+      ['Выход VPP', audit.vpp_egress], ['Запрещено VPP', audit.vpp_denied]
+    ]);
+  }
+  box.append(node('p', (state.audit_tickets ? 'Нумерация FORWARD включена.' : 'Нумерация FORWARD выключена.')+
+    ' Запись в очередь ещё не подтверждает доставку в ClickHouse.', 'text-sm text-slate-500'));
+  const link = node('a', 'Очередь и сверка пакетов в ClickHouse', 'text-link');
+  link.href = '#logsettings';
+  box.append(link);
+  if (audit?.vpp_errors) box.append(node('p', 'Ошибки VPP · '+fmt(audit.vpp_errors), 'text-sm text-amber-700'));
+  if (state.audit_ports?.length) {
+    const flag = value => value == null ? '—' : value ? 'вкл.' : 'выкл.';
+    const rows = state.audit_ports.map(p => {
+      const c = p.counters;
+      return node('p', p.name+' · RX / TX '+fmt(c.rx_packets)+' / '+fmt(c.tx_packets)+
+        ' · отброшено RX / TX '+fmt(c.rx_dropped)+' / '+fmt(c.tx_dropped)+
+        ' · GRO '+flag(p.gro)+' · GSO '+flag(p.gso), 'text-sm');
+    });
+    box.append(node('h3', 'Интерфейсы с момента запуска · включая локальный трафик', 'text-sm font-semibold'), ...rows);
+  }
+  for (const port of state.audit_xdp || []) {
+    box.append(node('p', 'XDP '+port.name+' до FORWARD, с запуска программы · пропущено '+fmt(port.passed)+' · отброшено '+fmt(port.feed_drops+port.manual_drops), 'text-sm'));
+  }
+}
+
 function resetFlow() {
+  renderAuditCounters({});
   flowSession++;
   flowLoading = false;
   flowForm.reset();

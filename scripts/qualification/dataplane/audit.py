@@ -13,8 +13,8 @@ import urllib.request
 PROFILE = os.getenv("GFW_AUDIT_PROFILE", "smoke")
 DNS = PROFILE == "dns"
 PORT = 53 if DNS else 9000
-PRIMARY = (5000 if os.getenv('GFW_ACL_SIZE') in ('5000','20000') else 2000) if PROFILE in ("dns", "udp") else 0
 ACL = int(os.getenv("GFW_ACL_SIZE") or 0)
+PRIMARY = {5000:5000, 20000:5000, 50000:9996}.get(ACL, 2000) if PROFILE in ("dns", "udp") else 0
 SCALE = ACL - 1 if ACL else 0
 TRACE = os.getenv("GFW_TRACE_PROBES")=="1"
 DURATION = int(os.getenv("GFW_STREAM_SECONDS", "0"))
@@ -63,9 +63,17 @@ def server():
     stream = socket.create_server((WAN, 8443))
     stream.settimeout(8)
     pathlib.Path("/tmp/listening").touch()
+    # The ACL sweep does not send any echo packets. Check forbidden
+    # arrivals throughout it, but start the DNS timeout with the DNS phase.
+    if ACL:
+        deadline = time.monotonic() + 900
+        while not pathlib.Path("/tmp/acl_sent").exists():
+            assert time.monotonic() < deadline, "ACL sweep timeout"
+            if select.select(listeners, [], [], .25)[0]:
+                break
     seen = set()
     for seq in range(COUNT):
-        ready, _, _ = select.select(listeners, [], [], 260 if ACL and seq == 0 else 15)
+        ready, _, _ = select.select(listeners, [], [], 15)
         assert ready == listeners[:1], ("missing or prohibited packet", seq)
         data, peer = ready[0].recvfrom(1500)
         assert peer[0] == "198.51.100.1"
@@ -114,7 +122,7 @@ def wait_acl_receiver(sent):
     # Every 32nd probe should arrive. Bound outstanding probes when
     # testing rule coverage, without ever retransmitting or skipping IDs.
     expected = sent // 32
-    deadline = time.monotonic() + 8
+    deadline = time.monotonic() + 30
     while True:
         chain = json.loads(subprocess.check_output([
             "ip", "netns", "exec", "wan", "nft", "-j", "list",
@@ -136,7 +144,7 @@ def client():
         s.sendto(b"deny", (WAN, 9001))
         s.sendto(b"audit-deny", (WAN, 9002))
         for idx in range(PRIMARY):
-            s.sendto(b"linux-deny", (WAN, 60000 + idx))
+            s.sendto(b"linux-deny", (WAN if idx < 5000 else "198.51.100.3", 60000 + idx%5000))
             if idx % 16 == 15:
                 time.sleep(.007)
         s.settimeout(8)
@@ -146,6 +154,8 @@ def client():
                 time.sleep(.014)
             if idx % 512 == 511:
                 wait_acl_receiver(idx + 1)
+        if ACL:
+            pathlib.Path("/tmp/acl_sent").touch()
         sockets = []
         start = time.monotonic()
         for base in range(0, COUNT, WINDOW):
@@ -221,7 +231,7 @@ def verify():
         if "comment" in rule:
             counts[rule["comment"]] = next(x["counter"]["packets"] for x in rule["expr"] if "counter" in x)
     print("independent counters", counts)
-    if ACL in (5000,20000):
+    if ACL in (5000,20000,50000):
         sent = {}
         for side in ("lan", "wan"):
             state = json.loads(subprocess.check_output([
@@ -299,16 +309,17 @@ def verify():
     assert all(int(r["n"]) == 1 and r["action"] == "drop" for r in checks)
     print("verified Linux deny rules", len(checks))
     wrong=query("""SELECT count() AS n FROM gfw_traffic_v1 WHERE proto=17
-        AND dst='198.51.100.2' AND dport BETWEEN 60000 AND 64999 AND
+        AND dst IN ('198.51.100.2','198.51.100.3') AND dport BETWEEN 60000 AND 64999 AND
         (kind='vpp' OR (kind='rule' AND (direction!='forward' OR action!='drop'
-         OR rule!=concat('scale',leftPad(toString(dport-60000),4,'0')))))""")[0]
+         OR rule!=concat('scale',leftPad(toString(dport-60000+if(dst='198.51.100.3',5000,0)),4,'0')))))""")[0]
     assert int(wrong['n'])==0, wrong
     assert all(r["n"] == r["ids"] for r in rows)
     actual = {(r["kind"],r["direction"],r["rule"],r["action"]): int(r["n"]) for r in rows}
     print("ClickHouse", actual)
     hooks = json.loads(subprocess.check_output(["nft","-j","list","counters","inet","gfw"]))
     seen = {v["name"]:v["packets"] for entry in hooks["nftables"] if (v:=entry.get("counter"))}
-    assert seen["gfw_audit_forward"] == sum(n for k,n in actual.items() if k[0]=="packet")
+    print("FORWARD before and after queue",seen["gfw_audit_forward"],seen["gfw_audit_reinjected"])
+    assert seen["gfw_audit_forward"] == seen["gfw_audit_reinjected"] == sum(n for k,n in actual.items() if k[0]=="packet")
     if os.getenv("GFW_PATH")=="linux":
         local=query("""SELECT direction,count() AS n FROM gfw_traffic_v1 WHERE kind='rule'
             AND action='observed' AND rule='@local' AND proto=6

@@ -13,6 +13,7 @@ import (
 // PortACL is a second, stateless, ordered filter on a routed egress leg.
 // Its inputs are post-translation tuples. It cannot replace conntrack or IPS.
 type PortACL struct {
+	candidates   map[packetKey][]int
 	schedules    map[string]policy.Schedule
 	entries      []entry
 	src          netip.Prefix

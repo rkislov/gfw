@@ -4,6 +4,8 @@ package traffic
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -39,8 +41,16 @@ func TestAuditLoad(t *testing.T) {
 		verifyOutage(t, ctx, c, db, outage)
 	}
 	width := 2048
-	if os.Getenv("GFW_AUDIT_BATCH") == "256" {
+	switch os.Getenv("GFW_AUDIT_BATCH") {
+	case "256":
 		width = 256
+	case "4096":
+		width = 4096
+	case "8192":
+		width = 8192
+	case "", "2048":
+	default:
+		t.Fatal("unsupported GFW_AUDIT_BATCH")
 	}
 	t.Logf("events per WAL commit: %d", width)
 	// Include the drain in delivered/s. Measure the continuous writer
@@ -53,7 +63,7 @@ func TestAuditLoad(t *testing.T) {
 	cases := []scenario{{1000, 1500}, {10000, 1500}}
 	matrix := os.Getenv("GFW_AUDIT_RATE_MATRIX") == "1"
 	if continuous {
-		cases = []scenario{{6000, 1500}} // 500,000 rows/s offered over two seconds
+		cases = []scenario{{7200, 1500}} // offer 600k/s, leaving headroom for the final drain
 		t.Log("continuous writer, no artificial ClickHouse pause")
 	}
 	if matrix {
@@ -164,6 +174,7 @@ func TestAuditLoad(t *testing.T) {
 	verifyReceiptFields(t, ctx, db)
 	verifyPath(t, ctx, db)
 	verifyPacketLookup(t, ctx, db)
+	verifyShortReceipt(t, ctx, db)
 }
 func drainRate(ctx context.Context, c *Collector, db *ClickHouse, total int, pause bool) error {
 	if pause {
@@ -417,4 +428,36 @@ func verifyPacketLookup(t *testing.T, ctx context.Context, db *ClickHouse) {
 	}
 	t.Log("verified paired marks with unequal timestamps and duplicate decision")
 	t.Log("verified zone conflict, repeated headers, packet lookup, VPP ambiguity, reply mismatch and ambiguous kernel timestamp")
+}
+
+// Simulate a completed INSERT with only the first packet visible. The test
+// sets only the local completion marker. Both receipts, the missing-row
+// lookup and the corrective INSERT use the real isolated ClickHouse.
+func verifyShortReceipt(t *testing.T, ctx context.Context, db *ClickHouse) {
+	t.Helper()
+	run := strings.Repeat("3", 32)
+	at := time.Now().UnixMilli()
+	b := Bulk{Count: 2, Protected: true}
+	for i, dir := range []string{"original", "reply"} {
+		b.Body = appendRow(b.Body, &Event{Kind: "packet", Direction: dir, Action: "observed", At: at, EventID: run + "-p-" + strconv.Itoa(i+1), Ticket: TicketBase + uint32(i), Trace: traceDigest([]byte("repeat"))})
+		if i == 0 {
+			if err := db.InsertBulk(ctx, Bulk{Count: 1, Body: b.Body}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	key := sha256.Sum256(b.Body)
+	db.parallel.pending = &key
+	db.parallel.pendingReplay = false
+	if err := db.InsertParallel(ctx, b); !errors.Is(err, errIncompleteReceipt) {
+		t.Fatal("missing reply", err)
+	}
+	if err := db.InsertParallel(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	r := db.LastReceipt()
+	if r == nil || !r.Replay || r.Resent != 1 || r.Original != 1 || r.Reply != 1 {
+		t.Fatal(r)
+	}
+	t.Log("verified selective repair of one missing reply after a short receipt")
 }

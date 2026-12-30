@@ -219,3 +219,55 @@ func TestKernelStamp(t *testing.T) {
 		t.Fatal(d)
 	}
 }
+
+func TestSegmentedLargePacketBatches(t *testing.T) {
+	c, path := testSpool(t)
+	c.walDir, c.segmented = filepath.Dir(path), true
+	ctx := t.Context()
+	seq := 0
+	for _, size := range []int{2049, 8192, 513} {
+		rows := make([]Event, size)
+		for i := range rows {
+			seq++
+			rows[i] = Event{At: int64(seq), Direction: []string{"reply", "original"}[seq%2], Trace: traceDigest([]byte("repeat")), Ticket: TicketBase + uint32(seq)}
+		}
+		if err := c.CommitPackets(ctx, rows); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := c.ExportBulk(ctx)
+	if err != nil || b.Count != seq || !b.Protected {
+		t.Fatal(err, b.Count)
+	}
+	events, err := b.Decode()
+	if err != nil || len(events) != seq {
+		t.Fatal(err, len(events))
+	}
+	for i, e := range events {
+		e.unpackFlow()
+		if e.At != int64(i+1) || e.Direction != []string{"original", "reply"}[i%2] || e.Ticket != TicketBase+uint32(i+1) {
+			t.Fatal(i, e)
+		}
+	}
+	again, err := c.ExportBulk(ctx)
+	if err != nil || !again.Replay || b.Cursor != again.Cursor || !bytes.Equal(b.Body, again.Body) {
+		t.Fatal("unacknowledged blocks changed", err)
+	}
+	last := segmentPath(c.walDir, int64(seq))
+	f, err := os.OpenFile(last, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = f.Truncate(info.Size() - 1)
+	f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.ExportBulk(ctx); err == nil {
+		t.Fatal("partial replay of damaged tail")
+	}
+}

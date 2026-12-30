@@ -15,6 +15,7 @@ import (
 type InlineHardware struct {
 	ReturnOnly  string      `json:"return_only,omitempty"`
 	Descriptors int         `json:"descriptors,omitempty"`
+	RSS         string      `json:"rss,omitempty"`
 	RXQueues    int         `json:"rx_queues,omitempty"`
 	Buffers     int         `json:"buffers_per_numa,omitempty"`
 	Workers     []int       `json:"workers"`
@@ -52,6 +53,15 @@ func (h *InlineHardware) validateResources() error {
 	n := len(h.Workers)
 	if n < 1 || n > 32 || h.queues() < n || h.queues() > 64 || h.queues()%n != 0 {
 		return fmt.Errorf("число RX-очередей должно быть кратно числу потоков и не превышать 64")
+	}
+	switch h.RSS {
+	case "":
+	case "ip", "ip-tcp-udp":
+		if h.queues() < 2 {
+			return fmt.Errorf("для RSS нужны хотя бы две очереди RX на порт")
+		}
+	default:
+		return fmt.Errorf("неизвестный профиль RSS")
 	}
 	switch h.Descriptors {
 	case 0, 512, 1024, 2048, 4096:
@@ -121,6 +131,13 @@ func (c Config) fabricPlan() (Plan, error) {
 	rings := ""
 	if h.Descriptors != 0 {
 		rings = fmt.Sprintf(" num-rx-desc %d num-tx-desc %d", h.Descriptors, h.Descriptors)
+	}
+	if h.RSS != "" {
+		rings += " rss { ipv4 ipv6"
+		if h.RSS == "ip-tcp-udp" {
+			rings += " ipv4-tcp ipv4-udp ipv6-tcp ipv6-udp"
+		}
+		rings += " }"
 	}
 	for i, id := range c.PCI {
 		fmt.Fprintf(&startup, " dev %s { name gfw%d num-rx-queues %d num-tx-queues %d%s }", id, i, h.queues(), len(h.Workers), rings)

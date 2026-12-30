@@ -1,6 +1,7 @@
 package dataplane
 
 import (
+	"fmt"
 	"net/netip"
 	"strings"
 	"testing"
@@ -226,5 +227,66 @@ func TestDescriptorBudget(t *testing.T) {
 	h.Descriptors, h.RXQueues = 4096, 64
 	if _, err = Compile(c); err == nil {
 		t.Fatal("over budget")
+	}
+}
+
+func TestRSSSelections(t *testing.T) {
+	c := fabricFixture()
+	for mode, flags := range map[string]string{"ip": "ipv4 ipv6", "ip-tcp-udp": "ipv4 ipv6 ipv4-tcp ipv4-udp ipv6-tcp ipv6-udp"} {
+		c.Inline.RSS = mode
+		p, err := Compile(c)
+		if err != nil || strings.Count(p.Startup, " rss { "+flags+" }") != 2 {
+			t.Fatal(err, p.Startup)
+		}
+	}
+	c.Inline.RSS = "invalid"
+	if _, err := Compile(c); err == nil {
+		t.Fatal("invalid RSS")
+	}
+	c.Inline.RSS = "ip"
+	c.Inline.Workers = []int{3}
+	if _, err := Compile(c); err == nil {
+		t.Fatal("single queue RSS")
+	}
+}
+
+func TestLargeOrderedEgress(t *testing.T) {
+	list := EgressRules{}
+	for i := 1; i <= 50000; i++ {
+		r := aclRule(fmt.Sprintf("rule%d", i), i, "drop")
+		r.Name = r.ID
+		list.Rules = append(list.Rules, r)
+	}
+	a, err := CompileEgress(list)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, dst := netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("198.51.100.1")
+	for _, r := range list.Rules {
+		id, act := a.LookupPacket(src, dst, 17, uint16(r.DestinationPort))
+		if id != r.ID || act != r.Action {
+			t.Fatal(r.ID, id, act)
+		}
+	}
+	if _, err = CompileEgress(EgressRules{Rules: append(list.Rules, aclRule("extra", 50001, "drop"))}); err == nil {
+		t.Fatal("too many rules")
+	}
+}
+
+func TestRoutingEgress(t *testing.T) {
+	for name, proto := range map[string]uint8{"ospf": 89, "vrrp": 112} {
+		r := aclRule("routing", 0, "accept")
+		r.Name, r.Protocol = name, name
+		a, err := CompileEgress(EgressRules{Rules: []policy.Rule{r}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		src, dst := netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("198.51.100.1")
+		if id, act := a.LookupPacket(src, dst, proto, 0); id != "routing" || act != "accept" {
+			t.Fatal(id, act)
+		}
+		if _, act := a.LookupPacket(src, dst, 17, 0); act != "drop" {
+			t.Fatal(act)
+		}
 	}
 }

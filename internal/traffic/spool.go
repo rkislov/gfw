@@ -454,7 +454,26 @@ func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, 
 	audit := batch[0].Kind == "packet" || batch[0].Kind == "vpp"
 	var blocks []walBlock
 	if audit {
-		blocks = encodeLanes(batch, c.workerWAL && batch[0].Kind == "vpp")
+		if len(batch) >= 2048 && batch[0].Kind == "packet" {
+			// Compress the CPU-critical section, not the durability fence.
+			// Each encoder owns whole blocks. Publish in serial order.
+			var encoded [4][]walBlock
+			var wg sync.WaitGroup
+			stride := ((len(batch) + 2047) / 2048) * 512
+			for i := range encoded {
+				lo := i * stride
+				if lo >= len(batch) {
+					break
+				}
+				wg.Go(func() { encoded[i] = encodeLanes(batch[lo:min(lo+stride, len(batch))], false) })
+			}
+			wg.Wait()
+			for _, part := range encoded {
+				blocks = append(blocks, part...)
+			}
+		} else {
+			blocks = encodeLanes(batch, c.workerWAL && batch[0].Kind == "vpp")
+		}
 	}
 	var staged stagedWorkers
 	if c.workerWAL && batch[0].Kind == "vpp" {
@@ -688,6 +707,8 @@ func (c *Collector) peekBulk(ctx context.Context, limit int, end int64) (Bulk, e
 	}
 	defer rows.Close()
 	var last int
+	var reader segmentReader
+	defer reader.close()
 	for rows.Next() {
 		var seq int64
 		var n int
@@ -696,7 +717,7 @@ func (c *Collector) peekBulk(ctx context.Context, limit int, end int64) (Bulk, e
 		if err = rows.Scan(&seq, &n, &data, &tailSeq); err != nil {
 			return b, err
 		}
-		raw, err := c.resolveBlock(data)
+		raw, err := reader.read(c.walDir, data)
 		if err != nil {
 			return b, err
 		}

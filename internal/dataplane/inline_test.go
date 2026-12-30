@@ -23,7 +23,7 @@ func TestInlineParity(t *testing.T) {
 		if strings.Count(strings.Join(b.Commands, "\n"), " v2 rx-size 2048 rx-per-block 8192") != 4 {
 			t.Fatalf("%s: expected one durable-audit RX ring per leg", mode)
 		}
-		if mode == "dpdk" && (strings.Count(b.Startup, ",rsize=12") != 4 || strings.Count(strings.Join(b.Commands, "\n"), "ring-size 4096 master") != 4 || !strings.Contains(b.Startup, "buffers-per-numa 32768")) {
+		if mode == "dpdk" && (strings.Count(b.Startup, ",rsize=14") != 4 || strings.Count(strings.Join(b.Commands, "\n"), "ring-size 16384 master") != 4 || !strings.Contains(b.Startup, "buffers-per-numa 131072")) {
 			t.Fatal("mismatched DPDK rings")
 		}
 		for _, cmd := range b.Commands {

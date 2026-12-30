@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/rkislov/gfw/internal/policy"
+	"github.com/rkislov/gfw/internal/traffic"
 	"github.com/rkislov/gfw/internal/xdpguard"
 )
 
@@ -29,20 +30,30 @@ type FlowExclusion struct {
 	Reason    string `json:"reason"`
 }
 
+type AuditPort struct {
+	Name     string            `json:"name"`
+	Counters map[string]uint64 `json:"counters"`
+	GRO      *bool             `json:"gro,omitempty"`
+	GSO      *bool             `json:"gso,omitempty"`
+}
+
 type FlowState struct {
-	AuditXDP    []xdpguard.Port   `json:"audit_xdp,omitempty"`
-	AuditHooks  map[string]uint64 `json:"audit_hooks,omitempty"`
-	PacketAudit bool              `json:"packet_audit,omitempty"`
-	AuditReady  bool              `json:"audit_ready,omitempty"`
-	Available   bool              `json:"available"`
-	Configured  bool              `json:"configured"`
-	Active      bool              `json:"active"`
-	Revision    int64             `json:"revision"`
-	Rules       int               `json:"rules"`
-	Interfaces  []string          `json:"interfaces"`
-	Excluded    []FlowExclusion   `json:"excluded"`
-	Reason      string            `json:"reason,omitempty"`
-	Counters    *FlowCounters     `json:"counters,omitempty"`
+	AuditPorts   []AuditPort         `json:"audit_ports,omitempty"`
+	Audit        *traffic.AuditStats `json:"audit,omitempty"`
+	AuditXDP     []xdpguard.Port     `json:"audit_xdp,omitempty"`
+	AuditTickets bool                `json:"audit_tickets,omitempty"`
+	AuditHooks   map[string]uint64   `json:"audit_hooks,omitempty"`
+	PacketAudit  bool                `json:"packet_audit,omitempty"`
+	AuditReady   bool                `json:"audit_ready,omitempty"`
+	Available    bool                `json:"available"`
+	Configured   bool                `json:"configured"`
+	Active       bool                `json:"active"`
+	Revision     int64               `json:"revision"`
+	Rules        int                 `json:"rules"`
+	Interfaces   []string            `json:"interfaces"`
+	Excluded     []FlowExclusion     `json:"excluded"`
+	Reason       string              `json:"reason,omitempty"`
+	Counters     *FlowCounters       `json:"counters,omitempty"`
 }
 
 type flowRuntime struct {
@@ -223,6 +234,15 @@ func (m *Manager) maintainFlow() error {
 }
 
 func (m *Manager) FlowState() FlowState {
+	ports := make(map[string]bool)
+	out := m.flowSnapshot(ports)
+	if len(ports) > 0 {
+		out.AuditPorts = auditPorts(ports)
+	}
+	return out
+}
+
+func (m *Manager) flowSnapshot(ports map[string]bool) FlowState {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := m.flowRuntime.state
@@ -231,13 +251,22 @@ func (m *Manager) FlowState() FlowState {
 		config = p.FirewallConfig
 	}
 	out.PacketAudit = config != nil && config.PacketAudit
-	out.AuditReady = out.PacketAudit && m.auditState().Audit.Ready
+	out.AuditTickets = out.PacketAudit && config.AuditTickets
+	if out.PacketAudit {
+		for _, zone := range config.Zones {
+			for _, name := range zone.Interfaces {
+				ports[name] = true
+			}
+		}
+		a := m.auditState().Audit
+		out.Audit, out.AuditReady = &a, a.Ready
+	}
 	if reader, ok := m.flow.(interface {
 		namedCounters(string) (map[string]namedCounter, error)
 	}); ok && out.PacketAudit {
 		if counts, err := reader.namedCounters("gfw"); err == nil {
 			out.AuditHooks = map[string]uint64{}
-			for _, hook := range []string{"input", "forward", "output"} {
+			for _, hook := range []string{"input", "forward", "reinjected", "output"} {
 				if v, ok := counts["gfw_audit_"+hook]; ok {
 					out.AuditHooks[hook] = v.Packets
 				}

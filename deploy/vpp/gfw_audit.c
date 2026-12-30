@@ -201,7 +201,7 @@ VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
           int avail = clib_min (len, b->current_length-14) - off;
           if (!(v4 && ((ip[6]&63) || ip[7])) &&
               ((r[3] == 6 && avail >= 14) ||
-               ((r[3] == 1 || r[3] == 58 || r[3] == 17) && avail >= 8)))
+               ((r[3] == 1 || r[3] == 58 || r[3] == 17 || r[3] == 89 || r[3] == 112) && avail >= 8)))
             {
               tag[0]=r[2]; tag[1]=r[3];
               if (v4) clib_memcpy(tag+2,ip+2,4);
@@ -218,6 +218,11 @@ VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
                   clib_memcpy(tag+8,l4+8,2);
                   tag[10]=l4[10]&128;
                 }
+              } else if (r[3] == 89) {
+                clib_memcpy(tag+8,l4,2);
+                clib_memcpy(tag+10,l4+4,4);
+              } else if (r[3] == 112) {
+                clib_memcpy(tag+8,l4,4);
               } else {
                 clib_memcpy(tag+8,l4,2);
                 clib_memcpy(tag+10,l4+6,2);

@@ -196,10 +196,30 @@ func (c *Collector) syncDir() error {
 }
 
 func (c *Collector) resolveBlock(ref []byte) ([]byte, error) {
+	var reader segmentReader
+	defer reader.close()
+	return reader.read(c.walDir, ref)
+}
+
+// Only one active file and scratch buffer per read snapshot. The caller
+// copies a decoded block into the flight before taking the next one.
+type segmentReader struct {
+	file *os.File
+	tail int64
+	data []byte
+}
+
+func (r *segmentReader) close() {
+	if r.file != nil {
+		r.file.Close()
+		r.file = nil
+	}
+}
+func (r *segmentReader) read(dir string, ref []byte) ([]byte, error) {
 	if len(ref) == 0 || ref[0] != 2 {
 		return ref, nil
 	}
-	if len(ref) != 25 || c.walDir == "" {
+	if len(ref) != 25 || dir == "" {
 		return nil, errRow
 	}
 	le := binary.LittleEndian
@@ -207,13 +227,19 @@ func (c *Collector) resolveBlock(ref []byte) ([]byte, error) {
 	if tail < 1 || off < 0 || size <= blockHeader || size > BulkBytes {
 		return nil, errRow
 	}
-	f, err := os.Open(segmentPath(c.walDir, tail))
-	if err != nil {
-		return nil, err
+	if r.file == nil || r.tail != tail {
+		r.close()
+		f, err := os.Open(segmentPath(dir, tail))
+		if err != nil {
+			return nil, err
+		}
+		r.file, r.tail = f, tail
 	}
-	defer f.Close()
-	data := make([]byte, size)
-	if _, err = io.ReadFull(io.NewSectionReader(f, off, int64(size)), data); err != nil {
+	if cap(r.data) < int(size) {
+		r.data = make([]byte, size)
+	}
+	data := r.data[:size]
+	if _, err := r.file.ReadAt(data, off); err != nil {
 		return nil, err
 	}
 	if data[0] != 1 || le.Uint32(data[1:]) != le.Uint32(ref[21:]) {

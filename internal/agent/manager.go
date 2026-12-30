@@ -230,6 +230,13 @@ func (m *Manager) plan(c policy.Config, revision int64) (Plan, error) {
 	if c.PacketAudit && !m.hasTraffic() {
 		return Plan{}, errors.New("для аудита пакетов нужен сборщик трафика")
 	}
+	if c.AuditTickets {
+		if checker, ok := m.backend.(interface{ checkTicketSpace() error }); ok {
+			if err = checker.checkTicketSpace(); err != nil {
+				return Plan{}, err
+			}
+		}
+	}
 	if m.hasTraffic() {
 		text, err = policy.CompileLogged(c, m.safety, revision)
 	} else {

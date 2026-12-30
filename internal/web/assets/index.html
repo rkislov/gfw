@@ -362,6 +362,7 @@
                 <div class="grid md:grid-cols-3 gap-3">
                   <label>Рабочие CPU VPP через пробел<input id="dp-workers" value="2 3"></label>
                   <label>Очереди RX на порт<input id="dp-queues" type="number" min="1" max="64" placeholder="По числу потоков"></label>
+                  <label>Распределение по очередям RSS<select id="dp-rss"><option value="">По умолчанию в VPP</option><option value="ip">Адреса IPv4 и IPv6</option><option value="ip-tcp-udp">IP и порты TCP/UDP</option></select></label>
                   <label>Дескрипторы RX и TX на очередь<select id="dp-descriptors"><option value="0">По умолчанию в VPP</option><option>512</option><option>1024</option><option>2048</option><option>4096</option></select></label>
                   <label>Буферы на узел NUMA<input id="dp-buffers" type="number" min="32768" max="524288" placeholder="Автоматически"></label>
                 </div>
@@ -1163,6 +1164,7 @@
   <p id="flow-draft" class="mt-2 text-xs text-slate-500"></p>
   <div class="mt-5 border-t border-slate-200 pt-4">
     <p id="flow-status" class="text-sm font-medium" role="status"></p>
+    <section id="flow-audit" class="space-y-3 rounded-lg border p-4" aria-label="Сверка транзита" hidden></section>
     <p id="flow-reason" class="mt-2 text-sm text-slate-600"></p>
     <ul id="flow-excluded" class="mt-2 space-y-1 text-sm text-slate-600"></ul>
     <dl id="flow-counters" hidden class="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">

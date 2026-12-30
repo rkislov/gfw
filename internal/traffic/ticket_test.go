@@ -17,3 +17,27 @@ func TestTicketRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestRoutingHeaderTrace(t *testing.T) {
+	for _, proto := range []byte{89, 112} {
+		ip := make([]byte, 44)
+		copy(ip, []byte{0x45, 0, 0, 44, 1, 2, 0, 0, 64, proto})
+		copy(ip[20:], []byte{2, 1, 0, 24, 192, 0, 2, 1})
+		tag := [16]byte{4, proto, 0, 44, 1, 2, 0, 0, 2, 1, 0, 24}
+		if proto == 89 {
+			copy(tag[10:], ip[24:28])
+		}
+		key := traceDigest(tag[:])
+		if HeaderTrace(ip) != key || HeaderTrace(ip[:27]) != "" {
+			t.Fatal(proto)
+		}
+		ip[36]++
+		if HeaderTrace(ip) != key {
+			t.Fatal("payload included")
+		}
+		ip[21]++
+		if HeaderTrace(ip) == key {
+			t.Fatal("packet type ignored")
+		}
+	}
+}

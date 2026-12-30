@@ -35,11 +35,11 @@ for side in lan wan;do
  # the kernel's unresolved-neighbour queue while VPP learns the peers.
  mac=$(ip -n "$side" -o link show eth0 |awk '{for(i=1;i<NF;i++) if($i=="link/ether")print $(i+1)}')
  ip neigh replace "$net.2" lladdr "$mac" nud permanent dev "${side}0"
- if [ "$side" = wan ] && [ "${GFW_ACL_SIZE:-}" = 100000 ];then
+ if [ "$side" = wan ] && [ "${GFW_ACL_SIZE:-0}" -ge 50000 ];then
   ip neigh replace "$net.3" lladdr "$mac" nud permanent dev wan0
  fi
 done
-if [ "${GFW_ACL_SIZE:-}" = 100000 ];then ip -n wan addr add 198.51.100.3/32 dev eth0;fi
+if [ "${GFW_ACL_SIZE:-0}" -ge 50000 ];then ip -n wan addr add 198.51.100.3/32 dev eth0;fi
 export GFW_PATH="$1"
 if [ "$1" = linux ];then
  nft -f - <<'NFT'
@@ -138,7 +138,7 @@ if [ "$1" = dpdk ];then
  done
  test "$ready" = 4 || { ctl show hardware-interfaces; exit 1; }
  ctl show memif |tee /tmp/rings
- awk '/ring-size / {n++; if ($0 !~ /ring-size 4096 /) bad++} END {exit (n<8 || bad)}' /tmp/rings
+ awk '/ring-size / {n++; if ($0 !~ /ring-size 16384 /) bad++} END {exit (n<8 || bad)}' /tmp/rings
 fi
 if [ "${GFW_MULTI_WORKER:-0}" = 1 ]; then
  ctl show threads | tee /tmp/threads
@@ -224,7 +224,7 @@ if [ "$1" != linux ];then
 fi
 # Count probes at each origin before a packet can be lost on the way
 # to Linux FORWARD. No retries or filtering on the sending side.
-if [ "${GFW_ACL_SIZE:-}" = 5000 ] || [ "${GFW_ACL_SIZE:-}" = 20000 ];then
+if [ "${GFW_ACL_SIZE:-}" = 5000 ] || [ "${GFW_ACL_SIZE:-}" = 20000 ] || [ "${GFW_ACL_SIZE:-}" = 50000 ];then
  for side in lan wan;do
   ip netns exec "$side" nft -f - <<'NFT'
 table inet audit_source {
@@ -248,6 +248,10 @@ if [ "$1" != linux ];then
  kill -0 "$vpp"
  echo 'VPP workload counters'
  ctl show errors |tee /tmp/vpp.errors
+ if grep -Eq '^[[:space:]]*[1-9][0-9]*[[:space:]].*(no free tx slots|GFW audit unavailable)' /tmp/vpp.errors;then
+  echo 'VPP lost packets before delivery or audit' >&2
+  exit 1
+ fi
  ctl show interface |tee /tmp/vpp.work
  if [ -n "${GFW_ACL_SIZE:-}" ];then
   ! grep -Eq '(tx-error|rx-error) +[1-9]' /tmp/vpp.work || exit 1

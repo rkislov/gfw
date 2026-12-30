@@ -3,6 +3,7 @@ package traffic
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -194,7 +195,7 @@ func (c *ClickHouse) InsertParallel(ctx context.Context, b Bulk) error {
 	if decisions.count > 0 {
 		receipt.Checks, err = c.verifyFlight(ctx, &decisions, b.Protected)
 		if err != nil {
-			if b.Protected && w.pendingReplay {
+			if b.Protected && (w.pendingReplay || errors.Is(err, errIncompleteReceipt)) {
 				w.uncertain = &key
 				w.pending = nil
 			}

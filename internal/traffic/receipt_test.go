@@ -1,7 +1,9 @@
 package traffic
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -141,5 +143,58 @@ func TestProtectedLostInsertResponse(t *testing.T) {
 	}
 	if r := c.LastReceipt(); inserts.Load() != 1 || r == nil || !r.Replay || r.Parts != 0 || r.Resent != 0 {
 		t.Fatal(r, inserts.Load())
+	}
+}
+
+func TestShortReceiptRepairsOnlyMissingReply(t *testing.T) {
+	var inserts, checks, queries atomic.Int32
+	row := func(dir, seq string) []byte {
+		return appendRow(nil, &Event{At: 1, Kind: "packet", Direction: dir, EventID: strings.Repeat("b", 32) + "-p-" + seq})
+	}
+	original, reply := row("original", "1"), row("reply", "2")
+	b := Bulk{Protected: true, Count: 2, Body: append(append([]byte{}, original...), reply...)}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch {
+		case strings.HasPrefix(q.Get("query"), "INSERT"):
+			want := b.Body
+			if inserts.Add(1) > 1 {
+				want = reply
+			}
+			got, err := io.ReadAll(r.Body)
+			if err != nil || !bytes.Equal(got, want) {
+				t.Error("wrong insert", err, len(got), len(want))
+			}
+		case q.Get("wanted_format") == "RowBinary":
+			queries.Add(1)
+			w.Write([]byte{1, 0, 0, 0, 0, 0, 0, 0, 1})
+			w.Write(original)
+		case q.Get("expected_format") == "RowBinary":
+			switch checks.Add(1) {
+			case 1:
+				fmt.Fprint(w, `{}`)
+			case 2:
+				fmt.Fprint(w, `{"rows":1,"ids":1,"verified":1}`)
+			default:
+				fmt.Fprint(w, `{"rows":2,"ids":2,"verified":2}`)
+			}
+		default:
+			t.Error("unexpected query")
+			w.WriteHeader(400)
+		}
+	}))
+	defer server.Close()
+	c := Connect(Destination{URL: server.URL})
+	defer c.Close()
+	for range 2 {
+		if err := c.InsertParallel(t.Context(), b); err == nil || c.LastReceipt() != nil || queries.Load() != 0 || inserts.Load() != 1 {
+			t.Fatal("premature ACK or replay", err)
+		}
+	}
+	if err := c.InsertParallel(t.Context(), b); err != nil {
+		t.Fatal(err)
+	}
+	if r := c.LastReceipt(); r == nil || !r.Replay || r.Resent != 1 || r.Original != 1 || r.Reply != 1 || queries.Load() != 1 || inserts.Load() != 2 {
+		t.Fatal(r)
 	}
 }
