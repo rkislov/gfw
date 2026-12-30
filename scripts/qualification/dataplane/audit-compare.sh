@@ -19,8 +19,8 @@ profile=${GFW_AUDIT_PROFILE:-smoke}
 size=${GFW_ACL_SIZE:-}
 case "$size" in
  "") ;;
- 2000|5000|10000|50000|100000) test "$profile" != smoke || exit 2 ;;
- *) echo "Use GFW_ACL_SIZE=2000, 5000, 10000, 50000 or 100000" >&2;exit 2 ;;
+ 2000|5000|10000|20000|50000|100000) test "$profile" != smoke || exit 2 ;;
+ *) echo "Use GFW_ACL_SIZE=2000, 5000, 10000, 20000, 50000 or 100000" >&2;exit 2 ;;
 esac
 limits=(--cpus=3 --memory=1g)
 case "$profile" in

@@ -220,6 +220,12 @@ func (s *shard) run() {
 }
 func (s *shard) handle(f frame, d *dispatch, now time.Time) bool {
 	s.mark = 0
+	if !d.AuditTickets {
+		f.event.Ticket = 0
+	} else if f.event.Ticket >= traffic.TicketBase && f.event.Ticket < 0xa8000000 {
+		// The zero-mark slot is available for application routing.
+		f.marked = false
+	}
 	k := flowKey{f.label, f.event.FlowID}
 	el := s.cache[k]
 	if el != nil && now.Sub(el.Value.(*entry).last) > 2*time.Minute {

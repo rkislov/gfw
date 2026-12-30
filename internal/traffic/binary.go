@@ -55,13 +55,49 @@ var errRow = errors.New("invalid traffic RowBinary data")
 func readRow(b []byte) (Event, []byte, error)               { return parseRow(b, true) }
 func parseRow(b []byte, decode bool) (Event, []byte, error) { return scanRow(b, decode, false) }
 func scanRow(b []byte, decode, audit bool) (Event, []byte, error) {
+	return decodeRow(b, decode, audit, nil)
+}
+
+// Only the Native converter borrows the slices. They point into the frozen
+// bulk and must be copied into the columns before the next row is read.
+type nativeStrings struct {
+	id, device, boot, ns, flow, src, dst, rs, rd, rule []byte
+}
+
+func decodeRow(b []byte, decode, audit bool, columns *nativeStrings) (Event, []byte, error) {
 	var e Event
 	str := func(s *string) bool {
 		n, k := binary.Uvarint(b)
 		if k <= 0 || n > uint64(len(b)-k) {
 			return false
 		}
-		if decode || audit && (s == &e.EventID || s == &e.Kind || s == &e.Direction || s == &e.Rule || s == &e.Action || s == &e.FlowID || s == &e.Source || s == &e.Destination || s == &e.ReplySource || s == &e.ReplyDestination) {
+		if columns != nil {
+			raw := b[k : k+int(n)]
+			switch s {
+			case &e.EventID:
+				columns.id = raw
+			case &e.Device:
+				columns.device = raw
+			case &e.Boot:
+				columns.boot = raw
+			case &e.Namespace:
+				columns.ns = raw
+			case &e.FlowID:
+				columns.flow = raw
+			case &e.Source:
+				columns.src = raw
+			case &e.Destination:
+				columns.dst = raw
+			case &e.ReplySource:
+				columns.rs = raw
+			case &e.ReplyDestination:
+				columns.rd = raw
+			case &e.Rule:
+				columns.rule = raw
+			default:
+				*s = string(raw)
+			}
+		} else if decode || audit && (s == &e.EventID || s == &e.Kind || s == &e.Direction) {
 			*s = string(b[k : k+int(n)])
 		}
 		b = b[k+int(n):]

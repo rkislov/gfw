@@ -87,3 +87,20 @@ func TestDeniedReplyDirection(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalAuditPrefix(t *testing.T) {
+	c := &Collector{}
+	for _, hook := range []string{"input", "output", "forward", "nat"} {
+		a := attrSet{10: []byte("gfw:5:" + hook + ":observed:@local"), 9: []byte{0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 192, 0, 2, 1, 192, 0, 2, 2, 0, 53, 0, 54, 0, 8, 0, 0}}
+		e, ok := c.parseLog(a, 11)
+		if hook == "forward" || hook == "nat" {
+			if ok {
+				t.Fatal(hook)
+			}
+			continue
+		}
+		if !ok || e.Direction != hook || e.Action != "observed" || e.DestinationPort != 54 || e.Packets == nil || *e.Packets != 1 {
+			t.Fatal(e)
+		}
+	}
+}

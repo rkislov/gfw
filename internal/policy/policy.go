@@ -49,6 +49,8 @@ type Rule struct {
 }
 
 type Config struct {
+	AuditLocal     bool           `json:"audit_local,omitempty"`
+	AuditTickets   bool           `json:"audit_tickets,omitempty"`
 	PacketAudit    bool           `json:"packet_audit,omitempty"`
 	Quarantine     *Quarantine    `json:"quarantine,omitempty"`
 	Flowtable      *FlowConfig    `json:"flowtable,omitempty"`
@@ -74,6 +76,12 @@ func validCaption(value string, length int) bool {
 }
 
 func Validate(c Config) error {
+	if c.AuditLocal && !c.PacketAudit {
+		return errors.New("наблюдение за подключениями к шлюзу требует аудита")
+	}
+	if c.AuditTickets && !c.PacketAudit {
+		return errors.New("метки пакетов требуют строгого аудита")
+	}
 	if c.PacketAudit {
 		if !c.Stateful || c.Flowtable != nil {
 			return errors.New("аудит пакетов требует stateful и выключенного flowtable")

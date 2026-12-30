@@ -317,8 +317,9 @@ func verifyPacketLookup(t *testing.T, ctx context.Context, db *ClickHouse) {
 	run := strings.Repeat("c", 32)
 	at := time.Now().UnixMilli()
 	key := run + "-p-1"
+	var ticket uint32
 	add := func(id, kind, dir string, stamp int64) {
-		e := Event{EventID: run + "-" + id, At: at, Protocol: 17, Kind: kind, Direction: dir, KernelUS: stamp, Trace: traceDigest([]byte("repeat"))}
+		e := Event{EventID: run + "-" + id, At: at, Protocol: 17, Kind: kind, Direction: dir, KernelUS: stamp, Ticket: ticket, Trace: traceDigest([]byte("repeat"))}
 		if id == "other-zone" {
 			e.Zone = 7
 		}
@@ -388,5 +389,32 @@ func verifyPacketLookup(t *testing.T, ctx context.Context, db *ClickHouse) {
 	}
 	add("v-2", "vpp", "wan", 0)
 	check(1)
+	run = strings.Repeat("7", 32)
+	key = run + "-p-1"
+	ticket = TicketBase
+	add("p-1", "packet", "original", 100)
+	add("a", "rule", "forward", 101)
+	ticket++
+	add("p-2", "packet", "original", 100)
+	add("b", "rule", "forward", 101)
+	report, err = db.CheckPath(ctx, run, w)
+	if err != nil || report.TicketPairs != 2 || report.Rules != 2 || report.Ambiguous != 0 {
+		t.Fatal(report, err)
+	}
+	found, err := db.Search(ctx, url.Values{"hours": {"1"}, "packet_id": {key}})
+	if err != nil || len(found) != 2 {
+		t.Fatal(found, err)
+	}
+	for _, item := range found {
+		if item.Ticket != TicketBase || item.PacketID != key {
+			t.Fatal(item)
+		}
+	}
+	add("dup", "rule", "forward", 101)
+	report, err = db.CheckPath(ctx, run, w)
+	if err != nil || report.TicketPairs != 1 || report.Ambiguous != 1 || report.RuleSurplus != 1 {
+		t.Fatal(report, err)
+	}
+	t.Log("verified paired marks with unequal timestamps and duplicate decision")
 	t.Log("verified zone conflict, repeated headers, packet lookup, VPP ambiguity, reply mismatch and ambiguous kernel timestamp")
 }

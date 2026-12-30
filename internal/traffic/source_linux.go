@@ -225,6 +225,9 @@ func (c *Collector) receive(ctx context.Context, logging bool) error {
 					if (c.AuditReady() || h != nil) && (event.Direction == "forward" || event.Direction == "reply" || event.Direction == "nat") {
 						event.Trace = HeaderTrace(attrs[9])
 						event.SetKernelStamp(attrs[3])
+						if event.Direction != "nat" {
+							event.SetTicket(u32(attrs[2]))
+						} // NFULA_MARK
 						// Compare the tuple at FORWARD, including DNAT. The separate
 						// NAT record and conntrack ID retain the original addresses.
 						if event.Direction == "forward" {
@@ -473,6 +476,7 @@ func (c *Collector) parseLog(a attrSet, at int64) (Event, bool) {
 	if strings.Contains(rest, ":") || p[0] != "gfw" || p[4] == "" || len(p[4]) > 80 {
 		return Event{}, false
 	}
+	local := (p[2] == "input" || p[2] == "output") && p[3] == "observed" && p[4] == "@local"
 	reply := p[3] == "reply" && p[2] == "forward"
 	if reply {
 		p[3] = "accept"
@@ -487,7 +491,7 @@ func (c *Collector) parseLog(a attrSet, at int64) (Event, bool) {
 			(p[3] != "snat" && p[3] != "dnat" && p[3] != "masquerade") {
 			return Event{}, false
 		}
-	} else if (p[2] != "input" && p[2] != "output" && p[2] != "forward") || (p[3] != "accept" && p[3] != "drop" && p[3] != "reject") {
+	} else if (p[2] != "input" && p[2] != "output" && p[2] != "forward") || (!local && p[3] != "accept" && p[3] != "drop" && p[3] != "reject") {
 		return Event{}, false
 	}
 	rev, err := strconv.ParseInt(p[1], 10, 64)
@@ -497,6 +501,20 @@ func (c *Collector) parseLog(a attrSet, at int64) (Event, bool) {
 	e := Event{sessionStart: session, At: at, Kind: "rule", Revision: rev, Direction: p[2], Action: p[3], Rule: p[4], In: u32(a[4]), Out: u32(a[5])}
 	if stamp := a[3]; len(stamp) == 16 {
 		e.At = int64(binary.BigEndian.Uint64(stamp))*1000 + int64(binary.BigEndian.Uint64(stamp[8:]))/1000
+	}
+	if local {
+		packetTuple(&e, a[9])
+		if e.Source == "" {
+			return Event{}, false
+		}
+		if conn, ok := c.ConnectionAttributes(a[18]); ok {
+			e.FlowID, e.Zone = conn.FlowID, conn.Zone
+		}
+		e.Trace = HeaderTrace(a[9])
+		e.SetKernelStamp(a[3])
+		one := uint64(1)
+		e.Packets = &one
+		return e, true
 	}
 	if len(a[18]) == 0 || !c.fillConntrack(&e, attributes(a[18])) {
 		packetTuple(&e, a[9])

@@ -224,7 +224,7 @@ if [ "$1" != linux ];then
 fi
 # Count probes at each origin before a packet can be lost on the way
 # to Linux FORWARD. No retries or filtering on the sending side.
-if [ "${GFW_ACL_SIZE:-}" = 5000 ];then
+if [ "${GFW_ACL_SIZE:-}" = 5000 ] || [ "${GFW_ACL_SIZE:-}" = 20000 ];then
  for side in lan wan;do
   ip netns exec "$side" nft -f - <<'NFT'
 table inet audit_source {
@@ -235,6 +235,10 @@ table inet audit_source {
 }
 NFT
  done
+fi
+if [ "$1" = linux ];then
+ # A closed management port returns one RST. It must not depend on NFQUEUE.
+ ip netns exec lan python3 -I -c 'import socket,errno; s=socket.socket();s.settimeout(2);assert s.connect_ex(("192.0.2.1",8443))==errno.ECONNREFUSED'
 fi
 ip netns exec wan python3 -I -u /lab/audit.py server & server=$!
 for i in {1..50};do [ ! -f /tmp/listening ] || break;sleep .05;done

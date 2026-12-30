@@ -182,6 +182,9 @@ func decode(c *traffic.Collector, b []byte) (f frame, ok bool) {
 	f.label = native.Uint64(ct[22])
 	f.event, ok = c.ConnectionAttributes(a[11])
 	f.event.SetKernelStamp(a[4])
+	if f.marked {
+		f.event.SetTicket(network.Uint32(a[3]))
+	}
 	if len(a[5]) == 4 {
 		f.event.In = network.Uint32(a[5])
 	}

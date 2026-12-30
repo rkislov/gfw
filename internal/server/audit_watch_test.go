@@ -29,6 +29,32 @@ func TestSampleState(t *testing.T) {
 	check.DirectionsMatch = false
 	want("mismatch")
 	check.DirectionsMatch = true
+	st.Evicted = 1
+	want("errors")
+	st.Evicted = 0
 	st.NFLOGLoss = 1
 	want("errors")
+}
+
+func TestAuditEvictionBaseline(t *testing.T) {
+	var watch auditWatch
+	s := traffic.Status{Run: "one", Evicted: 3570913, AuditWindow: traffic.AuditWindow{First: 1}}
+	check := func(want uint64) {
+		t.Helper()
+		_, delta := watch.observe(s)
+		if delta != want {
+			t.Fatalf("evictions %d, want %d", delta, want)
+		}
+	}
+	check(0)
+	s.Evicted += 3
+	check(3)
+	s.AuditWindow.First = 131073
+	check(3)
+	s.Run = "two"
+	check(0)
+	s.Evicted = 0
+	check(0)
+	s.Evicted++
+	check(1)
 }

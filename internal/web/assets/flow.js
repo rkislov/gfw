@@ -10,6 +10,8 @@ function renderFlowDraft() {
   const selected = config.flowtable?.interfaces || [];
   flowForm.elements.enabled.checked = enabled;
   flowForm.elements.packet_audit.checked = Boolean(config.packet_audit);
+  flowForm.elements.audit_tickets.checked = Boolean(config.audit_tickets);
+  flowForm.elements.audit_local.checked = Boolean(config.audit_local);
   $('flow-ports').disabled = !enabled;
   const ports = [...new Set(config.zones.filter(zone => !['vpn', 'management'].includes(zone.kind)).flatMap(zone => zone.interfaces))].sort();
   $('flow-interfaces').replaceChildren(...ports.map(name => {
@@ -72,6 +74,8 @@ flowForm.addEventListener('submit', event => {
     for (const box of $('flow-rules').querySelectorAll('input:enabled')) box.checked = false;
   }
   snapshot.config.packet_audit = flowForm.elements.packet_audit.checked || undefined;
+  snapshot.config.audit_local = (snapshot.config.packet_audit && flowForm.elements.audit_local.checked) || undefined;
+  snapshot.config.audit_tickets = (snapshot.config.packet_audit && flowForm.elements.audit_tickets.checked) || undefined;
   snapshot.config.flowtable = enabled ? {interfaces} : undefined;
   for (const box of $('flow-rules').querySelectorAll('input:enabled')) {
     const rule = snapshot.config.rules.find(r => r.id === box.value);
@@ -92,6 +96,13 @@ async function refreshFlow() {
       (state.audit_ready ? 'Аудит транзита включён · обработчик готов' : 'Обработчик аудита недоступен · транзит заблокирован') :
       state.active ? `Ускорение работает · ревизия ${state.revision} · ${state.interfaces.join(', ')}` :
       state.configured ? 'Ускорение приостановлено' : state.available ? 'Ускорение выключено' : 'Нужен Linux-агент';
+    if (state.audit_hooks) {
+      const counts = Object.entries(state.audit_hooks).map(([hook,n]) => hook.toUpperCase()+' '+flowNumber.format(n));
+      $('flow-status').textContent += ' · С момента применения, пакетов · '+counts.join(' · ');
+    }
+    for (const port of state.audit_xdp || []) {
+      $('flow-status').textContent += ' · XDP '+port.name+' до FORWARD, с запуска программы · пропущено '+flowNumber.format(port.passed)+' · отброшено '+flowNumber.format(port.feed_drops+port.manual_drops);
+    }
     $('flow-reason').textContent = state.reason || '';
     $('flow-excluded').replaceChildren(...state.excluded.map(port => node('li', `${port.interface} · ${port.reason}`)));
     $('flow-counters').hidden = !state.active || !state.counters;

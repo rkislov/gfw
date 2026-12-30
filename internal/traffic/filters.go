@@ -72,10 +72,15 @@ func searchCondition(field, op, value, key string, params url.Values) (string, e
 		single := func(sig, extra string) string {
 			return "SELECT " + sig + packets + extra + onlyTag + " GROUP BY " + sig + " HAVING count()=1 AND any(event_id)=" + param
 		}
+		const ticket = "(device,boot,namespace,proto,splitByChar('|',flow_id)[7],splitByChar('|',flow_id)[9])"
+		ticketMatch := single(ticket, " AND toUInt64OrZero(splitByChar('|',flow_id)[9]) BETWEEN 2684354560 AND 2952790015")
 		stamp := single(signature, " AND toUInt64OrZero(splitByChar('|',flow_id)[8])>0")
 		const forwardTuple = tuple + ",direction='reply',zone,splitByChar('|',flow_id)[1]"
 		sameHook := "(" + forwardTuple + ") IN (SELECT " + forwardTuple + target + ")"
-		linux := "(" + signature + " IN (" + stamp + ") AND (kind='l7' OR (kind='rule' AND (direction='nat' OR (direction IN ('forward','reply') AND " + sameHook + ")))))"
+		byTime := signature + " IN (" + stamp + ")"
+		byTicket := ticket + " IN (" + ticketMatch + ")"
+		noTicket := "splitByChar('|',flow_id)[9]='' AND " + signature + " IN (" + single(signature, " AND splitByChar('|',flow_id)[9]='' AND toUInt64OrZero(splitByChar('|',flow_id)[8])>0") + ")"
+		linux := "((" + byTime + " AND kind='rule' AND direction='nat') OR (kind='l7' AND (" + byTicket + " OR (splitByChar('|',flow_id)[9]='' AND " + byTime + "))) OR (kind='rule' AND direction IN ('forward','reply') AND " + sameHook + " AND (" + byTicket + " OR (" + noTicket + "))))"
 		candidate := "(kind='vpp' AND " + tag + " IN (" + single(tag, "") + ") AND (" + tuple + ") IN (SELECT " + tuple + target + ") AND " + tag + " IN (SELECT " + tag + " FROM gfw_traffic_v1 WHERE " + scope + " AND kind='vpp'" + onlyTag + " GROUP BY " + tag + " HAVING count()=1))"
 		parts = []string{"event_id=" + param, "(" + scope + " AND (" + linux + " OR " + candidate + "))"}
 	case field == "nat":

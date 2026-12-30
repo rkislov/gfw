@@ -170,6 +170,7 @@ func auditLoop(ctx context.Context, fd int, c *traffic.Collector, annotate func(
 				continue
 			}
 			e.SetKernelStamp(a[4])
+			e.SetTicket(number(a[3])) // NFQA_MARK
 			if annotate != nil {
 				annotate(&e)
 			}

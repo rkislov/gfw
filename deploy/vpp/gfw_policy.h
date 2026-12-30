@@ -40,8 +40,18 @@ gfw_active (const u8 *r, u64 now)
          ((r[5] & (1<<((day+6)%7))) && minute<end);
 }
 
-// Bucket zero holds wildcard ports. Merge both lists by source ordinal,
-// so a later exact port can never override an earlier wildcard deny.
+// A packet competes with wildcard protocol, protocol-only and exact
+// port rules of its own address family. Merge by original ordinal.
+enum { GFW_BUCKETS = 256 + 2 * 65536 };
+static inline u32
+gfw_acl_bucket (u8 family, u8 proto, u16 port)
+{
+  u32 base = family == 6 ? GFW_BUCKETS : 0;
+  if (proto == 6) return base + 256 + port;
+  if (proto == 17) return base + 256 + 65536 + port;
+  return base + proto;
+}
+
 static int
 decide (u8 *row)
 {
@@ -50,11 +60,11 @@ decide (u8 *row)
     return 0;
   time_t now = 0;
   u32 port = row[42]*256 + row[43];
-  // TCP and UDP have distinct buckets. A wildcard protocol still competes
-  // with both exact and wildcard ports, in the original policy order.
-  u32 base = row[3] == 6 ? 1 : row[3] == 17 ? 65537 : 0;
-  u32 x = a->head[0], y = base ? a->head[base] : ~0u;
-  u32 z = base && port ? a->head[base+port] : ~0u;
+  u8 family = row[2], proto = row[3];
+  u32 x = a->head[gfw_acl_bucket(family,0,0)];
+  u32 y = proto ? a->head[gfw_acl_bucket(family,proto,0)] : ~0u;
+  u32 z = (proto == 6 || proto == 17) && port ?
+          a->head[gfw_acl_bucket(family,proto,port)] : ~0u;
   while (x != ~0u || y != ~0u || z != ~0u)
     {
       u32 i = x < y ? x : y;
@@ -127,7 +137,7 @@ load_policy (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
     a.digest[2*i] = hex[digest[i] >> 4];
     a.digest[2*i+1] = hex[digest[i] & 15];
   }
-  vec_validate_init_empty(a.head,131072,~0u);
+  vec_validate_init_empty(a.head,2*GFW_BUCKETS-1,~0u);
   vec_validate(a.next,n-1);
   a.rules=buf+8;
   a.count=n;
@@ -135,7 +145,7 @@ load_policy (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
   for (int i=n-1;i>=0;i--){
     u8 *r=a.rules+i*width;
     int port=r[6]*256+r[7];
-    port += r[1]==6 ? 1 : r[1]==17 ? 65537 : 0;
+    port = gfw_acl_bucket(r[0],r[1],port);
     a.next[i]=a.head[port];
     a.head[port]=i;
   }

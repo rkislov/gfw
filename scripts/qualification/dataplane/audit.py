@@ -13,7 +13,7 @@ import urllib.request
 PROFILE = os.getenv("GFW_AUDIT_PROFILE", "smoke")
 DNS = PROFILE == "dns"
 PORT = 53 if DNS else 9000
-PRIMARY = (5000 if os.getenv('GFW_ACL_SIZE') == '5000' else 2000) if PROFILE in ("dns", "udp") else 0
+PRIMARY = (5000 if os.getenv('GFW_ACL_SIZE') in ('5000','20000') else 2000) if PROFILE in ("dns", "udp") else 0
 ACL = int(os.getenv("GFW_ACL_SIZE") or 0)
 SCALE = ACL - 1 if ACL else 0
 TRACE = os.getenv("GFW_TRACE_PROBES")=="1"
@@ -221,7 +221,7 @@ def verify():
         if "comment" in rule:
             counts[rule["comment"]] = next(x["counter"]["packets"] for x in rule["expr"] if "counter" in x)
     print("independent counters", counts)
-    if ACL == 5000:
+    if ACL in (5000,20000):
         sent = {}
         for side in ("lan", "wan"):
             state = json.loads(subprocess.check_output([
@@ -306,6 +306,15 @@ def verify():
     assert all(r["n"] == r["ids"] for r in rows)
     actual = {(r["kind"],r["direction"],r["rule"],r["action"]): int(r["n"]) for r in rows}
     print("ClickHouse", actual)
+    hooks = json.loads(subprocess.check_output(["nft","-j","list","counters","inet","gfw"]))
+    seen = {v["name"]:v["packets"] for entry in hooks["nftables"] if (v:=entry.get("counter"))}
+    assert seen["gfw_audit_forward"] == sum(n for k,n in actual.items() if k[0]=="packet")
+    if os.getenv("GFW_PATH")=="linux":
+        local=query("""SELECT direction,count() AS n FROM gfw_traffic_v1 WHERE kind='rule'
+            AND action='observed' AND rule='@local' AND proto=6
+            AND ((direction='input' AND dport=8443) OR (direction='output' AND sport=8443)) GROUP BY direction""")
+        print("Gateway observations",local)
+        assert {r["direction"]:int(r["n"]) for r in local}=={"input":1,"output":1}
     assert int(query("SELECT count() AS n FROM gfw_traffic_v1 WHERE kind='l7' AND rule='web' AND action='drop'")[0]["n"]) == 1
     # In this topology Masquerade runs after FORWARD. Every observed tuple
     # must therefore have a firewall result on the same side of the NAT.
@@ -317,6 +326,18 @@ def verify():
         GROUP BY src,dst,sport,dport,proto,reverse,splitByChar('|',flow_id)[7]
         HAVING observed != decisions)""")
     print("Firewall tuple mismatches", gaps)
+    # Check every classified trigger independently of the server report.
+    # An L7 verdict may be cached for later packets in the same connection.
+    if DNS and TRACE:
+        links = query("""SELECT countIf(l>0) AS triggers, countIf(l>0 AND
+               (l!=1 OR p!=1 OR serial<2684354560 OR serial>2952790015)) AS bad
+            FROM (SELECT splitByChar('|',flow_id)[7] AS trace,
+                    toUInt64OrZero(splitByChar('|',flow_id)[9]) AS serial,
+                    countIf(kind='packet') AS p, countIf(kind='l7') AS l
+                FROM gfw_traffic_v1 WHERE kind IN ('packet','l7')
+                GROUP BY trace,serial,zone,splitByChar('|',flow_id)[1])""")[0]
+        print("L7 trigger tickets",links)
+        assert int(links["triggers"])>=COUNT and int(links["bad"])==0
     stamps=query("""SELECT proto, count() AS pairs, countIf(p=r AND p>0) AS stamped,
       countIf(p=0 OR r=0) AS unavailable,
       countIf(p!=r AND p>0 AND r>0) AS changed,

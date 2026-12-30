@@ -203,3 +203,28 @@ func TestRSSPlan(t *testing.T) {
 		}
 	}
 }
+
+func TestDescriptorBudget(t *testing.T) {
+	c := fabricFixture()
+	h := c.Inline
+	h.RXQueues, h.Descriptors = 8, 4096
+	p, err := Compile(c)
+	if err != nil || strings.Count(p.Startup, "num-rx-desc 4096 num-tx-desc 4096") != 2 || h.buffers() != 131072 || p.HugePages2M != 448 {
+		t.Fatal(p, err)
+	}
+	h.Buffers = 65536
+	if _, err = Compile(c); err == nil {
+		t.Fatal("insufficient buffers")
+	}
+	h.Buffers = 0
+	for _, n := range []int{-1, 1, 511, 1025, 8192} {
+		h.Descriptors = n
+		if _, err = Compile(c); err == nil {
+			t.Fatal(n)
+		}
+	}
+	h.Descriptors, h.RXQueues = 4096, 64
+	if _, err = Compile(c); err == nil {
+		t.Fatal("over budget")
+	}
+}

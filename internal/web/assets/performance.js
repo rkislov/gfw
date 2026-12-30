@@ -178,7 +178,7 @@ const performanceView = (() => {
     dpProfile.oninput();
     $('dp-policy').value=$('dp-policy').defaultValue;
     $('dp-return').value='';
-    for(const id of ['dp-lan','dp-wan','dp-workers','dp-queues','dp-buffers']) $(id).value=$(id).defaultValue;
+    for(const id of ['dp-lan','dp-wan','dp-workers','dp-queues','dp-descriptors','dp-buffers']) $(id).value=$(id).defaultValue;
     dpZones.forEach(el=>el.replaceChildren());
   });
   $('dp-check').onclick=async()=>{
@@ -191,7 +191,7 @@ const performanceView = (() => {
       const payload=JSON.stringify(inline?{
         ...common,pci:text('pci').split(/\s+/),
         policy:{stateful:true,packet_audit:true,default_input:'drop',default_forward:'drop',zones:JSON.parse($('dp-policy').defaultValue).zones.map(z=>({...z,interfaces:[]})),rules:[]},
-        inline:{return_only:text('return'),rx_queues:Number(text('queues')),buffers_per_numa:Number(text('buffers')),workers:text('workers').split(/\s+/).map(Number),lan:JSON.parse(text('lan')),wan:JSON.parse(text('wan'))}
+        inline:{return_only:text('return'),rx_queues:Number(text('queues')),descriptors:Number(text('descriptors')),buffers_per_numa:Number(text('buffers')),workers:text('workers').split(/\s+/).map(Number),lan:JSON.parse(text('lan')),wan:JSON.parse(text('wan'))}
       }:{...common,inside:text('in'),outside:text('out'),
         pci:text('mode')==='dpdk'?text('pci').split(/\s+/):[],mirror:$('dp-mirror').checked,
         routes:text('routes').split('\n').filter(Boolean).map(row=>{
@@ -325,15 +325,18 @@ const performanceView = (() => {
         const details=[new Date(at_ms).toLocaleTimeString('ru')];
         if(check)details.push('ID '+number(check.ids)+' · пропуски / повторы '+number(check.missing)+' / '+number(check.duplicates));
         if(path?.flow_conflicts)details.push('Разные соединения или зоны '+number(path.flow_conflicts));
-        if(path?.stamp_mismatch)details.push('Разное время ядра '+number(path.stamp_mismatch)+' · совпало по соединению '+number(path.flow_candidates));
+        if(path?.stamp_mismatch)details.push('Расхождение номеров или времени ядра '+number(path.stamp_mismatch)+' · совпало по соединению '+number(path.flow_candidates));
         if(path?.shared_trace)details.push('Повторяющиеся отпечатки '+number(path.shared_trace));
-        if(path)details.push('По метке ядра '+number(path.kernel_pairs)+' из '+number(path.packets)+' · L7 '+number(path.l7)+' · VPP '+number(path.vpp));
+        if(path)details.push('Точных пар '+number(path.kernel_pairs)+' (по номеру '+number(path.ticket_pairs||0)+')'+' из '+number(path.packets)+' · L7 '+number(path.l7)+' · VPP '+number(path.vpp));
         card('Автосверка диапазона',stale?'Данные устарели':verdict[status]||'Нет данных',details.join(' · '));
       }
       card('Ошибки NFQUEUE / переподключения',number(a.errors)+' / '+number(a.rebinds??0),'С запуска обработчика');
       if(state.receipt)card('Последняя сверка',number(state.receipt.rows)+' соб.',number(state.receipt.checks??1)+' проверок · '+number(state.receipt.duration_ms)+' мс');
-      const rows=Object.entries(a.worker_details||{}).map(([id,d])=>[id,number(d.lan),number(d.wan),number(d.denied)]);
-      if(rows.length)grid(table,['Поток VPP','К LAN','К WAN','Из них отклонено'],rows);
+      const workers=Object.entries(a.worker_details||{});
+      const total=workers.reduce((sum,[,d])=>sum+d.lan+d.wan,0);
+      const share=n=>total?(n/total).toLocaleString('ru-RU',{style:'percent',maximumFractionDigits:1}):'—';
+      const rows=workers.map(([id,d])=>[id,number(d.lan),number(d.wan),share(d.lan+d.wan),number(d.denied)]);
+      if(rows.length)grid(table,['Поток VPP','К LAN','К WAN','Доля событий с запуска','Из них отклонено'],rows);
     }catch(e){
       if(active()){resetAuditSample();summary.textContent='Состояние аудита недоступно';table.replaceChildren();}
     }finally{auditLoading=false;}

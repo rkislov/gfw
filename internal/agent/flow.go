@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/rkislov/gfw/internal/policy"
+	"github.com/rkislov/gfw/internal/xdpguard"
 )
 
 type flowBackend interface {
@@ -29,17 +30,19 @@ type FlowExclusion struct {
 }
 
 type FlowState struct {
-	PacketAudit bool            `json:"packet_audit,omitempty"`
-	AuditReady  bool            `json:"audit_ready,omitempty"`
-	Available   bool            `json:"available"`
-	Configured  bool            `json:"configured"`
-	Active      bool            `json:"active"`
-	Revision    int64           `json:"revision"`
-	Rules       int             `json:"rules"`
-	Interfaces  []string        `json:"interfaces"`
-	Excluded    []FlowExclusion `json:"excluded"`
-	Reason      string          `json:"reason,omitempty"`
-	Counters    *FlowCounters   `json:"counters,omitempty"`
+	AuditXDP    []xdpguard.Port   `json:"audit_xdp,omitempty"`
+	AuditHooks  map[string]uint64 `json:"audit_hooks,omitempty"`
+	PacketAudit bool              `json:"packet_audit,omitempty"`
+	AuditReady  bool              `json:"audit_ready,omitempty"`
+	Available   bool              `json:"available"`
+	Configured  bool              `json:"configured"`
+	Active      bool              `json:"active"`
+	Revision    int64             `json:"revision"`
+	Rules       int               `json:"rules"`
+	Interfaces  []string          `json:"interfaces"`
+	Excluded    []FlowExclusion   `json:"excluded"`
+	Reason      string            `json:"reason,omitempty"`
+	Counters    *FlowCounters     `json:"counters,omitempty"`
 }
 
 type flowRuntime struct {
@@ -229,6 +232,23 @@ func (m *Manager) FlowState() FlowState {
 	}
 	out.PacketAudit = config != nil && config.PacketAudit
 	out.AuditReady = out.PacketAudit && m.auditState().Audit.Ready
+	if reader, ok := m.flow.(interface {
+		namedCounters(string) (map[string]namedCounter, error)
+	}); ok && out.PacketAudit {
+		if counts, err := reader.namedCounters("gfw"); err == nil {
+			out.AuditHooks = map[string]uint64{}
+			for _, hook := range []string{"input", "forward", "output"} {
+				if v, ok := counts["gfw_audit_"+hook]; ok {
+					out.AuditHooks[hook] = v.Packets
+				}
+			}
+		}
+	}
+	if out.PacketAudit && m.xdp != nil {
+		if ports, err := m.xdp.Ports(); err == nil {
+			out.AuditXDP = ports
+		}
+	}
 	out.Available = m.flow != nil
 	if out.Interfaces == nil {
 		out.Interfaces = []string{}

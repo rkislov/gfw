@@ -68,3 +68,42 @@ func TestAuditEarlyDrops(t *testing.T) {
 		}
 	}
 }
+
+func TestAuditObservationHooks(t *testing.T) {
+	c := Default()
+	c.Zones[0].Interfaces = []string{"lan0"}
+	c.AuditLocal = true
+	if Validate(c) == nil {
+		t.Fatal("local audit requires packet audit")
+	}
+	c.AuditLocal = false
+	c.AuditTickets = true
+	if Validate(c) == nil {
+		t.Fatal("tickets require packet audit")
+	}
+	c.PacketAudit, c.AuditLocal = true, true
+	c.Rules = []Rule{{ID: "routed", Name: "routed", Enabled: true, Chain: "forward", Family: "ipv4", Protocol: "tcp", SourceZone: c.Zones[0].ID, Gateway: "group:lab", Action: "accept"}}
+	nft, err := CompileLogged(c, Safety{LANInterface: "lan0", ManagementPort: 8443}, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []string{"gfw_audit_forward", "gfw_audit_input", "gfw_audit_output", `iifname != "lo" ct direction original`, `oifname != "lo" ct direction reply`, "gfw:42:input:observed:@local", "gfw:42:output:observed:@local", "meta mark 0x47cb79d5 meta mark set numgen", "meta mark set 0x47cb79d5 return", "priority 6; policy accept"} {
+		if !strings.Contains(nft, part) {
+			t.Fatal(part, nft)
+		}
+	}
+	atomic := false
+	for _, line := range strings.Split(nft, "\n") {
+		if strings.Contains(line, "gfw:42:forward:accept:routed") && strings.Contains(line, `accept comment "gfw:routed"`) {
+			atomic = true
+		}
+	}
+	if !atomic {
+		t.Fatal("separate firewall log and verdict")
+	}
+	c.AuditTickets, c.AuditLocal = false, false
+	nft, err = CompileLogged(c, Safety{LANInterface: "lan0", ManagementPort: 8443}, 42)
+	if err != nil || strings.Contains(nft, "numgen") || strings.Contains(nft, "@local") {
+		t.Fatal(err, nft)
+	}
+}

@@ -89,8 +89,21 @@ func (e *Event) SetKernelStamp(stamp []byte) {
 	}
 }
 
+// A temporary Linux packet mark, never a conntrack mark or ACK identity.
+// Only the opt-in paired FORWARD hooks own this namespace. Unmarked rules
+// and earlier versions still use kernel time and the independent trace.
+const TicketBase uint32 = 0xa0000000
+const TicketMask uint32 = 0xf0000000
+
+func (e *Event) SetTicket(mark uint32) {
+	e.Ticket = 0
+	if mark&TicketMask == TicketBase {
+		e.Ticket = mark
+	}
+}
+
 // Preserve the 28-column RowBinary ABI and existing L7 field positions.
-// Store only a derived header key and optional kernel time.
+// Append the header key, optional kernel time and optional FORWARD ticket.
 func (e *Event) wireFlow() string {
 	if e.Trace == "" {
 		return e.FlowID
@@ -100,8 +113,11 @@ func (e *Event) wireFlow() string {
 		return e.FlowID
 	}
 	v := e.FlowID + strings.Repeat("|", 6-fields) + e.Trace
-	if e.KernelUS > 0 {
+	if e.KernelUS > 0 || e.Ticket != 0 {
 		v += "|" + strconv.FormatInt(e.KernelUS, 10)
+	}
+	if e.Ticket != 0 {
+		v += "|" + strconv.FormatUint(uint64(e.Ticket), 10)
 	}
 	return v
 }
@@ -110,11 +126,16 @@ func (e *Event) unpackFlow() {
 	if !strings.Contains(e.FlowID, "|") {
 		return
 	}
-	v := strings.SplitN(e.FlowID, "|", 8)
+	v := strings.SplitN(e.FlowID, "|", 9)
 	if len(v) >= 7 && len(v[6]) == 32 {
 		if _, err := hex.DecodeString(v[6]); err == nil {
 			e.Trace = v[6]
-			if len(v) == 8 {
+			if len(v) == 9 {
+				if n, err := strconv.ParseUint(v[8], 10, 32); err == nil {
+					e.SetTicket(uint32(n))
+				}
+			}
+			if len(v) >= 8 {
 				e.KernelUS, _ = strconv.ParseInt(v[7], 10, 64)
 			}
 			e.FlowID = v[0]

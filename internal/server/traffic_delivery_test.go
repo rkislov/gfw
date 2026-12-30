@@ -299,7 +299,7 @@ func TestBackgroundPacketSample(t *testing.T) {
 	st := traffic.Status{Run: run, Audit: traffic.AuditStats{Ready: true}, AuditWindow: traffic.AuditWindow{First: 1, Last: 2, Original: 2, MinMS: 10000, MaxMS: 11000, Directions: "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"}}
 	noWrite := func(w http.ResponseWriter, r *http.Request) { t.Error("unexpected write"); w.WriteHeader(500) }
 	for _, pending := range []int{0, 3, 5} {
-		previous := traffic.AuditSegment{Run: run, Window: st.AuditWindow}
+		previous := auditWatch{segment: traffic.AuditSegment{Run: run, Window: st.AuditWindow}, evicted: st.Evicted}
 		if pending == 5 {
 			st.Oldest = time.Now().UnixMilli()
 			st.AuditWindow.MaxMS = st.Oldest

@@ -12,6 +12,7 @@ type Event struct {
 	PacketCandidate      string `json:"packet_candidate,omitempty"`
 	sessionStart         bool
 	worker               uint8   // VPP producer, local WAL routing only
+	Ticket               uint32  `json:"audit_ticket,omitempty"`
 	KernelUS             int64   `json:"kernel_us,omitempty"`
 	Trace                string  `json:"trace,omitempty"`
 	EventID              string  `json:"event_id"`

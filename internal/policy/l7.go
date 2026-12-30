@@ -43,7 +43,7 @@ func (c *Config) L7Bindings(s Safety, revision int64) map[uint64]l7.Binding {
 			tag = generation(Canonical(*c), &s)
 		}
 		k, _ := strconv.ParseUint(scheduleTag(tag, r), 0, 64)
-		out[k] = l7.Binding{ID: r.ID, Revision: revision, Policy: r.L7}
+		out[k] = l7.Binding{AuditTickets: c.AuditTickets, ID: r.ID, Revision: revision, Policy: r.L7}
 	}
 	return out
 }

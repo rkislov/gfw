@@ -115,6 +115,9 @@ func (c *ClickHouse) post(ctx context.Context, query string, data io.Reader, par
 	}
 	defer response.Body.Close()
 	if response.StatusCode != 200 {
+		if code, err := strconv.Atoi(response.Header.Get("X-ClickHouse-Exception-Code")); err == nil && code > 0 {
+			return nil, fmt.Errorf("ClickHouse вернул HTTP %d (код %d)", response.StatusCode, code)
+		}
 		return nil, fmt.Errorf("ClickHouse вернул HTTP %d", response.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))

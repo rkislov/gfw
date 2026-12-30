@@ -13,12 +13,13 @@ import (
 // Traffic enters Linux on lan0/wan0. No command connects the PCI ports to
 // each other. Linux remains the only owner of the primary firewall policy.
 type InlineHardware struct {
-	ReturnOnly string      `json:"return_only,omitempty"`
-	RXQueues   int         `json:"rx_queues,omitempty"`
-	Buffers    int         `json:"buffers_per_numa,omitempty"`
-	Workers    []int       `json:"workers"`
-	LAN        EgressRules `json:"lan"`
-	WAN        EgressRules `json:"wan"`
+	ReturnOnly  string      `json:"return_only,omitempty"`
+	Descriptors int         `json:"descriptors,omitempty"`
+	RXQueues    int         `json:"rx_queues,omitempty"`
+	Buffers     int         `json:"buffers_per_numa,omitempty"`
+	Workers     []int       `json:"workers"`
+	LAN         EgressRules `json:"lan"`
+	WAN         EgressRules `json:"wan"`
 }
 
 func (h *InlineHardware) queues() int {
@@ -27,10 +28,17 @@ func (h *InlineHardware) queues() int {
 	}
 	return h.RXQueues
 }
+
+// Per queue on both ports, reserve one buffer per RX descriptor and
+// enough spares for outstanding TX and the next burst on each worker.
+func (h *InlineHardware) minimumBuffers() int {
+	return h.queues() * max(4096, 2*h.Descriptors+2048)
+}
+
 func (h *InlineHardware) buffers() int {
 	if h.Buffers == 0 {
 		b := 32768
-		for b < 524288 && b < h.queues()*4096 {
+		for b < 524288 && b < h.minimumBuffers() {
 			b *= 2
 		}
 		return b
@@ -45,9 +53,14 @@ func (h *InlineHardware) validateResources() error {
 	if n < 1 || n > 32 || h.queues() < n || h.queues() > 64 || h.queues()%n != 0 {
 		return fmt.Errorf("число RX-очередей должно быть кратно числу потоков и не превышать 64")
 	}
+	switch h.Descriptors {
+	case 0, 512, 1024, 2048, 4096:
+	default:
+		return fmt.Errorf("дескрипторы DPDK на очередь должны быть 512, 1024, 2048 или 4096")
+	}
 	b := h.buffers()
-	if b < 32768 || b > 524288 || b&(b-1) != 0 || b < h.queues()*4096 {
-		return fmt.Errorf("число буферов NUMA должно быть степенью двойки от 32768 до 524288, минимум 4096 на пару очередей")
+	if b < 32768 || b > 524288 || b&(b-1) != 0 || b < h.minimumBuffers() {
+		return fmt.Errorf("число буферов NUMA должно быть степенью двойки от 32768 до 524288, требуется не менее %d", h.minimumBuffers())
 	}
 	return nil
 }
@@ -105,8 +118,12 @@ func (c Config) fabricPlan() (Plan, error) {
 	fmt.Fprintf(&startup, "cpu { main-core %d corelist-workers %s }\n", c.CPU, workerList(slices.Sorted(slices.Values(h.Workers))))
 	fmt.Fprintf(&startup, "buffers { buffers-per-numa %d page-size 2M }", h.buffers())
 	startup.WriteString("\nplugins { plugin default { disable } plugin dpdk_plugin.so { enable } plugin af_packet_plugin.so { enable } plugin acl_plugin.so { enable } plugin gfw_audit_plugin.so { enable } }\ndpdk {")
+	rings := ""
+	if h.Descriptors != 0 {
+		rings = fmt.Sprintf(" num-rx-desc %d num-tx-desc %d", h.Descriptors, h.Descriptors)
+	}
 	for i, id := range c.PCI {
-		fmt.Fprintf(&startup, " dev %s { name gfw%d num-rx-queues %d num-tx-queues %d }", id, i, h.queues(), len(h.Workers))
+		fmt.Fprintf(&startup, " dev %s { name gfw%d num-rx-queues %d num-tx-queues %d%s }", id, i, h.queues(), len(h.Workers), rings)
 	}
 	startup.WriteString(" }\n")
 	p.Startup = startup.String()

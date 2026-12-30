@@ -362,6 +362,7 @@
                 <div class="grid md:grid-cols-3 gap-3">
                   <label>Рабочие CPU VPP через пробел<input id="dp-workers" value="2 3"></label>
                   <label>Очереди RX на порт<input id="dp-queues" type="number" min="1" max="64" placeholder="По числу потоков"></label>
+                  <label>Дескрипторы RX и TX на очередь<select id="dp-descriptors"><option value="0">По умолчанию в VPP</option><option>512</option><option>1024</option><option>2048</option><option>4096</option></select></label>
                   <label>Буферы на узел NUMA<input id="dp-buffers" type="number" min="32768" max="524288" placeholder="Автоматически"></label>
                 </div>
                 <p class="text-sm my-3">Очереди распределяются поровну между потоками. Расписания выходных правил задаются в UTC. Состояния соединений ведёт основной МСЭ Linux.</p>
@@ -1146,6 +1147,10 @@
   <p class="mt-2 text-sm text-slate-600">Выберите порты и включите ускорение в нужных разрешающих правилах. Трафик IPS и правил с обязательным журналированием идёт обычным путём.</p>
   <form id="flow-form" class="mt-4 space-y-4">
     <label class="flex items-center gap-3"><input type="checkbox" name="packet_audit" class="m-0 size-4 w-4">Аудит каждого транзитного пакета в обе стороны</label>
+    <label class="flex items-center gap-3"><input type="checkbox" name="audit_local" class="m-0 size-4 w-4">Журналировать входящие подключения к шлюзу и ответы</label>
+    <p class="text-sm text-slate-600">NFLOG до фильтрации, без блокировки управления при сбое журнала. Исключены loopback и соединения, начатые шлюзом.</p>
+    <label class="flex items-center gap-3"><input type="checkbox" name="audit_tickets" class="m-0 size-4 w-4">Нумеровать пакеты для сверки с решениями МСЭ</label>
+    <p class="text-sm text-slate-600">Включайте только при свободном диапазоне меток 0xa0000000–0xafffffff. GFW временно заменяет нулевую метку и метки своих шлюзов, затем восстанавливает их после проверки приложений. Назначенные nDPI метки QoS и SD-WAN сохраняются. Для остальных меток остаётся сверка по времени.</p>
     <p class="text-sm text-slate-600">Запись на диск до фильтрации увеличивает задержку. Если очередь заполнена или агент остановлен, транзит блокируется. Отключите flowtable и выберите полный журнал для всех правил транзита. При внесении в черновик отметки ускорения с правил будут сняты.</p>
     <label class="flex items-center gap-3"><input type="checkbox" name="enabled" class="m-0 size-4 w-4">Включить программное ускорение</label>
     <fieldset id="flow-ports" disabled><legend class="text-sm font-medium">Транзитные интерфейсы</legend><div id="flow-interfaces" class="mt-2 flex flex-wrap gap-3"></div></fieldset>

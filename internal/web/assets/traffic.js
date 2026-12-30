@@ -6,7 +6,7 @@ const trafficKinds = {vpp:'Выход VPP',packet:'Пакет до фильтр�
 const trafficActions = {egress:'На выходе VPP',accept: 'Разрешено', drop: 'Отброшено', reject: 'Отклонено'};
 const natActions = {snat:'SNAT',dnat:'DNAT',masquerade:'Masquerade'};
 const trafficProtocols = {1: 'ICMP', 6: 'TCP', 17: 'UDP', 50: 'ESP', 58: 'ICMPv6', 132: 'SCTP'};
-const trafficSystemRules = {'@quarantine': 'Карантин IP', '@default': 'Блокировка по умолчанию', '@invalid': 'Некорректное состояние'};
+const trafficSystemRules = {'@local':'Подключение к шлюзу до фильтрации', '@quarantine': 'Карантин IP', '@default': 'Блокировка по умолчанию', '@invalid': 'Некорректное состояние'};
 let trafficConfigLoaded = false, trafficSession = 0, trafficRequest = 0, trafficPage = 1, trafficHasNext = false;
 
 const trafficNumber = n => Number(n).toLocaleString('ru-RU');
@@ -422,6 +422,7 @@ function trafficDetails(event) {
     ...(event.packet_id ? [['ID пакета',event.packet_id]] : []),
     ...(event.packet_candidate ? [['Возможная связь с пакетом',event.packet_candidate]] : []),
     ...(event.trace ? [['Отпечаток заголовка',event.trace]] : []),
+    ...(event.audit_ticket ? [['Номер пакета FORWARD',String(event.audit_ticket)]] : []),
     ...(event.kernel_us ? [['Метка ядра, мкс',String(event.kernel_us)]] : []),
     ['ID правила',event.rule],['Ревизия',event.revision],['ID соединения',event.flow_id],['ID события',event.event_id]
   ];
@@ -451,7 +452,7 @@ function trafficDetails(event) {
       $('traffic-detail').close();
       filterTraffic({packet_id:event.event_id});
     };
-    fields.append(related,node('small','Для Linux сверяются отметка ядра и отпечаток. Для VPP показана возможная связь по уникальному заголовку, адресам и портам.'));
+    fields.append(related,node('small','Для Linux сверяются отпечаток и номер пакета либо отметка времени ядра. Для VPP показана возможная связь по уникальному заголовку, адресам и портам.'));
   }
   if (event.trace) {
     const similar=node('button','Найти совпадающие заголовки','control');

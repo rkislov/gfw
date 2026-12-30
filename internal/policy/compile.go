@@ -244,7 +244,12 @@ func ruleLines(c Config, r Rule, tag string, revision *int64) []string {
 			nd := append([]string{}, p...)
 			nd = append(nd, "ip6 hoplimit 255 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, nd-router-advert }")
 			if revision != nil && r.LogMode == "" {
-				out = append(out, logRule(strings.Join(nd, " "), *revision, r.Chain, r.Action, r.ID))
+				logged := logRule(strings.Join(nd, " "), *revision, r.Chain, r.Action, r.ID)
+				if c.PacketAudit && r.Chain == "forward" {
+					nd = []string{logged}
+				} else {
+					out = append(out, logged)
+				}
 			}
 			nd = append(nd, "counter name "+RuleCounterName(r.ID)+" accept comment "+strconv.Quote("gfw:nd:"+r.ID))
 			out = append(out, strings.Join(nd, " "))
@@ -263,7 +268,14 @@ func ruleLines(c Config, r Rule, tag string, revision *int64) []string {
 					action = "session"
 				}
 			}
-			out = append(out, logRule(match, *revision, r.Chain, action, r.ID))
+			logged := logRule(match, *revision, r.Chain, action, r.ID)
+			// A timed set or an access grant can expire between two matches.
+			// In strict mode only evaluate the match once, then log and decide.
+			if c.PacketAudit && r.Chain == "forward" {
+				p = []string{logged}
+			} else {
+				out = append(out, logged)
+			}
 		}
 		if c.Stateful && r.Action == "accept" {
 			stampTag := ruleTag(c, r, tag)
@@ -339,7 +351,12 @@ func natForwards(b *strings.Builder, c Config, tag string, revision *int64) {
 			p := translatedMatch(n, in)
 			p = append(p, "ct direction original ct state { new, established, related }")
 			if revision != nil {
-				fmt.Fprintln(b, "   ", logRule(strings.Join(p, " "), *revision, "forward", "accept", "@nat-"+n.ID))
+				logged := logRule(strings.Join(p, " "), *revision, "forward", "accept", "@nat-"+n.ID)
+				if c.PacketAudit {
+					p = []string{logged}
+				} else {
+					fmt.Fprintln(b, "   ", logged)
+				}
 			}
 			replyTag := tag
 			if c.PacketAudit {
@@ -436,6 +453,7 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 		}
 	}
 	if c.PacketAudit {
+		emitAuditHooks(&b, c, revision)
 		fmt.Fprintf(&b, "  chain packet_audit {\n    type filter hook forward priority -5; policy drop;\n    counter queue to %d\n  }\n", l7.AuditQueue)
 	}
 	emitSets(&b, c)

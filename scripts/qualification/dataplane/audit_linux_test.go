@@ -30,6 +30,8 @@ func TestInlineAudit(t *testing.T) {
 	prof := inspection.Profile{Signatures: "policy", Files: "off"}
 	c := policy.Default()
 	c.PacketAudit = true
+	c.AuditTickets = true
+	c.AuditLocal = true
 	c.Zones[0].Interfaces = []string{"lan0"}
 	c.Zones[1].Interfaces = []string{"wan0"}
 	allow := policy.Rule{ID: "echo", Name: "Echo", Enabled: true, Chain: "forward", Family: "ipv4", Protocol: "udp", Action: "accept", SourceZone: "lan", DestinationZone: "wan", Inspection: &prof, LogRequired: true}
@@ -66,7 +68,7 @@ func TestInlineAudit(t *testing.T) {
 		stream.L7 = allow.L7
 		// Independent, non-overlapping Linux denies also run with VPP ACLs.
 		limit := 2000
-		if os.Getenv("GFW_ACL_SIZE") == "5000" {
+		if size := os.Getenv("GFW_ACL_SIZE"); size == "5000" || size == "20000" {
 			limit = 5000
 		}
 		for i := range limit {
@@ -229,6 +231,9 @@ table inet lab_ips {
 				t.Fatalf("path %+v %v", path, err)
 			}
 			t.Logf("paths %+v", path)
+			if path.TicketPairs != path.Packets || path.Ambiguous != 0 {
+				t.Fatal("missing or ambiguous packet ticket", path)
+			}
 			if path.MissingRule+path.WrongDirection+path.TupleMismatch+path.NoTrace+path.FlowConflicts+path.RuleDeficit+path.RuleSurplus != 0 {
 				t.Fatal("unpaired firewall observation", path)
 			}

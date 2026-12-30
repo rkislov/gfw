@@ -16,7 +16,7 @@ import (
 // must see even those probes which are dropped later by the egress ACL.
 func prepareACL(t *testing.T, plan *dataplane.InlinePlan) func(*traffic.Event) {
 	n, err := strconv.Atoi(os.Getenv("GFW_ACL_SIZE"))
-	if err != nil || n != 2000 && n != 5000 && n != 10000 && n != 50000 && n != 100000 {
+	if err != nil || n != 2000 && n != 5000 && n != 10000 && n != 20000 && n != 50000 && n != 100000 {
 		t.Fatal("ACL size")
 	}
 	write := func(name, body string) {

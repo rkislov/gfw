@@ -20,7 +20,7 @@ type auditSample struct {
 
 func sampleState(st traffic.Status, c traffic.AuditCheck, p traffic.PathReport) string {
 	a := st.Audit
-	if a.Errors != 0 || a.Rejected != 0 || a.KernelDrops != 0 || a.VPPErrors != 0 || st.ConntrackLoss != 0 || st.NFLOGLoss != 0 || st.NFLOGInvalid != 0 || st.Lost != 0 || st.BufferOverflow != 0 {
+	if a.Errors != 0 || a.Rejected != 0 || a.KernelDrops != 0 || a.VPPErrors != 0 || st.ConntrackLoss != 0 || st.NFLOGLoss != 0 || st.NFLOGInvalid != 0 || st.Lost != 0 || st.Evicted != 0 || st.BufferOverflow != 0 {
 		return "errors"
 	}
 	if !c.Matched || !c.DirectionsChecked || !c.DirectionsMatch || p.Packets == 0 || p.Packets != c.Rows || p.RuleDeficit != 0 || p.RuleSurplus != 0 || p.WrongDirection != 0 || p.TupleMismatch != 0 || p.MissingRule != 0 || p.FlowConflicts != 0 {
@@ -36,7 +36,27 @@ func sampleState(st traffic.Status, c traffic.AuditCheck, p traffic.PathReport) 
 	return "paired"
 }
 
-func (s *Server) sampleTraffic(ctx context.Context, c *traffic.ClickHouse, previous *traffic.AuditSegment) (r auditSample) {
+// Evicted is a persistent spool total, including pre-audit operation.
+// Compare against the first observation of this collector run. Preserve
+// the raw status and keep a new eviction visible for the rest of the run.
+type auditWatch struct {
+	segment traffic.AuditSegment
+	evicted uint64
+}
+
+func (w *auditWatch) observe(st traffic.Status) (traffic.AuditSegment, uint64) {
+	prior := w.segment
+	if prior.Run != st.Run || prior.Window.First == 0 {
+		w.evicted = st.Evicted
+	}
+	w.segment = traffic.AuditSegment{Run: st.Run, Window: st.AuditWindow}
+	if st.Evicted < w.evicted {
+		w.evicted = st.Evicted
+	}
+	return prior, st.Evicted - w.evicted
+}
+
+func (s *Server) sampleTraffic(ctx context.Context, c *traffic.ClickHouse, previous *auditWatch) (r auditSample) {
 	r.At = time.Now().UnixMilli()
 	r.State = "unavailable"
 	var st traffic.Status
@@ -51,8 +71,8 @@ func (s *Server) sampleTraffic(ctx context.Context, c *traffic.ClickHouse, previ
 	}
 	// Freeze a snapshot for the next tick, even on a busy gateway whose
 	// current segment never goes idle. Never reuse a previous collector run.
-	prior := *previous
-	*previous = traffic.AuditSegment{Run: st.Run, Window: w}
+	prior, evictions := previous.observe(st)
+	st.Evicted = evictions
 	cutoff := r.At - 5000
 	if st.Queued > 0 {
 		cutoff = min(cutoff, st.Oldest-5000)
@@ -86,7 +106,7 @@ func (s *Server) sampleTraffic(ctx context.Context, c *traffic.ClickHouse, previ
 
 func (s *Server) watchTraffic(ctx context.Context) {
 	m := s.traffic
-	var previous traffic.AuditSegment
+	var previous auditWatch
 	var destination *traffic.ClickHouse
 	tick := time.NewTicker(30 * time.Second)
 	defer tick.Stop()
@@ -104,7 +124,7 @@ func (s *Server) watchTraffic(ctx context.Context) {
 		}
 		op, cancel := context.WithTimeout(ctx, 16*time.Second)
 		if destination != c {
-			previous = traffic.AuditSegment{}
+			previous = auditWatch{}
 			destination = c
 		}
 		result := s.sampleTraffic(op, c, &previous)

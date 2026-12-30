@@ -79,9 +79,10 @@ func (p Policy) Validate() error {
 }
 
 type Binding struct {
-	ID       string
-	Revision int64
-	Policy   *Policy
+	AuditTickets bool
+	ID           string
+	Revision     int64
+	Policy       *Policy
 }
 type dispatch struct {
 	Binding

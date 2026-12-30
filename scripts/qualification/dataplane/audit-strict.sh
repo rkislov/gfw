@@ -5,9 +5,9 @@ cd "$(dirname "$0")/../../.."
 out=${1:?Specify a fresh output directory}
 mode=${2:-short}
 case "$mode" in
- virtual) pauses=(60); sizes=(5000);;
+ virtual) pauses=(60); sizes=(5000 20000);;
  short) pauses=(5); sizes=(10000);;
- full) pauses=(300 900 3600); sizes=(2000 5000 10000 100000);;
+ full) pauses=(300 900 3600); sizes=(2000 5000 10000 20000 100000);;
  *) echo 'Use virtual, short or full' >&2;exit 2;;
 esac
 : "${GFW_AUDIT_IMAGE:?}" "${GFW_VPP_AUDIT_PLUGIN:?}" "${GFW_AUDIT_RULES:?}"
@@ -24,6 +24,7 @@ for size in "${sizes[@]}";do
   echo "$log"
   GFW_ACL_SIZE="$size" GFW_AUDIT_PATHS="$path" bash "$q/audit-compare.sh" >"$log" 2>&1
   grep -F 'Per-packet path' "$log"
+  grep -F 'L7 trigger tickets' "$log"
   grep -F 'DNS coverage' "$log"
   grep -F 'Firewall tuple mismatches' "$log"
   grep -F -- '--- PASS: TestInlineAudit' "$log"
