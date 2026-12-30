@@ -51,6 +51,7 @@
 <h1>Межсетевой экран <br>для <em>Linux</em></h1>
 <p>Настраивайте правила nftables, подключайте VPN и следите за трафиком в одной веб-панели. Если после изменения правил пропадёт доступ, агент вернёт подтверждённую конфигурацию.</p>
 <div class="actions"><a class="button" href="#download">Скачать 0.22.7 <span aria-hidden="true">↓</span></a><a class="secondary" href="#panel">Посмотреть интерфейс <span aria-hidden="true">→</span></a></div>
+<a class="preview-link" href="#iso">Установочный ISO для x86-64 · dev.202-2 ↓</a><br>
 <a class="preview-link" href="#preview">Предварительная версия dev.202 · Обновление правил, аудит VPP и графики ClickHouse ↓</a>
 </div>
 <svg class="map" viewBox="0 0 570 414" role="img" aria-label="Схема прохождения трафика между WAN, локальной сетью и VPN через GFW">
@@ -185,6 +186,7 @@
 <p>В разделе «Межсетевой экран → Настройки → Ускорение транзита» выберите интерфейсы и раскройте «Ускорение по правилам». Для инспекции и обязательного журналирования оставьте обычную обработку. <a class="verify" href="https://github.com/rkislov/gfw/blob/v0.22.7/docs/flowtable.md">Настройка flowtable ↗</a></p>
 <p>Штатная обработка трафика работает в Linux. Для экспериментов с VPP и физическими портами DPDK выделите два порта и отдельный интерфейс управления.</p>
 <p><strong>Перед обновлением проверьте резервную копию.</strong> Сохраните копию вне шлюза и подготовьте доступ к консоли. Перед миграцией сделайте снимок виртуальной машины. <a class="verify" href="https://github.com/rkislov/gfw/blob/v0.22.7/docs/release-0.22.7.md">Как проверить обновление ↗</a></p>
+<p><a class="verify" href="#iso">Установочный ISO с Ubuntu Server для x86-64 · предварительная версия ↓</a></p>
 <p><a class="verify" href="#plugins">Плагины стабильной и предварительной версий ↓</a></p>
 </div>
 <div class="chooser">
@@ -252,6 +254,34 @@ sha256sum --ignore-missing -c SHA256SUMS</code></pre>
 <div class="links"><a href="https://github.com/rkislov/gfw/releases/tag/v0.22.7">Все 18 пакетов и описание выпуска ↗</a>
 <a href="https://github.com/rkislov/gfw/releases">Все выпуски ↗</a></div>
 </div></section>
+<section class="wrap preview" id="iso">
+<div style="min-width:0">
+<p class="over">Предварительная версия · dev.202-2</p>
+<h2>Установочный ISO для x86-64</h2>
+<p>GFW с Ubuntu Server 26.04.1 LTS Minimal. Установщик на русском языке поможет настроить сеть, разметить диск и создать учётную запись. После перезагрузки войдите в консоль и задайте пароль веб-панели.</p>
+<p><strong>Перед установкой сохраните данные.</strong> Разметка очищает выбранный диск. Записывайте на флешку от 4 ГБ только собранный ISO.</p>
+<a class="verify" href="https://github.com/rkislov/gfw/releases/tag/v0.22.7-dev.202-iso.2">Описание и ограничения сборки ↗</a>
+</div>
+<div class="preview-files">
+<h3>Скачать образ · 2,84 ГиБ</h3>
+<p>Сохраните обе части в одну папку. Для сборки потребуется ещё 3 ГиБ свободного места.</p>
+<ul>
+<li><b>Часть 1 · 1,50 ГиБ</b><div><a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.202-iso.2/gfw-ubuntu-26.04-amd64.iso.001">Скачать .001 ↓</a></div></li>
+<li><b>Часть 2 · 1,34 ГиБ</b><div><a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.202-iso.2/gfw-ubuntu-26.04-amd64.iso.002">Скачать .002 ↓</a></div></li>
+</ul>
+<details class="instructions"><summary>Linux и macOS</summary>
+<p>В папке с обеими частями выполните команды для сборки и проверки ISO.</p>
+<pre><code id="join-iso">cat gfw-ubuntu-26.04-amd64.iso.001 gfw-ubuntu-26.04-amd64.iso.002 &gt; gfw-ubuntu-26.04-amd64.iso &amp;&amp;
+echo 'ff0ad7df4cd7460164463d63607e69f4ee9115c0eb880ddf7a58f4a19c8cdc9d  gfw-ubuntu-26.04-amd64.iso' | shasum -a 256 -c -</code></pre>
+<button class="copy-action" data-copy="join-iso" hidden>Копировать команды</button></details>
+<details class="instructions"><summary>Windows</summary>
+<p>Откройте файл .001 в 7-Zip и нажмите «Извлечь». В PowerShell проверьте собранный файл и сравните результат с SHA-256 ниже.</p>
+<pre><code id="hash-iso">Get-FileHash .\gfw-ubuntu-26.04-amd64.iso -Algorithm SHA256</code></pre>
+<button class="copy-action" data-copy="hash-iso" hidden>Копировать команду</button></details>
+<a href="https://github.com/rkislov/gfw/releases/download/v0.22.7-dev.202-iso.2/gfw-ubuntu-26.04-amd64.iso.sha256">SHA-256 образа ↓</a>
+<code style="display:block;overflow-wrap:anywhere;font-size:14px">ff0ad7df4cd7460164463d63607e69f4ee9115c0eb880ddf7a58f4a19c8cdc9d</code>
+</div>
+</section>
 <section class="wrap preview" id="preview">
 <div>
 <p class="over">Предварительный выпуск</p>
