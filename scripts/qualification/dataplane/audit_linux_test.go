@@ -64,7 +64,20 @@ func TestInlineAudit(t *testing.T) {
 		if len(cat.Apps) < 200 {
 			t.Fatal("incomplete nDPI catalog")
 		}
-		allow.L7 = &l7.Policy{Unknown: "log", Groups: []l7.Group{{Name: "Network", Apps: []string{"DNS", "QUIC", "HTTP", "TLS"}, Action: "log"}}}
+		allow.L7 = &l7.Policy{Unknown: "log"}
+		// Use every selectable detector. Leave HTTP blocking on the
+		// independent web rule and respect the per-group size bound.
+		for i, app := range cat.Apps {
+			if i%256 == 0 {
+				allow.L7.Groups = append(allow.L7.Groups, l7.Group{Name: fmt.Sprintf("Catalog%d", i/256+1), Action: "log"})
+			}
+			g := &allow.L7.Groups[i/256]
+			g.Apps = append(g.Apps, app.Name)
+		}
+		if err := allow.L7.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("nDPI policy includes %d applications in %d groups", len(cat.Apps), len(allow.L7.Groups))
 		stream.L7 = allow.L7
 		// Independent, non-overlapping Linux denies also run with VPP ACLs.
 		limit := 2000

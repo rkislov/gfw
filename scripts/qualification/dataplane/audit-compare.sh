@@ -33,6 +33,9 @@ case "$profile" in
  *) echo "Unknown GFW_AUDIT_PROFILE: $profile" >&2;exit 2 ;;
 esac
 GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go build -o "$lab/gfw-agent" ./cmd/gfw-agent
+if [[ "${GFW_HOT_RECOVERY:-0}" == 1 ]];then
+ GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go test -c -o "$lab/recover.test" ./internal/agent
+fi
 cp "$q/handoff.sh" "$q/audit.sh" "$q/audit.py" "$lab"
 GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go test -c -o "$lab/audit.test" "./$q"
 for path in ${GFW_AUDIT_PATHS:-linux vpp dpdk};do

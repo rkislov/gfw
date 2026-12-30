@@ -224,13 +224,28 @@ if [ "$1" != linux ];then
 fi
 # Count probes at each origin before a packet can be lost on the way
 # to Linux FORWARD. No retries or filtering on the sending side.
-if [ "${GFW_ACL_SIZE:-}" = 5000 ] || [ "${GFW_ACL_SIZE:-}" = 20000 ] || [ "${GFW_ACL_SIZE:-}" = 50000 ];then
+if [ -n "${GFW_ACL_SIZE:-}" ];then
  for side in lan wan;do
   ip netns exec "$side" nft -f - <<'NFT'
 table inet audit_source {
  chain sent {
   type filter hook output priority filter; policy accept;
-  meta nfproto ipv4 meta l4proto udp counter
+  meta nfproto ipv4 meta l4proto udp counter comment "udp"
+ }
+}
+NFT
+  # The TCP sender's OUTPUT hook can see a single large GSO buffer.
+  # Count wire segments on the peer veth before either forwarding engine.
+  ns=()
+  dev=${side}0
+  if [ "$1" != linux ];then ns=(ip netns exec fabric);dev=${side}p;fi
+  "${ns[@]}" ethtool -K "$dev" gro off >/dev/null
+  "${ns[@]}" nft -f - <<NFT
+table netdev witness_$side {
+ chain link {
+  type filter hook ingress device "$dev" priority -500; policy accept;
+  ip daddr 198.51.100.2 tcp dport {8080,8443} counter comment "client"
+  ip saddr 198.51.100.2 tcp sport {8080,8443} counter comment "server"
  }
 }
 NFT

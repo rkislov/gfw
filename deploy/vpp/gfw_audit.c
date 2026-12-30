@@ -1,5 +1,6 @@
 // GFW inline fabric. The Linux FORWARD record includes denied packets.
 // This second, independent record proves arrival at the VPP output arc.
+#include <errno.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/mman.h>
@@ -69,13 +70,22 @@ commit_frame (u8 *rows, int bytes)
           setsockopt (fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) ||
           connect (fd, (void *) &sa, sizeof sa) || !open_ring(rows[7]))
         goto fail;
+      // Only a connected collector may hold the egress frame through a
+      // storage stall. Keep connection setup and send bounds unchanged.
+      tv.tv_sec = 8;
+      if (setsockopt (fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv))
+        goto fail;
     }
   if (++serial==0 || bytes<=0 || bytes>GFW_SLOT) goto fail;
   u32 desc[2] = { clib_host_to_net_u32(serial), clib_host_to_net_u32(bytes) }, ack[2];
   clib_memcpy(ring + ((serial-1)%4)*GFW_SLOT,rows,bytes);
-  if (send(fd,desc,sizeof desc,MSG_NOSIGNAL)==sizeof desc &&
-      recv(fd,ack,sizeof ack,MSG_TRUNC)==sizeof ack &&
-      ack[0]==desc[0] && ack[1]==desc[1])
+  // A signal before a seqpacket write transfers no bytes. After the
+  // descriptor is sent, only retry the read, never the transaction.
+  ssize_t rc;
+  do rc=send(fd,desc,sizeof desc,MSG_NOSIGNAL); while (rc<0 && errno==EINTR);
+  if (rc!=sizeof desc) goto fail;
+  do rc=recv(fd,ack,sizeof ack,MSG_TRUNC); while (rc<0 && errno==EINTR);
+  if (rc==sizeof ack && ack[0]==desc[0] && ack[1]==desc[1])
     return 1;
 fail:
   if (ring) { munmap(ring,GFW_RING); ring=0; }
@@ -93,10 +103,10 @@ typedef struct { u8 lock; gfw_state ways[4]; } gfw_bucket;
 static gfw_bucket states[16384];
 
 static int
-state_match (const u8 *r, int learn)
+state_match (const u8 *r, int commit)
 {
   u8 key[38] = {r[2],r[3]};
-  int reverse = !learn;
+  int reverse = return_side == r[1];
   for (int i=0;i<2;i++) {
     clib_memcpy(key+2+i*16,r+8+(i^reverse)*16,16);
     clib_memcpy(key+34+i*2,r+40+(i^reverse)*2,2);
@@ -121,7 +131,9 @@ state_match (const u8 *r, int learn)
     }
     if (s->until<slot->until) slot=s;
   }
-  if (learn && (hit || !tcp || (flags & (2|16|4|1))==2)) {
+  // Do not open or extend state until the whole audit frame is durable.
+  // An accepted reverse packet may refresh a live entry, never create it.
+  if (commit && (hit || (!reverse && (!tcp || (flags & (2|16|4|1))==2)))) {
     clib_memcpy(slot->tuple,key,sizeof key);
     slot->until=tcp && (flags&4) ? 0 : now+(tcp ? 300 : 60);
   }
@@ -268,7 +280,7 @@ invalid:
     for (int j=0;j<n;j++)
       {
         u8 *r=rows+j*width;
-        if (r[1]!=return_side && r[6]!=2 && r[112] && (r[3]==6 || r[3]==17))
+        if (r[6]!=2 && r[112] && (r[3]==6 || r[3]==17))
           state_match(r,1);
       }
   vlib_buffer_enqueue_to_next (vm, node, ids, next, frame->n_vectors);

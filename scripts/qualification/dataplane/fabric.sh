@@ -9,7 +9,7 @@ if [ "${1:-}" != inside ];then
  arch=$(docker image inspect "${GFW_AUDIT_IMAGE:?}" --format '{{.Architecture}}')
  GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go test -c -o "$lab/test" ./internal/dataplane
  docker run --rm --network none --cap-add=NET_ADMIN --cap-add=SYS_ADMIN --cap-add=NET_RAW \
-  -e GFW_FABRIC_TEST=isolated -v "$lab:/lab:ro" --entrypoint /lab/test "$GFW_AUDIT_IMAGE" -test.run '^(TestFabricParity|TestRXPlacement|TestLivePins)$' -test.v
+  -e GFW_FABRIC_TEST=isolated -v "$lab:/lab:ro" --entrypoint /lab/test "$GFW_AUDIT_IMAGE" -test.run '^(TestReturnGuardWithTranslation|TestFabricParity|TestRXPlacement|TestLivePins)$' -test.v
  exit
 fi
 test "$GFW_FABRIC_TEST" = isolated && test "$PPID" = 1 && test -z "$(ip route)"

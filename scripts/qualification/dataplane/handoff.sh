@@ -5,7 +5,8 @@ test "${GFW_AUDIT_LAB:-}" = isolated && test -z "$(ip route show default)"
 test -e /run/netns/lan && test -e /run/netns/wan
 install -m 755 /lab/gfw-agent /usr/sbin/gfw-agent
 nft -f - <<'NFT'
-table inet swap_lab {
+table inet gfw {
+ comment "gfw-managed-v1"
  chain observe {
   type filter hook forward priority -5; policy drop;
   counter queue to 43150
@@ -37,14 +38,15 @@ PY
 peer=$!
 sleep .2
 ip netns exec lan python3 -I - <<'PY' &
-import socket,time,threading
+import os,socket,time,threading
+delay=.015 if os.path.isfile("/lab/recover.test") else .002
 s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
 s.settimeout(5)
 s.connect(('198.51.100.2',9998))
 def send():
     for i in range(1200):
         s.send(i.to_bytes(4,'big'))
-        time.sleep(.002)
+        time.sleep(delay)
 th=threading.Thread(target=send)
 th.start()
 rx=set()
@@ -57,6 +59,15 @@ finally:
 assert rx==set(range(1200))
 PY
 client=$!
+if [ -x /lab/recover.test ];then
+ for i in {1..100}; do
+  kill -0 "$client"
+  GFW_PHASE=hot-recovery /lab/recover.test -test.run '^TestHotRecoveryLinux$' >/tmp/recover.log || { cat /tmp/recover.log;exit 1; }
+  grep -Fxq PASS /tmp/recover.log
+  test "$owner" = "$(port)"
+ done
+ echo '100 policy recoveries during forwarding'
+fi
 for i in {1..3};do
  sleep .35
  kill -0 "$client"
@@ -64,11 +75,11 @@ for i in {1..3};do
  test "$owner" = "$(port)"
  test "$initial" = "$(mask)"
 done
-wait "$client" || { nft list table inet swap_lab;exit 1; }
+wait "$client" || { nft list table inet gfw;exit 1; }
 wait "$peer"
-nft list chain inet swap_lab observe |grep 'counter packets 2400 '
+nft list chain inet gfw observe |grep 'counter packets 2400 '
 GFW_PHASE=handoff /lab/audit.test -test.run '^TestLiveHandoff$' -test.v
 kill -TERM "$pid"
 wait "$pid"
 trap - EXIT
-nft delete table inet swap_lab
+nft delete table inet gfw

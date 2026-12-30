@@ -35,7 +35,19 @@ def row(root, size, mode, strict=True):
             ch["packet", "original", "", "observed"] != original or
             ch["packet", "reply", "", "observed"] != reply):
         raise ValueError(f"{path}: audit mismatch")
-    if strict and size in (5000, 20000, 50000):
+    if strict:
+        # Never accept a report where Linux and ClickHouse agree only
+        # because a packet went missing before the FORWARD hook.
+        sources = [ast.literal_eval(match(r"^" + proto + r" at origin (\{.*\})$"))
+                   for proto in ("UDP", "TCP")]
+        if (sum(src["lan"] for src in sources) != original or
+                sum(src["wan"] for src in sources) != reply):
+            raise ValueError(f"{path}: packet gap between origin and FORWARD")
+        available = int(match(r"nDPI [^ ]+ catalog (\d+)$"))
+        enabled = int(match(r"nDPI policy includes (\d+) applications in \d+ groups$"))
+        if available != enabled or enabled < 200:
+            raise ValueError(f"{path}: incomplete detector catalog")
+        match(r"^L7 trigger tickets .*'bad': 0}")
         if mode == "linux":
             match(r"^--- PASS: TestLiveHandoff ")
             match(r"reloads=3 rows=2400 original=1200 reply=1200 ")
@@ -54,8 +66,6 @@ def row(root, size, mode, strict=True):
         if (exact != total or tickets != total or ambiguous or int(fields["Packets"]) != total or
                 int(fields["Rules"]) != total or int(fields["RuleDeficit"]) or int(fields["RuleSurplus"])):
             raise ValueError(f"{path}: unmatched packet or firewall verdict")
-        if strict and size in (5000, 20000, 50000) and "UDP at origin" not in log:
-            raise ValueError(f"{path}: incomplete path report")
     before, after = map(int, match(r"^FORWARD before and after queue (\d+) (\d+)$"))
     if before != total or after != total:
         raise ValueError(f"{path}: inconsistent FORWARD counters")

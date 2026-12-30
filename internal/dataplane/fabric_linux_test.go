@@ -187,6 +187,10 @@ func TestRXPlacement(t *testing.T) {
 	if e := verifyPlacement(raw, 2); e != nil {
 		t.Fatal(e)
 	}
+	rotated := strings.NewReplacer("gfw1 queue 0", "gfw1 queue 1", "gfw1 queue 1", "gfw1 queue 0").Replace(raw)
+	if verifyQueuePlan(rotated, 2, 2, true) != nil || verifyQueuePlan(raw, 2, 2, true) == nil || verifyQueues(rotated, 2, 2) == nil {
+		t.Fatal("WAN rotation not enforced")
+	}
 	multi := strings.Replace(raw, "Thread 2", "    gfw0 queue 2 (polling)\n    gfw1 queue 2 (polling)\nThread 2", 1) + "    gfw0 queue 3 (polling)\n    gfw1 queue 3 (polling)\n"
 	if verifyQueues(multi, 2, 4) != nil || verifyQueues(multi, 2, 2) == nil || verifyQueues(strings.Replace(multi, "queue 2", "queue 3", 1), 2, 4) == nil {
 		t.Fatal("RX fanout")
@@ -217,6 +221,20 @@ func TestLivePins(t *testing.T) {
 		}
 		if verifyPins(threads+"\n"+threads, 1, []int{2, 3}, read) == nil {
 			t.Fatal("duplicate worker")
+		}
+	}
+}
+
+func TestReturnGuardWithTranslation(t *testing.T) {
+	table := func(expr string) []byte {
+		return []byte(`{"nftables":[{"table":{"name":"gfw","family":"inet"}},{"rule":{"expr":[{"counter":{}},` + expr + `]}}]}`)
+	}
+	if !routedOnly(table(`{"accept":null}`)) || routedOnly(nil) || routedOnly([]byte("{}")) {
+		t.Fatal("invalid table check")
+	}
+	for _, op := range []string{"snat", "dnat", "masquerade", "redirect"} {
+		if routedOnly(table(`{"` + op + `":null}`)) {
+			t.Fatal(op)
 		}
 	}
 }

@@ -174,6 +174,7 @@ func TestAuditLoad(t *testing.T) {
 	verifyReceiptFields(t, ctx, db)
 	verifyPath(t, ctx, db)
 	verifyPacketLookup(t, ctx, db)
+	verifyTranslatedLookup(t, ctx, db)
 	verifyShortReceipt(t, ctx, db)
 }
 func drainRate(ctx context.Context, c *Collector, db *ClickHouse, total int, pause bool) error {
@@ -460,4 +461,59 @@ func verifyShortReceipt(t *testing.T, ctx context.Context, db *ClickHouse) {
 		t.Fatal(r)
 	}
 	t.Log("verified selective repair of one missing reply after a short receipt")
+}
+
+func verifyTranslatedLookup(t *testing.T, ctx context.Context, db *ClickHouse) {
+	t.Helper()
+	run := strings.Repeat("9", 32)
+	at := time.Now().UnixMilli()
+	base := Event{At: at, Protocol: 17, Zone: 5, Source: "10.1.1.1", Destination: "192.0.2.1", SourcePort: 9876, DestinationPort: 53, KernelUS: 12345, Trace: traceDigest([]byte("translated"))}
+	insert := func(e Event, id, kind, dir string) {
+		t.Helper()
+		e.EventID, e.Kind, e.Direction = run+"-"+id, kind, dir
+		if err := db.InsertBulk(ctx, Bulk{Body: appendRow(nil, &e), Count: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert(base, "p-1", "packet", "original")
+	v := base
+	v.Source, v.SourcePort, v.KernelUS = "198.51.100.1", 23456, 0
+	insert(v, "v-1", "vpp", "wan")
+	key := run + "-p-1"
+	check := func(want bool) {
+		t.Helper()
+		rows, err := db.Search(ctx, url.Values{"hours": {"1"}, "packet_id": {key}})
+		if err != nil || len(rows) == 0 {
+			t.Fatal(err)
+		}
+		found := false
+		for _, e := range rows {
+			if e.Zone != base.Zone {
+				t.Fatal("wrong zone", e)
+			}
+			if e.Kind == "vpp" {
+				found = true
+				if e.PacketID != "" || e.PacketCandidate != key {
+					t.Fatal(e)
+				}
+			}
+		}
+		if found != want {
+			t.Fatal(rows)
+		}
+	}
+	check(false)
+	n := base
+	n.NAT, n.Action = true, "masquerade"
+	n.ReplySource, n.ReplySourcePort = v.Destination, v.DestinationPort
+	n.ReplyDestination, n.ReplyDestinationPort = v.Source, v.SourcePort
+	n.Zone++
+	insert(n, "1", "rule", "nat")
+	check(false)
+	n.Zone--
+	insert(n, "2", "rule", "nat")
+	check(true)
+	n.ReplyDestinationPort++
+	insert(n, "3", "rule", "nat")
+	check(false)
 }

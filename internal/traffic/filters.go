@@ -63,7 +63,7 @@ func searchCondition(field, op, value, key string, params url.Values) (string, e
 		// A forwarding decision must also match both endpoints and the
 		// conntrack direction. NAT can rewrite the tuple at another hook.
 		// VPP lacks a Linux timestamp. Expose a candidate only for a unique
-		// header AND unchanged tuple in this run, never for a shared trace.
+		// header and a matching tuple in this run, never for a shared trace.
 		const tuple = "src,dst,sport,dport"
 		const tag = "(device,boot,namespace,proto,splitByChar('|',flow_id)[7])"
 		packets := " FROM gfw_traffic_v1 WHERE " + scope + " AND kind='packet' AND match(splitByChar('|',flow_id)[7],'^[0-9a-f]{32}$')"
@@ -80,8 +80,24 @@ func searchCondition(field, op, value, key string, params url.Values) (string, e
 		byTime := signature + " IN (" + stamp + ")"
 		byTicket := ticket + " IN (" + ticketMatch + ")"
 		noTicket := "splitByChar('|',flow_id)[9]='' AND " + signature + " IN (" + single(signature, " AND splitByChar('|',flow_id)[9]='' AND toUInt64OrZero(splitByChar('|',flow_id)[8])>0") + ")"
-		linux := "((" + byTime + " AND kind='rule' AND direction='nat') OR (kind='l7' AND (" + byTicket + " OR (splitByChar('|',flow_id)[9]='' AND " + byTime + "))) OR (kind='rule' AND direction IN ('forward','reply') AND " + sameHook + " AND (" + byTicket + " OR (" + noTicket + "))))"
-		candidate := "(kind='vpp' AND " + tag + " IN (" + single(tag, "") + ") AND (" + tuple + ") IN (SELECT " + tuple + target + ") AND " + tag + " IN (SELECT " + tag + " FROM gfw_traffic_v1 WHERE " + scope + " AND kind='vpp'" + onlyTag + " GROUP BY " + tag + " HAVING count()=1))"
+		sameFlow := "(zone,splitByChar('|',flow_id)[1]) IN (SELECT zone,splitByChar('|',flow_id)[1]" + target + ")"
+		// At prerouting a resolved DNAT hit has the FORWARD destination
+		// in the reply tuple. Never link an unresolved rewrite by time alone.
+		natTuple := "(src,if(action='dnat',reply_src,dst),sport,if(action='dnat',reply_sport,dport),zone) IN (SELECT " + tuple + ",zone" + target + " AND direction='original')"
+		natMatch := "(kind='rule' AND direction='nat' AND " + byTime + " AND " + natTuple + ")"
+		l7Match := "(kind='l7' AND " + sameFlow + " AND (" + byTicket + " OR (splitByChar('|',flow_id)[9]='' AND " + byTime + ")))"
+		forwardMatch := "(kind='rule' AND direction IN ('forward','reply') AND " + sameHook + " AND (" + byTicket + " OR (" + noTicket + ")))"
+		linux := "(" + natMatch + " OR " + l7Match + " OR " + forwardMatch + ")"
+		// At WAN egress the source can already be translated. A resolved
+		// postrouting hit gives the reverse tuple. Require a single mapping
+		// for this timestamp, zone and complete original FORWARD tuple.
+		before := "(" + tuple + ",zone) IN (SELECT " + tuple + ",zone" + target + " AND direction='original')"
+		translated := "SELECT any(reply_dst),any(reply_src),any(reply_dport),any(reply_sport) FROM gfw_traffic_v1 WHERE " + scope +
+			" AND kind='rule' AND direction='nat' AND nat AND action IN ('snat','masquerade') AND " + byTime + " AND " + before +
+			" GROUP BY " + signature + " HAVING count()=1"
+		direct := "(" + tuple + ") IN (SELECT " + tuple + target + ")"
+		afterNAT := "(direction='wan' AND (" + tuple + ") IN (" + translated + "))"
+		candidate := "(kind='vpp' AND " + tag + " IN (" + single(tag, "") + ") AND (" + direct + " OR " + afterNAT + ") AND " + tag + " IN (SELECT " + tag + " FROM gfw_traffic_v1 WHERE " + scope + " AND kind='vpp'" + onlyTag + " GROUP BY " + tag + " HAVING count()=1))"
 		parts = []string{"event_id=" + param, "(" + scope + " AND (" + linux + " OR " + candidate + "))"}
 	case field == "nat":
 		condition, ok := natConditions[strings.ToLower(value)]

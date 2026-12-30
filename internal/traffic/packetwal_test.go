@@ -9,6 +9,11 @@ import (
 )
 
 func TestSegmentedCrashRecovery(t *testing.T) {
+	for _, mode := range []string{"segments", "workers"} {
+		t.Run(mode, func(t *testing.T) { checkSegmentedRestart(t, mode) })
+	}
+}
+func checkSegmentedRestart(t *testing.T, mode string) {
 	dir := t.TempDir()
 	open := func() *Collector {
 		db, r, err := openSpool(filepath.Join(dir, "spool.db"))
@@ -22,7 +27,7 @@ func TestSegmentedCrashRecovery(t *testing.T) {
 		}
 		return c
 	}
-	t.Setenv("GFW_PACKET_WAL", "segments")
+	t.Setenv("GFW_PACKET_WAL", mode)
 	c := open()
 	ctx := t.Context()
 	block := make([]Event, 1024)

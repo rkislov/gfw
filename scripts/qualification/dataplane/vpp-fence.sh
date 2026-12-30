@@ -62,9 +62,9 @@ import socket, time, mmap, os, struct, array
 s = socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET)
 s.bind('/run/gfw-agent/vpp-audit/vpp.sock')
 s.listen()
-s.settimeout(8)
+s.settimeout(12)
 # First NACK, then force a timeout. The final exchange must tolerate
-# a 1.25s commit and accept the reply only after a separate ACK.
+# a 5s commit and accept the reply only after a separate ACK.
 for action,expected in [("no",(0,)),("timeout",(0,)),("slow",(0,1))]:
     with s.accept()[0] as c:
         c.settimeout(4)
@@ -90,18 +90,18 @@ for action,expected in [("no",(0,)),("timeout",(0,)),("slow",(0,1))]:
                 c.send(desc)
             assert ipv4 == [bytes((3,side,4,17))]
             if action == "timeout":
-                c.settimeout(6)
+                c.settimeout(11)
                 assert c.recv(32769) == b"", "VPP did not fence the timed out socket"
                 continue
             if action == "slow" and side == 0:
-                time.sleep(1.25)
+                time.sleep(5)
             c.send(desc if action=="slow" else bytes(8))
 PY
 worker=$!
 sleep .15
 if probe;then echo "forwarded after NACK";exit 1;fi
-if probe 5;then echo "forwarded without ACK";exit 1;fi
-probe 4
+if probe 9;then echo "forwarded without ACK";exit 1;fi
+probe 7
 wait "$worker"
 if probe;then echo "forwarded after socket loss";exit 1;fi
 ctl show errors|grep 'GFW audit unavailable'

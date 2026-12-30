@@ -3,6 +3,7 @@ package l7
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"strconv"
 	"strings"
@@ -82,6 +83,7 @@ func auditLoop(ctx context.Context, fd int, c *traffic.Collector, annotate func(
 	// of the 4096-entry kernel queue free while the FULL WAL commit runs.
 	const maxBatch = 2048
 	var ids [maxBatch]uint32
+	var nextLog time.Time
 	var verdicts [256 * 32]byte
 	batch := make([]traffic.Event, maxBatch)
 	next := time.Now()
@@ -140,8 +142,12 @@ func auditLoop(ctx context.Context, fd int, c *traffic.Collector, annotate func(
 				// An asynchronous verdict error (e.g. queue flushed on table
 				// replacement) is not a new packet. Keep the remaining batch.
 				if n >= 20 && native.Uint16(buf[4:]) == unix.NLMSG_ERROR {
-					if native.Uint32(buf[16:]) != 0 {
+					if code := int32(native.Uint32(buf[16:])); code != 0 {
 						c.AuditError()
+						if !time.Now().Before(nextLog) {
+							slog.Error("NFQUEUE verdict error", "queue", AuditQueue, "packet_id", native.Uint32(buf[8:]), "errno", -int64(code))
+							nextLog = time.Now().Add(time.Second)
+						}
 					}
 					continue
 				}
@@ -213,6 +219,7 @@ func auditVerdicts(buf []byte, ids []uint32, pass bool) []byte {
 		clear(msg)
 		native.PutUint32(msg, 32)
 		native.PutUint16(msg[4:], verdictMsg)
+		native.PutUint32(msg[8:], id) // nlmsg_seq is echoed even in capped error replies
 		native.PutUint16(msg[6:], unix.NLM_F_REQUEST)
 		network.PutUint16(msg[18:], AuditQueue)
 		native.PutUint16(msg[20:], 12)

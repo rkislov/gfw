@@ -123,13 +123,36 @@ func (c *Collector) discardOrphan(tail int64) {
 	}
 }
 
-func (c *Collector) stageFile(ctx context.Context, tx *sql.Tx, blocks []walBlock, tail int64) error {
+func (c *Collector) preparePacket(ctx context.Context, blocks []walBlock) (string, error) {
+	var size int64
+	for _, b := range blocks {
+		size += int64(len(b.data))
+	}
+	var fits bool
+	if err := c.reader.QueryRowContext(ctx, fitsWorkers, segmentCharge(size)).Scan(&fits); err != nil {
+		return "", err
+	}
+	if !fits {
+		return "", errDiskLimit
+	}
+	f, err := os.CreateTemp(c.walDir, "gfw-stage-")
+	if err != nil {
+		return "", err
+	}
+	if err = syncSegment(ctx, f, blocks, size); err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
+}
+
+func (c *Collector) stageFile(ctx context.Context, tx *sql.Tx, blocks []walBlock, tail int64, prepared string) error {
 	var size int64
 	for _, b := range blocks {
 		size += int64(len(b.data))
 	}
 	var ok bool
-	if err := tx.QueryRowContext(ctx, "SELECT page_count*page_size+"+fileBytes+"+? <= limit_mib*1048576 FROM pragma_page_count,pragma_page_size,queue_disk WHERE id=1", segmentCharge(size)).Scan(&ok); err != nil {
+	if err := tx.QueryRowContext(ctx, fitsWorkers, segmentCharge(size)).Scan(&ok); err != nil {
 		return err
 	}
 	if !ok {
@@ -138,7 +161,12 @@ func (c *Collector) stageFile(ctx context.Context, tx *sql.Tx, blocks []walBlock
 	if _, err := tx.ExecContext(ctx, "INSERT INTO packet_files VALUES(?,?)", tail, size); err != nil {
 		return err
 	}
-	if err := c.writeSegment(ctx, blocks, tail, size); err != nil {
+	if prepared != "" {
+		if err := os.Link(prepared, segmentPath(c.walDir, tail)); err != nil {
+			return err
+		}
+		referenceSegment(blocks, tail)
+	} else if err := c.writeSegment(ctx, blocks, tail, size); err != nil {
 		return err
 	}
 	return c.syncDir()

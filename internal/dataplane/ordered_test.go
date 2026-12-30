@@ -290,3 +290,24 @@ func TestRoutingEgress(t *testing.T) {
 		}
 	}
 }
+
+func TestWANRotation(t *testing.T) {
+	h := InlineHardware{RotateWAN: true, Workers: []int{5, 3, 4}, RXQueues: 6}
+	if err := h.validateResources(); err != nil {
+		t.Fatal(err)
+	}
+	for i, a := range h.rxPlan() {
+		if a.CPU != i+3 || len(a.WANQueues) != 2 {
+			t.Fatal(a)
+		}
+		for j, q := range a.WANQueues {
+			if q != (i+2)%3+j*3 || a.Queues[j] != i+j*3 {
+				t.Fatal(a)
+			}
+		}
+	}
+	h.Workers = h.Workers[:1]
+	if h.validateResources() == nil {
+		t.Fatal("single worker rotation")
+	}
+}

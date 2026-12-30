@@ -74,6 +74,51 @@ func fabricGuard(parent context.Context) error {
 	return nil
 }
 
+// VPP sees both directions after postrouting. The reverse of a translated
+// tuple is generally not visible there. Do not start a second, incompatible
+// state filter in front of an existing NAT policy.
+func routedOnly(raw []byte) bool {
+	var doc struct {
+		NFTables []struct {
+			Table *struct{ Name, Family string }
+			Rule  *struct{ Expr []map[string]json.RawMessage }
+		}
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return false
+	}
+	found := false
+	for _, entry := range doc.NFTables {
+		if t := entry.Table; t != nil && t.Name == "gfw" && t.Family == "inet" {
+			found = true
+		}
+		if r := entry.Rule; r != nil {
+			for _, expr := range r.Expr {
+				for op := range expr {
+					switch op {
+					case "snat", "dnat", "masquerade", "redirect":
+						return false
+					}
+				}
+			}
+		}
+	}
+	return found
+}
+
+func checkReturnMode(ctx context.Context, mode string) error {
+	if mode == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	raw, err := exec.CommandContext(ctx, "/usr/sbin/nft", "-j", "list", "table", "inet", "gfw").Output()
+	if err != nil || !routedOnly(raw) {
+		return fmt.Errorf("для режима «Только ответы» нужна таблица GFW без NAT. При трансляции выберите «По правилам МСЭ»")
+	}
+	return nil
+}
+
 // VPP must have exactly the requested input ACL on each interface.
 func bound(interfaces, bindings string, step ACLStep) bool {
 	index := ""
@@ -150,6 +195,9 @@ func attachFabric(ctx context.Context, p Plan) error {
 		}
 	}
 	if p.ReturnOnly != "" {
+		if err := checkReturnMode(ctx, p.ReturnOnly); err != nil {
+			return err
+		}
 		if out, e := ctl(ctx, "gfw return-only "+p.ReturnOnly); e != nil || out != "GFW return "+p.ReturnOnly {
 			return fmt.Errorf("VPP не включил проверку ответного трафика")
 		}
@@ -245,6 +293,10 @@ func verifyPlacement(raw string, workers int) error {
 	return verifyQueues(raw, workers, workers)
 }
 func verifyQueues(raw string, workers, queues int) error {
+	return verifyQueuePlan(raw, workers, queues, false)
+}
+
+func verifyQueuePlan(raw string, workers, queues int, rotate bool) error {
 	if workers < 1 || workers > 32 || queues < workers || queues > 64 || queues%workers != 0 {
 		return fmt.Errorf("неверное число рабочих потоков VPP")
 	}
@@ -286,7 +338,11 @@ func verifyQueues(raw string, workers, queues int) error {
 		}
 		n, e := strconv.Atoi(f[2])
 		key := fmt.Sprintf("%s/%d", f[0], n)
-		if e != nil || n < 0 || n >= queues || n%workers != worker || seen[key] {
+		offset := 0
+		if rotate && f[0] == "gfw1" {
+			offset = 1
+		}
+		if e != nil || n < 0 || n >= queues || (n+offset)%workers != worker || seen[key] {
 			return fmt.Errorf("некорректная привязка RX %s", key)
 		}
 		seen[key] = true
@@ -302,7 +358,7 @@ func checkPlacement(ctx context.Context, c Config) error {
 	if err != nil {
 		return err
 	}
-	if err := verifyQueues(raw, len(c.Inline.Workers), c.Inline.queues()); err != nil {
+	if err := verifyQueuePlan(raw, len(c.Inline.Workers), c.Inline.queues(), c.Inline.RotateWAN); err != nil {
 		return err
 	}
 	threads, err := ctl(ctx, "show threads")

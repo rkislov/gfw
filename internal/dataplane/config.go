@@ -32,9 +32,10 @@ type Route struct {
 	Via    string `json:"via"`
 }
 type RXAssignment struct {
-	Worker int   `json:"worker"`
-	CPU    int   `json:"cpu"`
-	Queues []int `json:"queues"`
+	WANQueues []int `json:"wan_queues,omitempty"`
+	Worker    int   `json:"worker"`
+	CPU       int   `json:"cpu"`
+	Queues    []int `json:"queues"`
 }
 type Plan struct {
 	RX          []RXAssignment `json:"rx,omitempty"`

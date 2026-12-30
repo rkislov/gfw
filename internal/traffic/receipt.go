@@ -193,7 +193,19 @@ func (c *ClickHouse) InsertParallel(ctx context.Context, b Bulk) error {
 		receipt.Reply += v.Reply
 	}
 	if decisions.count > 0 {
-		receipt.Checks, err = c.verifyFlight(ctx, &decisions, b.Protected)
+		matched := false
+		if b.Protected && c.native != nil && b.Count >= partRows && len(spans) == 1 && spans[0].Last-spans[0].First+1 == uint64(b.Count) {
+			receipt.Checks++
+			matched, err = c.rangeReceipt(ctx, spans[0], b)
+			if err != nil {
+				return err
+			}
+		}
+		if !matched {
+			var checks int
+			checks, err = c.verifyFlight(ctx, &decisions, b.Protected)
+			receipt.Checks += checks
+		}
 		if err != nil {
 			if b.Protected && (w.pendingReplay || errors.Is(err, errIncompleteReceipt)) {
 				w.uncertain = &key

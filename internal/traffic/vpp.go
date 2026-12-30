@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os"
@@ -156,18 +157,25 @@ func (c *Collector) receiveVPP(ctx context.Context, conn *net.UnixConn, frames c
 	var mem []byte
 	var seq uint32
 	ack := []byte{1}
+	failure := func(stage string, started time.Time, err error) {
+		// Record isolated failures and sample repeated ones. Never log the frame.
+		if n := c.audit.vppErrors.Add(1); n <= 4 || n&(n-1) == 0 {
+			slog.Error("VPP audit frame failed", "stage", stage, "worker", worker, "seq", seq, "elapsed_ms", time.Since(started).Milliseconds(), "error", err, "total", n)
+		}
+	}
 	for {
 		n, err := conn.Read(buf)
 		if err != nil {
 			return
 		}
+		started := time.Now()
 		data := buf[:n]
 		if worker < 0 && n == 8 && string(data[:7]) == "GFWring" && data[7] <= 32 {
 			worker = int(data[7])
 			var release func()
 			mem, release, err = offerRing(conn)
 			if err != nil {
-				c.audit.vppErrors.Add(1)
+				failure("offer", started, err)
 				return
 			}
 			defer release()
@@ -177,21 +185,21 @@ func (c *Collector) receiveVPP(ctx context.Context, conn *net.UnixConn, frames c
 			seq++
 			data, err = ringFrame(mem, data, seq)
 			if err != nil {
-				c.audit.vppErrors.Add(1)
+				failure("descriptor", started, err)
 				return
 			}
 			ack = buf[:8]
 		}
 		events, err := decodeVPP(data, time.Now().UnixMilli())
 		if err != nil || !c.AuditReady() || worker >= 0 && worker != int(events[0].worker) {
-			c.audit.vppErrors.Add(1)
+			failure("decode-or-readiness", started, err)
 			return
 		}
 		worker = int(events[0].worker)
 		// A worker cannot publish its next frame until this commit finishes.
 		frames <- vppFrame{events: events, result: result}
-		if <-result != nil {
-			c.audit.vppErrors.Add(1)
+		if err := <-result; err != nil {
+			failure("commit", started, err)
 			return
 		}
 		for _, e := range events {
@@ -215,7 +223,7 @@ func (c *Collector) receiveVPP(ctx context.Context, conn *net.UnixConn, frames c
 			c.audit.ringRows.Add(uint64(len(events)))
 		}
 		if n, err := conn.Write(ack); err != nil || n != len(ack) {
-			c.audit.vppErrors.Add(1)
+			failure("ack", started, err)
 			return
 		}
 	}

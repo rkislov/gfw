@@ -65,6 +65,9 @@ type pending struct {
 	Observed       Snapshot          `json:"observed"`
 }
 type journal struct {
+	// nft pretty-prints differently from the compiler. Bind the readback
+	// to the exact confirmed script so stale observations cannot authorize drift.
+	ConfirmedReadback  string                 `json:"confirmed_readback,omitempty"`
 	ScheduleResets     []scheduleReset        `json:"schedule_resets,omitempty"`
 	ScheduleEvents     []Record               `json:"schedule_events,omitempty"`
 	ScheduleDay        string                 `json:"schedule_day,omitempty"`
@@ -726,6 +729,7 @@ func (m *Manager) confirm(id string) (Record, error) {
 		m.j.NetworkRevision = p.Record.Revision
 	} else {
 		m.j.Confirmed = &p.Target
+		m.j.ConfirmedReadback = tableReadback(p.Target, p.Observed)
 		m.j.ConfirmedRevision = p.Record.Revision
 		m.j.FirewallConfig = p.FirewallConfig
 		m.j.ScheduleDay = m.now().UTC().Format("2006-01-02")
@@ -802,13 +806,8 @@ func (m *Manager) Recover() error {
 	_ = m.syncL7(nil, 0, false)
 	// Restore the confirmed filter before opening any VPN/service listeners.
 	// nft iifname/oifname rules are safe even before network interfaces return.
-	if m.j.Confirmed != nil {
-		if e := m.backend.Check(*m.j.Confirmed); e != nil {
-			return e
-		}
-		if e := m.replaceFirewall(*m.j.Confirmed, m.j.FirewallConfig); e != nil {
-			return e
-		}
+	if err := m.recoverFilter(); err != nil {
+		return err
 	}
 
 	if err := m.restoreTransition(); err != nil {

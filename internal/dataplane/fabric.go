@@ -13,6 +13,7 @@ import (
 // Traffic enters Linux on lan0/wan0. No command connects the PCI ports to
 // each other. Linux remains the only owner of the primary firewall policy.
 type InlineHardware struct {
+	RotateWAN   bool        `json:"rotate_wan,omitempty"`
 	ReturnOnly  string      `json:"return_only,omitempty"`
 	Descriptors int         `json:"descriptors,omitempty"`
 	RSS         string      `json:"rss,omitempty"`
@@ -51,6 +52,9 @@ func (h *InlineHardware) validateResources() error {
 		return fmt.Errorf("неверная сторона для ответного трафика")
 	}
 	n := len(h.Workers)
+	if h.RotateWAN && n < 2 {
+		return fmt.Errorf("для смещения WAN нужны хотя бы два рабочих потока")
+	}
 	if n < 1 || n > 32 || h.queues() < n || h.queues() > 64 || h.queues()%n != 0 {
 		return fmt.Errorf("число RX-очередей должно быть кратно числу потоков и не превышать 64")
 	}
@@ -84,6 +88,9 @@ func (h *InlineHardware) rxPlan() []RXAssignment {
 		out[i] = RXAssignment{Worker: i, CPU: cpu}
 		for q := i; q < h.queues(); q += len(cpus) {
 			out[i].Queues = append(out[i].Queues, q)
+			if h.RotateWAN {
+				out[i].WANQueues = append(out[i].WANQueues, q-i+(i+len(cpus)-1)%len(cpus))
+			}
 		}
 	}
 	return out
@@ -158,9 +165,13 @@ func (c Config) fabricPlan() (Plan, error) {
 		p.Commands = append(p.Commands, "set interface l2 xconnect "+host+" "+p.Ports[i], "set interface l2 xconnect "+p.Ports[i]+" "+host)
 		p.Bindings = append(p.Bindings, step)
 	}
-	for _, port := range p.Ports {
+	for side, port := range p.Ports {
 		for _, assignment := range p.RX {
-			for _, queue := range assignment.Queues {
+			queues := assignment.Queues
+			if side == 1 && h.RotateWAN {
+				queues = assignment.WANQueues
+			}
+			for _, queue := range queues {
 				p.Commands = append(p.Commands, fmt.Sprintf("set interface rx-placement %s queue %d worker %d", port, queue, assignment.Worker))
 			}
 		}

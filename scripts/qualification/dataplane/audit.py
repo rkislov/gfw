@@ -231,13 +231,22 @@ def verify():
         if "comment" in rule:
             counts[rule["comment"]] = next(x["counter"]["packets"] for x in rule["expr"] if "counter" in x)
     print("independent counters", counts)
-    if ACL in (5000,20000,50000):
-        sent = {}
+    if ACL:
+        sent, tcp = {}, {}
         for side in ("lan", "wan"):
             state = json.loads(subprocess.check_output([
                 "ip", "netns", "exec", side, "nft", "-j", "list", "table", "inet", "audit_source"]))
             sent[side], = [expr["counter"]["packets"] for entry in state["nftables"]
                            for expr in entry.get("rule", {}).get("expr", []) if "counter" in expr]
+            ns = [] if os.environ["GFW_PATH"] == "linux" else ["ip", "netns", "exec", "fabric"]
+            link = json.loads(subprocess.check_output(
+                ns + ["nft", "-j", "list", "table", "netdev", "witness_" + side]))
+            probes = {rule["comment"]: expr["counter"]["packets"]
+                      for item in link["nftables"] if (rule := item.get("rule"))
+                      for expr in rule["expr"] if "counter" in expr}
+            tcp[side] = probes["client" if side == "lan" else "server"]
+        print("TCP at origin", tcp)
+        assert tcp == {"lan": counts["stream"] + counts["web"], "wan": counts["replies"] - COUNT}
         print("UDP at origin", sent)
         assert sent == {"lan": PRIMARY + SCALE + COUNT + 2, "wan": COUNT}
         assert sent["lan"] == counts["primary"] + counts["scale"] + counts["echo"] + counts["denied"]

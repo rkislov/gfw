@@ -484,6 +484,17 @@ func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, 
 		}
 		defer staged.cleanup()
 	}
+	// A packet segment and the VPP worker files can sync concurrently.
+	// Only publication and FIFO cursor allocation need the SQLite writer.
+	var prepared string
+	if c.workerWAL && batch[0].Kind == "packet" && written >= 512 {
+		path, err := c.preparePacket(ctx, blocks)
+		if err != nil {
+			return err
+		}
+		prepared = path
+		defer os.Remove(path)
+	}
 	var payloadBytes int64
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -569,7 +580,7 @@ func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, 
 				c.discardOrphan(tail)
 			}
 		}()
-		if err = c.stageFile(ctx, tx, blocks, tail); err != nil {
+		if err = c.stageFile(ctx, tx, blocks, tail, prepared); err != nil {
 			return err
 		}
 	}

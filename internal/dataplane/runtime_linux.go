@@ -51,6 +51,9 @@ func checkLinks(ctx context.Context, c Config) error {
 		if e := a.checkFabric(c); e != nil {
 			return e
 		}
+		if e := checkReturnMode(ctx, c.Inline.ReturnOnly); e != nil {
+			return e
+		}
 		if e := fabricGuard(ctx); e != nil {
 			return e
 		}

@@ -94,6 +94,10 @@ func (c *ClickHouse) requestLimited(ctx context.Context, query string, data io.R
 }
 
 func (c *ClickHouse) post(ctx context.Context, query string, data io.Reader, params url.Values, limit int64, contentType string) ([]byte, error) {
+	return c.postSized(ctx, query, data, params, limit, contentType, 0)
+}
+
+func (c *ClickHouse) postSized(ctx context.Context, query string, data io.Reader, params url.Values, limit int64, contentType string, reserve int) ([]byte, error) {
 	if params == nil {
 		params = url.Values{}
 	}
@@ -109,6 +113,9 @@ func (c *ClickHouse) post(ctx context.Context, query string, data io.Reader, par
 		req.SetBasicAuth(c.destination.User, c.destination.Password)
 	}
 	req.Header.Set("Content-Type", contentType)
+	if reserve > 0 {
+		req.Header.Set("Accept-Encoding", "identity")
+	}
 	response, err := c.client.Do(req)
 	if err != nil {
 		return nil, errors.New("Не удалось подключиться к ClickHouse")
@@ -120,7 +127,14 @@ func (c *ClickHouse) post(ctx context.Context, query string, data io.Reader, par
 		}
 		return nil, fmt.Errorf("ClickHouse вернул HTTP %d", response.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	var body []byte
+	if reserve > 0 && int64(reserve) <= limit {
+		buf := bytes.NewBuffer(make([]byte, 0, reserve+bytes.MinRead))
+		_, err = buf.ReadFrom(io.LimitReader(response.Body, limit+1))
+		body = buf.Bytes()
+	} else {
+		body, err = io.ReadAll(io.LimitReader(response.Body, limit+1))
+	}
 	if err != nil || int64(len(body)) > limit {
 		return nil, errors.New("Ответ ClickHouse неполный или слишком большой")
 	}

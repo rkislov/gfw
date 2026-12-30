@@ -5,7 +5,7 @@ cd "$(dirname "$0")/../../.."
 out=${1:?Specify a new output directory}
 mkdir "$out"
 export GFW_MULTI_WORKER=1 GFW_PACKET_MIX=1
-unset GFW_ACL_SIZE
+unset GFW_ACL_SIZE GFW_AUDIT_OUTAGE_SECONDS GFW_AUDIT_RATE_MATRIX GFW_AUDIT_COMPRESS_TIME GFW_AUDIT_CONTINUOUS GFW_HANDOFF_ONLY GFW_HOT_RECOVERY GFW_STREAM_SECONDS
 q=scripts/qualification/dataplane
 start=$SECONDS
 i=0
