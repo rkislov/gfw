@@ -156,3 +156,19 @@ button:hover,select:hover{border-color:var(--teal);color:var(--teal);background:
 .preview .links{gap:12px 20px}
 @media(max-width:980px){.preview{grid-template-columns:1fr;gap:26px}}
 @media(max-width:600px){.preview-files{padding:18px}.preview-files li{display:block}.preview-files li div{margin-top:5px}.preview-files li a{font-size:14px}}
+
+.topics{padding-bottom:0}
+.lesson{padding:42px 0 56px}
+.lesson h1{max-width:920px;font-size:clamp(34px,5vw,60px);text-wrap:balance}
+.lesson p{max-width:740px;font-size:19px;color:#d6e5f0}
+.reading{max-width:800px;font-size:18px;line-height:1.75;padding-bottom:64px;overflow-wrap:anywhere}
+.reading h2{margin:2em 0 .6em;font-size:clamp(26px,3vw,34px)}
+.reading p,.reading li{margin-bottom:1em}
+.reading ol,.reading ul{padding-left:1.5em}
+.reading li::marker{font-weight:bold;color:var(--teal)}
+.reading code{background:#edf5f7;padding:.12em .25em;border-radius:4px;font-size:.92em}
+.reading a:not(.button){color:var(--teal);text-decoration:underline;text-underline-offset:4px}
+.reading a:hover{color:var(--ink)}
+.reading figure,.related{margin:28px 0}
+.reading img{display:block;width:100%;height:auto}
+.related{display:grid;gap:12px}

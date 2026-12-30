@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Настройка WireGuard в GFW</title>
+<meta name="description" content="Как подключить устройство к VPN через мастер WireGuard, выбрать маршруты IPv4 и проверить, что трафик проходит через туннель.">
+<link rel="canonical" href="https://rkislov.github.io/gfw/wireguard/">
+<link rel="sitemap" type="application/xml" href="../sitemap.xml">
+<meta property="og:locale" content="ru_RU">
+<meta property="og:type" content="article">
+<meta property="og:title" content="Настройка WireGuard в GFW">
+<meta property="og:description" content="Как подключить устройство к VPN через мастер WireGuard, выбрать маршруты IPv4 и проверить, что трафик проходит через туннель.">
+<meta property="og:url" content="https://rkislov.github.io/gfw/wireguard/">
+<meta property="og:image" content="https://rkislov.github.io/gfw/img/wireguard-volume.png">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  "name": "Настройка WireGuard в GFW",
+  "url": "https://rkislov.github.io/gfw/wireguard/",
+  "description": "Как подключить устройство к VPN через мастер WireGuard, выбрать маршруты IPv4 и проверить, что трафик проходит через туннель.",
+  "image": "https://rkislov.github.io/gfw/img/wireguard-volume.png",
+  "headline": "Настройка WireGuard в GFW",
+  "inLanguage": "ru",
+  "author": {
+    "@type": "Person",
+    "name": "Роман Кислов"
+  }
+}</script>
+<link rel="icon" href="../img/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../site.css?v=227-202-1">
+</head>
+<body>
+<div class="top">
+<header class="wrap"><a class="brand" href="../"><img src="../img/mark.svg" width="32" height="36" alt="">GFW</a>
+<nav aria-label="Основное меню"><a href="../#download">Скачать</a><a href="../#panel">Интерфейс</a><a href="../#plugins">Плагины</a><a href="../#guide">Документация</a></nav>
+<a class="repo" href="https://github.com/rkislov/gfw">GitHub <span aria-hidden="true">↗</span></a>
+</header>
+<div class="wrap lesson">
+<a class="label" href="../#topics">← GFW · Практические руководства</a>
+<h1>Настройка WireGuard в GFW</h1>
+<p>Как подключить устройство к VPN через мастер WireGuard, выбрать маршруты IPv4 и проверить, что трафик проходит через туннель.</p>
+</div></div>
+<main class="wrap reading">
+<h2>Что направить через VPN</h2>
+<p>Для доступа к офисным ресурсам укажите только нужные подсети. Например, если сервер находится в сети <code>192.168.40.0/24</code>, проверьте, что такая же сеть не используется дома у клиента. При совпадении адресов запрос может уйти в домашнюю сеть.</p>
+<p>Пункт «Весь трафик IPv4» добавляет маршрут <code>0.0.0.0/0</code>. Он не охватывает IPv6. Для выхода в интернет через шлюз отдельно проверьте правила транзита и <a href="../nftables-nat/">исходящий NAT</a>.</p>
+<h2>Как добавить устройство</h2>
+<ol><li>В панели откройте «VPN → WireGuard → Подключить устройство». Укажите имя устройства, маршруты и внешний адрес сервера.</li>
+<li>Для первого туннеля мастер предлагает <code>wg0</code>, адрес <code>10.50.0.1/24</code> и порт UDP 51820. Проверьте, свободны ли порт и подсеть. Мастер подберёт клиенту отдельный адрес с маской /32.</li>
+<li>Сохраните черновик, примените настройки и подтвердите доступ к панели. Назначьте пир одному пользователю. Профиль для импорта в клиент он получит в личном кабинете.</li></ol>
+<h2>Туннель подключён, но сервер недоступен</h2>
+<p>Обратитесь к серверу по IP и проверьте время последнего обмена ключами (handshake) и счётчики приёма и передачи. Если обмена нет, сверьте внешний адрес и UDP-порт. Если обмен есть, проверьте маршрут клиента, правила между VPN и LAN и путь ответа к адресу пира. Если по IP сервер доступен, а по имени нет, проверьте настройки DNS клиента.</p>
+<figure><a href="../img/wireguard-volume.png"><img src="../img/wireguard-volume.png" width="1540" height="1000" alt="Приём и передача данных по каждому пиру WireGuard в GFW" loading="lazy"></a>
+<figcaption>Приём и передача данных по каждому пиру WireGuard в GFW · Демонстрационные данные</figcaption></figure>
+<a href="https://github.com/rkislov/gfw/blob/v0.22.7/docs/wireguard">Параметры туннелей и пиров ↗</a>
+<h2>Другие руководства</h2>
+<div class="related"><a href="../install/">Установка GFW на ALT Linux и Ubuntu →</a><a href="../nftables-nat/">Правила nftables и NAT в веб-панели GFW →</a></div>
+<a class="button" href="../#download">Скачать GFW ↓</a>
+</main>
+<footer><div class="wrap"><a href="../sitemap.xml">Карта сайта XML</a><span>GFW · Кислов Роман Сергеевич</span><a href="https://github.com/rkislov/gfw/blob/main/LICENSE">Apache 2.0</a><a href="https://github.com/rkislov/gfw/issues">Сообщить о проблеме ↗</a></div></footer>
+</body></html>

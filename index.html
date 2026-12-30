@@ -3,11 +3,40 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>GFW — межсетевой экран для Linux</title>
-<meta name="description" content="Межсетевой экран GFW для ALT Linux и Ubuntu. Стабильный выпуск 0.22.7 и предварительная версия dev.202 с обновлением правил без разрыва очереди при сохранении структуры цепочек и сверкой пакетов в ClickHouse.">
+<title>GFW — межсетевой экран для Linux с веб-панелью</title>
+<meta name="description" content="Управляйте nftables, NAT и VPN из браузера. Скачайте GFW с открытым исходным кодом для ALT Linux и Ubuntu, посмотрите интерфейс и руководства по настройке.">
+<link rel="canonical" href="https://rkislov.github.io/gfw/">
+<link rel="sitemap" type="application/xml" href="sitemap.xml">
+<meta property="og:locale" content="ru_RU">
+<meta property="og:type" content="website">
+<meta property="og:title" content="GFW — межсетевой экран для Linux с веб-панелью">
+<meta property="og:description" content="Управляйте nftables, NAT и VPN из браузера. Скачайте GFW с открытым исходным кодом для ALT Linux и Ubuntu, посмотрите интерфейс и руководства по настройке.">
+<meta property="og:url" content="https://rkislov.github.io/gfw/">
+<meta property="og:image" content="https://rkislov.github.io/gfw/img/firewall.png">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "GFW",
+  "url": "https://rkislov.github.io/gfw/",
+  "description": "Управляйте nftables, NAT и VPN из браузера. Скачайте GFW с открытым исходным кодом для ALT Linux и Ubuntu, посмотрите интерфейс и руководства по настройке.",
+  "image": "https://rkislov.github.io/gfw/img/firewall.png",
+  "operatingSystem": [
+    "ALT Linux",
+    "Ubuntu"
+  ],
+  "applicationCategory": "SecurityApplication",
+  "license": "https://github.com/rkislov/gfw/blob/main/LICENSE",
+  "downloadUrl": "https://rkislov.github.io/gfw/#download",
+  "offers": {
+    "@type": "Offer",
+    "price": "0",
+    "priceCurrency": "RUB"
+  }
+}</script>
 <meta name="theme-color" content="#071827">
 <link rel="icon" href="img/mark.svg" type="image/svg+xml">
-<link rel="stylesheet" href="site.css?v=227-202">
+<link rel="stylesheet" href="site.css?v=227-202-1">
 <script defer src="site.js?v=227-202"></script>
 </head>
 <body>
@@ -19,7 +48,7 @@
 <main class="wrap intro">
 <div class="copy">
 <a class="label" href="https://github.com/rkislov/gfw/releases/tag/v0.22.7"><i></i> 0.22.7 <span>Стабильный выпуск ↗</span></a>
-<h1>Межсетевой экран<br>для <em>Linux</em></h1>
+<h1>Межсетевой экран <br>для <em>Linux</em></h1>
 <p>Настраивайте правила nftables, подключайте VPN и следите за трафиком в одной веб-панели. Если после изменения правил пропадёт доступ, агент вернёт подтверждённую конфигурацию.</p>
 <div class="actions"><a class="button" href="#download">Скачать 0.22.7 <span aria-hidden="true">↓</span></a><a class="secondary" href="#panel">Посмотреть интерфейс <span aria-hidden="true">→</span></a></div>
 <a class="preview-link" href="#preview">Предварительная версия dev.202 · Обновление правил, аудит VPP и графики ClickHouse ↓</a>
@@ -58,6 +87,12 @@
 <g stroke="#72f5da" fill="none" stroke-width="4" stroke-linejoin="round"><rect x="238" y="153" width="84" height="55" rx="5"/><path d="M239 171H321M239 190H321M266 153V171M294 153V171M280 171V190M266 190V208M294 190V208"/></g>
 <text fill="#d4fff8" x="281" y="252" font-size="25" letter-spacing="4" text-anchor="middle" font-family="Arial, sans-serif" font-weight="bold">GFW</text>
 </svg></main></div>
+<section class="wrap topics" id="topics"><p class="over">Практические руководства</p><h2>Настройка GFW</h2>
+<div class="guides">
+<a href="install/"><b>Установка GFW на ALT Linux и Ubuntu →</b>Как выбрать RPM или DEB для x86-64 и ARM64, запустить GFW на шлюзе и открыть веб-панель из локальной сети.</a>
+<a href="nftables-nat/"><b>Правила nftables и NAT в веб-панели GFW →</b>Как отличить исходящий NAT от проброса портов, проверить правила межсетевого экрана и найти изменения адресов в журнале GFW.</a>
+<a href="wireguard/"><b>Настройка WireGuard в GFW →</b>Как подключить устройство к VPN через мастер WireGuard, выбрать маршруты IPv4 и проверить, что трафик проходит через туннель.</a>
+</div></section>
 <section class="wrap view" id="panel">
 <p class="over">Панель администратора</p>
 <h2>Как устроен GFW</h2>
@@ -346,5 +381,5 @@ sha256sum --ignore-missing -c SHA256SUMS</code></pre>
 <a href="https://github.com/rkislov/gfw/blob/v0.22.7/docs/prometheus.md"><b>Prometheus и Grafana ↗</b>Экспорт метрик и готовый дашборд.</a>
 <a href="https://github.com/rkislov/gfw/releases/tag/v0.22.7-dev.45#настройка-geoip"><b>GeoIP ↗</b>Права доступа к сетям в ClickHouse.</a></div>
 </section>
-<footer><div class="wrap"><span>GFW · Кислов Роман Сергеевич</span><a href="https://github.com/rkislov/gfw/blob/main/LICENSE">Apache 2.0</a><a href="https://github.com/rkislov/gfw/issues">Сообщить о проблеме ↗</a></div></footer>
+<footer><div class="wrap"><a href="sitemap.xml">Карта сайта XML</a><span>GFW · Кислов Роман Сергеевич</span><a href="https://github.com/rkislov/gfw/blob/main/LICENSE">Apache 2.0</a><a href="https://github.com/rkislov/gfw/issues">Сообщить о проблеме ↗</a></div></footer>
 </body></html>

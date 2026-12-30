@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Правила nftables и NAT в веб-панели GFW</title>
+<meta name="description" content="Как отличить исходящий NAT от проброса портов, проверить правила межсетевого экрана и найти изменения адресов в журнале GFW.">
+<link rel="canonical" href="https://rkislov.github.io/gfw/nftables-nat/">
+<link rel="sitemap" type="application/xml" href="../sitemap.xml">
+<meta property="og:locale" content="ru_RU">
+<meta property="og:type" content="article">
+<meta property="og:title" content="Правила nftables и NAT в веб-панели GFW">
+<meta property="og:description" content="Как отличить исходящий NAT от проброса портов, проверить правила межсетевого экрана и найти изменения адресов в журнале GFW.">
+<meta property="og:url" content="https://rkislov.github.io/gfw/nftables-nat/">
+<meta property="og:image" content="https://rkislov.github.io/gfw/img/traffic-nat.png">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  "name": "Правила nftables и NAT в веб-панели GFW",
+  "url": "https://rkislov.github.io/gfw/nftables-nat/",
+  "description": "Как отличить исходящий NAT от проброса портов, проверить правила межсетевого экрана и найти изменения адресов в журнале GFW.",
+  "image": "https://rkislov.github.io/gfw/img/traffic-nat.png",
+  "headline": "Правила nftables и NAT в веб-панели GFW",
+  "inLanguage": "ru",
+  "author": {
+    "@type": "Person",
+    "name": "Роман Кислов"
+  }
+}</script>
+<link rel="icon" href="../img/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../site.css?v=227-202-1">
+</head>
+<body>
+<div class="top">
+<header class="wrap"><a class="brand" href="../"><img src="../img/mark.svg" width="32" height="36" alt="">GFW</a>
+<nav aria-label="Основное меню"><a href="../#download">Скачать</a><a href="../#panel">Интерфейс</a><a href="../#plugins">Плагины</a><a href="../#guide">Документация</a></nav>
+<a class="repo" href="https://github.com/rkislov/gfw">GitHub <span aria-hidden="true">↗</span></a>
+</header>
+<div class="wrap lesson">
+<a class="label" href="../#topics">← GFW · Практические руководства</a>
+<h1>Правила nftables и NAT в веб-панели GFW</h1>
+<p>Как отличить исходящий NAT от проброса портов, проверить правила межсетевого экрана и найти изменения адресов в журнале GFW.</p>
+</div></div>
+<main class="wrap reading">
+<h2>Как выбрать правило</h2>
+<p>Сначала определите, кто начинает соединение и какой адрес должен измениться. Фильтрация отвечает за разрешение трафика, а NAT меняет адрес или порт. Проверяйте обе части политики.</p>
+<ul><li><strong>Выход из LAN в интернет.</strong> Если клиент должен выходить под адресом шлюза, откройте исходящий NAT. Для заданного адреса источника подходит SNAT, для меняющегося адреса внешнего интерфейса — Masquerade.</li>
+<li><strong>Проброс порта на внутренний сервер.</strong> DNAT меняет назначение. Сопоставьте внешний адрес и порт с адресом и портом сервиса в LAN. Проверьте протокол и список разрешённых источников в правилах транзита.</li></ul>
+<h2>Как проверить изменения до подтверждения</h2>
+<p>Сохраните черновик, проверьте порядок правил и примените политику. Пока идёт отсчёт, повторно откройте панель из LAN и создайте новое соединение с нужным сервисом со стороны клиента. Подтверждайте изменения после проверки доступа. Если связь с панелью потеряна, дождитесь автоматического отката.</p>
+<h2>Как найти срабатывание NAT</h2>
+<ol><li>Рядом с правилом исходящего NAT или проброса нажмите «Срабатывания NAT». GFW откроет журнал с фильтром по идентификатору правила.</li>
+<li>Сравните адреса и порты по обе стороны стрелки. Для SNAT смотрите источник, для DNAT — назначение.</li>
+<li>Если адрес изменился верно, но ответа нет, проверьте доступность самого сервиса и обратный маршрут. Для <a href="../wireguard/">клиента WireGuard</a> проверьте также, входит ли адрес сервиса в маршруты туннеля.</li></ol>
+<figure><a href="../img/traffic-nat.png"><img src="../img/traffic-nat.png" width="1540" height="1000" alt="Журнал GFW с адресами и портами до и после SNAT и DNAT" loading="lazy"></a>
+<figcaption>Журнал GFW с адресами и портами до и после SNAT и DNAT · Демонстрационные данные</figcaption></figure>
+<a href="https://github.com/rkislov/gfw/blob/v0.22.7/docs/traffic#как-найти-nat">Фильтры журнала NAT ↗</a>
+<h2>Другие руководства</h2>
+<div class="related"><a href="../install/">Установка GFW на ALT Linux и Ubuntu →</a><a href="../wireguard/">Настройка WireGuard в GFW →</a></div>
+<a class="button" href="../#download">Скачать GFW ↓</a>
+</main>
+<footer><div class="wrap"><a href="../sitemap.xml">Карта сайта XML</a><span>GFW · Кислов Роман Сергеевич</span><a href="https://github.com/rkislov/gfw/blob/main/LICENSE">Apache 2.0</a><a href="https://github.com/rkislov/gfw/issues">Сообщить о проблеме ↗</a></div></footer>
+</body></html>

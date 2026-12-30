@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Установка GFW на ALT Linux и Ubuntu</title>
+<meta name="description" content="Как выбрать RPM или DEB для x86-64 и ARM64, запустить GFW на шлюзе и открыть веб-панель из локальной сети.">
+<link rel="canonical" href="https://rkislov.github.io/gfw/install/">
+<link rel="sitemap" type="application/xml" href="../sitemap.xml">
+<meta property="og:locale" content="ru_RU">
+<meta property="og:type" content="article">
+<meta property="og:title" content="Установка GFW на ALT Linux и Ubuntu">
+<meta property="og:description" content="Как выбрать RPM или DEB для x86-64 и ARM64, запустить GFW на шлюзе и открыть веб-панель из локальной сети.">
+<meta property="og:url" content="https://rkislov.github.io/gfw/install/">
+<meta property="og:image" content="https://rkislov.github.io/gfw/img/wizard.png">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  "name": "Установка GFW на ALT Linux и Ubuntu",
+  "url": "https://rkislov.github.io/gfw/install/",
+  "description": "Как выбрать RPM или DEB для x86-64 и ARM64, запустить GFW на шлюзе и открыть веб-панель из локальной сети.",
+  "image": "https://rkislov.github.io/gfw/img/wizard.png",
+  "headline": "Установка GFW на ALT Linux и Ubuntu",
+  "inLanguage": "ru",
+  "author": {
+    "@type": "Person",
+    "name": "Роман Кислов"
+  }
+}</script>
+<link rel="icon" href="../img/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../site.css?v=227-202-1">
+</head>
+<body>
+<div class="top">
+<header class="wrap"><a class="brand" href="../"><img src="../img/mark.svg" width="32" height="36" alt="">GFW</a>
+<nav aria-label="Основное меню"><a href="../#download">Скачать</a><a href="../#panel">Интерфейс</a><a href="../#plugins">Плагины</a><a href="../#guide">Документация</a></nav>
+<a class="repo" href="https://github.com/rkislov/gfw">GitHub <span aria-hidden="true">↗</span></a>
+</header>
+<div class="wrap lesson">
+<a class="label" href="../#topics">← GFW · Практические руководства</a>
+<h1>Установка GFW на ALT Linux и Ubuntu</h1>
+<p>Как выбрать RPM или DEB для x86-64 и ARM64, запустить GFW на шлюзе и открыть веб-панель из локальной сети.</p>
+</div></div>
+<main class="wrap reading">
+<h2>Какой пакет скачать</h2>
+<p>На шлюзе выполните <code>uname -m</code> и проверьте версию системы в <code>/etc/os-release</code>. Для <code>x86_64</code> выбирайте x86-64, для <code>aarch64</code> — ARM64.</p>
+<ul><li><strong>ALT Linux p10 или p11.</strong> Скачайте RPM именно для своей ветки ALT. В имени файла указаны ветка и архитектура.</li>
+<li><strong>Ubuntu 26.04 LTS.</strong> Выберите DEB с обозначением amd64 для x86-64 или arm64 для ARM64. Для зависимостей нужен репозиторий universe.</li></ul>
+<p>В пакет входят контроллер, агент и веб-панель. Отдельный веб-сервер для панели не нужен.</p>
+<h2>Как запустить панель</h2>
+<ol><li>Задайте статический IPv4 на интерфейсе управления в локальной сети. Узнать имя и адрес интерфейса можно командой <code>ip -br -4 addr</code>.</li>
+<li>В разделе <a href="../#download">загрузки GFW</a> выберите систему и архитектуру. Перед установкой <a href="https://github.com/rkislov/gfw/blob/v0.22.7/docs/updates.md">проверьте подпись и контрольную сумму</a>. Установите локальный файл через apt-get на ALT или apt на Ubuntu по <a href="https://github.com/rkislov/gfw/blob/v0.22.7/docs/single-package.md#установка">инструкции для вашей системы</a>.</li>
+<li>От имени root выполните <code>gfw-setup br-lan</code>, заменив <code>br-lan</code> на имя своего интерфейса управления. Команда запускает службы и создаёт первоначальный сертификат.</li>
+<li>С компьютера в LAN откройте <code>https://&lt;IP шлюза&gt;:8443</code>. При первом входе смените пароль администратора. Для дальнейшей работы установите доверенный сертификат.</li></ol>
+<h2>Когда начнут действовать правила</h2>
+<p>Первый запуск сам по себе не применяет политику фильтрации. В мастере проверьте назначения LAN и WAN, сохраните черновик и перейдите к <a href="../nftables-nat/">проверке правил nftables и NAT</a>.</p>
+<figure><a href="../img/wizard.png"><img src="../img/wizard.png" width="1540" height="1000" alt="Мастер подключения GFW с выбором внешнего канала и локальной сети" loading="lazy"></a>
+<figcaption>Мастер подключения GFW с выбором внешнего канала и локальной сети · Демонстрационные данные</figcaption></figure>
+<a href="https://github.com/rkislov/gfw/blob/v0.22.7/docs/single-package">Установка и обновление пакета ↗</a>
+<h2>Другие руководства</h2>
+<div class="related"><a href="../nftables-nat/">Правила nftables и NAT в веб-панели GFW →</a><a href="../wireguard/">Настройка WireGuard в GFW →</a></div>
+<a class="button" href="../#download">Скачать GFW ↓</a>
+</main>
+<footer><div class="wrap"><a href="../sitemap.xml">Карта сайта XML</a><span>GFW · Кислов Роман Сергеевич</span><a href="https://github.com/rkislov/gfw/blob/main/LICENSE">Apache 2.0</a><a href="https://github.com/rkislov/gfw/issues">Сообщить о проблеме ↗</a></div></footer>
+</body></html>
