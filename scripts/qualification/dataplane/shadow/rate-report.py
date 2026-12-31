@@ -168,7 +168,7 @@ def source_evidence(source, stages):
               f"ответы в окне {f['live_mbps']}, с ожиданием {f['rx_mbps']} Мбит/с.")
 
 
-def audit_interval(samples, controls=0):
+def audit_interval(samples, controls=0, total=None):
     """Longest continuous interval with new VPP rows on every poll.
 
     Compare cumulative counters on the same collector clock. Exclude
@@ -182,11 +182,26 @@ def audit_interval(samples, controls=0):
             continue
         if not 0 <= cur["confirmed"] <= cur["rows"]:
             raise ValueError("неверные счётчики подтверждения аудита")
+        # A poll at either boundary can include the quiet period before
+        # the first packet or the drain after the last packet. In a real
+        # run we know both boundaries from the exact final reconciliation.
+        if total is not None:
+            if cur["rows"] > total:
+                raise ValueError("счётчик аудита превышает итоговое число строк")
+            if cur["rows"] in (controls, total):
+                start = prev = None
+                continue
         if prev:
             ms = cur["elapsed_ms"]-prev["elapsed_ms"]
             if ms < 0 or cur["rows"] < prev["rows"] or cur["confirmed"] < prev["confirmed"]:
                 raise ValueError("сброс счётчиков аудита")
-            if cur["rows"] == prev["rows"] or not 0 < ms <= 3000:
+            # The sampler and collector have independent clocks. Seeing
+            # the same snapshot twice is not a new idle collector poll.
+            if ms == 0:
+                if cur["rows"] != prev["rows"] or cur["confirmed"] != prev["confirmed"]:
+                    raise ValueError("разные счётчики за один момент времени")
+                continue
+            if cur["rows"] == prev["rows"] or ms > 3000:
                 start = cur
             elapsed = cur["elapsed_ms"]-start["elapsed_ms"]
             if elapsed >= 5000 and (not longest or elapsed > longest[0]):
@@ -244,7 +259,7 @@ def telemetry(text, trials, returned, confirmed, native=False, remote=False):
         raise ValueError("отсутствует финальное подтверждение очереди")
     if native:
         # Native ACL, deny and HTTP controls all run before the DNS load.
-        interval = audit_interval(samples, confirmed-2*sum(count for _, count in trials))
+        interval = audit_interval(samples, confirmed-2*sum(count for _, count in trials), confirmed)
         if interval:
             elapsed, arrived, acked = interval
             print(f"Аудит за {elapsed/1000:.2f} с непрерывного поступления по выборке. "
@@ -508,6 +523,14 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
         if reference is not None and (not native or "GFW HTTP evidence=" not in text):
             raise ValueError("для эталона требуется захват HTTP в собственном движке")
         if native:
+            if "ClickHouse cores=4,5,7" in text or "Linux ClickHouse " in text:
+                check(re.findall(r"^ClickHouse cores=(.*)$", text, re.M) == ["4,5,7"] and
+                      re.findall(r"^Linux ClickHouse cpuset=(.*)$", text, re.M) == ["4-5,7"],
+                      "не подтверждена маска CPU ClickHouse")
+                print("Linux разрешил ClickHouse выполнять задачи на CPU 4, 5 и 7.")
+                if "Linux ClickHouse shares=" in text:
+                    weight = int(one(r"^Linux ClickHouse shares=128 weight=([1-9][0-9]?)$"))
+                    print(f"Относительный вес группы ClickHouse в Linux {weight}.")
             native_tx_counters(text, lan, wan, passed)
             captured = "GFW HTTP evidence=" in text or "HTTP receipts " in text or "capture_loss=" in text
             if captured or re.search(r'^(?:GFW (?:MPM|IOC|regex|HTTP) |\{"active":)', text, re.M):
@@ -555,7 +578,9 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
                     check(f"GFW shadow {side} sid {sid} action drop hits {int(i==j)}" in text.splitlines(),
                           f"не совпали срабатывания {side} SID {sid}")
             buffers = re.findall(r"^GFW buffer worker (\d+) queued 0 sent (\d+) acked (\d+) batches (\d+) high-water (\d+)$", text, re.M)
-            direct = "GFW WAL backend=VPP encoding=RowBinary upload=sendfile" in text.splitlines()
+            formats = re.findall(r"^GFW WAL backend=VPP encoding=(RowBinary|Native) upload=sendfile$", text, re.M)
+            direct = "GFW WAL backend=VPP " in text
+            check(len(formats) == int(direct), "неизвестный или повторный формат WAL")
             snapshots = re.findall(r"^\s*native_wal_linux_test.go:\d+: GFW direct (.*)$", text, re.M)
             check(direct == bool(snapshots), "не совпадает режим прямой записи")
             if direct:
@@ -585,7 +610,7 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
                         print(f"Подготовлено {reserved} байт WAL за {prep/1e6:.3f} с, "
                               f"блоков с обычным выделением после отказа ядра {fallback}. "
                               f"Полная запись сегментов {freeze/1e6:.3f} с.")
-                    print(f"RowBinary {size} байт. Суммарно по потокам в секундах "
+                    print(f"{formats[0]} {size} байт. Суммарно по потокам в секундах "
                           f"кодирование {encode/1e6:.3f}, синхронизация {sync/1e6:.3f}, "
                           f"вставка {upload/1e6:.3f}, чтение {readback/1e6:.3f}.")
             if buffers or "native VPP buffer" in text or direct:

@@ -60,6 +60,80 @@ static void disk_stall(const u8 rows[512],u64 *times) {
   free(q);gw.at=NULL;
   puts("WAL blocked disk retained=2 durable_after_resume=2 duplicate_insert=0");
 }
+// Build two independent SELECT blocks, split the wire into single bytes
+// and exercise both null-map and numeric portions of each Nullable field.
+static void fragmented(const u8 *rows,const u64 *at) {
+  u8 wal[GW_SCHEMA_LIMIT+2*GW_ROW_LIMIT], wire[2*(GW_SCHEMA_LIMIT+GW_ROW_LIMIT)];
+  u8 *p=gw_native_write(wal,rows,at,2,9,gw.run);
+  assert(p);
+  gw_header h={.bytes=p-wal,.count=2};
+  p=gw_native_write(wire,rows,at,1,9,gw.run);
+  assert(p);
+  size_t first=p-wire;
+  p=gw_native_write(p,rows+256,at+1,1,10,gw.run);
+  assert(p);
+  gw_compare v;
+  assert(gw_native_open(&v,&h,wal));
+  for (size_t i=0;i<(size_t)(p-wire);i++) {
+    assert(v.done<2 && gw_native_feed(&v,wire+i,1));
+  }
+  assert(v.done==2 && !v.phase && !gw_native_feed(&v,wire,1));
+  assert(gw_native_open(&v,&h,wal) && !gw_native_feed(&v,wire+first,p-wire-first));
+  for (u8 *b=wire;b<p;b++) {
+    *b^=1;
+    assert(gw_native_open(&v,&h,wal));
+    assert(!gw_native_feed(&v,wire,p-wire) || v.done!=2);
+    *b^=1;
+  }
+  h.bytes--;
+  assert(!gw_native_open(&v,&h,wal));
+  h.bytes++;
+  u8 overlong[]={GW_COLUMNS,128,128,128,1};
+  assert(gw_native_open(&v,&h,wal) && !gw_native_feed(&v,overlong,sizeof overlong));
+  puts("Native wire one-byte fragments=ok split=ok every byte mutation=held");
+}
+
+static void mixed(u8 *rows,u64 *times) {
+  char name[64];
+  strcpy(gw.run,"abcdef0123456789abcdef0123456789");
+  u64 sent=gw.inserted,recovered=gw.recovered;
+  u64 reverse[2]={times[1],times[0]};
+  rows[256+2]=6;
+  rows[256+42]=1; rows[256+46]=4;
+  rows[256+128]=3; rows[256+129]=10;
+  fragmented(rows,reverse);
+  pid_t child=fork();
+  assert(child>=0);
+  if (!child) {
+    gw.native_format=1;
+    assert(gw_freeze(rows,reverse,2,9,name));
+    int f=openat(gw.dir,name,O_RDONLY);
+    gw_header h;
+    assert(f>=0 && read(f,&h,sizeof h)==sizeof h && h.flags==GW_NATIVE_BLOCK);
+    assert(gw_http(f,&h,NULL,GW_INSERT)==GW_MATCH);
+    close(f);
+    assert(gw_freeze(rows,times,2,11,name));
+    gw.native_format=0;
+    assert(gw_freeze(rows,times,2,13,name));
+    kill(getpid(),SIGKILL);
+    _exit(1);
+  }
+  int status;
+  assert(waitpid(child,&status,0)==child && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+  assert(gw_recover() && gw.recovered==recovered+6 && gw.inserted==sent+4);
+  // Re-read both directions across formats with the same IDs and values.
+  assert(gw_freeze(rows,reverse,2,9,name) && gw_deliver(name,1)==2);
+  gw.native_format=1;
+  assert(gw_freeze(rows,times,2,13,name) && gw_deliver(name,1)==2);
+  rows[6]=2;
+  assert(gw_freeze(rows,times,2,11,name) && !gw_deliver(name,1));
+  assert(!unlinkat(gw.dir,name,0) && gw.inserted==sent+4);
+  rows[6]=1;
+  rows[128]=6;
+  assert(!gw_freeze(rows,times,2,15,name));
+  rows[128]=0;
+  puts("WAL mixed SIGKILL recovered=6 already_present=2 replay_insert=4 cross-format=ok mismatch=held");
+}
 int main(void) {
   assert(getenv("GFW_AUDIT_LAB") && !strcmp(getenv("GFW_AUDIT_LAB"),"isolated"));
   assert(!mkdir(GW_DIR,0700));
@@ -127,7 +201,7 @@ int main(void) {
   assert(encoded[pos]==(128|(188&127)) && encoded[pos+1]==1);
   assert(!memcmp(encoded+pos+2,"||aaa",5));
   assert(!close(large) && !unlinkat(gw.dir,name,0));
-  free(at);free(bulk);
+
   puts("WAL mapped rows=65536 growth=ok long_flow=ok");
   // A different verdict for an existing ID must never be accepted or resent.
   rows[6]=2;
@@ -158,5 +232,12 @@ int main(void) {
   assert(!gw_deliver(name,1) && gw.inserted==8);
   assert(!faccessat(gw.dir,name,F_OK,0));
   puts("WAL SIGKILL recovered=4 already_present=2 replay_insert=2 mismatch=held corrupt=held");
+  assert(!unlinkat(gw.dir,name,0));
+  mixed(rows,times);
+  assert(gw_freeze(bulk,at,BULK,1000,name) && gw_deliver(name,0)==BULK);
+  gw.native_format=0;
+  assert(gw_freeze(bulk,at,BULK,1000,name) && gw_deliver(name,1)==BULK);
+  free(at);free(bulk);
+  puts("Native bulk rows=65536 long labels cross-checked against RowBinary");
   return 0;
 }

@@ -4,7 +4,7 @@
 set -euo pipefail
 stage=${1:?usage: run-wal.sh /absolute/path/to/stage}
 [[ ${GFW_AUDIT_LAB:-} == isolated && $stage == /* && $stage != / && $stage != *:* ]]
-for path in gfw_wal_native.h wal-test.c ddl.sql; do
+for path in gfw_wal_native.h gfw_wal_columns.h wal-test.c ddl.sql; do
   [[ -f $stage/$path && -s $stage/$path ]]
 done
 db=$(podman run -d --rm --network none --pull=never --memory=2g --cpuset-cpus=4,5 \
@@ -21,9 +21,9 @@ podman run --rm --network "container:$db" --pull=never --memory=1g --cpuset-cpus
   -e GFW_AUDIT_LAB=isolated -v "$stage:/lab:ro" -w /lab --entrypoint bash \
   localhost/gfw-vpp:202nft -euc '
     cc -std=gnu11 -O3 -Wall -o /tmp/wal-test wal-test.c -pthread -ldl -lvppinfra
-    timeout 90 /tmp/wal-test
+    timeout 90 stdbuf -oL /tmp/wal-test
   '
 rows=$(sql "SELECT count(),uniqExact(event_id),countIf(action='drop'),countIf(direction='wan')
  FROM gfw_traffic_v1")
 printf 'WAL rows, unique, drop, wan\t%s\n' "$rows"
-[[ $rows == $'10\t10\t5\t5' ]]
+[[ $rows == $'65552\t65552\t8\t65544' ]]

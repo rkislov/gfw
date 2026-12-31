@@ -95,6 +95,7 @@ for integration in dpdk vpp qemu-guest-agent open-vm-tools nut ndpi frr sd-wan; 
         printf '  - src: ./deploy/vpp/gfw_l7.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_l7.h\n' >> "$gfw_stage/$integration.yaml"
         printf '  - src: ./deploy/vpp/gfw_async.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_async.h\n' >> "$gfw_stage/$integration.yaml"
         printf '  - src: ./deploy/vpp/gfw_wal_native.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_wal_native.h\n' >> "$gfw_stage/$integration.yaml"
+        printf '  - src: ./deploy/vpp/gfw_wal_columns.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_wal_columns.h\n' >> "$gfw_stage/$integration.yaml"
         printf '  - src: ./deploy/vpp/gfw_mpm.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_mpm.h\n' >> "$gfw_stage/$integration.yaml"
         printf '  - src: ./deploy/vpp/gfw_regex.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_regex.h\n' >> "$gfw_stage/$integration.yaml"
         printf '  - src: ./deploy/vpp/gfw_native_index.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_native_index.h\n' >> "$gfw_stage/$integration.yaml"

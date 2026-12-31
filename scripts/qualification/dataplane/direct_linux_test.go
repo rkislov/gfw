@@ -377,6 +377,7 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 // UDP send ledger too, so missing observations before serialization cannot
 // pass simply because the remaining WAL is contiguous.
 type directDNSPlan struct {
+	relayUnsent  uint64
 	flows        int
 	tx, received [2]uint64 // WAN queries and LAN replies, respectively
 	sent         [2][]uint64
@@ -417,6 +418,10 @@ func readDirectRates(log, maps io.Reader, rates []string, flows int) (*directDNS
 }
 
 func readDirectRatePlan(log, maps io.Reader, rates []string, flows int, identity bool) (*directDNSPlan, error) {
+	return readDirectLedger(log, maps, rates, flows, identity, false)
+}
+
+func readDirectLedger(log, maps io.Reader, rates []string, flows int, identity, remote bool) (*directDNSPlan, error) {
 	if flows < 1 || flows > 256 {
 		return nil, fmt.Errorf("invalid flow count %d", flows)
 	}
@@ -458,7 +463,15 @@ func readDirectRatePlan(log, maps io.Reader, rates []string, flows int, identity
 			values["r_tx"]+values["r_txerr"] != values["q_unique"] {
 			return nil, fmt.Errorf("inconsistent rate result for %q", rate)
 		}
-		attempts := int(planned - values["unsent"])
+		limit := int(planned - values["unsent"])
+		if remote && identity {
+			// A relay forwards the original sequence. Ingress loss can
+			// leave holes anywhere, including before a valid final ID.
+			// Count every sent bit, then fail the incomplete trial even
+			// if ClickHouse matches every packet that reached VPP.
+			limit = int(planned)
+			p.relayUnsent += planned - values["q_tx"]
+		}
 		var trial *directTrial
 		if identity {
 			var err error
@@ -469,7 +482,7 @@ func readDirectRatePlan(log, maps io.Reader, rates []string, flows int, identity
 		}
 		for side, prefix := range []string{"q", "r"} {
 			period := flows << 16
-			if need := min(attempts, period) - len(p.ids[side]); need > 0 {
+			if need := min(limit, period) - len(p.ids[side]); need > 0 {
 				p.ids[side] = append(p.ids[side], make([]uint32, need)...)
 			}
 			var mapped []uint64
@@ -482,7 +495,7 @@ func readDirectRatePlan(log, maps io.Reader, rates []string, flows int, identity
 						return nil, fmt.Errorf("%s identity map for %q: %w", prefix, rate, err)
 					}
 				}
-				mapped, err = readDirectMap(source, attempts, int(planned), flows, p.ids[side])
+				mapped, err = readDirectMap(source, limit, int(planned), flows, p.ids[side])
 				if err != nil {
 					return nil, fmt.Errorf("%s send map for %q: %w", prefix, rate, err)
 				}
@@ -494,7 +507,7 @@ func readDirectRatePlan(log, maps io.Reader, rates []string, flows int, identity
 			var tx uint64
 			for i, field := range byFlow {
 				n, err := strconv.ParseUint(field, 10, 32)
-				if err != nil || n > uint64((attempts+flows-1-i)/flows) || mapped != nil && mapped[i] != n {
+				if err != nil || n > uint64((limit+flows-1-i)/flows) || mapped != nil && mapped[i] != n {
 					return nil, fmt.Errorf("invalid %s flow %d for %q", prefix, i, rate)
 				}
 				p.sent[side][i] += n
@@ -510,9 +523,9 @@ func readDirectRatePlan(log, maps io.Reader, rates []string, flows int, identity
 			}
 			// A lost query produces no response. Unless all sequences
 			// were sent, only upper bounds per ID are known from stdout.
-			p.partial[side] = p.partial[side] || tx != uint64(attempts)
-			for i := range min(attempts, period) {
-				p.ids[side][i] += uint32(1 + (attempts-1-i)/period)
+			p.partial[side] = p.partial[side] || tx != uint64(limit)
+			for i := range min(limit, period) {
+				p.ids[side][i] += uint32(1 + (limit-1-i)/period)
 			}
 		}
 	}
@@ -653,7 +666,7 @@ func verifyDirectDNS(t *testing.T, ctx context.Context, d traffic.Destination, r
 			maps = sent
 		}
 	}
-	p, err := readDirectRatePlan(input, maps, rates, flows, os.Getenv("GFW_LAB_IDENTITY") == "1")
+	p, err := readDirectLedger(input, maps, rates, flows, os.Getenv("GFW_LAB_IDENTITY") == "1", os.Getenv("GFW_LAB_REMOTE") == "1")
 	if err != nil {
 		t.Fatalf("direct rate: %v", err)
 	}

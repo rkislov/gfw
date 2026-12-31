@@ -214,6 +214,12 @@ func (p *directDNSPlan) checkIdentities(src io.Reader) (string, string, error) {
 	if duplicates != 0 || unexpected != 0 || missing != 0 {
 		err = fmt.Errorf("full DNS identities disagree with send ledger")
 	}
+	if p.relayUnsent != 0 {
+		summary += fmt.Sprintf(" relay_unsent=%d", p.relayUnsent)
+		if err == nil {
+			err = fmt.Errorf("external relay did not forward %d planned queries", p.relayUnsent)
+		}
+	}
 	return dns, summary, err
 }
 
@@ -224,8 +230,15 @@ func validDirectControl(controls map[string]uint16, side int, port uint16, trace
 // Synthesize the exact RowBinary response and rate.c ledger without a
 // ClickHouse dependency. A lost query after VPP produces no reply send.
 func identityFixture(mbps, flows, lost int, tag string) (string, []byte, []byte, []byte) {
+	return identityFixtureWithGap(mbps, flows, lost, -1, tag)
+}
+
+func identityFixtureWithGap(mbps, flows, lost, gap int, tag string) (string, []byte, []byte, []byte) {
 	total := mbps * 1000000 / (1428 * 8)
 	counts := fmt.Sprintf("mbps=%d seconds=1 flows=%d planned=%d unsent=0 q_txerr=0 r_txerr=0 tag=%s", mbps, flows, total, tag)
+	if gap >= 0 {
+		counts = strings.Replace(counts, "unsent=0", "unsent=1", 1)
+	}
 	var maps, records, controls []byte
 	put := func(dst []byte, kind, port int, token, trace string) []byte {
 		dst = binary.LittleEndian.AppendUint16(append(dst, byte(kind)), uint16(port))
@@ -240,7 +253,7 @@ func identityFixture(mbps, flows, lost int, tag string) (string, []byte, []byte,
 		byFlow := make([]int, flows)
 		sent := 0
 		for seq := range total {
-			if side == 1 && seq == lost {
+			if seq == gap || side == 1 && seq == lost {
 				continue
 			}
 			m[seq>>3] |= 1 << (seq & 7)
@@ -262,6 +275,35 @@ func identityFixture(mbps, flows, lost int, tag string) (string, []byte, []byte,
 			strings.ReplaceAll(strings.Trim(fmt.Sprint(byFlow), "[]"), " ", ","))
 	}
 	return counts + "\n", maps, records, controls
+}
+
+func TestExternalRelayGap(t *testing.T) {
+	log, maps, rows, controls := identityFixtureWithGap(1, 64, -1, 5, "abcd0123")
+	parse := func(remote bool, bits []byte) (*directDNSPlan, error) {
+		return readDirectLedger(strings.NewReader(log), bytes.NewReader(bits), []string{"1:1"}, 64, true, remote)
+	}
+	if _, err := parse(false, maps); err == nil {
+		t.Fatal("local generator accepted an ID beyond the attempted prefix")
+	}
+	for _, invalid := range []int{5, 87} {
+		bad := bytes.Clone(maps)
+		bad[invalid/8] |= 1 << (invalid % 8)
+		if _, err := parse(true, bad); err == nil {
+			t.Fatal("inconsistent or out-of-range relay bit", invalid)
+		}
+	}
+	for _, missing := range []int{0, 1} {
+		p, err := parse(true, maps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data := append(bytes.Clone(controls), rows[missing*directIdentityWidth:]...)
+		_, detail, err := p.checkIdentities(bytes.NewReader(data))
+		if err == nil || !strings.Contains(detail, fmt.Sprintf("duplicates=0 missing=%d unexpected=0 relay_unsent=1", missing)) ||
+			!strings.Contains(detail, "lan_verified=86") {
+			t.Fatalf("wrong relay gap accounting %q %v", detail, err)
+		}
+	}
 }
 
 func TestDirectIdentity(t *testing.T) {

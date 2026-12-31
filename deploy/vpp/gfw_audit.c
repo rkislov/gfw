@@ -244,6 +244,10 @@ static clib_error_t *
 show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 {
 #ifdef GFW_VPP_WAL
+  if (async_enabled && unformat(input,"format")) {
+    vlib_cli_output(vm,"GFW WAL backend=VPP encoding=%s upload=sendfile",gw.native_format?"Native":"RowBinary");
+    return 0;
+  }
   if (async_enabled && unformat(input,"memory")) {
     vlib_cli_output(vm,"GFW WAL HugeTLB=%llu KiB",(unsigned long long)(gw.huge_bytes/1024));
     return 0;

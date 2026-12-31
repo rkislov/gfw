@@ -48,6 +48,15 @@ class RateTests(unittest.TestCase):
         samples += [{"audit": dict(elapsed_ms=8000, rows=700, confirmed=700)},
                     {"audit": dict(drained=True, confirmed=700)}]
         self.assertEqual(module["audit_interval"](samples), (7000, 700, 560))
+        self.assertEqual(module["audit_interval"](samples, 0, 700), (5000, 500, 400))
+        with self.assertRaises(ValueError):
+            module["audit_interval"](samples, 0, 699)
+        poll = samples[3]["audit"]
+        repeat = samples[:4] + [{"audit": dict(poll, audit_age_s=1)}] + samples[4:]
+        self.assertEqual(module["audit_interval"](repeat), (7000, 700, 560))
+        repeat[4]["audit"]["confirmed"] += 1
+        with self.assertRaises(ValueError):
+            module["audit_interval"](repeat)
         samples[4]["audit"] = None
         self.assertIsNone(module["audit_interval"](samples))
         samples[6]["audit"]["confirmed"] = 0
@@ -143,6 +152,14 @@ GFW buffer worker 1 queued 0 sent 0 acked 0 batches 0 high-water 0
                  f"durable={n} confirmed={n} blocks=40 flight=0 calls=41 send_bytes=456789123 "
                  f"inserted={n} retries=0 recovered=0 disk_errors=0 lost=0 high_water=33333\n")
         self.assertEqual(self.result(text), 0)
+        self.assertEqual(self.result(text.replace("encoding=RowBinary", "encoding=Native")), 0)
+        self.assertEqual(self.result(text.replace("encoding=RowBinary", "encoding=unknown")), 1)
+        self.assertEqual(self.result(text+"GFW WAL backend=VPP encoding=Native upload=sendfile\n"), 1)
+        spread = text + "ClickHouse cores=4,5,7\nLinux ClickHouse cpuset=4-5,7\n"
+        self.assertEqual(self.result(spread), 0)
+        self.assertEqual(self.result(spread.replace("4-5,7", "0-7")), 1)
+        self.assertEqual(self.result(spread+"Linux ClickHouse shares=128 weight=5\n"), 0)
+        self.assertEqual(self.result(spread+"Linux ClickHouse shares=128 weight=100\n"), 1)
         self.assertEqual(self.result(text+"1 nat44-in2out-worker-handoff congestion drop\n"), 1)
         devices = ""
         for port, incoming, outgoing in (("wanp", q+11, q+323), ("lanp", q+10014, q+9)):

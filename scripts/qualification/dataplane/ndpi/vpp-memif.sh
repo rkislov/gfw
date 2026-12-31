@@ -80,7 +80,11 @@ audit_test=TestDirectAudit
 if [[ $native == 1 && ${GFW_LAB_WAL:-collector} == sendfile ]];then
  mkdir -m700 /var/lib/gfw-vpp-wal
  audit_test=TestNativeWAL
- echo 'GFW WAL backend=VPP encoding=RowBinary upload=sendfile'
+ encoding=RowBinary
+ if [[ ${GFW_LAB_NATIVE_WAL:-0} == 1 ]];then
+   encoding=Native
+   touch /run/gfw-fast/native-format
+ fi
 fi
 if [[ $native == 1 ]];then
  echo "Independent verifier cores=$collector"
@@ -212,6 +216,7 @@ capacity=32768
 if [[ ${GFW_LAB_BURST:-0} == 1 ]];then capacity=524288;fi
 ctl show gfw wal stats | grep -F " capacity $capacity "
 if [[ $audit_test == TestNativeWAL ]];then
+ ctl show gfw wal format | grep -Fx "GFW WAL backend=VPP encoding=$encoding upload=sendfile"
  ctl show gfw wal direct | grep '^GFW direct '
  if [[ ${GFW_LAB_WAL_SPREAD:-0} == 1 ]];then
    # Change only the test process in this PID namespace. Never move a

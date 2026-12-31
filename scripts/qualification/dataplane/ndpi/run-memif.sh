@@ -24,6 +24,10 @@ gso=${GFW_LAB_UDP_GSO:-0}
 [[ $gso == 0 || ( $gso == 1 && $native == 1 && ${GFW_LAB_REMOTE:-0} == 1 ) ]]
 tx_worker=${GFW_LAB_TX_WORKER:-off}
 spread=${GFW_LAB_WAL_SPREAD:-0}
+columns=${GFW_LAB_NATIVE_WAL:-0}
+[[ $columns == 0 || ( $columns == 1 && $native == 1 ) ]]
+db_spread=${GFW_LAB_DB_SPREAD:-0}
+[[ $db_spread == 0 || ( $db_spread =~ ^(1|weighted)$ && $native == 1 && ${GFW_LAB_REMOTE:-0} == 1 ) ]]
 elastic=${GFW_LAB_RELAY_SPREAD:-0}
 [[ $elastic == 0 || ( $native == 1 && ${GFW_LAB_REMOTE:-0} == 1 &&
    ( $elastic == 1 || ( $elastic == irq6 && $spread == 1 ) ) ) ]]
@@ -87,6 +91,7 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 hp_prepare
 db_cpu=1
+db_args=()
 if [[ ${GFW_LAB_TX_CPU:-2} == 1 ]];then db_cpu=2;fi
 [[ ${GFW_LAB_SHARE:-0} =~ ^(0|1|local)$ ]]
 if [[ ${GFW_LAB_SHARE:-0} == local ]];then
@@ -97,12 +102,28 @@ elif [[ ${GFW_LAB_SHARE:-0} == 1 ]];then
  [[ ${GFW_LAB_REMOTE:-0} == 1 && ${GFW_LAB_TX_CPU:-2} == 2 ]]
  # Keep CPU 1 available to the external relay.
  db_cpu=4,5
+ # Allow ClickHouse to use spare responder time. Leave the management
+ # CPU, VPP workers, external receiver and IRQ-heavy CPU 6 untouched.
+ if [[ $db_spread != 0 ]];then db_cpu=4,5,7;fi
+ # Relative Linux scheduling weight only, no CPU quota. This setting
+ # expires with the disposable database, even on a failed test.
+ if [[ $db_spread == weighted ]];then db_args+=(--cpu-shares=128);fi
 fi
 echo "ClickHouse cores=$db_cpu"
-db=$(podman run --cidfile "$run_dir/database" --pull=never --network none --cpuset-cpus="$db_cpu" --memory=4g -d --rm docker.io/clickhouse/clickhouse-server:25.8)
+db=$(podman run --cidfile "$run_dir/database" --pull=never --network none --cpuset-cpus="$db_cpu" "${db_args[@]}" --memory=4g -d --rm docker.io/clickhouse/clickhouse-server:25.8)
 sql(){ podman exec "$db" clickhouse-client -q "$1"; }
 for i in {1..100}; do if sql "SELECT 1" >/dev/null 2>&1;then break; fi; sleep .3;done
 sql "SELECT 1" >/dev/null
+if [[ $db_spread != 0 ]];then
+ actual=$(podman exec "$db" awk '/^Cpus_allowed_list:/{print $2}' /proc/self/status)
+ [[ $actual == 4-5,7 ]]
+ echo "Linux ClickHouse cpuset=$actual"
+ if [[ $db_spread == weighted ]];then
+   weight=$(podman exec "$db" cat /sys/fs/cgroup/cpu.weight)
+   [[ $weight =~ ^[1-9][0-9]?$ ]]
+   echo "Linux ClickHouse shares=128 weight=$weight"
+ fi
+fi
 rc=0
 lab_name=()
 if [[ ${GFW_LAB_REMOTE:-0} == 1 ]];then lab_name=(--name gfw-hp25);fi
@@ -125,7 +146,7 @@ timeout "$timeout_seconds" podman run --rm --pull=never "${lab_name[@]}" --cidfi
  -e GFW_TEST_NATIVE_PORT=9000 -e GFW_LAB_QUEUE_MODE="${GFW_LAB_QUEUE_MODE:-economy}" -e GFW_RATE_FLOWS=64 \
  -e GFW_LAB_SHARE="${GFW_LAB_SHARE:-0}" -e GFW_LAB_UDP_GSO="$gso" -e GFW_LAB_RELAY_SPREAD="$elastic" \
  -e GFW_IPS_QUEUES=2 -e GFW_LAB_INDEX="$index" -e GFW_RATE_MAPS=1 "${engine_args[@]}" \
- -e GFW_LAB_XSK_QUEUES="$xsk" -e GFW_LAB_TX_WORKER="$tx_worker" -e GFW_LAB_WAL_SPREAD="$spread" \
+ -e GFW_LAB_XSK_QUEUES="$xsk" -e GFW_LAB_TX_WORKER="$tx_worker" -e GFW_LAB_WAL_SPREAD="$spread" -e GFW_LAB_NATIVE_WAL="$columns" \
  -e GFW_LAB_BURST="${GFW_LAB_BURST:-0}" -e GFW_LAB_TX_CPU="${GFW_LAB_TX_CPU:-2}" \
  -e GFW_LAB_IDENTITY="${GFW_LAB_IDENTITY:-0}" -e GFW_LAB_REMOTE="${GFW_LAB_REMOTE:-0}" -e GFW_LAB_SHADOW="${GFW_LAB_SHADOW:-0}" \
  -e RATES="$rates" -v "$stage:/lab:ro" --entrypoint /bin/bash \
@@ -149,7 +170,7 @@ if [[ $native == 1 ]];then
  sum(ProfileEvents['InsertedBytes']) inserted_bytes, sum(result_bytes) result_bytes_total,
  sum(ProfileEvents['SelectedParts']) selected_parts
  FROM system.query_log WHERE type='QueryFinish' AND is_initial_query AND position(query,'gfw_traffic_v1')!=0
- AND (query_kind='Insert' OR (position(query,'PREWHERE at_ms BETWEEN')!=0 AND position(query,'FORMAT RowBinary')!=0))
+ AND (query_kind='Insert' OR (position(query,'PREWHERE at_ms BETWEEN')!=0 AND (position(query,'FORMAT RowBinary')!=0 OR position(query,'FORMAT Native')!=0)))
  GROUP BY stage ORDER BY stage"
 fi
 exit "$rc"

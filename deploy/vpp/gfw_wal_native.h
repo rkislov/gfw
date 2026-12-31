@@ -21,6 +21,8 @@
 #define GW_DATA 4096u
 #define GW_MAGIC 0x57414c31u
 #define GW_TABLE_ORDER 1u
+#define GW_NATIVE_BLOCK 2u
+#define GW_SCHEMA_LIMIT 1024u
 
 // One worker owns NAT and both receive queues in this dedicated topology.
 // Its packet graph publishes to the normal bounded RAM lane. Only the disk
@@ -34,6 +36,7 @@ typedef struct {
 typedef struct {
   gfw_async_lane *lane;
   int dir;
+  unsigned native_format;
   char run[33];
   pthread_t http[2];
   u64 *at;
@@ -139,18 +142,16 @@ gw_ip (u8 *p, const u8 *address, int v4)
   return gw_str(p,s,strlen(s));
 }
 
-// Same RowBinary field order and flow_id positions as traffic.appendRow.
-// Serialize once into the mapped segment. No per-event allocations.
-static u8 *
-gw_encode (u8 *p, const u8 *r, u64 seq, u64 at, const char *run)
+static inline int
+gw_valid_row(const u8 *r)
 {
-  static const char *actions[]={"","allow","log","drop","except","error"};
-  u8 digest[32];
+  return r[0]==7 && r[1]<=1 && (r[2]==4 || r[2]==6) && r[6]<=2 && r[128]<=5 && r[129]<=32;
+}
+
+static inline u8 *
+gw_event_id(u8 *p,u64 seq,const char *run)
+{
   char decimal[20];
-  unsigned action=r[128], ordinal=r[129];
-  int v4=r[2]==4, identity=v4 && !memcmp(r+20,"GID1",4);
-  if (r[0]!=7 || r[1]>1 || (!v4 && r[2]!=6) || r[6]>2 || action>5 || ordinal>32)
-    return NULL;
   // Emit the existing unpadded event ID without printf or an ID copy.
   unsigned digits=0;
   do { decimal[19-digits++]=(char)('0'+seq%10);seq/=10; } while (seq);
@@ -158,13 +159,18 @@ gw_encode (u8 *p, const u8 *r, u64 seq, u64 at, const char *run)
   clib_memcpy(p,run,32);p+=32;
   clib_memcpy(p,"-v-",3);p+=3;
   clib_memcpy(p,decimal+20-digits,digits);p+=digits;
-  p=gw_str(p,"gfw-vpp-lab",11);
-  p=gw_str(p,run,32);
-  p=gw_str(p,"isolated",8);
-  p=gw_le(p,at,8);
-  p=gw_str(p,"vpp",3);
+  return p;
+}
+
+static inline u8 *
+gw_flow_id(u8 *p,const u8 *r)
+{
+  static const char *actions[]={"","allow","log","drop","except","error"};
+  u8 digest[32];
+  unsigned action=r[128], ordinal=r[129];
+  int identity=r[2]==4 && !memcmp(r+20,"GID1",4);
   // Compute the varint length before touching the destination. Even a
-  // long IOC label can be written straight into the mapped RowBinary row.
+  // long IOC label can be written straight into the mapped segment.
   if (action || identity || r[112]) {
     size_t app=strnlen((const char *)r+132,64), group=strnlen((const char *)r+196,60);
     if (app==64 || group==60) return NULL;
@@ -197,6 +203,34 @@ gw_encode (u8 *p, const u8 *r, u64 seq, u64 at, const char *run)
     if (f!=p+len) return NULL;
     p=f;
   } else *p++=0;
+  return p;
+}
+
+static inline int
+gw_drop(const u8 *r)
+{
+  return r[6]==2 || r[128]==3 || r[128]==5;
+}
+
+static inline u32
+gw_out_ifindex(const u8 *r)
+{
+  return (u32)r[44]<<24 | (u32)r[45]<<16 | (u32)r[46]<<8 | r[47];
+}
+
+// Same RowBinary field order and flow_id positions as traffic.appendRow.
+static u8 *
+gw_encode (u8 *p, const u8 *r, u64 seq, u64 at, const char *run)
+{
+  if (!gw_valid_row(r)) return NULL;
+  int v4=r[2]==4;
+  p=gw_event_id(p,seq,run);
+  p=gw_str(p,"gfw-vpp-lab",11);
+  p=gw_str(p,run,32);
+  p=gw_str(p,"isolated",8);
+  p=gw_le(p,at,8);
+  p=gw_str(p,"vpp",3);
+  if (!(p=gw_flow_id(p,r))) return NULL;
   p=gw_le(p,0,2);
   if (!(p=gw_ip(p,r+8,v4)) || !(p=gw_ip(p,r+24,v4))) return NULL;
   p=gw_le(p,r[40]*256u+r[41],2);
@@ -208,11 +242,13 @@ gw_encode (u8 *p, const u8 *r, u64 seq, u64 at, const char *run)
   *p++=1; *p++=1;
   p=gw_str(p,r+48,strnlen((const char *)r+48,64));
   p=gw_le(p,0,8);
-  p=(r[6]==2 || action==3 || action==5) ? gw_str(p,"drop",4) : gw_str(p,"egress",6);
+  p=gw_drop(r) ? gw_str(p,"drop",4) : gw_str(p,"egress",6);
   p=gw_str(p,r[1]?"lan":"wan",3);
   p=gw_le(p,0,4);
-  return gw_le(p,(u32)r[44]<<24 | (u32)r[45]<<16 | (u32)r[46]<<8 | r[47],4);
+  return gw_le(p,gw_out_ifindex(r),4);
 }
+
+#include "gfw_wal_columns.h"
 
 static int
 gw_send (int s, const char *p, size_t n, int more)
@@ -228,7 +264,7 @@ gw_send (int s, const char *p, size_t n, int more)
 
 // HTTP/1.0, response delimited by close, local private ClickHouse only.
 // INSERT must have an empty success body. SELECT must return the entire
-// original RowBinary payload in serial order. No aggregate substitutes for
+// original payload in serial order. No aggregate substitutes for
 // the byte comparison. A short or invalid reply never advances the WAL.
 enum { GW_FAILED, GW_MATCH, GW_EMPTY, GW_MISMATCH };
 enum { GW_READBACK, GW_INSERT, GW_COUNT, GW_REPLAY };
@@ -238,6 +274,10 @@ gw_http (int file, const gw_header *h, const u8 *data, int operation)
   u64 start=gw_time_ns();
   char query[1536], head[512], buf[32768];
   int qlen, insert=operation==GW_INSERT, count_only=operation==GW_COUNT;
+  int native=(h->flags&GW_NATIVE_BLOCK)!=0;
+  gw_compare check;
+  int columns=native && !insert && !count_only;
+  if (columns && !gw_native_open(&check,h,data)) return GW_FAILED;
   // Recovery must also catch a serial already present with a different
   // timestamp. Bound live readback to this flight, never the replay scan.
   char time_range[112]="";
@@ -256,19 +296,24 @@ gw_http (int file, const gw_header *h, const u8 *data, int operation)
     data=(const u8 *)"0\n";
   } else if (insert)
     qlen=snprintf(query,sizeof query,
-      "INSERT INTO gfw_traffic_v1 SETTINGS async_insert=0,input_format_parallel_parsing=0,insert_deduplication_token='%.32s-%llu' FORMAT RowBinary\n",
-      h->run,(unsigned long long)h->first);
+      "INSERT INTO gfw_traffic_v1 SETTINGS async_insert=0,input_format_parallel_parsing=0,"
+      "%sinsert_deduplication_token='%.32s-%llu' FORMAT %s\n",
+      native?"input_format_native_allow_types_conversion=1,":"",
+      h->run,(unsigned long long)h->first,native?"Native":"RowBinary");
   else
     qlen=snprintf(query,sizeof query,
-      "SELECT event_id,device,boot,namespace,at_ms,toString(kind),flow_id,zone,src,dst,sport,dport,"
-      "reply_src,reply_dst,reply_sport,reply_dport,proto,toUInt8(nat),bytes,packets,reply_bytes,"
-      "reply_packets,rule,revision,toString(action),toString(direction),in_ifindex,out_ifindex "
-      "FROM gfw_traffic_v1 PREWHERE %sstartsWith(event_id,'%.32s-v-') "
+      "SELECT %s FROM gfw_traffic_v1 PREWHERE %sstartsWith(event_id,'%.32s-v-') "
       "AND toUInt64OrZero(substring(event_id,36)) BETWEEN %llu AND %llu "
-      "ORDER BY %s FORMAT RowBinary",
+      "ORDER BY %s FORMAT %s",
+      native ? "* REPLACE (CAST(kind AS String) AS kind, CAST(action AS String) AS action, "
+               "CAST(direction AS String) AS direction)" :
+        "event_id,device,boot,namespace,at_ms,toString(kind),flow_id,zone,src,dst,sport,dport,"
+        "reply_src,reply_dst,reply_sport,reply_dport,proto,toUInt8(nat),bytes,packets,reply_bytes,"
+        "reply_packets,rule,revision,toString(action),toString(direction),in_ifindex,out_ifindex",
       time_range,h->run,(unsigned long long)h->first,
       (unsigned long long)(h->first+h->count-1),
-      (h->flags&GW_TABLE_ORDER) ? "at_ms,event_id":"toUInt64OrZero(substring(event_id,36))");
+      (h->flags&GW_TABLE_ORDER) ? "at_ms,event_id":"toUInt64OrZero(substring(event_id,36))",
+      native?"Native":"RowBinary");
   if (qlen<=0 || qlen>=(int)sizeof query) return GW_FAILED;
   int n=snprintf(head,sizeof head,"POST /?wait_end_of_query=1&buffer_size=%u&max_threads=1 HTTP/1.0\r\n"
     "Host: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/octet-stream\r\n"
@@ -304,6 +349,8 @@ gw_http (int file, const gw_header *h, const u8 *data, int operation)
     if (!got) {
       if (header) goto done;
       if (count_only) result=compared==2 ? GW_EMPTY : GW_FAILED;
+      else if (columns) result=!compared ? GW_EMPTY :
+        (check.done==check.total && check.phase==GW_COLS) ? GW_MATCH : GW_MISMATCH;
       else result=insert ? GW_MATCH : compared==expect ? GW_MATCH : compared ? GW_MISMATCH : GW_EMPTY;
       break;
     }
@@ -321,7 +368,8 @@ gw_http (int file, const gw_header *h, const u8 *data, int operation)
       used-=body-buf;
       header=0;
     }
-    if (used && (insert || used>expect-compared || memcmp(body,data+compared,used))) {
+    if (used && (insert || (columns ? !gw_native_feed(&check,(const u8 *)body,used)
+                                    : used>expect-compared || memcmp(body,data+compared,used)))) {
       result=GW_MISMATCH;
       break;
     }
@@ -340,7 +388,7 @@ gw_run_valid (const char *id)
 }
 
 // A WAL file contains one immutable flight. The hash includes the metadata
-// (with digest zeroed) and all the RowBinary bytes. Only linkat publishes it.
+// (with digest zeroed) and all the encoded bytes. Only linkat publishes it.
 static int
 gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *name)
 {
@@ -349,8 +397,10 @@ gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *na
   // Reserve virtual address space for the worst case, disk space for
   // the typical row. Grow the allocation before referencing any page
   // beyond it. This keeps ENOSPC on the I/O thread instead of a SIGBUS.
-  size_t len=GW_DATA+count*GW_ROW_LIMIT;
-  size_t allocated=GW_DATA+clib_min(count*GW_ROW_LIMIT,count*288u+GW_ROW_LIMIT);
+  size_t overhead=gw.native_format ? GW_SCHEMA_LIMIT : 0;
+  size_t len=GW_DATA+count*GW_ROW_LIMIT+overhead;
+  size_t prefault=GW_DATA+overhead+clib_min(count*GW_ROW_LIMIT,count*288u+GW_ROW_LIMIT);
+  size_t allocated=gw.native_format ? len : prefault;
   // An incomplete file never appears in the replay directory.
   int f=openat(gw.dir,".",O_RDWR|O_TMPFILE|O_CLOEXEC,0600);
   if (f<0) return 0;
@@ -363,10 +413,10 @@ gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *na
   // unallocated tail of the worst-case mapping. Include this time in
   // freeze_ns, separately from the cost of serialising each row.
 #ifdef MADV_POPULATE_WRITE
-  if (allocated >= (256u << 10)) {
+  if (prefault >= (256u << 10)) {
     u64 t=gw_time_ns();
-    if (!madvise(base,allocated,MADV_POPULATE_WRITE))
-      __atomic_fetch_add(&gw.prefault_bytes,allocated,__ATOMIC_RELAXED);
+    if (!madvise(base,prefault,MADV_POPULATE_WRITE))
+      __atomic_fetch_add(&gw.prefault_bytes,prefault,__ATOMIC_RELAXED);
     else if (errno==EINVAL || errno==ENOSYS || errno==EOPNOTSUPP)
       __atomic_fetch_add(&gw.prefault_fallback,1,__ATOMIC_RELAXED);
     else goto unmap;
@@ -398,9 +448,15 @@ gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *na
     if (i && times[i]<times[i-1]) h->flags=0;
     if (times[i]<h->low_ms) h->low_ms=times[i];
     if (times[i]>h->high_ms) h->high_ms=times[i];
+    if (gw.native_format) continue;
     u8 *next=gw_encode(p,rows+i*256,first+i,times[i],gw.run);
     if (!next || next-p>GW_ROW_LIMIT) goto unmap;
     p=next;
+  }
+  if (gw.native_format) {
+    h->flags|=GW_NATIVE_BLOCK;
+    p=gw_native_write(p,rows,times,count,first,gw.run);
+    if (!p || (size_t)(p-base)>allocated) goto unmap;
   }
   h->bytes=p-base-GW_DATA;
   u8 hash[32];
@@ -434,11 +490,11 @@ gw_deliver (const char *name, int replay)
   struct stat st;
   int ok=0;
   if (fstat(f,&st) || !S_ISREG(st.st_mode) || st.st_size<=GW_DATA ||
-      st.st_size>GW_DATA+GW_MAX_ROWS*GW_ROW_LIMIT) goto done;
+      st.st_size>GW_DATA+GW_MAX_ROWS*GW_ROW_LIMIT+GW_SCHEMA_LIMIT) goto done;
   u8 *map=mmap(NULL,st.st_size,PROT_READ|PROT_WRITE,MAP_PRIVATE,f,0);
   if (map==MAP_FAILED) goto done;
   gw_header *h=(gw_header *)map;
-  if (h->magic!=GW_MAGIC || (h->flags&~GW_TABLE_ORDER) || !gw_run_valid(h->run) || h->count==0 || h->count>GW_MAX_ROWS ||
+  if (h->magic!=GW_MAGIC || (h->flags&~(GW_TABLE_ORDER|GW_NATIVE_BLOCK)) || !gw_run_valid(h->run) || h->count==0 || h->count>GW_MAX_ROWS ||
       h->bytes!=st.st_size-GW_DATA || !h->first || h->first>UINT64_MAX-h->count ||
       !h->low_ms || h->high_ms<h->low_ms) goto unmap;
   char want[64];
@@ -587,6 +643,7 @@ gw_start (unsigned workers,unsigned capacity,int huge)
       (capacity!=32768 && capacity!=524288)) return 0;
   gw_init_hash();
   clib_memset(&gw,0,sizeof gw);
+  gw.native_format=!access("/run/gfw-fast/native-format",F_OK);
   int run=open("/run/gfw-fast/wal-run",O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
   if (run<0) return 0;
   ssize_t n=read(run,gw.run,33);
