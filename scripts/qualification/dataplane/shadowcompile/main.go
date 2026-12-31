@@ -1,5 +1,4 @@
-// Command shadowcompile reads restricted UDP and TCP signatures on stdin and
-// emits one complete binary GFS1 or GFS2 image on stdout.
+// Command shadowcompile emits a complete policy or diagnostic index on stdout.
 package main
 
 import (
@@ -7,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 
 	"github.com/rkislov/gfw/internal/shadowips"
@@ -20,10 +20,43 @@ func run(args []string, src io.Reader, dst io.Writer) error {
 		}
 		return json.NewEncoder(dst).Encode(report)
 	}
-	if len(args) != 0 {
-		return errors.New("usage: shadowcompile < rules > image.gfs or shadowcompile --coverage < rules")
+	var image []byte
+	var err error
+	switch {
+	case len(args) == 2 && args[0] == "--dns-shadow":
+		var report shadowips.DNSInventory
+		var prefix netip.Prefix
+		if prefix, err = netip.ParsePrefix(args[1]); err == nil {
+			image, report, err = shadowips.DNSCandidates(src, prefix)
+			if err == nil {
+				err = json.NewEncoder(os.Stderr).Encode(report)
+			}
+		}
+	case len(args) == 1 && args[0] == "--expressions":
+		var expressions []shadowips.Expression
+		d := json.NewDecoder(src)
+		d.DisallowUnknownFields()
+		if err = d.Decode(&expressions); err == nil {
+			if d.Decode(new(any)) != io.EOF {
+				return errors.New("trailing expression input")
+			}
+			image, err = shadowips.CompileExpressions(expressions)
+		}
+	case len(args) == 1 && args[0] == "--ioc":
+		var indicators shadowips.Indicators
+		d := json.NewDecoder(src)
+		d.DisallowUnknownFields()
+		if err = d.Decode(&indicators); err == nil {
+			if d.Decode(new(any)) != io.EOF {
+				return errors.New("trailing IOC input")
+			}
+			image, err = shadowips.CompileIOC(indicators)
+		}
+	case len(args) == 0:
+		image, err = shadowips.Compile(src)
+	default:
+		return errors.New("usage: shadowcompile [--coverage | --dns-shadow HOME_CIDR | --ioc | --expressions]")
 	}
-	image, err := shadowips.Compile(src)
 	if err != nil {
 		return err
 	}

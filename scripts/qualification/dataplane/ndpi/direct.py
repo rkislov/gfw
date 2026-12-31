@@ -80,7 +80,8 @@ def dns(client_port, dest=WAN, deny_reply=False):
     question = b"\x05audit\x07example\x00\x00\x01\x00\x01"
     query = struct.pack("!6H", client_port, 0x0100, 1, 0, 0, 0) + question
     answer = struct.pack("!6H", client_port, 0x8180, 1, 1, 0, 0) + question
-    answer += struct.pack("!HHHIH4s", 0xc00c, 1, 1, 60, 4, socket.inet_aton("192.0.2.42"))
+    address = "192.0.2.43" if os.getenv("GFW_LAB_INDEX") == "1" else "192.0.2.42"
+    answer += struct.pack("!HHHIH4s", 0xc00c, 1, 1, 60, 4, socket.inet_aton(address))
     return exchange(client_port, dest, 53, query, None if dest == DENY else answer, deny_reply)
 
 

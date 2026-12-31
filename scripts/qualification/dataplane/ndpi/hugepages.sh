@@ -26,14 +26,22 @@ hp_cleanup() {
     return "$rc"
 }
 hp_prepare() {
-    if [[ ${GFW_LAB_SMALL_PAGES:-0} == 1 ]]; then
+    if [[ ${GFW_LAB_SHARED_2M:-0} == 1 ]]; then
+        # A separate, pre-provisioned 512 MiB partition of an existing
+        # pool on a test gateway. Never resize or restore that pool here.
+        [[ ${GFW_LAB_NATIVE:-0} == 1 && ${GFW_LAB_SMALL_PAGES:-0} == 0 &&
+           ${GFW_LAB_RESERVE_2M:-0} == 0 && $(<"$hp_path/nr_hugepages") -ge 512 ]] || return 1
+        exec 9>/run/gfw-native-2m.lock
+        flock -n 9 || return 1
+    elif [[ ${GFW_LAB_SMALL_PAGES:-0} == 1 ]]; then
         hp_args=(-e GFW_LAB_SMALL_PAGES=1)
         return
+    else
+        exec 9>/run/gfw-memif-2m.lock
+        flock -n 9 || return 1
     fi
     [[ $(stat -fc %T /dev/hugepages) == hugetlbfs ]]
     grep -Eq '^Hugepagesize: +2048 kB$' /proc/meminfo
-    exec 9>/run/gfw-memif-2m.lock
-    flock -n 9
     hp_initial=$(<"$hp_path/nr_hugepages")
     local needed=256
     if [[ ${GFW_LAB_RESERVE_2M:-0} == 1 && $hp_initial == 0 ]]; then

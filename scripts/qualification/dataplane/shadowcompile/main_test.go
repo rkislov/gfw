@@ -36,3 +36,21 @@ func TestReportOnly(t *testing.T) {
 		t.Fatal(err, dst.String())
 	}
 }
+
+func TestNativeInput(t *testing.T) {
+	for _, tc := range []struct{ option, body, magic string }{
+		{"--expressions", `[{"sid":1,"pattern":"a[bc]"}]`, "GFR1"},
+		{"--ioc", `{"action":"log","files":[{"algorithm":"sha256","hash":"` + strings.Repeat("cd", 32) + `"}]}`, "GFI1"},
+	} {
+		var buf bytes.Buffer
+		if e := run([]string{tc.option}, strings.NewReader(tc.body), &buf); e != nil || !strings.HasPrefix(buf.String(), tc.magic) {
+			t.Fatal(tc.option, e)
+		}
+		for _, bad := range []string{tc.body + "{}", tc.body + " garbage", strings.Replace(tc.body, "{", `{"unknown":1,`, 1)} {
+			buf.Reset()
+			if err := run([]string{tc.option}, strings.NewReader(bad), &buf); err == nil || buf.Len() != 0 {
+				t.Errorf("%s emitted partial image", tc.option)
+			}
+		}
+	}
+}

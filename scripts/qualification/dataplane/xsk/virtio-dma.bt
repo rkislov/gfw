@@ -1,0 +1,18 @@
+// Only inspect the diagnostic child started with bpftrace -c.
+// No packet contents or raw DMA addresses in the trace.
+kprobe:virtnet_xsk_pool_enable /pid == cpid/
+{
+    printf("virtio enable qid=%u\n", (uint32)arg2);
+}
+kretprobe:virtqueue_dma_dev /pid == cpid/
+{
+    printf("virtqueue_dma_dev null=%d\n", retval == 0);
+}
+kretprobe:virtnet_xsk_pool_enable /pid == cpid/
+{
+    printf("virtio enable result=%d\n", (int32)retval);
+}
+kretprobe:xp_assign_dev /pid == cpid/
+{
+    printf("xp_assign_dev result=%d\n", (int32)retval);
+}

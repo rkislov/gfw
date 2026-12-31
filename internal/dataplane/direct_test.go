@@ -230,3 +230,36 @@ func TestDirectBurstBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestDirectXSK(t *testing.T) {
+	c := directFixture()
+	original, e := CompileDirect(c)
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, n := range []int{1, 2, 4, 8} {
+		c.XSKQueues = n
+		plan, e := CompileDirect(c)
+		if e != nil {
+			t.Fatal(e)
+		}
+		cmds := strings.Join(plan.Prepare, "\n")
+		if strings.Contains(plan.Startup, "af_packet") || !strings.Contains(plan.Startup, "af_xdp_plugin.so") ||
+			strings.Contains(cmds, "create host-interface") || strings.Count(cmds, " zero-copy") != 2 ||
+			!reflect.DeepEqual(original.Bindings, plan.Bindings) || !reflect.DeepEqual(original.Inspect, plan.Inspect) ||
+			!reflect.DeepEqual(original.Activate, plan.Activate) || len(plan.Place) != len(original.Place)+2*(n-1) {
+			t.Fatalf("unverified transport or different policy: %s", cmds)
+		}
+	}
+	for _, n := range []int{-1, 3, 16} {
+		c.XSKQueues = n
+		if _, err := CompileDirect(c); err == nil {
+			t.Fatal(n)
+		}
+	}
+	c.XSKQueues = 1
+	c.SmallPages = true
+	if _, err := CompileDirect(c); err == nil {
+		t.Fatal("small-page fallback")
+	}
+}

@@ -2,7 +2,10 @@ package bench
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -202,11 +205,25 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 	// The two IPS markers must reach the IPS engine with an ACL permit.
 	const aclCount = 10000
 	native := os.Getenv("GFW_LAB_NATIVE") == "1"
+	index := native && os.Getenv("GFW_LAB_INDEX") == "1"
 	expected := make(map[string]bool, aclCount+11)
 	add := func(rule, side string, proto, sport, dport int, action, l7 string, once bool) {
 		fields := "\t\t\t"
 		if l7 != "" {
 			fields = "DNS\tDNS " + side + "\t" + l7 + "\t1"
+		}
+		if index {
+			switch {
+			case rule == "dns-wan" && (sport == 8044 || sport == 8053):
+				fields = "GFW-IOC\tDNS audit.example\tlog\t1"
+				once = true
+			case rule == "dns-lan" && dport == 8044:
+				fields = "GFW-IOC\tIP 192.0.2.43/32\tlog\t1"
+				once = true
+			case rule == "web-reply" && l7 == "file":
+				h := sha256.Sum256(bytes.Repeat([]byte("gfw-test"), 512))
+				fields = "GFW-IOC\tSHA256 " + base64.RawURLEncoding.EncodeToString(h[:]) + "\tlog\t1"
+			}
 		}
 		if native && (rule == "ips-request" || rule == "ips-return") {
 			action = "drop"
@@ -254,6 +271,9 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 	}
 	add("web", "wan", 6, 8060, 8080, "egress", "", false)
 	add("web-reply", "lan", 6, 8080, 8060, "egress", "", false)
+	if index {
+		add("web-reply", "lan", 6, 8080, 8060, "egress", "file", true)
+	}
 
 	query := fmt.Sprintf(`WITH splitByChar('|', flow_id) AS f
  SELECT rule, direction, src, dst, proto, sport, dport, action, f[3], f[5], f[11], f[12], count()

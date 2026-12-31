@@ -67,7 +67,15 @@ func TestDirectPolicy(t *testing.T) {
 		}
 		queues = n
 	}
-	p, err := dataplane.CompileDirect(dataplane.DirectConfig{LargeBurst: os.Getenv("GFW_LAB_BURST") == "1", SmallPages: os.Getenv("GFW_LAB_SMALL_PAGES") == "1", IPSQueues: queues, CPU: 1, Workers: []int{2, 3}, Inside: "192.0.2.1/24", Outside: "198.51.100.1/24", Policy: fw})
+	xsk := 0
+	if v := os.Getenv("GFW_LAB_XSK_QUEUES"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || os.Getenv("GFW_LAB_NATIVE") != "1" {
+			t.Fatal("strict AF_XDP requires native VPP and a positive queue count")
+		}
+		xsk = n
+	}
+	p, err := dataplane.CompileDirect(dataplane.DirectConfig{LargeBurst: os.Getenv("GFW_LAB_BURST") == "1", SmallPages: os.Getenv("GFW_LAB_SMALL_PAGES") == "1", XSKQueues: xsk, IPSQueues: queues, CPU: 1, Workers: []int{2, 3}, Inside: "192.0.2.1/24", Outside: "198.51.100.1/24", Policy: fw})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +88,9 @@ func TestDirectPolicy(t *testing.T) {
 		p.Startup = strings.Replace(p.Startup, "plugin memif_plugin.so { enable } ", "", 1)
 		var ports []string
 		for _, line := range p.Prepare {
-			if strings.HasPrefix(line, "create host-interface name ") {
+			if xsk > 0 && strings.HasPrefix(line, "create interface af_xdp ") && strings.HasSuffix(line, " zero-copy") {
+				ports = append(ports, line)
+			} else if xsk == 0 && strings.HasPrefix(line, "create host-interface name ") {
 				// Both test links are private veth pairs without a qdisc.
 				ports = append(ports, strings.TrimSuffix(line, " qdisc-bypass-disable"))
 			}
@@ -101,8 +111,11 @@ func TestDirectPolicy(t *testing.T) {
 			"gfw audit host-wanp host-lanp")
 		// Avoid the finite nat44-in2out-worker-handoff FIFO. Both RX
 		// queues must run on the owner selected by set nat workers.
-		p.Place = []string{"set interface rx-placement host-lanp queue 0 worker 1",
-			"set interface rx-placement host-wanp queue 0 worker 1"}
+		p.Place = nil
+		for q := range max(1, xsk) {
+			p.Place = append(p.Place, fmt.Sprintf("set interface rx-placement host-lanp queue %d worker 1", q),
+				fmt.Sprintf("set interface rx-placement host-wanp queue %d worker 1", q))
+		}
 		p.Activate = []string{"set interface state host-lanp up", "set interface state host-wanp up"}
 	}
 	lines := func(cmds []string) []byte { return []byte(strings.Join(cmds, "\n") + "\n") }

@@ -220,12 +220,15 @@ static clib_error_t *
 wal_async (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 {
   u32 backlog=GFW_BACKLOG;
+#ifdef GFW_VPP_WAL
+  int huge=unformat(input,"huge");
+#endif
   if (unformat_check_input(input)!=UNFORMAT_END_OF_INPUT &&
       (!unformat(input,"backlog %u",&backlog) ||
        unformat_check_input(input)!=UNFORMAT_END_OF_INPUT))
     return clib_error_return(0,"expected optional backlog size");
 #ifdef GFW_VPP_WAL
-  if (!egress[0].head || !egress[1].head || !gw_start(vlib_num_workers(),backlog))
+  if (!egress[0].head || !egress[1].head || !gw_start(vlib_num_workers(),backlog,huge))
     return clib_error_return(0,"native VPP WAL unavailable, inspect pending segments");
 #else
   if (!egress[0].head || !egress[1].head || !async_start(vlib_num_workers(),backlog))
@@ -241,6 +244,21 @@ static clib_error_t *
 show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 {
 #ifdef GFW_VPP_WAL
+  if (async_enabled && unformat(input,"memory")) {
+    vlib_cli_output(vm,"GFW WAL HugeTLB=%llu KiB",(unsigned long long)(gw.huge_bytes/1024));
+    return 0;
+  }
+  if (async_enabled && unformat(input,"timing")) {
+    vlib_cli_output(vm,"GFW WAL mapped row_bytes=%llu encode_us=%llu sync_us=%llu",
+       (unsigned long long)GFW_READ(gw.row_bytes),
+       (unsigned long long)(GFW_READ(gw.encode_ns)/1000),
+       (unsigned long long)(GFW_READ(gw.sync_ns)/1000));
+    vlib_cli_output(vm,"GFW WAL time freeze_us=%llu insert_us=%llu verify_us=%llu",
+       (unsigned long long)(GFW_READ(gw.freeze_ns)/1000),
+       (unsigned long long)(GFW_READ(gw.insert_ns)/1000),
+       (unsigned long long)(GFW_READ(gw.verify_ns)/1000));
+    return 0;
+  }
   if (async_enabled && unformat(input,"direct")) {
     gfw_async_lane *q=gw.lane;
 #define GW_COUNT(x) ((unsigned long long)GFW_READ(x))
@@ -637,6 +655,9 @@ static gfw_shadow_hs shadow_hs;
 static gfw_shadow_prefilter shadow_filter;
 static int shadow_capture;
 static gfw_shadow_log shadow_logs[ARRAY_LEN (async_lanes)];
+#ifdef GFW_NATIVE_LAB
+#include "gfw_native_match.h"
+#endif
 
 #ifdef GFW_TEST_IDENTITY
 // Compiled only for isolated rate.c trials. No payload in production rows.
@@ -833,6 +854,8 @@ shadow_load (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 #ifdef GFW_NATIVE_LAB
   if (candidate.tcp || capture || hs)
     return clib_error_return (0, "native lab supports UDP literals only");
+  if (!native_init(&candidate))
+    return clib_error_return(0,"cannot compile GFW literal automaton");
 #endif
   if (candidate.tcp) {
     tcp_tables = calloc (SHADOW_SHARDS, sizeof (*tcp_tables));
@@ -865,7 +888,7 @@ VLIB_CLI_COMMAND (gfw_shadow_show_command, static) = {
 };
 
 static char *errors[] = { "GFW audit unavailable", "GFW unsupported frame", "GFW policy deny",
-                          "GFW L7 deny", "GFW L7 failure", "GFW native IPS deny" };
+                          "GFW L7 deny", "GFW L7 failure", "GFW native IPS deny", "GFW IOC deny" };
 static inline uword
 gfw_audit_frame (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame, int ingress)
 {
@@ -1043,7 +1066,7 @@ gfw_audit_frame (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame
         gfw_shadow_stats *st = &shadow_stats[vm->thread_index][r[1]];
         u64 skipped = st->skipped;
         u64 hits = gfw_shadow_scan (&shadow_policy, st, ip, b->current_length-14,
-                                    vm->thread_index, r[1], NULL, NULL, NULL);
+                                    vm->thread_index, r[1], native_candidates, &native_literals, NULL);
         if (st->skipped != skipped) {
           clib_memset (r+128, 0, 128);
           r[128] = 5;
@@ -1065,6 +1088,10 @@ gfw_audit_frame (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame
             next[i] = 0;
           }
         }
+      }
+      if (next[i] && native_check(ip,b->current_length-14,now_ms,r)) {
+        b->error=node->errors[6];
+        next[i]=0;
       }
       if (next[i] && r[112] && (r[3]==6 || r[3]==17)) state_match (r, 1);
       trial_stamp (r, ip, b->current_length-14);

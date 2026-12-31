@@ -12,9 +12,9 @@
 #include <sys/syscall.h>
 #include <sys/sendfile.h>
 
-#define GW_MAX_ROWS 32768u
+#define GW_MAX_ROWS 65536u
 #define GW_ROW_LIMIT 768u
-#define GW_FILES 32u
+#define GW_FILES 16u
 #define GW_DIR "/var/lib/gfw-vpp-wal"
 #define GW_DATA 4096u
 #define GW_MAGIC 0x57414c31u
@@ -36,9 +36,19 @@ typedef struct {
   u64 *at;
   u64 lan, denied, inserted, calls, retries, recovered, written, next[2];
   u64 flight, send_bytes, disk_errors;
+  u64 freeze_ns, insert_ns, verify_ns, encode_ns, sync_ns, row_bytes;
+  size_t huge_bytes;
   char names[GW_FILES][64];
 } gw_journal;
 static gw_journal gw;
+
+static inline u64
+gw_time_ns(void)
+{
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC,&ts)) return 0;
+  return (u64)ts.tv_sec*1000000000+ts.tv_nsec;
+}
 
 static inline void
 gw_sleep (unsigned ms)
@@ -76,8 +86,23 @@ gw_le (u8 *p, u64 value, unsigned n)
 static u8 *
 gw_ip (u8 *p, const u8 *address, int v4)
 {
+  // The disk thread typically sees the same two addresses for many
+  // consecutive records. The cache key is the entire IPv4 address.
+  if (v4) {
+    typedef struct { uint32_t key; uint8_t n; char text[INET_ADDRSTRLEN]; } cached_ip;
+    static _Thread_local cached_ip cache[64];
+    uint32_t ip;
+    clib_memcpy(&ip,address,4);
+    cached_ip *c=cache+((ip*2654435761u)>>26);
+    if (!c->n || c->key!=ip) {
+      if (!inet_ntop(AF_INET,address,c->text,sizeof c->text)) return NULL;
+      c->key=ip;
+      c->n=(uint8_t)strlen(c->text);
+    }
+    return gw_str(p,c->text,c->n);
+  }
   char s[INET6_ADDRSTRLEN];
-  if (!inet_ntop(v4?AF_INET:AF_INET6,address,s,sizeof s)) return NULL;
+  if (!inet_ntop(AF_INET6,address,s,sizeof s)) return NULL;
   return gw_str(p,s,strlen(s));
 }
 
@@ -87,24 +112,37 @@ static u8 *
 gw_encode (u8 *p, const u8 *r, u64 seq, u64 at, const char *run)
 {
   static const char *actions[]={"","allow","log","drop","except","error"};
-  u8 flow[224], *f=flow, digest[32];
-  char id[64];
+  u8 digest[32];
+  char decimal[20];
   unsigned action=r[128], ordinal=r[129];
   int v4=r[2]==4, identity=v4 && !memcmp(r+20,"GID1",4);
   if (r[0]!=7 || r[1]>1 || (!v4 && r[2]!=6) || r[6]>2 || action>5 || ordinal>32)
     return NULL;
-  int idlen=snprintf(id,sizeof id,"%s-v-%llu",run,(unsigned long long)seq);
-  if (idlen<=0 || idlen>=(int)sizeof id) return NULL;
-  p=gw_str(p,id,idlen);
+  // Emit the existing unpadded event ID without printf or an ID copy.
+  unsigned digits=0;
+  do { decimal[19-digits++]=(char)('0'+seq%10);seq/=10; } while (seq);
+  *p++=35+digits;
+  clib_memcpy(p,run,32);p+=32;
+  clib_memcpy(p,"-v-",3);p+=3;
+  clib_memcpy(p,decimal+20-digits,digits);p+=digits;
   p=gw_str(p,"gfw-vpp-lab",11);
   p=gw_str(p,run,32);
   p=gw_str(p,"isolated",8);
   p=gw_le(p,at,8);
   p=gw_str(p,"vpp",3);
+  // Compute the varint length before touching the destination. Even a
+  // long IOC label can be written straight into the mapped RowBinary row.
   if (action || identity || r[112]) {
-    *f++='|'; *f++='|';
     size_t app=strnlen((const char *)r+132,64), group=strnlen((const char *)r+196,60);
     if (app==64 || group==60) return NULL;
+    size_t action_len=strlen(actions[action]);
+    size_t len=6+app+group+(r[112]?32:0);
+    if (action || identity)
+      len+=6+action_len+(action ? 1+(ordinal>=10):0)+(identity?17:0);
+    if (len>=128) { *p++=128|(len&127); *p++=len>>7; }
+    else *p++=(u8)len;
+    u8 *f=p;
+    *f++='|'; *f++='|';
     clib_memcpy(f,r+132,app); f+=app;
     *f++='|'; *f++='|';
     clib_memcpy(f,r+196,group); f+=group;
@@ -115,8 +153,7 @@ gw_encode (u8 *p, const u8 *r, u64 seq, u64 at, const char *run)
     }
     if (action || identity) {
       clib_memcpy(f,"|0|||",5); f+=5;
-      size_t n=strlen(actions[action]);
-      clib_memcpy(f,actions[action],n); f+=n;
+      clib_memcpy(f,actions[action],action_len); f+=action_len;
       *f++='|';
       if (action) {
         if (ordinal>=10) *f++='0'+ordinal/10;
@@ -124,8 +161,9 @@ gw_encode (u8 *p, const u8 *r, u64 seq, u64 at, const char *run)
       }
       if (identity) { *f++='|'; f=gw_hex(f,r+12,8); }
     }
-  }
-  p=gw_str(p,flow,f-flow);
+    if (f!=p+len) return NULL;
+    p=f;
+  } else *p++=0;
   p=gw_le(p,0,2);
   if (!(p=gw_ip(p,r+8,v4)) || !(p=gw_ip(p,r+24,v4))) return NULL;
   p=gw_le(p,r[40]*256u+r[41],2);
@@ -163,6 +201,7 @@ enum { GW_FAILED, GW_MATCH, GW_EMPTY, GW_MISMATCH };
 static int
 gw_http (int file, const gw_header *h, const u8 *data, int operation)
 {
+  u64 start=gw_time_ns();
   char query[1536], head[512], buf[32768];
   int qlen, insert=operation==1, count_only=operation==2;
   if (count_only) {
@@ -190,9 +229,9 @@ gw_http (int file, const gw_header *h, const u8 *data, int operation)
       (unsigned long long)h->low_ms,(unsigned long long)h->high_ms,h->run,(unsigned long long)h->first,
       (unsigned long long)(h->first+h->count-1));
   if (qlen<=0 || qlen>=(int)sizeof query) return GW_FAILED;
-  int n=snprintf(head,sizeof head,"POST /?wait_end_of_query=1&max_threads=2 HTTP/1.0\r\n"
+  int n=snprintf(head,sizeof head,"POST /?wait_end_of_query=1&buffer_size=%u&max_threads=1 HTTP/1.0\r\n"
     "Host: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/octet-stream\r\n"
-    "Content-Length: %u\r\n\r\n",qlen+(insert?h->bytes:0));
+    "Content-Length: %u\r\n\r\n",GW_MAX_ROWS*GW_ROW_LIMIT,qlen+(insert?h->bytes:0));
   int s=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);
   if (s<0) return GW_FAILED;
   int result=GW_FAILED;
@@ -249,6 +288,7 @@ gw_http (int file, const gw_header *h, const u8 *data, int operation)
   }
 done:
   close(s);
+  __atomic_fetch_add(insert?&gw.insert_ns:&gw.verify_ns,gw_time_ns()-start,__ATOMIC_RELAXED);
   return result;
 }
 
@@ -265,12 +305,17 @@ gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *na
 {
   if (!count || count>GW_MAX_ROWS) return 0;
   snprintf(name,64,"%.32s-%020llu.wal",gw.run,(unsigned long long)first);
+  // Reserve virtual address space for the worst case, disk space for
+  // the typical row. Grow the allocation before referencing any page
+  // beyond it. This keeps ENOSPC on the I/O thread instead of a SIGBUS.
   size_t len=GW_DATA+count*GW_ROW_LIMIT;
+  size_t allocated=GW_DATA+clib_min(count*GW_ROW_LIMIT,count*288u+GW_ROW_LIMIT);
   // An incomplete file never appears in the replay directory.
   int f=openat(gw.dir,".",O_RDWR|O_TMPFILE|O_CLOEXEC,0600);
   if (f<0) return 0;
   int ok=0;
-  if (posix_fallocate(f,0,len)) goto done;
+  size_t encoded=0;
+  if (posix_fallocate(f,0,allocated)) goto done;
   u8 *base=mmap(NULL,len,PROT_READ|PROT_WRITE,MAP_SHARED,f,0);
   if (base==MAP_FAILED) goto done;
   gw_header *h=(gw_header *)base;
@@ -278,7 +323,13 @@ gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *na
   h->low_ms=h->high_ms=times[0];
   clib_memcpy(h->run,gw.run,33);
   u8 *p=base+GW_DATA;
+  u64 encoding=gw_time_ns();
   for (unsigned i=0;i<count;i++) {
+    if ((size_t)(p-base)+GW_ROW_LIMIT>allocated) {
+      size_t extra=clib_min(len-allocated,1ul<<20);
+      if (!extra || posix_fallocate(f,allocated,extra)) goto unmap;
+      allocated+=extra;
+    }
     if (!times[i]) goto unmap;
     if (times[i]<h->low_ms) h->low_ms=times[i];
     if (times[i]>h->high_ms) h->high_ms=times[i];
@@ -290,7 +341,11 @@ gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *na
   u8 hash[32];
   clib_sha256(base,p-base,hash);
   clib_memcpy(h->digest,hash,32);
+  u64 syncing=gw_time_ns();
+  __atomic_fetch_add(&gw.encode_ns,syncing-encoding,__ATOMIC_RELAXED);
+  encoded=p-base-GW_DATA;
   ok=!msync(base,p-base,MS_SYNC) && !ftruncate(f,p-base) && !fdatasync(f);
+  __atomic_fetch_add(&gw.sync_ns,gw_time_ns()-syncing,__ATOMIC_RELAXED);
 unmap:
   munmap(base,len);
 done:
@@ -298,6 +353,7 @@ done:
     char path[64];
     snprintf(path,sizeof path,"/proc/self/fd/%d",f);
     ok=!linkat(AT_FDCWD,path,gw.dir,name,AT_SYMLINK_FOLLOW) && !fsync(gw.dir);
+    if (ok) __atomic_fetch_add(&gw.row_bytes,encoded,__ATOMIC_RELAXED);
   }
   close(f);
   return ok;
@@ -392,16 +448,18 @@ gw_disk (void *arg)
     // when the final packet is the only one in the queue.
     unsigned off=tail&(q->capacity-1);
     unsigned limit=clib_min(GW_MAX_ROWS,q->capacity-off);
-    for (unsigned j=0;avail<limit && j<32;j++) {
+    for (unsigned j=0;avail<clib_min(limit,32768u) && j<32;j++) {
       gw_sleep(5);
       avail=GFW_READ(q->head)-tail;
     }
     unsigned n=clib_min(avail,limit);
+    u64 start=gw_time_ns();
     if (!gw_freeze(q->data+256*off,gw.at+off,n,tail+1,gw.names[idx%GW_FILES])) {
       __atomic_fetch_add(&gw.disk_errors,1,__ATOMIC_RELAXED);
       gw_sleep(100);
       continue;
     }
+    __atomic_fetch_add(&gw.freeze_ns,gw_time_ns()-start,__ATOMIC_RELAXED);
     GFW_WRITE(q->tail,tail+n);
     GFW_WRITE(q->batches,idx+1);
     GFW_WRITE(gw.written,idx+1);
@@ -456,7 +514,7 @@ gw_recover (void)
 }
 
 static int
-gw_start (unsigned workers,unsigned capacity)
+gw_start (unsigned workers,unsigned capacity,int huge)
 {
   if (async_enabled || workers!=2 || !l7_enabled ||
       (capacity!=32768 && capacity!=524288)) return 0;
@@ -472,13 +530,26 @@ gw_start (unsigned workers,unsigned capacity)
   if (fstat(gw.dir,&st) || st.st_uid!=geteuid() || (st.st_mode&077) ||
       flock(gw.dir,LOCK_EX|LOCK_NB) || !gw_recover()) goto fail;
   for (unsigned i=0;i<=workers;i++) {
-    gfw_async_lane *q=calloc(1,sizeof *q+(i==2 ? capacity*256ul : 0));
+    size_t bytes=sizeof(gfw_async_lane)+(i==2 ? capacity*256ul : 0);
+    gfw_async_lane *q;
+    if (i==2 && huge) {
+      // The owner writes directly into this lane. Keep the parallel
+      // timestamp array in the same fixed reservation, outside the rows.
+      size_t page=2ul<<20;
+      bytes=(bytes+63)&~63ul;
+      size_t len=(bytes+capacity*sizeof *gw.at+page-1)&~(page-1);
+      q=mmap(NULL,len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|
+             MAP_HUGETLB|MAP_POPULATE|(21<<MAP_HUGE_SHIFT),-1,0);
+      if (q==MAP_FAILED) goto fail;
+      gw.huge_bytes=len;
+      gw.at=(u64 *)((u8 *)q+bytes);
+    } else q=calloc(1,bytes);
     if (!q) goto fail;
     q->worker=i; q->capacity=capacity;
     async_lanes[i]=q;
   }
   gw.lane=async_lanes[2];
-  gw.at=calloc(capacity,sizeof *gw.at);
+  if (!huge) gw.at=calloc(capacity,sizeof *gw.at);
   if (!gw.at) goto fail;
   gw.next[1]=1;
   unsigned active=0;
@@ -487,13 +558,17 @@ gw_start (unsigned workers,unsigned capacity)
   if (active!=2 || pthread_create(&gw.lane->sender,NULL,gw_disk,gw.lane)) {
     GFW_WRITE(gw.lane->stopping,1);
     while (active) pthread_join(gw.http[--active],NULL);
-    free(gw.at);
+    if (!huge) free(gw.at);
     goto fail;
   }
   async_enabled=1;
   return 1;
 fail:
-  for (unsigned i=0;i<=workers;i++) {free(async_lanes[i]);async_lanes[i]=NULL;}
+  for (unsigned i=0;i<=workers;i++) {
+    if (i==2 && gw.huge_bytes) munmap(async_lanes[i],gw.huge_bytes);
+    else free(async_lanes[i]);
+    async_lanes[i]=NULL;
+  }
   close(gw.dir);
   return 0;
 }

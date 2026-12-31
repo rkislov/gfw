@@ -16,6 +16,7 @@ type DirectConfig struct {
 	Workers         []int
 	LargeBurst      bool // 10 s saturation trial, separate from the steady-state profile.
 	SmallPages      bool // Explicit baseline for the lab. Otherwise require 2 MiB buffers.
+	XSKQueues       int  // Dedicated, symmetric AF_XDP ports, strict zero-copy. Zero keeps AF_PACKET.
 	IPSQueues       int  // Number of matched RX/TX queue pairs per memif. Default 2.
 	InterfaceSNAT   bool // Dedicated WAN. Use only its own address for NAT44.
 	Inside, Outside string
@@ -34,6 +35,15 @@ type DirectPlan struct {
 }
 
 func CompileDirect(c DirectConfig) (DirectPlan, error) {
+	switch c.XSKQueues {
+	case 0:
+	case 1, 2, 4, 8:
+		if c.SmallPages {
+			return DirectPlan{}, fmt.Errorf("профиль AF_XDP zero-copy требует HugePages 2 МиБ")
+		}
+	default:
+		return DirectPlan{}, fmt.Errorf("для AF_XDP укажите 1, 2, 4 или 8 очередей на каждом порту")
+	}
 	queues := c.IPSQueues
 	if queues == 0 {
 		queues = 2
@@ -133,7 +143,11 @@ func CompileDirect(c DirectConfig) (DirectPlan, error) {
 	if c.SmallPages {
 		page = "default"
 	}
-	p.Startup = fmt.Sprintf("unix { nodaemon cli-listen %s runtime-dir %s }\ncpu { main-core %d corelist-workers %s }\nplugins { plugin default { disable } plugin memif_plugin.so { enable } plugin nat_plugin.so { enable } plugin af_packet_plugin.so { enable } plugin gfw_audit_plugin.so { enable } }\nbuffers { buffers-per-numa 65536 page-size %s }\n", Socket, Dir, c.CPU, workerList(cpus), page)
+	driver := "af_packet"
+	if c.XSKQueues > 0 {
+		driver = "af_xdp"
+	}
+	p.Startup = fmt.Sprintf("unix { nodaemon cli-listen %s runtime-dir %s }\ncpu { main-core %d corelist-workers %s }\nplugins { plugin default { disable } plugin memif_plugin.so { enable } plugin nat_plugin.so { enable } plugin %s_plugin.so { enable } plugin gfw_audit_plugin.so { enable } }\nbuffers { buffers-per-numa 65536 page-size %s }\n", Socket, Dir, c.CPU, workerList(cpus), driver, page)
 	for n := range 2 {
 		p.Prepare = append(p.Prepare,
 			fmt.Sprintf("create memif socket id %d filename %s/ips%d.sock", n+1, Dir, n),
@@ -148,8 +162,10 @@ func CompileDirect(c DirectConfig) (DirectPlan, error) {
 		}
 		p.Place = append(p.Place, "set interface tx-hash "+iface+" hash-name gfw-ips-sym")
 	}
-	p.Place = append(p.Place, "set interface rx-placement host-lanp queue 0 worker 0",
-		"set interface rx-placement host-wanp queue 0 worker 1")
+	for q := range max(1, c.XSKQueues) {
+		p.Place = append(p.Place, fmt.Sprintf("set interface rx-placement host-lanp queue %d worker 0", q),
+			fmt.Sprintf("set interface rx-placement host-wanp queue %d worker 1", q))
+	}
 	// No xconnect between inspection ports. A missing IPS peer breaks the
 	// path. There is no route connecting the two external AF_PACKET ports.
 	rxFrames := 65536
@@ -160,10 +176,16 @@ func CompileDirect(c DirectConfig) (DirectPlan, error) {
 		rxFrames = 917504
 		backlog = 524288
 	}
+	for _, name := range []string{"lanp", "wanp"} {
+		if c.XSKQueues > 0 {
+			// Bind all NIC queues. The launcher must check the actual queue
+			// count and placement before activation. Never retry in copy mode.
+			p.Prepare = append(p.Prepare, fmt.Sprintf("create interface af_xdp host-if %s name host-%s num-rx-queues all rx-queue-size 1024 tx-queue-size 1024 zero-copy", name, name))
+		} else {
+			p.Prepare = append(p.Prepare, hostRing(name, rxFrames))
+		}
+	}
 	p.Prepare = append(p.Prepare,
-		// Include bursts while a virtual CPU is descheduled. These are ingress
-		// packet sockets, before the VPP audit hook and before memif.
-		hostRing("lanp", rxFrames), hostRing("wanp", rxFrames),
 		"set interface mac address memif2/1 02:00:00:00:01:01",
 		"set interface mac address host-wanp 02:00:00:00:02:01",
 		"set interface l2 xconnect host-lanp memif1/0",

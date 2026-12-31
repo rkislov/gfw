@@ -1,0 +1,73 @@
+package dataplane
+
+import (
+	"fmt"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/rkislov/gfw/internal/feed"
+	"github.com/rkislov/gfw/internal/shadowips"
+)
+
+func TestNativeIndexes(t *testing.T) {
+	cc, err := exec.LookPath("cc")
+	if err != nil {
+		t.Skip("requires a C11 compiler")
+	}
+	dir := t.TempDir()
+	var input strings.Builder
+	for i, rule := range []string{
+		"dotprefix; content:\".bad.example\"; nocase; endswith;",
+		"content:\"Example\"; startswith; bsize:9;",
+		"content:\"example\"; nocase; startswith; endswith;",
+		"content:\"word\";",
+		"content:\"bad.example\"; startswith; endswith;",
+	} {
+		fmt.Fprintf(&input, "alert dns $HOME_NET any -> any any (msg:\"test\"; dns.query; %s sid:%d; rev:1;)\n", rule, i+1)
+	}
+	dns, s, err := shadowips.DNSCandidates(strings.NewReader(input.String()), netip.MustParsePrefix("192.0.2.0/24"))
+	if err != nil || s.Indexed != 5 {
+		t.Fatal(s, err)
+	}
+	sha := strings.Repeat("ab", 32)
+	ioc, err := shadowips.CompileIOC(shadowips.Indicators{
+		Action:  "log",
+		IP:      &feed.Filter{SHA256: sha, Values: []string{"192.0.2.0/24", "192.0.2.128/25", "2001:db8:1::/48", "2001:db8:1::2/128"}, Exceptions: []string{"192.0.2.131/32", "2001:db8:1:1::/64"}},
+		Domains: &feed.Filter{SHA256: sha, Values: []string{"bad.example", "more.bad.example"}, Exceptions: []string{"safe.bad.example", "*.more.bad.example"}},
+		Files:   []feed.FileIndicator{{Algorithm: "sha256", Hash: sha}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rx, err := shadowips.CompileExpressions([]shadowips.Expression{
+		{SID: 1, Pattern: "^(abc|def)[0-9]{2}$"},
+		{SID: 2, Pattern: "(?i)bc[0-9]+"},
+		{SID: 3, Pattern: "ab.*7$"},
+		{SID: 4, Pattern: "b(c|d)?[0-9]"},
+		{SID: 5, Pattern: "\\x00\\xff"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, b := range map[string][]byte{"dns": dns, "ioc": ioc, "rx": rx} {
+		if err := os.WriteFile(filepath.Join(dir, name), b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bin := filepath.Join(dir, "check")
+	cmd := exec.CommandContext(t.Context(), cc, "-std=c11", "-Wall", "-Wextra", "-Werror",
+		"-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-O1", "-I../../deploy/vpp",
+		"../../scripts/qualification/dataplane/shadow/native-index-test.c", "-o", bin)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("compile: %v\n%s", err, out)
+	}
+	cmd = exec.CommandContext(t.Context(), bin)
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("execute: %v\n%s", err, out)
+	}
+}

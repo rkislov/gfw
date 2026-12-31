@@ -14,6 +14,7 @@ PY
 mkdir -m 700 /run/gfw-agent /run/gfw-fast /tmp/ips
 cd /run/gfw-fast
 native=${GFW_LAB_NATIVE:-0}
+xsk=${GFW_LAB_XSK_QUEUES:-}
 sample=${GFW_LAB_SHADOW:-0}
 if [[ $native == 1 ]];then
  [[ $sample == 0 && $GFW_LAB_IDENTITY == 1 && $GFW_LAB_SHARE == local && $GFW_LAB_REMOTE == 0 ]]
@@ -112,6 +113,18 @@ for ns in lan wan;do
 done
 ip -n wan addr add 198.51.100.3/32 dev eth0
 ip -n wan neigh replace 198.51.100.10 lladdr 02:00:00:00:02:01 nud permanent dev eth0
+if [[ -n $xsk ]];then
+ # A veth-only lab normally cannot qualify zero-copy. Reject this run
+ # before starting VPP rather than claiming AF_PACKET measurements.
+ [[ $native == 1 && $xsk =~ ^(1|2|4|8)$ && ${GFW_LAB_SMALL_PAGES:-0} == 0 ]]
+ for port in lanp wanp;do
+   rxq=(/sys/class/net/"$port"/queues/rx-*)
+   [[ ${#rxq[@]} == "$xsk" ]] || exit 1
+ done
+ grep -q 'plugin af_xdp_plugin.so { enable }' policy-startup
+ ! grep -q 'af_packet_plugin' policy-startup || exit 1
+ [[ $(grep -c '^create interface af_xdp .* zero-copy$' policy-prepare) == 2 ]]
+fi
 vpp -c "$PWD/policy-startup" >/tmp/vpp 2>&1 &
 vpp=$!
 for i in {1..100}; do [[ ! -S cli.sock ]] || break;kill -0 "$vpp";sleep .05;done
@@ -131,7 +144,35 @@ while read -r -a args;do
  if [[ $sample == 1 && ${args[0]} == gfw && ${args[1]} == wal-async ]];then
    (umask 077; set -C; /lab/linux-compiler </tmp/inline.rules >policy-shadow)
    if [[ $native == 1 ]];then
+     if [[ $audit_test == TestNativeWAL && ${GFW_LAB_SMALL_PAGES:-0} == 0 ]];then
+       args=(gfw wal-async huge "${args[@]:2}")
+     fi
      ctl gfw shadow-load | grep -Fx "GFW native DNS UDP enforcement rules 2 sha256 $(sha256sum policy-shadow | cut -d' ' -f1)"
+     if [[ ${GFW_LAB_INDEX:-0} == 1 ]];then
+       # A known SID and three synthetic feed hits. The full ET snapshot
+       # stays local and is parsed only for observation in the VPP process.
+       (
+        umask 077;set -C
+        {
+          echo 'alert dns $HOME_NET any -> any any (msg:"GFW DNS control"; dns.query; bsize:13; content:"AUDIT.example"; nocase; sid:4000000101; rev:1;)'
+          gzip -dc /lab/all.rules.gz
+        } | /lab/linux-compiler --dns-shadow 192.0.2.0/24 >policy-dns
+        /lab/linux-compiler --expressions >policy-rx <<'RX'
+[{"sid":4000000102,"pattern":"^([0-9a-f]{8}[.]){2}audit[.]example$"},
+ {"sid":4000000103,"pattern":"^(audit|sample)[.]example$"},
+ {"sid":4000000104,"pattern":"^audit[.]invalid$"}]
+RX
+        python3 -I - <<'IOC' | /lab/linux-compiler --ioc >policy-ioc
+import hashlib,json
+def pin(key,exc):
+    return dict(values=[key],exceptions=exc,sha256=hashlib.sha256((key+chr(10)).encode()).hexdigest())
+print(json.dumps(dict(action="log",domains=pin("audit.example",["*.audit.example"]),
+    ip=pin("192.0.2.43/32",[]),
+    files=[dict(algorithm="sha256",hash=hashlib.sha256(b"gfw-test"*512).hexdigest(),source="isolated")])))
+IOC
+       )
+       ctl gfw native-index |grep '^GFW MPM literals=2 dns_shadow='
+     fi
    else
    ctl gfw shadow-load hs
    fi
@@ -222,17 +263,27 @@ for n in 0 1;do
  END {for(i=0;i<count;i++)if(seen[i]!=1)bad=1;exit bad}' placement
 done
 fi
-awk -v native="$native" '/Thread [0-9]+/ {worker=$3}
+awk -v native="$native" -v nq="${xsk:-1}" '/Thread [0-9]+/ {worker=$3}
  $1=="host-lanp" || $1=="host-wanp" {
    want=($1=="host-lanp" && !native ? "(vpp_wk_0):" : "(vpp_wk_1):")
-   if (worker!=want || $2!="queue" || $3!=0 || $4!="(polling)") bad=1
-   seen[$1]++
+   if (worker!=want || $2!="queue" || $3!~/^[0-9]+$/ || $3>=nq || $4!="(polling)") bad=1
+   seen[$1,$3]++
  }
- END {exit bad || seen["host-lanp"]!=1 || seen["host-wanp"]!=1}' placement
+ END {for(i=0;i<nq;i++) if(seen["host-lanp",i]!=1 || seen["host-wanp",i]!=1) bad=1; exit bad}' placement
 if [[ $native == 0 ]];then [[ $(head -1 policy-activate) == "gfw ips-credit queues $queues" ]];fi
 while read -r -a args;do ctl "${args[@]}";done <policy-activate
 if [[ $native == 1 ]];then
- ctl gfw packet-idle on |grep -Fx "GFW AF_PACKET idle on"
+ if [[ $audit_test == TestNativeWAL && ${GFW_LAB_SMALL_PAGES:-0} == 0 ]];then
+   wal_kb=$(ctl show gfw wal memory | tee /dev/stderr | sed -n 's/^GFW WAL HugeTLB=\([0-9]*\) KiB$/\1/p')
+   resident=$(awk '/^(Private|Shared)_Hugetlb:/ {sum+=$2} END {print sum+0}' "/proc/$vpp/smaps")
+   echo "VPP HugeTLB resident=$resident KiB"
+   [[ $wal_kb =~ ^[1-9][0-9]*$ ]] && (( resident > wal_kb )) || exit 1
+ fi
+ if [[ -z $xsk ]];then
+   ctl gfw packet-idle on |grep -Fx "GFW AF_PACKET idle on"
+ else
+   echo "GFW transport=AF_XDP requested=zero-copy queues=$xsk"
+ fi
  if grep -Eq 'libndpi|libhs\.|memif_plugin' "/proc/$vpp/maps";then exit 1;fi
  echo 'GFW engine=native DNS=GFW IPS=GFW NAT=VPP'
 else
@@ -315,6 +366,14 @@ fi
 ctl show gfw audit contention
 ctl show gfw l7 waits
 if [[ $native == 1 ]];then
+ if [[ ${GFW_LAB_INDEX:-0} == 1 ]];then
+   ctl show gfw native-index |tee index-stats
+   grep -Eq '^GFW regex sid=4000000102 hits=[1-9][0-9]* states=[0-9]+ classes=[0-9]+$' index-stats
+   grep -Eq '^GFW regex sid=4000000103 hits=2 states=[0-9]+ classes=[0-9]+$' index-stats
+   grep -Eq '^GFW regex sid=4000000104 hits=0 states=[0-9]+ classes=[0-9]+$' index-stats
+   grep -Eq '^GFW MPM literals=2 dns_shadow=[1-9][0-9]{4,} unsupported=[0-9]+ states=[0-9]+ ioc=4 fallbacks=0$' index-stats
+   grep -Eq '^GFW IOC dns=[0-9]+ candidates=2 sid=4000000101 domains=2 ip=1 files=1 objects=1 incomplete=0 invalid=0$' index-stats
+ fi
  ctl show runtime
  ctl show gfw shadow |tee shadow-stats
 else
@@ -337,6 +396,7 @@ for ((i=1;i<=polls;i++)); do
  sleep .1
 done
 cat stats
+if [[ $audit_test == TestNativeWAL ]];then ctl show gfw wal timing;fi
 if [[ $native == 1 ]];then ctl show gfw wal buffers;fi
 grep -q 'pending 0 lost 0 uncertain 0 errors 0 ' stats || result=1
 if [[ $native == 0 ]];then

@@ -1,0 +1,203 @@
+#ifndef GFW_NATIVE_MATCH_H
+#define GFW_NATIVE_MATCH_H
+#include "gfw_native_file.h"
+#include "gfw_regex.h"
+#include <arpa/inet.h>
+
+// Disconnected native VPP qualification. No external IPS, sockets or
+// dynamic matcher libraries. Control plane runs under the worker barrier.
+static gfw_mp native_literals;
+static gfw_dns_index native_dns;
+static gfw_ioc_index native_ioc;
+static gfw_rx native_rx;
+static gfw_http_table native_http; // one owner for both RX queues
+static struct {
+  uint64_t dns, candidates, domains, ips, files, invalid;
+  uint64_t regex[64];
+  uint32_t last;
+} native_hits;
+
+static void native_bit(void *arg,uint32_t id,uint64_t end)
+{
+  (void)end;
+  *(uint64_t *)arg|=UINT64_C(1)<<id;
+}
+
+static int
+native_candidates(void *db,unsigned worker,const uint8_t *p,size_t n,uint64_t *bits)
+{
+  (void)worker;
+  gfw_mp_stream st={0};
+  *bits=0;
+  return gfw_mp_scan(db,&st,p,n,native_bit,bits);
+}
+
+static int
+native_init(const gfw_shadow_policy *p)
+{
+  if (!gfw_mp_init(&native_literals,p->count)) return 0;
+  for (unsigned i=0;i<p->count;i++) {
+    const gfw_shadow_rule *r=p->rules+i;
+    if (!gfw_mp_add(&native_literals,r->content,r->size,0,i)) goto fail;
+  }
+  if (gfw_mp_finish(&native_literals)) return 1;
+fail:
+  gfw_mp_free(&native_literals);
+  return 0;
+}
+
+static uint8_t *
+native_image(const char *file,size_t max,size_t *size)
+{
+  int fd=open(file,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+  if (fd<0) return NULL;
+  struct stat st;
+  uint8_t *buf=NULL;
+  if (fstat(fd,&st) || !S_ISREG(st.st_mode) || st.st_uid ||
+      (st.st_mode&07777)!=0600 || st.st_size<12 || (size_t)st.st_size>max) goto done;
+  *size=(size_t)st.st_size;
+  buf=malloc(*size);
+  if (!buf) goto done;
+  size_t used=0;
+  while (used<*size) {
+    ssize_t k=read(fd,buf+used,*size-used);
+    if (k<0 && errno==EINTR) continue;
+    if (k<=0) { free(buf);buf=NULL;goto done; }
+    used+=(size_t)k;
+  }
+  uint8_t extra;
+  if (read(fd,&extra,1)!=0) { free(buf);buf=NULL; }
+done:
+  close(fd);
+  return buf;
+}
+
+static clib_error_t *
+native_report(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
+{
+  if (!native_dns.rules || !native_ioc.entries)
+    return clib_error_return(0,"no native index");
+  for (unsigned j=0;j<native_rx.count;j++)
+    vlib_cli_output(vm,"GFW regex sid=%u hits=%llu states=%u classes=%u",
+      native_rx.ids[j],(unsigned long long)native_hits.regex[j],native_rx.states,native_rx.classes);
+  uint64_t fallbacks=0;
+  for (unsigned j=0;j<ARRAY_LEN(shadow_stats);j++)
+    fallbacks+=shadow_stats[j][0].fallbacks+shadow_stats[j][1].fallbacks;
+  vlib_cli_output(vm,"GFW MPM literals=%u dns_shadow=%u unsupported=%u states=%u ioc=%u fallbacks=%llu",
+    native_literals.count,native_dns.mp.count,native_dns.unsupported,native_dns.mp.used,
+    native_ioc.entries,(unsigned long long)fallbacks);
+  vlib_cli_output(vm,"GFW IOC dns=%llu candidates=%llu sid=%u domains=%llu ip=%llu files=%llu objects=%llu incomplete=%llu invalid=%llu",
+    (unsigned long long)native_hits.dns,(unsigned long long)native_hits.candidates,native_hits.last,
+    (unsigned long long)native_hits.domains,(unsigned long long)native_hits.ips,
+    (unsigned long long)native_hits.files,(unsigned long long)native_http.complete,
+    (unsigned long long)native_http.unsupported,(unsigned long long)native_hits.invalid);
+  return 0;
+}
+VLIB_CLI_COMMAND(gfw_native_report,static)={
+ .path="show gfw native-index", .short_help="show gfw native-index", .function=native_report,
+};
+
+static clib_error_t *
+native_load(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
+{
+  if (!native_literals.ready || native_dns.rules || async_enabled || vlib_num_workers()!=2 ||
+      unformat_check_input(input)!=UNFORMAT_END_OF_INPUT)
+    return clib_error_return(0,"load once after UDP and before WAL");
+  size_t nd=0,ni=0,nr=0;
+  uint8_t *rx=native_image("/run/gfw-fast/policy-rx",3u<<20,&nr);
+  uint8_t *d=native_image("/run/gfw-fast/policy-dns",16u<<20,&nd);
+  uint8_t *i=native_image("/run/gfw-fast/policy-ioc",40u<<20,&ni);
+  // Only the WAL build enforces a single NAT owner. File detection is
+  // log-only until full, bounded TCP reassembly and a hold queue exist.
+  int ok=d && i && rx && gfw_dns_build(&native_dns,d,nd) &&
+    gfw_ioc_build(&native_ioc,i,ni) && gfw_rx_build(&native_rx,rx,nr);
+  free(rx);
+#ifndef GFW_VPP_WAL
+  ok=0;
+#endif
+  free(d);
+  if (!ok || (native_ioc.files && (native_ioc.files!=1 || native_ioc.mode!=2))) {
+    gfw_dns_index_free(&native_dns);gfw_ioc_free(&native_ioc);gfw_rx_free(&native_rx);free(i);
+    return clib_error_return(0,"invalid index or unsupported file policy (requires SHA256 log)");
+  }
+  return native_report(vm,input,cmd);
+}
+VLIB_CLI_COMMAND(gfw_native_load,static)={
+ .path="gfw native-index",.short_help="gfw native-index",.function=native_load,
+};
+
+// Preserve all 32 bytes of a SHA-256 in the 60-byte group slot.
+static void native_sha_label(char *g,const uint8_t *p)
+{
+  static const char digits[]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  memcpy(g,"SHA256 ",7);g+=7;
+  unsigned acc=0,bits=0;
+  for (unsigned i=0;i<32;i++) {
+    acc=(acc<<8)|p[i];bits+=8;
+    while (bits>=6) {bits-=6;*g++=digits[(acc>>bits)&63];}
+  }
+  *g=digits[(acc<<(6-bits))&63];
+}
+
+// Interpret only complete, in-bounds protocol buffers. The DNS candidate
+// report cannot change a verdict. The separately configured IOC action
+// applies only to survivors of the ACL, L7 and enforced UDP signatures.
+static inline int
+native_check(const uint8_t *ip,unsigned n,uint64_t now,uint8_t *r)
+{
+  if (!native_ioc.entries || n<20 || n<gfw_shadow_u16(ip+2) || ip[0]!=0x45 ||
+      (ip[6]&0xbf) || ip[7]) return 0;
+  n=gfw_shadow_u16(ip+2);
+  const uint8_t *match=gfw_ioc_addr(&native_ioc,ip+12,0);
+  if (!match) match=gfw_ioc_addr(&native_ioc,ip+16,0);
+  if (ip[9]==17 && n>=40 && gfw_shadow_u16(ip+24)==n-20 &&
+      (gfw_shadow_u16(ip+20)==53 || gfw_shadow_u16(ip+22)==53)) {
+    const uint8_t *dns=ip+28;
+    unsigned kind=gfw_dns_parse(dns,n-28,gfw_shadow_u16(ip+20),gfw_shadow_u16(ip+22),1);
+    uint8_t name[254];
+    unsigned len=kind?gfw_dns_name(dns,n-28,name):0;
+    if (!len) native_hits.invalid++;
+    else if (kind==1) {
+      native_hits.dns++;
+      gfw_rx_stream scan={0};
+      if (!gfw_rx_scan(&native_rx,&scan,name+1,len-1,1)) native_hits.invalid++;
+      for (uint64_t hits=scan.hits;hits;hits&=hits-1)
+        native_hits.regex[__builtin_ctzll(hits)]++;
+      uint32_t sid=gfw_dns_candidate(&native_dns,ip+12,name,len);
+      if (sid) { native_hits.candidates++;native_hits.last=sid; }
+      if (!match) match=gfw_ioc_domain(&native_ioc,name+1,len-1);
+    } else if (!match && gfw_shadow_u16(dns+6)==1) {
+      // The parser validated the RDLENGTH and both possible answer names.
+      unsigned at=12+len+1+4;
+      at+=dns[at]==0xc0 ? 2 : len+1;
+      match=gfw_ioc_addr(&native_ioc,dns+at+10,gfw_shadow_u16(dns+at)==28);
+    }
+  } else if (ip[9]==6 && r[1] && n>=40 && native_ioc.files && gfw_shadow_u16(ip+20)==8080) {
+    unsigned size;
+    const uint8_t *body=gfw_http_segment(&native_http,ip,n,now,&size);
+    if (body && !match) {
+      uint8_t digest[32];
+      clib_sha256((uint8_t *)body,size,digest);
+      match=gfw_ioc_digest(&native_ioc,digest,32);
+    }
+  }
+  if (!match) return 0;
+  memset(r+128,0,128);
+  r[128]=native_ioc.mode;r[129]=1;
+  memcpy(r+132,"GFW-IOC",7);
+  char *g=(char *)r+196;
+  if (match[0]==3) {
+    native_hits.domains++;
+    if (match[2]<=55) snprintf(g,60,"DNS %.*s",(int)match[2],(const char *)match+4);
+    else snprintf(g,60,"DNS offset %u",(unsigned)(match-native_ioc.bytes));
+  } else if (match[0]==4) {
+    native_hits.files++;native_sha_label(g,match+4);
+  } else {
+    char addr[INET6_ADDRSTRLEN];
+    native_hits.ips++;
+    if (inet_ntop(match[0]==1?AF_INET:AF_INET6,match+4,addr,sizeof addr))
+      snprintf(g,60,"IP %s/%u",addr,(unsigned)match[1]);
+  }
+  return native_ioc.mode==3;
+}
+#endif

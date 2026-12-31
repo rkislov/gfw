@@ -17,7 +17,7 @@ func TestVPPShadowEngines(t *testing.T) {
 	if err != nil {
 		t.Skip("requires a C11 compiler")
 	}
-	for _, name := range []string{"dns-test", "hs-test", "tcp-test"} {
+	for _, name := range []string{"dns-test", "hs-test", "tcp-test", "mpm-test"} {
 		t.Run(name, func(t *testing.T) {
 			bin := filepath.Join(t.TempDir(), name)
 			src := filepath.Join("../../scripts/qualification/dataplane/shadow", name+".c")

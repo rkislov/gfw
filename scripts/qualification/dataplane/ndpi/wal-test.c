@@ -34,6 +34,32 @@ static void open_dir(void) {
   assert(gw.dir>=0 && !flock(gw.dir,LOCK_EX|LOCK_NB));
 }
 
+// Restrict failure injection to this disposable process. The disk thread
+// must not discard queued rows or acknowledge them on a failed open.
+static void disk_stall(const u8 rows[512],u64 *times) {
+  gfw_async_lane *q=calloc(1,sizeof *q+512);
+  assert(q);
+  q->head=q->capacity=2;
+  memcpy(q->data,rows,512);
+  gw.at=times;
+  int saved=gw.dir;
+  gw.dir=-1;
+  assert(!pthread_create(&q->sender,NULL,gw_disk,q));
+  for (int i=0;i<200 && GFW_READ(gw.disk_errors)<2;i++) gw_sleep(5);
+  GFW_WRITE(q->stopping,1);
+  assert(!pthread_join(q->sender,NULL));
+  assert(gw.disk_errors>=2 && q->head==2 && !q->tail && !q->acked && !gw.written);
+  gw.dir=saved;
+  q->stopping=0;
+  assert(!pthread_create(&q->sender,NULL,gw_disk,q));
+  for (int i=0;i<1000 && GFW_READ(q->tail)!=2;i++) gw_sleep(5);
+  GFW_WRITE(q->stopping,1);
+  assert(!pthread_join(q->sender,NULL));
+  assert(q->head==q->tail && gw.written==1 && q->acked==0);
+  assert(gw_deliver(gw.names[0],1)==2 && gw.inserted==2);
+  free(q);gw.at=NULL;
+  puts("WAL blocked disk retained=2 durable_after_resume=2 duplicate_insert=0");
+}
 int main(void) {
   assert(getenv("GFW_AUDIT_LAB") && !strcmp(getenv("GFW_AUDIT_LAB"),"isolated"));
   assert(!mkdir(GW_DIR,0700));
@@ -65,11 +91,43 @@ int main(void) {
   assert(waitpid(child,&status,0)==child && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
   open_dir();
   assert(gw_recover() && gw.recovered==4 && gw.inserted==2 && gw.calls==1);
+  // Exercise two-byte flow lengths, the largest ordinal, decimal ID
+  // boundaries and growth beyond the initial disk reservation.
+  enum { BULK=65536 };
+  u8 *bulk=calloc(BULK,256);
+  u64 *at=calloc(BULK,sizeof *at);
+  assert(bulk && at);
+  for (unsigned i=0;i<BULK;i++) {
+    u8 *r=bulk+256*i;
+    memcpy(r,rows,256);
+    memset(r+48,'r',63);
+    r[112]=4;r[128]=2;r[129]=32;
+    memset(r+132,'a',63);memset(r+196,'b',59);
+    memcpy(r+20,"GID1",4);
+    at[i]=times[0];
+  }
+  assert(gw_freeze(bulk,at,BULK,9,name));
+  int large=openat(gw.dir,name,O_RDONLY);
+  gw_header header;
+  assert(large>=0 && read(large,&header,sizeof header)==sizeof header);
+  assert(header.count==BULK && header.bytes>288*BULK && header.first==9);
+  u8 encoded[GW_ROW_LIMIT];
+  assert(pread(large,encoded,sizeof encoded,GW_DATA)==sizeof encoded);
+  assert(encoded[0]==36 && !memcmp(encoded+33,"-v-9",4));
+  // Prefix through kind, then the varint length and first field.
+  unsigned pos=37+12+33+9+8+4;
+  assert(encoded[pos]==(128|(188&127)) && encoded[pos+1]==1);
+  assert(!memcmp(encoded+pos+2,"||aaa",5));
+  assert(!close(large) && !unlinkat(gw.dir,name,0));
+  free(at);free(bulk);
+  puts("WAL mapped rows=65536 growth=ok long_flow=ok");
   // A different verdict for an existing ID must never be accepted or resent.
   rows[6]=2;
   assert(gw_freeze(rows,times,2,1,name));
   assert(!gw_deliver(name,1) && gw.inserted==2);
   assert(!unlinkat(gw.dir,name,0));
+  rows[6]=1;
+  disk_stall(rows,times);
   assert(gw_freeze(rows,times,2,5,name));
   int f=openat(gw.dir,name,O_WRONLY);
   assert(f>=0 && pwrite(f,"!",1,GW_DATA)==1 && !close(f));

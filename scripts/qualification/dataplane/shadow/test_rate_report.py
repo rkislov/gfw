@@ -67,6 +67,21 @@ GFW buffer worker 1 queued 0 sent 0 acked 0 batches 0 high-water 0
                  f"inserted={n} retries=0 recovered=0 disk_errors=0 lost=0 high_water=33333\n")
         self.assertEqual(self.result(text), 0)
         self.assertEqual(self.result(text+"1 nat44-in2out-worker-handoff congestion drop\n"), 1)
+        indexed = text + '{"active":53266,"dns":14047,"indexed":13617,"unsupported":39649}\n'
+        indexed += "GFW MPM literals=2 dns_shadow=13617 unsupported=39649 states=160958 ioc=4 fallbacks=0\n"*2
+        indexed += f"""GFW IOC dns={q+2} candidates=2 sid=4000000101 domains=2 ip=1 files=1 objects=1 incomplete=0 invalid=0
+GFW regex sid=4000000102 hits={q} states=60 classes=16
+GFW regex sid=4000000103 hits=2 states=60 classes=16
+GFW regex sid=4000000104 hits=0 states=60 classes=16
+GFW WAL HugeTLB=137216 KiB
+VPP HugeTLB resident=290816 KiB
+GFW WAL mapped row_bytes=456789123 encode_us=100 sync_us=300
+GFW WAL time freeze_us=500 insert_us=300 verify_us=222
+"""
+        self.assertEqual(self.result(indexed), 0)
+        for key in ("fallbacks=0", "invalid=0", "files=1", "hits=0 states", "domains=2",
+                    "HugeTLB=137216", "unsupported=39649", f"dns={q+2}", "row_bytes=456789123", "sync_us=300"):
+            self.assertEqual(self.result(indexed.replace(key, "missing")), 1, key)
         for key in ("durable", "confirmed", "inserted", "blocks", "send_bytes", "calls",
                     "retries", "recovered", "disk_errors", "lost", "flight"):
             with self.subTest(key=key):

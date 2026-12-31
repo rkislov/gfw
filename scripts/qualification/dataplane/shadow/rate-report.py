@@ -235,6 +235,31 @@ def report(text, hour=False, measurements=False, require_windows=False):
         check((n, left, right) == (ch, lan, wan) and passed + deny == n, "не совпали решения VPP")
         native = "GFW engine=native DNS=GFW IPS=GFW NAT=VPP" in text.splitlines()
         if native:
+            if re.search(r'^(?:GFW (?:MPM|IOC|regex) |\{"active":)', text, re.M):
+                counts = json.loads(one(r'^\{"active":.*\}$'))
+                inventory = re.findall(r"^GFW MPM .*", text, re.M)
+                indexed, skipped, states = map(int, one(
+                    r"^GFW MPM literals=2 dns_shadow=(\d+) unsupported=(\d+) states=(\d+) ioc=4 fallbacks=0$"))
+                check(len(inventory) == 2 and inventory[0] == inventory[1] and
+                      counts["active"] == indexed + skipped and counts["indexed"] == indexed and
+                      counts["unsupported"] == skipped and 10000 <= indexed <= counts["dns"] <= counts["active"]
+                      and states >= 3, "расхождение состава индекса")
+                queries = totals["q"][0]
+                check(re.findall(r"^GFW IOC .*", text, re.M) == [
+                    f"GFW IOC dns={queries+2} candidates=2 sid=4000000101 domains=2 ip=1 files=1 objects=1 incomplete=0 invalid=0"],
+                    "не совпало покрытие DNS, IOC или проверка файла")
+                expr = re.findall(r"^GFW regex sid=(\d+) hits=(\d+) states=(\d+) classes=(\d+)$", text, re.M)
+                check(len(expr) == 3 and len({(s, a) for _, _, s, a in expr}) == 1 and
+                      [(int(sid), int(hits)) for sid, hits, _, _ in expr] ==
+                      [(4000000102, queries), (4000000103, 2), (4000000104, 0)] and
+                      all(2 <= int(s) <= 4096 and 1 <= int(a) <= 256 for _, _, s, a in expr),
+                      "не совпали счётчики регулярных выражений")
+                print(f"Теневой индекс DNS {indexed}, вне индекса {skipped}. Проверено запросов {queries+2}.")
+            if "GFW WAL HugeTLB=" in text or "VPP HugeTLB resident=" in text:
+                wal_kb = int(one(r"^GFW WAL HugeTLB=(\d+) KiB$"))
+                resident = int(one(r"^VPP HugeTLB resident=(\d+) KiB$"))
+                check(resident > wal_kb > 0 and not wal_kb % 2048 and not resident % 2048,
+                      "нет подтверждения HugeTLB для буферов и журнала")
             check(deny == 9693 and tags and "congestion drop" not in text and
                   f"native checked input={n} deny={deny} egress={passed} ips_drop=2" in text.splitlines(),
                   "нет финальной проверки GFW или потеря при передаче NAT")
@@ -260,6 +285,16 @@ def report(text, hour=False, measurements=False, require_windows=False):
                       "расхождение прямой записи VPP")
                 print(f"VPP записал {z['durable']} строк в WAL, подтвердил {z['confirmed']} в ClickHouse. "
                       f"Вызовов sendfile {z['calls']}, передано {z['send_bytes']} байт.")
+                if "GFW WAL mapped" in text:
+                    size, encode, sync = map(int, one(
+                        r"^GFW WAL mapped row_bytes=(\d+) encode_us=(\d+) sync_us=(\d+)$"))
+                    freeze, upload, readback = map(int, one(
+                        r"^GFW WAL time freeze_us=(\d+) insert_us=(\d+) verify_us=(\d+)$"))
+                    check(size == z["send_bytes"] and 0 < encode + sync <= freeze and upload and readback,
+                          "размер WAL и sendfile или времена этапов не совпадают")
+                    print(f"RowBinary {size} байт. Суммарно по потокам в секундах "
+                          f"кодирование {encode/1e6:.3f}, синхронизация {sync/1e6:.3f}, "
+                          f"вставка {upload/1e6:.3f}, чтение {readback/1e6:.3f}.")
             if buffers or "native VPP buffer" in text or direct:
                 check(len(re.findall(r"^GFW buffer worker ", text, re.M)) == 3 and
                       [x[0] for x in buffers] == ["0","1","2"] and
