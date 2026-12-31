@@ -1,0 +1,637 @@
+package bench
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/bits"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/rkislov/gfw/internal/traffic"
+)
+
+// TestDirectAudit is a collector for a dedicated VPP -> memif -> IPS lab.
+// VPP and Suricata are controlled externally. No Linux firewall or NFQUEUE
+// rule is installed; the reference here is every received VPP observation.
+func TestDirectAudit(t *testing.T) {
+	if os.Getenv("GFW_AUDIT_LAB") != "isolated" || os.Getenv("GFW_DIRECT_LAB") != "1" || os.Getenv("GFW_PACKET_WAL") != "segments" {
+		t.Skip("requires isolated direct VPP lab with segmented WALs")
+	}
+	t.Setenv("GFW_AUDIT_ASYNC", "1")
+	const ready = "/tmp/direct-ready"
+	const stop = "/tmp/direct-stop"
+	if _, err := os.Lstat(stop); !os.IsNotExist(err) {
+		t.Fatal("unexpected stop marker", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Hour)
+	defer cancel()
+	col, err := traffic.OpenService(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := col.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	// Four inactive FORWARD lanes select the production pair of VPP WALs.
+	// Mark them ready only for the lifetime of this isolated collector.
+	lanes, err := col.OpenPacketLanes(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lanes.Writers()) != 6 {
+		t.Fatal("missing second VPP WAL")
+	}
+	for _, q := range lanes.Queues {
+		q.SetAuditReady(true)
+		defer q.SetAuditReady(false)
+	}
+	st, err := col.Status(ctx)
+	if err != nil || st.Async == nil || !st.Audit.Ready {
+		t.Fatal("collector not ready", err)
+	}
+	if mode := os.Getenv("GFW_LAB_QUEUE_MODE"); mode != "" {
+		if err := col.SetQueueConfig(ctx, traffic.QueueConfig{Limit: st.Capacity, Mode: mode}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d := traffic.Destination{NativePort: os.Getenv("GFW_TEST_NATIVE_PORT"), URL: "http://127.0.0.1:8123", Database: "default", User: "default"}
+	db := traffic.Connect(d)
+	defer db.Close()
+	if err := db.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer serviceDelivery(t, ctx, col, d)()
+	closeVPP, err := col.ServeVPP("/run/gfw-agent/vpp-audit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeVPP()
+	f, err := os.OpenFile(ready, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(ready)
+	_, err = fmt.Fprintln(f, st.Run)
+	if closeErr := f.Close(); err != nil || closeErr != nil {
+		t.Fatal(err, closeErr)
+	}
+	t.Logf("direct ready run=%s async_limit=%d", st.Run, st.Async.Limit)
+	var next time.Time
+	start := time.Now()
+	var stopping bool
+	for {
+		if !stopping {
+			if _, err := os.Stat(stop); err == nil {
+				closeVPP()
+				stopping = true
+				var end context.CancelFunc
+				ctx, end = context.WithTimeout(ctx, 2*time.Minute)
+				defer end()
+			} else if !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+		}
+		st, err = col.Status(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, q := st.Audit, st.Async
+		if time.Now().After(next) {
+			t.Logf("direct rows=%d egress=%d denied=%d ram=%d ram_bytes=%d wal=%d saved_vpp=%d lost=%d failures=%d vpp_errors=%d elapsed_ms=%d confirmed=%d flight=%d workers=%+v", a.RingRows, a.VPPEgress, a.VPPDenied, q.Queued, q.Bytes, st.Queued, q.VPPSaved, st.Lost, q.Failures, a.VPPErrors, time.Since(start).Milliseconds(), col.ConfirmedRows(), st.FlightRows, a.WorkerDetails)
+			next = time.Now().Add(time.Second)
+		}
+		if stopping && st.Buffered == 0 && q.Queued == 0 && st.Queued == 0 && st.FlightRows == 0 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("direct drain %v, queued=%d async=%+v", ctx.Err(), st.Queued, q)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	a, q := st.Audit, st.Async
+	t.Logf("direct final run=%s audit=%+v async=%+v", st.Run, a, *q)
+	if !a.Ready || a.VPPErrors+a.Errors+a.Rejected+a.KernelDrops+st.Lost+st.Evicted+st.BufferOverflow+st.NFLOGLoss+st.ConntrackLoss+st.NFLOGInvalid+q.Lost+q.Failures != 0 {
+		t.Errorf("collector loss or write fault %+v", st)
+	}
+	if a.RingRows == 0 || a.RingFrames == 0 || a.RingRows != a.VPPEgress+a.VPPDenied || q.VPPSaved != a.RingRows || q.ForwardSaved != 0 || q.Bytes != 0 || q.Saved != q.Accepted || col.ConfirmedRows() != a.RingRows {
+		t.Errorf("direct collector count mismatch")
+	}
+	t.Logf("direct drained elapsed_ms=%d confirmed=%d peak_ram_rows=%d", time.Since(start).Milliseconds(), col.ConfirmedRows(), q.Peak)
+	verifyDirectRows(t, ctx, d, st)
+}
+
+func verifyDirectRows(t *testing.T, ctx context.Context, d traffic.Destination, st traffic.Status) {
+	t.Helper()
+	var lan, wan, denied uint64
+	for _, w := range st.Audit.WorkerDetails {
+		lan += w.LAN
+		wan += w.WAN
+		denied += w.Denied
+	}
+	if lan == 0 || wan == 0 || lan+wan != st.Audit.RingRows || denied != st.Audit.VPPDenied {
+		t.Errorf("incomplete VPP directions lan=%d wan=%d denied=%d", lan, wan, denied)
+	}
+	// Dense, canonical serials 1..n plus exact cardinality and row count prove
+	// the full ID set without returning millions of strings to the test process.
+	// Do not use FINAL: visible duplicate rows must fail reconciliation.
+	query := fmt.Sprintf(`WITH '%s-v-' AS prefix,
+ toUInt64OrZero(substring(event_id, length(prefix)+1)) AS serial
+ SELECT count(), groupBitmap(serial), min(serial), max(serial),
+ countIf(direction='lan'), countIf(direction='wan'),
+ countIf(action='drop'), countIf(action='egress'),
+ countIf(event_id!=concat(prefix,toString(serial)) OR ifNull(packets,0)!=1)
+ FROM gfw_traffic_v1 WHERE kind='vpp' AND startsWith(event_id,'%s')
+ FORMAT TabSeparated`, st.Run, st.Run)
+	body := directQuery(t, ctx, d, query)
+	defer body.Close()
+	data, err := io.ReadAll(io.LimitReader(body, 4096))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := st.Audit.RingRows
+	want := fmt.Sprintf("%d\t%d\t1\t%d\t%d\t%d\t%d\t%d\t0", n, n, n, lan, wan, denied, st.Audit.VPPEgress)
+	if got := strings.TrimSpace(string(data)); got != want {
+		t.Fatalf("direct ClickHouse mismatch got %q want %q", got, want)
+	}
+	t.Logf("direct committed VPP=%d ClickHouse=%d lan=%d wan=%d unique serials verified", n, n, lan, wan)
+	verifyDirectDNS(t, ctx, d, st.Run)
+	verifyDirectRules(t, ctx, d, st)
+	if t.Failed() {
+		return
+	}
+	t.Logf("direct reconciled %d unique VPP IDs, lan=%d wan=%d egress=%d deny=%d, ACL=10000 specials=10", n, lan, wan, st.Audit.VPPEgress, denied)
+}
+
+func directQuery(t *testing.T, ctx context.Context, d traffic.Destination, query string) io.ReadCloser {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.URL, strings.NewReader(query))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		defer resp.Body.Close()
+		data, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		t.Fatalf("direct ClickHouse %s %s %v", resp.Status, data, err)
+	}
+	return resp.Body
+}
+
+func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination, st traffic.Status) {
+	t.Helper()
+	// Match direct.py independently of the compiler and of VPP's counters.
+	// The audit hook observes both legs on the inside of NAT, before IPS.
+	// The two IPS markers must reach the IPS engine with an ACL permit.
+	const aclCount = 10000
+	expected := make(map[string]bool, aclCount+11)
+	add := func(rule, side string, proto, sport, dport int, action, l7 string, once bool) {
+		fields := "\t\t\t"
+		if l7 != "" {
+			fields = "DNS\tDNS " + side + "\t" + l7 + "\t1"
+		}
+		src, dst := "192.0.2.2", "198.51.100.2"
+		if side == "lan" {
+			src, dst = dst, src
+		} else if rule == "dns-deny-wan" {
+			dst = "198.51.100.3"
+		}
+		key := fmt.Sprintf("%s\t%s\t%s\t%s\t%d\t%d\t%d\t%s\t%s", rule, side, src, dst, proto, sport, dport, action, fields)
+		expected[key] = once
+	}
+	for i := 0; i < aclCount; i++ {
+		action := "drop"
+		if i%32 == 31 {
+			action = "egress"
+		}
+		add(fmt.Sprintf("acl%05d", i), "wan", 17, 8077, 10000+i, action, "", true)
+	}
+	add("dns-deny-wan", "wan", 17, 8045, 53, "drop", "drop", true)
+	add("dns-deny-lan", "lan", 17, 53, 8053, "drop", "drop", true)
+	add("ips-request", "wan", 17, 8052, 9002, "egress", "", true)
+	add("ips-response", "wan", 17, 8054, 9003, "egress", "", true)
+	add("ips-return", "lan", 17, 9003, 8054, "egress", "", true)
+	add("@default", "wan", 17, 8055, 9004, "drop", "", true)
+	// verifyDirectDNS checks DNS controls and load separately, including
+	// one-flow runs that reuse 8044. TCP segmentation can vary.
+	add("dns-wan", "wan", 17, 8044, 53, "egress", "log", false)
+	add("dns-wan", "wan", 17, 8053, 53, "egress", "log", true)
+	add("dns-lan", "lan", 17, 53, 8044, "egress", "allow", false)
+	if flows, _ := strconv.Atoi(os.Getenv("GFW_RATE_FLOWS")); flows > 1 && os.Getenv("RATES") != "" {
+		if flows > 256 {
+			t.Fatal("too many test flows")
+		}
+		for i := range flows {
+			add("dns-wan", "wan", 17, 20000+i, 53, "egress", "log", false)
+			add("dns-lan", "lan", 17, 53, 20000+i, "egress", "allow", false)
+		}
+	}
+	add("web", "wan", 6, 8060, 8080, "egress", "", false)
+	add("web-reply", "lan", 6, 8080, 8060, "egress", "", false)
+
+	query := fmt.Sprintf(`WITH splitByChar('|', flow_id) AS f
+ SELECT rule, direction, src, dst, proto, sport, dport, action, f[3], f[5], f[11], f[12], count()
+ FROM gfw_traffic_v1 WHERE kind='vpp' AND startsWith(event_id,'%s-v-')
+ GROUP BY rule, direction, src, dst, proto, sport, dport, action, f[3], f[5], f[11], f[12]
+ FORMAT TabSeparated`, st.Run)
+	body := directQuery(t, ctx, d, query)
+	defer body.Close()
+	rows := bufio.NewScanner(body)
+	var total, unexpected, state, icmp uint64
+	var sample string
+	for rows.Scan() {
+		line := rows.Text()
+		i := strings.LastIndexByte(line, '\t')
+		if i < 0 {
+			t.Fatalf("direct ClickHouse rule row: %.160q", line)
+		}
+		key := line[:i]
+		once, ok := expected[key]
+		n, err := strconv.ParseUint(line[i+1:], 10, 64)
+		if err != nil || n == 0 {
+			t.Fatalf("direct unexpected rule or count: %.160q", line)
+		}
+		if !ok || once && n != 1 {
+			// Report state errors and ICMP together even if ClickHouse
+			// returns unrelated failures first. None are permitted.
+			if sample == "" {
+				sample = line
+			}
+			unexpected += n
+			if strings.HasPrefix(key, "@state\t") {
+				state += n
+			}
+			if cols := strings.SplitN(key, "\t", 6); len(cols) >= 5 && cols[4] == "1" {
+				icmp += n
+			}
+		}
+		delete(expected, key)
+		total += n
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if unexpected != 0 {
+		t.Fatalf("direct unexpected rules or counts rows=%d @state=%d icmp=%d missing=%d sample=%.140q", unexpected, state, icmp, len(expected), sample)
+	}
+	for key := range expected {
+		t.Fatalf("direct missing %d rule tuples, e.g. %q", len(expected), key)
+	}
+	if total != st.Audit.RingRows {
+		t.Fatalf("direct grouped rows=%d want=%d", total, st.Audit.RingRows)
+	}
+}
+
+// A collector serial is assigned after the VPP ring. Check the independent
+// UDP send ledger too, so missing observations before serialization cannot
+// pass simply because the remaining WAL is contiguous.
+type directDNSPlan struct {
+	flows        int
+	tx, received [2]uint64 // WAN queries and LAN replies, respectively
+	sent         [2][]uint64
+	// Indexed by DNS ID * flows + flow. rate.c stamps seq/flows into a
+	// 16-bit field. Wraps and repeated runs increase multiplicity. Neither
+	// the full sequence nor the run tag from the QNAME reaches ClickHouse.
+	ids     [2][]uint32
+	partial [2]bool
+}
+
+// rate.c appends one request and one reply bitmap per run. Count the bits
+// independently of stdout, including sparse replies after a downstream loss.
+func readDirectMap(maps io.Reader, attempts, planned, flows int, ids []uint32) ([]uint64, error) {
+	var block [32 << 10]byte
+	byFlow := make([]uint64, flows)
+	for base := 0; base < planned; base += len(block) * 8 {
+		b := block[:min(len(block), (planned-base+7)/8)]
+		if _, err := io.ReadFull(maps, b); err != nil {
+			return nil, err
+		}
+		for i, v := range b {
+			for ; v != 0; v &= v - 1 {
+				seq := base + i*8 + bits.TrailingZeros8(v)
+				if seq >= attempts {
+					return nil, fmt.Errorf("unsent sequence %d in send map", seq)
+				}
+				ids[seq%(flows<<16)]++
+				byFlow[seq%flows]++
+			}
+		}
+	}
+	return byFlow, nil
+}
+
+func readDirectRates(log, maps io.Reader, rates []string, flows int) (*directDNSPlan, error) {
+	if flows < 1 || flows > 256 {
+		return nil, fmt.Errorf("invalid flow count %d", flows)
+	}
+	p := &directDNSPlan{flows: flows}
+	for side := range p.sent {
+		p.sent[side] = make([]uint64, flows)
+	}
+	rows := bufio.NewScanner(log)
+	for _, rate := range rates {
+		if !rows.Scan() {
+			return nil, fmt.Errorf("missing rate result for %q", rate)
+		}
+		fields := make(map[string]string)
+		for _, field := range strings.Fields(rows.Text()) {
+			k, v, ok := strings.Cut(field, "=")
+			if !ok || v == "" || fields[k] != "" {
+				return nil, fmt.Errorf("invalid rate field %q", field)
+			}
+			fields[k] = v
+		}
+		values := make(map[string]uint64)
+		for _, k := range []string{"mbps", "seconds", "flows", "planned", "unsent", "q_tx", "r_tx", "q_unique", "r_unique", "q_txerr", "r_txerr"} {
+			v, err := strconv.ParseUint(fields[k], 10, 32)
+			if err != nil {
+				return nil, fmt.Errorf("invalid rate %s: %w", k, err)
+			}
+			values[k] = v
+		}
+		mbps, seconds, planned := values["mbps"], values["seconds"], values["planned"]
+		if fmt.Sprintf("%d:%d", mbps, seconds) != rate || values["flows"] != uint64(flows) ||
+			mbps > 10000 || seconds > 3600 || planned != mbps*1000000*seconds/(1428*8) || planned < uint64(flows) ||
+			values["q_tx"]+values["q_txerr"]+values["unsent"] != planned ||
+			values["r_tx"]+values["r_txerr"] != values["q_unique"] {
+			return nil, fmt.Errorf("inconsistent rate result for %q", rate)
+		}
+		attempts := int(planned - values["unsent"])
+		for side, prefix := range []string{"q", "r"} {
+			period := flows << 16
+			if need := min(attempts, period) - len(p.ids[side]); need > 0 {
+				p.ids[side] = append(p.ids[side], make([]uint32, need)...)
+			}
+			var mapped []uint64
+			if maps != nil {
+				var err error
+				mapped, err = readDirectMap(maps, attempts, int(planned), flows, p.ids[side])
+				if err != nil {
+					return nil, fmt.Errorf("%s send map for %q: %w", prefix, rate, err)
+				}
+			}
+			byFlow := strings.Split(fields[prefix+"_by_flow"], ",")
+			if len(byFlow) != flows {
+				return nil, fmt.Errorf("missing %s flow counts for %q", prefix, rate)
+			}
+			var tx uint64
+			for i, field := range byFlow {
+				n, err := strconv.ParseUint(field, 10, 32)
+				if err != nil || n > uint64((attempts+flows-1-i)/flows) || mapped != nil && mapped[i] != n {
+					return nil, fmt.Errorf("invalid %s flow %d for %q", prefix, i, rate)
+				}
+				p.sent[side][i] += n
+				tx += n
+			}
+			if values[prefix+"_tx"] != tx {
+				return nil, fmt.Errorf("%s flow counts disagree with TX for %q", prefix, rate)
+			}
+			p.tx[side] += tx
+			p.received[side] += values[prefix+"_unique"]
+			if maps != nil {
+				continue
+			}
+			// A lost query produces no response. Unless all sequences
+			// were sent, only upper bounds per ID are known from stdout.
+			p.partial[side] = p.partial[side] || tx != uint64(attempts)
+			for i := range min(attempts, period) {
+				p.ids[side][i] += uint32(1 + (attempts-1-i)/period)
+			}
+		}
+	}
+	if rows.Scan() {
+		return nil, fmt.Errorf("unexpected extra rate result")
+	}
+	if maps != nil {
+		if _, err := io.ReadFull(maps, make([]byte, 1)); err != io.EOF {
+			return nil, fmt.Errorf("extra data or read failure in send maps")
+		}
+	}
+	return p, rows.Err()
+}
+
+// Both senders must use unconnected DF IPv4 UDP sockets. Older Linux
+// kernels increment inet_id on connected sockets even when DF is set.
+// Verify the five direct.py controls and all load traces independently.
+func directDNSTrace(side, size, id int) string {
+	var ip [40]byte
+	ip[0], ip[6], ip[9] = 0x45, 0x40, 17
+	binary.BigEndian.PutUint16(ip[2:], uint16(size))
+	binary.BigEndian.PutUint16(ip[22-2*side:], 53)
+	binary.BigEndian.PutUint16(ip[28:], uint16(id))
+	ip[30] = byte(side << 7)
+	return traffic.HeaderTrace(ip[:])
+}
+
+func (p *directDNSPlan) checkDNS(data io.Reader) (string, error) {
+	controls := map[string]uint16{}
+	for side, ports := range [][]uint16{{8044, 8045, 8053}, {8044, 8053}} {
+		for _, port := range ports {
+			controls[directDNSTrace(side, 59+16*side, int(port))] = port
+		}
+	}
+	traceIDs := [2]map[string]int{}
+	var got [2][]uint64
+	for side := range p.ids {
+		got[side] = make([]uint64, p.flows)
+		n := (len(p.ids[side]) + p.flows - 1) / p.flows
+		traceIDs[side] = make(map[string]int, n)
+		for id := range n {
+			traceIDs[side][directDNSTrace(side, 1428, id)] = id
+		}
+	}
+	var observed, unknown, excess [2]uint64
+	rows := bufio.NewScanner(data)
+	rows.Buffer(nil, 16<<20)
+	var ports []uint16
+	for rows.Scan() {
+		row := strings.SplitN(rows.Text(), "\t", 4)
+		if len(row) != 4 || (row[0] != "lan" && row[0] != "wan") || json.Unmarshal([]byte(row[3]), &ports) != nil || len(ports) == 0 {
+			return "", fmt.Errorf("invalid DNS result: %.120q", rows.Text())
+		}
+		side := 0
+		if row[0] == "lan" {
+			side = 1
+		}
+		trace := row[2]
+		if row[1] != "1428" {
+			if len(ports) != 1 || controls[trace] != ports[0] || row[1] != strconv.Itoa(59+16*side) || directDNSTrace(side, 59+16*side, int(ports[0])) != trace {
+				return "", fmt.Errorf("invalid DNS control count or DF header: %.120q", rows.Text())
+			}
+			delete(controls, trace)
+			continue
+		}
+		id, known := traceIDs[side][trace]
+		for _, port := range ports {
+			i := int(port) - 20000
+			if p.flows == 1 && port == 8044 {
+				i = 0
+			} else if p.flows == 1 || i < 0 || i >= p.flows {
+				return "", fmt.Errorf("unexpected DNS load port %d", port)
+			}
+			got[side][i]++
+			observed[side]++
+			index := id*p.flows + i
+			if !known {
+				unknown[side]++
+			} else if index >= len(p.ids[side]) || p.ids[side][index] == 0 {
+				excess[side]++
+			} else {
+				p.ids[side][index]--
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	badFlows := 0
+	for side, counts := range got {
+		for i, n := range counts {
+			if n != p.sent[side][i] {
+				badFlows++
+			}
+		}
+	}
+	unexpected := unknown[0] + unknown[1] + excess[0] + excess[1]
+	detail := fmt.Sprintf("flows=%d wan_tx=%d wan_logged=%d wan_received=%d lan_tx=%d lan_logged=%d lan_received=%d wrong_flow_counts=%d missing_controls=%d unexpected_traces=%d partial_id_sets=%v",
+		p.flows, p.tx[0], observed[0], p.received[0], p.tx[1], observed[1], p.received[1], badFlows, len(controls), unexpected, p.partial)
+	if badFlows != 0 || len(controls) != 0 || unexpected != 0 {
+		detail += fmt.Sprintf("\ndirect DNS unknown_wan=%d unknown_lan=%d excess_wan=%d excess_lan=%d", unknown[0], unknown[1], excess[0], excess[1])
+		return detail, fmt.Errorf("VPP observations disagree with UDP sends")
+	}
+	return detail, nil
+}
+
+func verifyDirectDNS(t *testing.T, ctx context.Context, d traffic.Destination, run string) {
+	t.Helper()
+	rates := strings.Fields(os.Getenv("RATES"))
+	flows := 1
+	var input io.Reader = strings.NewReader("")
+	var maps io.Reader
+	if len(rates) > 0 {
+		if f := os.Getenv("GFW_RATE_FLOWS"); f != "" {
+			flows, _ = strconv.Atoi(f)
+		}
+		log, err := os.Open("/tmp/rate.log")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer log.Close()
+		input = log
+		if os.Getenv("GFW_RATE_MAPS") == "1" {
+			sent, err := os.Open("/tmp/rate.sent")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sent.Close()
+			maps = sent
+		}
+	}
+	p, err := readDirectRates(input, maps, rates, flows)
+	if err != nil {
+		t.Fatalf("direct rate: %v", err)
+	}
+	// Preserve every occurrence while grouping repeated digests. The trace
+	// never substitutes for the unique event ID checked by verifyDirectRows.
+	query := fmt.Sprintf(`SELECT direction, ifNull(bytes,0), splitByChar('|', flow_id)[7] AS digest,
+ groupArray(if(direction='wan', sport, dport))
+ FROM gfw_traffic_v1 WHERE kind='vpp' AND startsWith(event_id,'%s-v-')
+ AND proto=17 AND (sport=53 OR dport=53)
+ GROUP BY direction, bytes, digest FORMAT TabSeparated`, run)
+	body := directQuery(t, ctx, d, query)
+	defer body.Close()
+	detail, err := p.checkDNS(body)
+	t.Logf("direct DNS %s", detail)
+	if err != nil {
+		t.Errorf("direct DNS: %v", err)
+	}
+}
+
+func TestDirectDNSReconciliation(t *testing.T) {
+	// First rate at 1 Mbps: 87 requests, missing query #5 at the far
+	// endpoint, 86 replies sent, one reply lost after VPP. The journal
+	// can still account for every actual send in both directions.
+	const flows = 64
+	var controls, packets strings.Builder
+	var log string
+	var evidence []byte
+	for side, dir := range []string{"wan", "lan"} {
+		for _, port := range [][]int{{8044, 8045, 8053}, {8044, 8053}}[side] {
+			fmt.Fprintf(&controls, "%s\t%d\t%s\t[%d]\n", dir, 59+16*side, directDNSTrace(side, 59+16*side, port), port)
+		}
+		var n [flows]int
+		var m [11]byte
+		for seq := range 87 {
+			if side == 1 && seq == 5 {
+				continue
+			}
+			m[seq>>3] |= 1 << (seq % 8)
+			n[seq%flows]++
+			fmt.Fprintf(&packets, "%s\t1428\t%s\t[%d]\n", dir, directDNSTrace(side, 1428, seq/flows), 20000+seq%flows)
+		}
+		evidence = append(evidence, m[:]...)
+		log += fmt.Sprintf(" %s_by_flow=%s", []string{"q", "r"}[side], strings.ReplaceAll(strings.Trim(fmt.Sprint(n), "[]"), " ", ","))
+	}
+	log = "mbps=1 seconds=1 flows=64 planned=87 unsent=0 q_tx=87 r_tx=86 q_unique=86 r_unique=85 q_txerr=0 r_txerr=0" + log + "\n"
+	ch := controls.String() + packets.String()
+	ledger := string(evidence)
+	var connected [40]byte
+	connected[0], connected[5], connected[6], connected[9], connected[23] = 0x45, 1, 0x40, 17, 53
+	binary.BigEndian.PutUint16(connected[2:], 1428)
+	for name, tc := range map[string]struct {
+		log, maps, rows string
+		runs            int
+		wantOK          bool
+	}{
+		"downstream-loss":             {log, ledger, ch, 1, true},
+		"repeated-rates":              {log + log, ledger + ledger, ch + packets.String(), 2, true},
+		"missing-run":                 {log, ledger, ch, 2, false},
+		"short-map":                   {log, ledger[:21], ch, 1, false},
+		"stale-map":                   {log, ledger + "x", ch, 1, false},
+		"missing-control":             {log, ledger, packets.String(), 1, false},
+		"ring-overflow":               {log, ledger, ch[:strings.LastIndexByte(strings.TrimSpace(ch), '\n')+1], 1, false},
+		"wrong-flow":                  {log, ledger, strings.Replace(ch, "[20000]", "[20001]", 1), 1, false},
+		"nonzero-ip-id":               {log, ledger, strings.Replace(ch, directDNSTrace(0, 1428, 0), traffic.HeaderTrace(connected[:]), 1), 1, false},
+		"balanced-loss-and-duplicate": {log, ledger, strings.Replace(ch, directDNSTrace(0, 1428, 0), directDNSTrace(0, 1428, 1), 1), 1, false},
+		"wrong-sparse-reply":          {log, ledger, strings.Replace(ch, directDNSTrace(1, 1428, 1)+"\t[20005]", directDNSTrace(1, 1428, 0)+"\t[20005]", 1), 1, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, err := readDirectRates(strings.NewReader(tc.log), strings.NewReader(tc.maps), []string{"1:1", "1:1"}[:tc.runs], flows)
+			var detail string
+			if err == nil {
+				detail, err = p.checkDNS(strings.NewReader(tc.rows))
+			}
+			if (err == nil) != tc.wantOK {
+				t.Fatalf("%v %s", err, detail)
+			}
+			if name == "nonzero-ip-id" && !strings.Contains(detail, "unknown_wan=1 unknown_lan=0 excess_wan=0 excess_lan=0") {
+				t.Fatal(detail)
+			}
+		})
+	}
+}
+
+func TestDirectMapWrap(t *testing.T) {
+	// The same DNS ID on the same port may legitimately occur twice.
+	const period = 64 << 16
+	m := make([]byte, period/8+1)
+	m[0], m[period/8] = 1, 1
+	ids := make([]uint32, period)
+	byFlow, err := readDirectMap(strings.NewReader(string(m)), period+1, period+1, 64, ids)
+	if err != nil || byFlow[0] != 2 || ids[0] != 2 {
+		t.Fatal(err, byFlow, ids[0])
+	}
+}

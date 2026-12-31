@@ -1,0 +1,187 @@
+--- a/src/source-dpdk.c
++++ b/src/source-dpdk.c
+@@ -91,4 +91,8 @@
+ #include "util-dpdk-bonding.h"
+ #include <numa.h>
++#include <rte_lcore.h>
++#include <rte_pause.h>
++#include <sched.h>
++#include <time.h>
+ #include <fcntl.h>
+ #include <sys/mman.h>
+@@ -184,4 +188,100 @@
+ static TmEcode DecodeDPDKThreadDeinit(ThreadVars *tv, void *data);
+ static TmEcode DecodeDPDK(ThreadVars *, Packet *, void *);
++
++/* GFW idle policy. Never sleep after a productive burst. The optional
++ * list identifies dedicated RX CPUs also assigned to the WAL collector. */
++typedef struct {
++    uint64_t empty_since;
++    uint64_t spin_cycles;
++    bool shared;
++    bool registered;
++} GFWWorker;
++
++static int GFWSharedCPU(const char *list, int cpu)
++{
++    if (!list || !*list)
++        return 0;
++    bool matched = false;
++    for (;;) {
++        if (*list < '1' || *list > '9')
++            return -1;
++        char *end = NULL;
++        unsigned long value = strtoul(list, &end, 10);
++        if (value >= 1024 || (*end && *end != ','))
++            return -1;
++        if ((int)value == cpu)
++            matched = true;
++        if (!*end)
++            return matched;
++        list = end + 1;
++    }
++}
++
++static inline void GFWIdle(GFWWorker *w, uint64_t now)
++{
++    if (w->shared) {
++        if (w->empty_since == 0)
++            w->empty_since = now;
++        else if (now - w->empty_since >= w->spin_cycles) {
++            /* The scheduler may round this up by the current timer slack.
++             * Never change global or per-thread timer/scheduler settings. */
++            const struct timespec delay = { .tv_nsec = 1000 };
++            nanosleep(&delay, NULL);
++            return;
++        }
++    }
++    rte_pause();
++}
++
++/* GFW worker registration. The Suricata RX threads are not EAL lcores.
++ * Register them in the standalone primary process to use mempool caches.
++ * This is incompatible with secondary EAL processes. */
++static bool GFWStartWorker(DPDKThreadVars *ptv, GFWWorker *w, uint64_t hz)
++{
++    const char *list = getenv("GFW_IPS_SHARED_CPUS");
++    const int cpu = sched_getcpu();
++    const int shared = GFWSharedCPU(list, cpu);
++    if (shared < 0 || (list && *list && cpu < 0)) {
++        SCLogError("GFW_IPS_SHARED_CPUS requires a comma-separated list of CPU IDs 1..1023");
++        return false;
++    }
++    if (shared) {
++        cpu_set_t mask;
++        if (sched_getaffinity(0, sizeof(mask), &mask) || CPU_COUNT(&mask) != 1 ||
++                !CPU_ISSET(cpu, &mask)) {
++            SCLogError("Shared IPS CPU %d requires a pinned RX worker", cpu);
++            return false;
++        }
++        w->shared = true;
++        w->spin_cycles = hz / 50000; /* 20 us polling before the first idle sleep */
++    }
++
++    if (rte_lcore_id() == LCORE_ID_ANY && rte_eal_process_type() == RTE_PROC_PRIMARY) {
++        if (rte_thread_register() == 0) {
++            w->registered = true;
++        } else {
++            SCLogWarning("DPDK lcore unavailable, continuing without local mbuf cache");
++        }
++    }
++    const unsigned core = rte_lcore_id();
++    struct rte_mempool *mp = ptv->livedev->dpdk_vars.pkt_mp;
++    SCLogNotice("GFW IPS port %u queue %u CPU %d %s lcore %u cache %u",
++            ptv->port_id, ptv->queue_id, cpu, w->shared ? "shared" : "dedicated", core,
++            (mp && core < RTE_MAX_LCORE) ? mp->cache_size : 0u);
++    return true;
++}
++
++static void GFWStopWorker(DPDKThreadVars *ptv, GFWWorker *w)
++{
++    if (w->registered) {
++        struct rte_mempool *mp = ptv->livedev->dpdk_vars.pkt_mp;
++        if (mp != NULL) {
++            struct rte_mempool_cache *cache = rte_mempool_default_cache(mp, rte_lcore_id());
++            if (cache != NULL)
++                rte_mempool_cache_flush(cache, mp);
++        }
++        rte_thread_unregister();
++    }
++}
+
+ static uint64_t CyclesToMicroseconds(uint64_t cycles);
+@@ -461,6 +561,8 @@
+     time_t current_time;
+     bool segmented_mbufs_warned = 0;
+-    SCTime_t t = DPDKSetTimevalReal(&machine_start_time);
+-    uint64_t last_timeout_msec = SCTIME_MSECS(t);
++    GFWWorker worker = { 0 };
++    const uint64_t hz = rte_get_tsc_hz();
++    const uint64_t timeout_cycles = hz / 10;
++    uint64_t last_timeout = rte_get_tsc_cycles();
+
+     DPDKThreadVars *ptv = (DPDKThreadVars *)data;
+@@ -474,8 +576,12 @@
+     PacketPoolWait();
+
+-    rte_eth_stats_reset(ptv->port_id);
+-    rte_eth_xstats_reset(ptv->port_id);
++    if (ptv->queue_id == 0) {
++        rte_eth_stats_reset(ptv->port_id);
++        rte_eth_xstats_reset(ptv->port_id);
++    }
+     uint64_t *credit = NULL;
+     if (gfw_credits != NULL) {
++        if (!GFWStartWorker(ptv, &worker, hz))
++            SCReturnInt(TM_ECODE_FAILED);
+         credit = gfw_credits + 16 * ptv->port_id + ptv->queue_id;
+         __atomic_store_n(credit + GFW_READY, 1, __ATOMIC_RELEASE);
+@@ -492,10 +598,13 @@
+         nb_rx = rte_eth_rx_burst(ptv->port_id, ptv->queue_id, ptv->received_mbufs, BURST_SIZE);
+         if (unlikely(nb_rx == 0)) {
+-            t = DPDKSetTimevalReal(&machine_start_time);
+-            uint64_t msecs = SCTIME_MSECS(t);
+-            if (msecs > last_timeout_msec + 100) {
++            /* The same 100 ms timeout needs no wall-clock conversion
++             * and no integer division for each empty RX poll. */
++            uint64_t now = rte_get_tsc_cycles();
++            if (unlikely(now - last_timeout >= timeout_cycles)) {
+                 TmThreadsCaptureHandleTimeout(tv, NULL);
+-                last_timeout_msec = msecs;
++                StatsSyncCountersIfSignalled(tv);
++                last_timeout = now;
+             }
++            GFWIdle(&worker, now);
+             continue;
+         }
+@@ -503,4 +612,5 @@
+         /* RX frees peer slots. It does not imply an IPS verdict or TX. */
+         if (credit != NULL) {
++            worker.empty_since = 0;
+             __atomic_fetch_add(credit, nb_rx, __ATOMIC_RELEASE);
+             gfw_batch = ptv;
+@@ -516,8 +626,4 @@
+             PKT_SET_SRC(p, PKT_SRC_WIRE);
+             p->datalink = LINKTYPE_ETHERNET;
+-            if (ptv->checksum_mode == CHECKSUM_VALIDATION_DISABLE) {
+-                p->flags |= PKT_IGNORE_CHECKSUM;
+-            }
+-
+             p->ts = DPDKSetTimevalReal(&machine_start_time);
+             p->dpdk_v.mbuf = ptv->received_mbufs[i];
+@@ -597,6 +703,8 @@
+     }
+
+-    if (credit != NULL)
++    if (credit != NULL) {
+         __atomic_store_n(credit + GFW_READY, 0, __ATOMIC_RELEASE);
++        GFWStopWorker(ptv, &worker);
++    }
+     SCReturnInt(TM_ECODE_OK);
+
+@@ -606,4 +714,5 @@
+         GFWFlushTx(ptv);
+         __atomic_store_n(credit + GFW_READY, 0, __ATOMIC_RELEASE);
++        GFWStopWorker(ptv, &worker);
+     }
+     SCReturnInt(TM_ECODE_FAILED);

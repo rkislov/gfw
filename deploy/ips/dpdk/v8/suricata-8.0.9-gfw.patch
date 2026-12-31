@@ -1,0 +1,435 @@
+--- a/src/source-dpdk.c
++++ b/src/source-dpdk.c
+@@ -96,4 +96,52 @@
+ #include "util-dpdk-bonding.h"
+ #include <numa.h>
++
++#include <pthread.h>
++#include <rte_lcore.h>
++#include <rte_pause.h>
++#include <sched.h>
++#include <time.h>
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++/* One page per isolated run, created and held by the supervisor. Only
++ * Suricata writes words 0..224. Each bank uses the ingress queue index. */
++enum {
++    GFW_READY = 32, GFW_RETRY = 64, GFW_TX_ERROR = 96,
++    GFW_TX_ACCEPTED = 128, GFW_TX_CALLS = 160, GFW_BLOCKED = 192,
++    GFW_VERSION = 224, GFW_PAGE = 4096
++};
++static uint64_t *gfw_credits;
++
++static void GFWOpenCredits(void)
++{
++    const char *path = getenv("GFW_IPS_CREDITS");
++    if (path == NULL)
++        return;
++
++    int fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
++    if (fd < 0)
++        FatalError("Cannot open GFW_IPS_CREDITS: %s", strerror(errno));
++    struct stat st;
++    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size != GFW_PAGE || st.st_nlink != 1 ||
++            (st.st_mode & 07777) != 0600)
++        FatalError("GFW_IPS_CREDITS must be a regular file of 4096 bytes with mode 0600");
++
++    /* Lifetime is the DPDK process, including any delayed packet release.
++     * pthread_once publishes the mapping before RX can start. */
++    gfw_credits = mmap(NULL, GFW_PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    close(fd);
++    if (gfw_credits == MAP_FAILED)
++        FatalError("Cannot map GFW_IPS_CREDITS");
++    if (!__atomic_always_lock_free(sizeof(uint64_t), NULL))
++        FatalError("GFW_IPS_CREDITS requires lock-free 64-bit counters");
++    for (unsigned i = 0; i <= GFW_VERSION; i++) {
++        if (__atomic_load_n(gfw_credits + i, __ATOMIC_ACQUIRE) != 0)
++            FatalError("GFW_IPS_CREDITS must be fresh for each run");
++    }
++    __atomic_store_n(gfw_credits + GFW_VERSION, 2, __ATOMIC_RELEASE);
++}
+
+ #define BURST_SIZE 32
+@@ -145,5 +193,106 @@
+     struct rte_mbuf *received_mbufs[BURST_SIZE];
+     DPDKWorkerSync *workers_sync;
++    struct rte_mbuf *tx_mbufs[BURST_SIZE];
++    uint16_t tx_count;
+ } DPDKThreadVars;
++
++/* Only the current RX loop may stage releases to its own peer queue. */
++static thread_local DPDKThreadVars *gfw_batch;
++
++/* GFW idle policy. Never sleep after a productive burst. The optional
++ * list identifies dedicated RX CPUs also assigned to the WAL collector. */
++typedef struct {
++    uint64_t empty_since;
++    uint64_t spin_cycles;
++    bool shared;
++    bool registered;
++} GFWWorker;
++
++static int GFWSharedCPU(const char *list, int cpu)
++{
++    if (!list || !*list)
++        return 0;
++    bool matched = false;
++    for (;;) {
++        if (*list < '1' || *list > '9')
++            return -1;
++        char *end = NULL;
++        unsigned long value = strtoul(list, &end, 10);
++        if (value >= 1024 || (*end && *end != ','))
++            return -1;
++        if ((int)value == cpu)
++            matched = true;
++        if (!*end)
++            return matched;
++        list = end + 1;
++    }
++}
++
++static inline void GFWIdle(GFWWorker *w, uint64_t now)
++{
++    if (w->shared) {
++        if (w->empty_since == 0)
++            w->empty_since = now;
++        else if (now - w->empty_since >= w->spin_cycles) {
++            /* The scheduler may round this up by the current timer slack.
++             * Never change global or per-thread timer/scheduler settings. */
++            const struct timespec delay = { .tv_nsec = 1000 };
++            nanosleep(&delay, NULL);
++            return;
++        }
++    }
++    rte_pause();
++}
++
++/* GFW worker registration. The Suricata RX threads are not EAL lcores.
++ * Register them in the standalone primary process to use mempool caches.
++ * This is incompatible with secondary EAL processes. */
++static bool GFWStartWorker(DPDKThreadVars *ptv, GFWWorker *w, uint64_t hz)
++{
++    const char *list = getenv("GFW_IPS_SHARED_CPUS");
++    const int cpu = sched_getcpu();
++    const int shared = GFWSharedCPU(list, cpu);
++    if (shared < 0 || (list && *list && cpu < 0)) {
++        SCLogError("GFW_IPS_SHARED_CPUS requires a comma-separated list of CPU IDs 1..1023");
++        return false;
++    }
++    if (shared) {
++        cpu_set_t mask;
++        if (sched_getaffinity(0, sizeof(mask), &mask) || CPU_COUNT(&mask) != 1 ||
++                !CPU_ISSET(cpu, &mask)) {
++            SCLogError("Shared IPS CPU %d requires a pinned RX worker", cpu);
++            return false;
++        }
++        w->shared = true;
++        w->spin_cycles = hz / 50000; /* 20 us polling before the first idle sleep */
++    }
++
++    if (rte_lcore_id() == LCORE_ID_ANY && rte_eal_process_type() == RTE_PROC_PRIMARY) {
++        if (rte_thread_register() == 0) {
++            w->registered = true;
++        } else {
++            SCLogWarning("DPDK lcore unavailable, continuing without local mbuf cache");
++        }
++    }
++    const unsigned core = rte_lcore_id();
++    struct rte_mempool *mp = ptv->livedev->dpdk_vars->pkt_mp[ptv->queue_id];
++    SCLogNotice("GFW IPS port %u queue %u CPU %d %s lcore %u cache %u",
++            ptv->port_id, ptv->queue_id, cpu, w->shared ? "shared" : "dedicated", core,
++            (mp && core < RTE_MAX_LCORE) ? mp->cache_size : 0u);
++    return true;
++}
++
++static void GFWStopWorker(DPDKThreadVars *ptv, GFWWorker *w)
++{
++    if (w->registered) {
++        struct rte_mempool *mp = ptv->livedev->dpdk_vars->pkt_mp[ptv->queue_id];
++        if (mp != NULL) {
++            struct rte_mempool_cache *cache = rte_mempool_default_cache(mp, rte_lcore_id());
++            if (cache != NULL)
++                rte_mempool_cache_flush(cache, mp);
++        }
++        rte_thread_unregister();
++    }
++}
+
+ static TmEcode ReceiveDPDKThreadInit(ThreadVars *, const void *, void **);
+@@ -396,7 +545,54 @@
+ }
+
++/* Any accepted prefix belongs to the PMD immediately. Count retries as
++ * calls and final errors as packets. This also handles a single delayed
++ * release outside the owner loop using the same bounded retry policy. */
++static inline bool GFWTransmit(uint16_t port, uint16_t queue, struct rte_mbuf **pkts,
++        uint16_t count, bool ips)
++{
++    uint16_t sent = rte_eth_tx_burst(port, queue, pkts, count);
++    unsigned retries = 0;
++    if (unlikely(sent < count)) {
++        const uint64_t start = rte_get_tsc_cycles();
++        const uint64_t limit = rte_get_tsc_hz() / 20;
++        uint16_t progress = sent;
++        while (sent < count && retries < (ips ? 8192u : 1u) && suricata_ctl_flags == 0) {
++            if (!progress)
++                rte_delay_us(retries < 16 ? DPDK_BURST_TX_WAIT_US : 8);
++            if (suricata_ctl_flags != 0 || (ips && rte_get_tsc_cycles() - start >= limit))
++                break;
++            progress = rte_eth_tx_burst(port, queue, pkts + sent, count - sent);
++            sent += progress;
++            retries++;
++        }
++    }
++    if (gfw_credits != NULL) {
++        uint64_t *credit = gfw_credits + 16 * (port ^ 1) + queue;
++        __atomic_fetch_add(credit + GFW_TX_ACCEPTED, sent, __ATOMIC_RELAXED);
++        __atomic_fetch_add(credit + GFW_TX_CALLS, 1 + retries, __ATOMIC_RELAXED);
++        if (unlikely(retries != 0))
++            __atomic_fetch_add(credit + GFW_RETRY, retries, __ATOMIC_RELAXED);
++        if (unlikely(sent < count) &&
++                __atomic_fetch_add(credit + GFW_TX_ERROR, count - sent, __ATOMIC_RELEASE) == 0)
++            SCLogError("IPS TX exhausted on port %u queue %u", port, queue);
++    }
++    if (unlikely(sent < count)) {
++        SCLogDebug("Unable to transmit %u packets on port %u queue %u", count - sent, port, queue);
++        DPDKFreeMbufArray(pkts, count, sent);
++        return false;
++    }
++    return true;
++}
++
++static inline void GFWFlushTx(DPDKThreadVars *ptv)
++{
++    if (ptv->tx_count != 0) {
++        GFWTransmit(ptv->out_port_id, ptv->queue_id, ptv->tx_mbufs, ptv->tx_count, true);
++        ptv->tx_count = 0;
++    }
++}
++
+ static void DPDKReleasePacket(Packet *p)
+ {
+-    int retval;
+     /* Need to be in copy mode and need to detect early release
+        where Ethernet header could not be set (and pseudo packet)
+@@ -415,4 +611,10 @@
+         if (unlikely((p->flags & PKT_STREAM_MODIFIED) && !(p->flags & PKT_ZERO_COPY))) {
+             if (unlikely(!DPDKMbufIsPrivate(p->dpdk_v.mbuf))) {
++                /* An unwriteable packet is an error, never a rule verdict. */
++                if (gfw_credits != NULL) {
++                    uint64_t *error = gfw_credits + GFW_TX_ERROR +
++                            16 * (p->dpdk_v.out_port_id ^ 1) + p->dpdk_v.out_queue_id;
++                    __atomic_fetch_add(error, 1, __ATOMIC_RELEASE);
++                }
+                 DPDKMbufSharedDrop(p);
+                 PacketFreeOrRelease(p);
+@@ -421,23 +623,28 @@
+             DPDKMbufWriteBack(p);
+         }
+-        retval =
+-                rte_eth_tx_burst(p->dpdk_v.out_port_id, p->dpdk_v.out_queue_id, &p->dpdk_v.mbuf, 1);
+-        // rte_eth_tx_burst can return only 0 (failure) or 1 (success) because we are only
+-        // transmitting burst of size 1 and the function rte_eth_tx_burst returns number of
+-        // successfully sent packets.
+-        if (unlikely(retval < 1)) {
+-            // sometimes a repeated transmit can help to send out the packet
+-            rte_delay_us(DPDK_BURST_TX_WAIT_US);
+-            retval = rte_eth_tx_burst(
+-                    p->dpdk_v.out_port_id, p->dpdk_v.out_queue_id, &p->dpdk_v.mbuf, 1);
+-            if (unlikely(retval < 1)) {
+-                SCLogDebug("Unable to transmit the packet on port %u queue %u",
+-                        p->dpdk_v.out_port_id, p->dpdk_v.out_queue_id);
+-                rte_pktmbuf_free(p->dpdk_v.mbuf);
+-                p->dpdk_v.mbuf = NULL;
+-            }
++        DPDKThreadVars *owner = gfw_batch;
++        const bool ips = p->dpdk_v.copy_mode == DPDK_COPY_MODE_IPS;
++        if (owner != NULL && ips && p->dpdk_v.out_port_id == owner->out_port_id &&
++                p->dpdk_v.out_queue_id == owner->queue_id) {
++            /* The packet wrapper can now be recycled independently of
++             * the mbuf. More releases than RX are possible (deferrals). */
++            owner->tx_mbufs[owner->tx_count++] = p->dpdk_v.mbuf;
++            p->dpdk_v.mbuf = NULL;
++            if (unlikely(owner->tx_count == BURST_SIZE))
++                GFWFlushTx(owner);
++        } else if (!GFWTransmit(p->dpdk_v.out_port_id, p->dpdk_v.out_queue_id,
++                           &p->dpdk_v.mbuf, 1, ips && gfw_credits != NULL)) {
++            p->dpdk_v.mbuf = NULL;
+         }
+     } else {
+-        rte_pktmbuf_free(p->dpdk_v.mbuf);
++        /* Only policy drops return a slot without a matching TX. */
++        if (gfw_credits != NULL && p->dpdk_v.mbuf != NULL &&
++                p->dpdk_v.copy_mode == DPDK_COPY_MODE_IPS &&
++                PacketCheckAction(p, ACTION_DROP)) {
++            uint64_t *credit = gfw_credits + 16 * (p->dpdk_v.out_port_id ^ 1) + p->dpdk_v.out_queue_id;
++            __atomic_fetch_add(credit + GFW_BLOCKED, 1, __ATOMIC_RELEASE);
++        }
++        if (p->dpdk_v.mbuf != NULL)
++            rte_pktmbuf_free(p->dpdk_v.mbuf);
+         p->dpdk_v.mbuf = NULL;
+     }
+@@ -935,4 +1142,12 @@
+ {
+     SCLogDebug("Stopping Suricata!");
++    if (gfw_credits != NULL) {
++        /* Stop both peers in DPDKCloseDevice after all workers have exited.
++         * A failing RX worker may never join a shutdown barrier. */
++        DPDKDumpCounters(ptv);
++        if (ptv->queue_id == 0)
++            PrintDPDKPortXstats(ptv->port_id, ptv->livedev->dev);
++        return;
++    }
+     SC_ATOMIC_ADD(ptv->workers_sync->worker_checked_in, 1);
+     while (SC_ATOMIC_GET(ptv->workers_sync->worker_checked_in) < ptv->workers_sync->worker_cnt) {
+@@ -984,4 +1199,16 @@
+         SCReturnInt(ret);
+     }
++    GFWWorker worker = { 0 };
++    const uint64_t hz = rte_get_tsc_hz();
++    const uint64_t timeout_cycles = hz / 10;
++    uint64_t last_timeout = rte_get_tsc_cycles();
++    uint64_t *credit = NULL;
++    unsigned uninspected = 0;
++    if (gfw_credits != NULL) {
++        if (!GFWStartWorker(ptv, &worker, hz))
++            SCReturnInt(TM_ECODE_FAILED);
++        credit = gfw_credits + 16 * ptv->port_id + ptv->queue_id;
++        __atomic_store_n(credit + GFW_READY, 1, __ATOMIC_RELEASE);
++    }
+     while (true) {
+         if (unlikely(suricata_ctl_flags != 0)) {
+@@ -992,12 +1219,34 @@
+         uint16_t nb_rx =
+                 rte_eth_rx_burst(ptv->port_id, ptv->queue_id, ptv->received_mbufs, burst_size);
++        if (credit != NULL && nb_rx == 0 && !ptv->intr_enabled) {
++            uint64_t now = rte_get_tsc_cycles();
++            if (unlikely(now - last_timeout >= timeout_cycles)) {
++                TmThreadsCaptureHandleTimeout(tv, NULL);
++                StatsSyncCountersIfSignalled(tv);
++                last_timeout = now;
++            }
++            GFWIdle(&worker, now);
++            continue;
++        }
+         if (RXPacketCountHeuristic(tv, ptv, nb_rx)) {
+             continue;
+         }
+
++        /* RX frees peer slots. It does not imply an IPS verdict or TX. */
++        if (credit != NULL) {
++            worker.empty_since = 0;
++            __atomic_fetch_add(credit, nb_rx, __ATOMIC_RELEASE);
++            gfw_batch = ptv;
++        }
+         ptv->pkts += (uint64_t)nb_rx;
+         for (uint16_t i = 0; i < nb_rx; i++) {
++            uninspected = nb_rx - i;
+             Packet *p = PacketInitFromMbuf(ptv, ptv->received_mbufs[i]);
+             if (p == NULL) {
++                if (credit != NULL) {
++                    SCLogError("DPDK packet allocation failed on %u/%u", ptv->port_id, ptv->queue_id);
++                    DPDKFreeMbufArray(ptv->received_mbufs, nb_rx, i);
++                    goto failed;
++                }
+                 rte_pktmbuf_free(ptv->received_mbufs[i]);
+                 continue;
+@@ -1014,12 +1263,36 @@
+                 p->dpdk_v.mbuf = NULL;
+                 TmqhOutputPacketpool(ptv->tv, p);
++                if (credit != NULL) {
++                    DPDKFreeMbufArray(ptv->received_mbufs, nb_rx, i + 1);
++                    goto failed;
++                }
+                 continue;
+             }
+
+-            if (TmThreadsSlotProcessPkt(ptv->tv, ptv->slot, p) != TM_ECODE_OK) {
+-                TmqhOutputPacketpool(ptv->tv, p);
+-                DPDKFreeMbufArray(ptv->received_mbufs, nb_rx - i - 1, i + 1);
+-                SCReturnInt(EXIT_FAILURE);
++            if (credit == NULL) {
++                if (TmThreadsSlotProcessPkt(ptv->tv, ptv->slot, p) != TM_ECODE_OK) {
++                    DPDKFreeMbufArray(ptv->received_mbufs, nb_rx, i + 1);
++                    goto failed;
++                }
++                continue;
+             }
++
++            /* Mirror TmThreadsSlotProcessPkt. On failure it releases the
++             * wrapper itself, so detach the uninspected mbuf first. */
++            if (unlikely(ptv->slot == NULL ||
++                        TmThreadsSlotVarRun(ptv->tv, p, ptv->slot) != TM_ECODE_OK)) {
++                PacketDrop(p, ACTION_DROP, PKT_DROP_REASON_CAPTURE_ERROR);
++                rte_pktmbuf_free(p->dpdk_v.mbuf);
++                p->dpdk_v.mbuf = NULL;
++                TmThreadsSlotProcessPktFail(ptv->tv, p);
++                DPDKFreeMbufArray(ptv->received_mbufs, nb_rx, i + 1);
++                goto failed;
++            }
++            ptv->tv->tmqh_out(ptv->tv, p);
++            TmThreadsHandleInjectedPackets(ptv->tv);
++        }
++        if (credit != NULL) {
++            gfw_batch = NULL;
++            GFWFlushTx(ptv);
+         }
+
+@@ -1028,5 +1301,19 @@
+     }
+
++    if (credit != NULL) {
++        __atomic_store_n(credit + GFW_READY, 0, __ATOMIC_RELEASE);
++        GFWStopWorker(ptv, &worker);
++    }
+     SCReturnInt(TM_ECODE_OK);
++
++failed:
++    if (credit != NULL) {
++        gfw_batch = NULL;
++        __atomic_store_n(credit + GFW_READY, 0, __ATOMIC_RELEASE);
++        __atomic_fetch_add(credit + GFW_TX_ERROR, uninspected, __ATOMIC_RELEASE);
++        GFWFlushTx(ptv);
++        GFWStopWorker(ptv, &worker);
++    }
++    SCReturnInt(TM_ECODE_FAILED);
+ }
+
+@@ -1097,4 +1384,13 @@
+     uint16_t queue_id = SC_ATOMIC_ADD(dpdk_config->queue_id, 1);
+     ptv->queue_id = queue_id;
++    static pthread_once_t once = PTHREAD_ONCE_INIT;
++    if (pthread_once(&once, GFWOpenCredits) != 0)
++        goto fail;
++    if (gfw_credits != NULL && (ptv->copy_mode != DPDK_COPY_MODE_IPS ||
++            ptv->port_id > 1 || ptv->out_port_id != (ptv->port_id ^ 1) ||
++            ptv->threads > 16 || queue_id >= 16 || rte_eal_process_type() != RTE_PROC_PRIMARY)) {
++        SCLogError("GFW_IPS_CREDITS needs primary IPS ports 0/1 with up to 16 queues");
++        goto fail;
++    }
+
+     // the last thread starts the device
+--- a/src/util-dpdk.c
++++ b/src/util-dpdk.c
+@@ -52,5 +52,16 @@
+
+         SCLogPerf("%s: closing device", ldev->dev);
+-        rte_eth_dev_close(port_id);
++        if (getenv("GFW_IPS_CREDITS") != NULL) {
++            /* Stop the two memif ports only after every worker has exited. */
++            retval = rte_eth_dev_stop(port_id);
++            if (retval < 0)
++                FatalError("%s: DPDK port stop failed: %s", ldev->dev, rte_strerror(-retval));
++            retval = rte_eth_dev_close(port_id);
++            if (retval < 0)
++                FatalError("%s: DPDK port close failed: %s", ldev->dev, rte_strerror(-retval));
++            SCLogNotice("%s: DPDK port %u stopped and closed", ldev->dev, (unsigned)port_id);
++        } else {
++            rte_eth_dev_close(port_id);
++        }
+     }
+ #endif

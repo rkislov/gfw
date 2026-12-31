@@ -17,7 +17,7 @@ func (c *ClickHouse) rangeReceipt(ctx context.Context, s span, b Bulk, offsets [
 	p := url.Values{
 		"param_start": {strconv.FormatInt(s.MinMS, 10)}, "param_end": {strconv.FormatInt(s.MaxMS, 10)},
 		"param_prefix": {s.run + "-p-"}, "param_low": {strconv.FormatUint(s.First, 10)}, "param_high": {strconv.FormatUint(s.Last, 10)},
-		"max_threads": {"2"}, "max_execution_time": {"6"}, "max_memory_usage": {"268435456"},
+		"max_threads": {receiptThreads(b.Mode == Economy)}, "max_execution_time": {"6"}, "max_memory_usage": {"268435456"},
 	}
 	raw, err := c.postSized(ctx, `SELECT event_id,device,boot,namespace,at_ms,toString(kind),flow_id,zone,src,dst,sport,dport,
  reply_src,reply_dst,reply_sport,reply_dport,proto,toUInt8(nat),bytes,packets,reply_bytes,reply_packets,

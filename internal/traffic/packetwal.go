@@ -129,7 +129,7 @@ func (c *Collector) preparePacket(ctx context.Context, blocks []walBlock) (strin
 		size += int64(len(b.data))
 	}
 	var fits bool
-	if err := c.reader.QueryRowContext(ctx, fitsWorkers, segmentCharge(size)).Scan(&fits); err != nil {
+	if err := c.reader.QueryRowContext(ctx, fitsWorkers, segmentCharge(size), c.journalAllowance()).Scan(&fits); err != nil {
 		return "", err
 	}
 	if !fits {
@@ -152,7 +152,7 @@ func (c *Collector) stageFile(ctx context.Context, tx *sql.Tx, blocks []walBlock
 		size += int64(len(b.data))
 	}
 	var ok bool
-	if err := tx.QueryRowContext(ctx, fitsWorkers, segmentCharge(size)).Scan(&ok); err != nil {
+	if err := tx.QueryRowContext(ctx, fitsWorkers, segmentCharge(size), c.journalAllowance()).Scan(&ok); err != nil {
 		return err
 	}
 	if !ok {
@@ -342,18 +342,32 @@ func (s stagedWorkers) cleanup() {
 	}
 }
 
-const fitsWorkers = "SELECT page_count*page_size+" + fileBytes + "+? <= limit_mib*1048576 FROM pragma_page_count,pragma_page_size,queue_disk WHERE id=1"
+const fitsWorkers = "SELECT page_count*page_size+" + fileBytes + "+? <= COALESCE(?,limit_mib*1048576) FROM pragma_page_count,pragma_page_size,queue_disk WHERE id=1"
+
+// Preflight only. Other WALs may commit while a segment is staged.
+func (c *Collector) journalAllowance() any {
+	if set := c.journalSet(); set != nil {
+		b := &set.budget
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.allowance(c)
+	}
+	return nil
+}
 
 func (c *Collector) prepareWorkers(ctx context.Context, blocks []walBlock) (stagedWorkers, error) {
 	var s stagedWorkers
-	if len(blocks) == 0 || len(blocks) > 33 {
+	// Each reader can submit one complete ring window, split into
+	// 512-row blocks without crossing a worker boundary.
+	const maxBlocks = vppMaxReaders * ((ringSlots*ringRows + 511) / 512)
+	if len(blocks) == 0 || len(blocks) > maxBlocks {
 		return s, errRow
 	}
 	for _, b := range blocks {
 		s.charge += segmentCharge(int64(len(b.data)))
 	}
 	var fits bool
-	if err := c.reader.QueryRowContext(ctx, fitsWorkers, s.charge).Scan(&fits); err != nil {
+	if err := c.reader.QueryRowContext(ctx, fitsWorkers, s.charge, c.journalAllowance()).Scan(&fits); err != nil {
 		return s, err
 	}
 	if !fits {
@@ -390,7 +404,7 @@ func (c *Collector) prepareWorkers(ctx context.Context, blocks []walBlock) (stag
 func (c *Collector) publishWorkers(ctx context.Context, tx *sql.Tx, blocks []walBlock, last int64, s stagedWorkers) error {
 	// Recheck the budget after acquiring the writer, including concurrent commits.
 	var fits bool
-	if err := tx.QueryRowContext(ctx, fitsWorkers, s.charge).Scan(&fits); err != nil {
+	if err := tx.QueryRowContext(ctx, fitsWorkers, s.charge, c.journalAllowance()).Scan(&fits); err != nil {
 		return err
 	}
 	if !fits {

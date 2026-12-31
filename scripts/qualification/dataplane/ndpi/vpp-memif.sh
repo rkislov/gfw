@@ -1,0 +1,324 @@
+#!/bin/bash
+# Disposable podman lab only. Shared netns with an isolated ClickHouse.
+set -euo pipefail
+export LC_ALL=C
+ulimit -c 0
+[[ $$ == 1 && $EUID == 0 && ${GFW_AUDIT_LAB:-} == isolated && ${GFW_DIRECT_LAB:-} == 1 ]]
+python3 -I - <<'PY'
+import os, socket, subprocess
+assert {i for _, i in socket.if_nameindex()} == {"lo"}
+for cmd in (["route"], ["-6","route"], ["netns","list"]):
+    assert not subprocess.check_output(["ip", *cmd]).strip()
+assert set(range(1,8)) <= os.sched_getaffinity(0)
+PY
+mkdir -m 700 /run/gfw-agent /run/gfw-fast /tmp/ips
+cd /run/gfw-fast
+pmd=/usr/lib/x86_64-linux-gnu/dpdk/pmds-24.0
+cp /lab/memif.so "$pmd/librte_net_memif.so.24.0"
+cp /lab/ring.so "$pmd/librte_mempool_ring.so.24.0"
+cp /lab/gfw_audit_plugin.so /usr/lib/x86_64-linux-gnu/vpp_plugins/
+ctl() {
+ local msg
+ msg=$(timeout 10 vppctl -s /run/gfw-fast/cli.sock "$@" | tr -d '\r')
+ if [[ -n $msg ]]; then echo "$msg"; fi
+ if [[ $1 != show && -n $msg && $msg != GFW* && $msg != host-* && $msg != memif* ]]; then
+   echo "Unexpected reply to $*" >&2
+   return 1
+ fi
+}
+cleanup() {
+ rc=$?
+ set +e
+ if ((rc)); then
+   for f in /tmp/vpp /tmp/suri /tmp/audit; do [[ ! -e $f ]] || tail -9 "$f" |cut -c1-245;done
+   if [[ -S cli.sock ]]; then ctl show interface; ctl show errors |tail -18;ctl show gfw wal stats;ctl show gfw ips-credit;fi
+ fi
+ for pid in ${ips:-} ${vpp:-} ${agent:-}; do kill -TERM "$pid" 2>/dev/null;done
+ exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+/lab/audit.test -test.run '^TestDirectPolicy$' -test.v
+# Dedicated IPS cores by default. Share idle RX time only in external tests.
+case ${GFW_LAB_TX_CPU:-2} in
+ 2) tx=2;rx=1;collector=1,2 ;;
+ 1) tx=1;rx=2;collector=2,3 ;;
+ *) exit 2 ;;
+esac
+procs=2
+if [[ ${GFW_LAB_SHARE:-0} == 1 ]];then
+ [[ ${GFW_LAB_REMOTE:-0} == 1 && $tx == 2 ]]
+ collector=1,6,7
+ procs=3
+ export GFW_IPS_SHARED_CPUS=4,5,6,7
+fi
+echo "Collector mode=$GFW_LAB_QUEUE_MODE cores=$collector GOMAXPROCS=$procs"
+GOMAXPROCS=$procs taskset -c "$collector" /lab/audit.test -test.run '^TestDirectAudit$' -test.v -test.timeout=2h >/tmp/audit 2>&1 &
+agent=$!
+if [[ ${GFW_LAB_REMOTE:-0} == 1 ]];then
+ echo "Placement external=1 relay=1 reader=2 responder=3 collector=$collector"
+else
+ echo "Placement sender=$tx reader=$rx responder=3 collector=$collector"
+fi
+for i in {1..300};do [[ ! -s /tmp/direct-ready ]] || break; kill -0 "$agent"; sleep .1;done
+test -s /tmp/direct-ready
+for ns in lan wan;do
+ port=${ns}p
+ ip netns add "$ns"
+ ip link add "$port" type veth peer name eth0 netns "$ns"
+ ip link set "$port" addrgenmode none
+ ip -n "$ns" link set eth0 addrgenmode none
+ ethtool -K "$port" gro off gso off tso off >/dev/null
+ ip netns exec "$ns" ethtool -K eth0 tx off gro off gso off tso off >/dev/null
+ ip link set dev "$port" mtu 1500 promisc on up
+ if [[ $ns == lan ]];then i=1; net=192.0.2;else i=2;net=198.51.100;fi
+ ip -n "$ns" link set eth0 address "02:00:00:00:0$i:02" mtu 1500 up
+ ip -n "$ns" addr add "$net.2/24" dev eth0
+ ip -n "$ns" neigh replace "$net.1" lladdr "02:00:00:00:0$i:01" nud permanent dev eth0
+ ip -n "$ns" route add default via "$net.1"
+done
+ip -n wan addr add 198.51.100.3/32 dev eth0
+ip -n wan neigh replace 198.51.100.10 lladdr 02:00:00:00:02:01 nud permanent dev eth0
+vpp -c "$PWD/policy-startup" >/tmp/vpp 2>&1 &
+vpp=$!
+for i in {1..100}; do [[ ! -S cli.sock ]] || break;kill -0 "$vpp";sleep .05;done
+ctl show version
+while read -r -a args;do
+ ctl "${args[@]}"
+done <policy-prepare
+ctl set ip neighbor memif2/1 192.0.2.2 02:00:00:00:01:02 static
+for h in 2 3;do ctl set ip neighbor host-wanp "198.51.100.$h" 02:00:00:00:02:02 static;done
+while read -r -a args;do ctl "${args[@]}";done <policy-inspect
+ctl show gfw audit | grep -Fx 'GFW audit wan 10005 lan 4'
+ctl show gfw audit return-only | grep -Fx 'GFW return lan'
+ctl show gfw wal | grep -Fx 'GFW WAL async'
+capacity=32768
+if [[ ${GFW_LAB_BURST:-0} == 1 ]];then capacity=524288;fi
+ctl show gfw wal stats | grep -F " capacity $capacity "
+ctl show nat44 interfaces
+cat >/tmp/inline.rules <<'RULES'
+drop udp any any -> any 9002 (msg:"GFW marker"; content:"audit-deny"; sid:1002001; rev:1;)
+drop udp any 9003 -> any any (msg:"GFW return"; content:"return-deny"; sid:1002002; rev:1;)
+RULES
+if [[ ${ET_OPEN:-} == 1 ]];then gzip -dc /lab/all.rules.gz >>/tmp/inline.rules;fi
+expected=$(grep -Ec '^(alert|drop) ' /tmp/inline.rules)
+if [[ ${ET_OPEN:-} == 1 ]];then ((expected > 2));fi
+if [[ ${GFW_LAB_SMALL_PAGES:-0} == 1 ]]; then
+ sed '/^    huge-dir:/c\    no-huge:
+      /^    huge-unlink:/d' /lab/memif.yaml >memif.yaml
+else
+ cp /lab/memif.yaml memif.yaml
+fi
+# A private page valid for one run only. A missing patch or queue must
+# prevent activation, even when both memif links report "connected".
+(umask 077; set -C; : >ips.credits; truncate -s 4096 ips.credits)
+GFW_IPS_CREDITS="$PWD/ips.credits" /usr/bin/suricata --dpdk --runmode workers -c /etc/suricata/suricata.yaml --include "$PWD/memif.yaml" --set outputs.1.eve-log.enabled=no --set mpm-algo=hs --set stream.inline=yes --set stats.interval=1 -S /tmp/inline.rules -l /tmp/ips >/tmp/suri 2>&1 &
+ips=$!
+for i in {1..600};do grep -qi 'engine started' /tmp/suri && break; kill -0 "$ips";sleep .5;done
+grep -i 'engine started' /tmp/suri
+grep -F " $expected rules successfully loaded, 0 rules failed" /tmp/ips/suricata.log
+grep -F 'GFW IPS port' /tmp/suri || :
+if grep -iE 'failed to compile hyperscan database|compile error:|failed to allocate scratch|failed to query database size' /tmp/suri /tmp/ips/suricata.log; then
+ echo 'Incomplete Hyperscan database' >&2
+ exit 1
+fi
+[[ $(ctl show gfw audit images) == "GFW images wan $(sha256sum policy-wan | cut -d' ' -f1) lan $(sha256sum policy-lan | cut -d' ' -f1)" ]]
+[[ $(ctl show gfw l7) == "GFW L7 $(sha256sum policy-l7 | cut -d' ' -f1)" ]]
+ctl show memif > links
+[[ $(grep -c 'flags admin-up connected' links) == 2 ]]
+queues=${GFW_IPS_QUEUES:-2}
+grep -Fq "W: $((queues*2)) " /tmp/suri
+python3 -I - "$ips" <<'PY'
+import os, sys
+from pathlib import Path
+workers = {}
+for task in Path(f'/proc/{sys.argv[1]}/task').iterdir():
+    name = (task / 'comm').read_text().strip()
+    if name.startswith('W#') and 'net_memif' in name:
+        workers[name] = sorted(os.sched_getaffinity(int(task.name)))
+print('Suricata CPU', workers)
+if len(workers) != 4 or sorted(workers.values()) != [[4],[5],[6],[7]]:
+    raise SystemExit('unexpected IPS worker placement')
+PY
+for process in "VPP:$vpp" "Suricata:$ips";do
+ kb=$(awk '/^(Private|Shared)_Hugetlb:/ {sum+=$2} END {print sum+0}' "/proc/${process#*:}/smaps")
+ echo "${process%:*} HugeTLB resident=${kb} KiB"
+ if [[ ${GFW_LAB_SMALL_PAGES:-0} != 1 ]];then ((kb > 0));fi
+done
+[[ $(grep -c "num-s2m-rings $queues num-m2s-rings $queues " links) == 2 ]]
+while read -r -a args;do ctl "${args[@]}";done <policy-placement
+ctl show interface rx-placement | tee placement
+for n in 0 1;do
+ dev=memif$((n+1))/$n
+ ctl show interface tx-hash "$dev" | grep -F 'name: gfw-ips-sym '
+ ctl show hardware-interfaces "$dev" >"hardware$n"
+ [[ $(grep -Ec '^[[:space:]]*[0-9]+[[:space:]]+yes[[:space:]]+0-2[[:space:]]*$' "hardware$n") == "$queues" ]]
+ awk -v n="$n" -v dev="$dev" -v count="$queues" '
+ /Thread [0-9]+/ {worker=($0 ~ ("vpp_wk_" n))}
+ $1==dev && $2=="queue" {if (!worker || $4!="(polling)") bad=1;seen[$3]++}
+ END {for(i=0;i<count;i++)if(seen[i]!=1)bad=1;exit bad}' placement
+done
+awk '/Thread [0-9]+/ {worker=$3}
+ $1=="host-lanp" || $1=="host-wanp" {
+   want=($1=="host-lanp" ? "(vpp_wk_0):" : "(vpp_wk_1):")
+   if (worker!=want || $2!="queue" || $3!=0 || $4!="(polling)") bad=1
+   seen[$1]++
+ }
+ END {exit bad || seen["host-lanp"]!=1 || seen["host-wanp"]!=1}' placement
+[[ $(head -1 policy-activate) == "gfw ips-credit queues $queues" ]]
+while read -r -a args;do ctl "${args[@]}";done <policy-activate
+grep -iE 'mpm-algo|Hyperscan' /tmp/ips/suricata.log|head -3 || :
+result=0
+python3 -I /lab/direct.py || result=1
+rate_trial() {
+ local rc=0 helper
+ if [[ $tx == 1 ]];then
+   # No changes to VPP, the IPS workers or the generator's affinity.
+   # Once the sender has finished, lend its core to the WAL collector
+   # and leave CPU 3 to NAT and the responder during the drain.
+   taskset -apc "$collector" "$agent" >/dev/null || return 1
+   exec 3> >(read -r event && [[ $event == sent ]] && taskset -apc 1,2 "$agent" >/dev/null)
+   helper=$!
+   export GFW_RATE_NOTIFY=1
+ fi
+ GFW_RATE_RX_CPU=$rx GFW_RATE_CPUS=$tx,3 taskset -c 1-3 /tmp/rate "$1" "$2" || rc=1
+ if [[ $tx == 1 ]];then
+   exec 3>&-
+   wait "$helper" || rc=1
+ fi
+ return "$rc"
+}
+if [[ -n ${RATES:-} && $result == 0 ]];then
+ cc -Wall -O3 -std=gnu11 -pthread /lab/rate.c -o /tmp/rate
+ started=$(cut -d' ' -f1 /proc/uptime)
+ if [[ ${GFW_LAB_REMOTE:-0} == 1 ]];then
+   # No external interface is attached to the lab. Only the short-lived
+   # relay gets an already connected test socket through podman exec.
+   printf '%s\n' $RATES >/tmp/external-list
+   mv /tmp/external-list /tmp/external-ready
+   echo 'External relay ready'
+   for i in {1..1200};do
+     [[ ! -e /tmp/external-done && ! -e /tmp/external-fail ]] || break
+     kill -0 "$vpp" "$ips" "$agent"
+     sleep .5
+   done
+   [[ -e /tmp/external-done && ! -e /tmp/external-fail ]] || result=1
+   if [[ -f /tmp/rate.log ]];then
+     sed -E 's/ [qr]_by_flow=[0-9,]+//g' /tmp/rate.log
+   fi
+ else
+  for param in $RATES;do
+   rate_trial "${param%:*}" "${param#*:}" | tee -a /tmp/rate.log | sed -E 's/ [qr]_by_flow=[0-9,]+//g' || result=1
+   ip netns exec wan grep '^Udp:' /proc/net/snmp|tail -1
+   ctl show gfw wal stats
+   ctl show gfw ips-credit
+   tail -1 /tmp/audit |cut -c1-210
+   sleep 3
+  done
+ fi
+fi
+sleep 2
+ctl show interface | tee interfaces
+for n in 0 1;do
+ ctl show hardware-interfaces "memif$((n+1))/$n" | tee "rings$n" | grep -E 'ring [0-9]+|packets sent:|packets received:|no tx slot:'
+done
+du -h /tmp/ips/*|head -10
+ctl show gfw audit contention
+ctl show gfw l7 waits
+ctl show gfw ips-credit | tee credit-stats
+cp ips.credits credit-snapshot
+ctl show errors|tail -26
+for i in {1..300};do ctl show gfw wal stats >stats;grep -q 'pending 0 ' stats && break;sleep .1;done
+cat stats
+grep -q 'pending 0 lost 0 uncertain 0 errors 0 ' stats || result=1
+kill -INT "$ips"
+wait "$ips"
+if grep -Ei 'EAL: Error|invalid memory|^E: ' /tmp/suri; then result=1;fi
+for n in 0 1;do
+ [[ $(grep -c "net_memif$n: DPDK port $n stopped and closed" /tmp/suri) == 1 ]] || result=1
+done
+grep 'stopped and closed' /tmp/suri || result=1
+ips=
+grep -E '^(decoder.pkts|ips\.|capture\.)' /tmp/ips/stats.log|tail -12 || :
+grep -oE '1:100200[12]:1' /tmp/ips/fast.log|sort|uniq -c || :
+touch /tmp/direct-stop
+wait "$agent" || result=1
+agent=
+sed -nE 's/.*direct (rows=.*) workers=.*/Collector \1/p;s/.*direct (drained .*)/Collector \1/p' /tmp/audit
+if [[ -n ${started:-} ]];then
+ awk -v t="$started" '{printf "ClickHouse load_and_verify_s=%.2f\n",$1-t}' /proc/uptime
+fi
+awk '/direct rows=/ {for (i=1;i<=NF;i++) if ($i ~ /^wal=/) {
+    split($i,f,"="); if(f[2]+0>peak) peak=f[2]+0
+}} END{printf "Collector sampled_peak_wal_rows=%d\n",peak}' /tmp/audit
+grep -E 'direct committed|direct reconciled|direct DNS|direct rate|direct unexpected|direct missing|mismatch' /tmp/audit | cut -c1-360 || result=1
+# Reject a run with missing IPS packets even if the VPP audit is complete.
+# VPP sees packets before the Suricata drop, in both directions.
+python3 -I - "$queues" <<'PY'
+import re, struct, sys
+from pathlib import Path
+def require(ok, message):
+    if not ok:
+        raise SystemExit(message)
+def rings(port, direction, key):
+    text = Path(f'rings{port}').read_text()
+    chunks = re.split(r'(master-to-slave|slave-to-master) ring (\d+)\s', text)
+    counters = {}
+    for mode, q, body in zip(chunks[1::3],chunks[2::3],chunks[3::3]):
+        if mode == direction:
+            require(int(q) not in counters, 'duplicate memif queue')
+            counters[int(q)] = int(re.search(rf'\b{key}: (\d+)',body)[1])
+    require(set(counters) == set(range(int(sys.argv[1]))), 'wrong memif queues')
+    return [counters[i] for i in range(len(counters))]
+queue_errors = []
+words = struct.unpack('=512Q', Path('credit-snapshot').read_bytes())
+require(words[224] == 2, 'missing IPS credit protocol v2')
+ports = Path('credit-stats').read_text().splitlines()
+require(len(ports) == 2, 'missing IPS credit monitor')
+for side, name in enumerate(('WAN','LAN')):
+    sent = rings(side, 'master-to-slave','packets sent')
+    returned = rings(1-side, 'slave-to-master','packets received')
+    misses = rings(side, 'master-to-slave','no tx slot')
+    print(f'IPS to {name} sent={sent} returned={returned} no_slot={misses}')
+    stats = ports[side].split()[2:]
+    counters = dict(zip(stats[::2], map(int, stats[1::2])))
+    if (counters['port'] != side or counters['issued'] != sum(sent) or
+        counters['consumed'] != sum(sent) or counters['completed'] != sum(sent) or counters['peak'] >= 8192 or
+        counters['fault'] or counters['paused']):
+        queue_errors.append(f'credit discrepancy to {name}')
+    for q, packets in enumerate(sent):
+        i = side * 16 + q
+        tx, calls = words[i+128], words[i+160]
+        print(f'DPDK port={side} queue={q} rx={words[i]} retries={words[i+64]} failed={words[i+96]} tx={tx} calls={calls} blocked={words[i+192]}')
+        if words[i] != packets or words[i+32] != 1 or words[i+96]:
+            queue_errors.append(f'DPDK RX/TX discrepancy to {name} queue {q}')
+        if tx != returned[q] or tx + words[i+192] != packets or not (0 < calls <= tx + words[i+64]):
+            queue_errors.append(f'DPDK TX to memif discrepancy to {name} queue {q}')
+    if any(misses):
+        queue_errors.append(f'no free memif slot to {name}')
+    # One IPS marker in each direction, inspected on its own queue.
+    if not all(returned) or sorted(a-b for a,b in zip(sent,returned)) != [0]*(len(sent)-1)+[1]:
+        queue_errors.append(f'IPS queue discrepancy to {name}')
+require(not queue_errors, ', '.join(queue_errors))
+report = re.search(
+    r'direct reconciled (\d+) unique VPP IDs, lan=(\d+) wan=(\d+) egress=(\d+) deny=(\d+)',
+    Path('/tmp/audit').read_text())
+require(report, 'incomplete audit or discrepancies with the send ledger')
+n, lan, wan, permitted, denied = map(int, report.groups())
+acked = int(re.search(r'acked (\d+)', Path('stats').read_text())[1])
+rx = {name:int(value) for name, value in re.findall(
+    r'^(host-lanp|host-wanp|memif1/0|memif2/1)\s+.*rx packets\s+(\d+)', Path('interfaces').read_text(), re.M)}
+require(n == acked and denied == 9691 and lan == rx['host-wanp'] and wan == rx['host-lanp'], 'unexpected VPP verdicts or ingress count')
+totals = {}
+for line in Path('/tmp/ips/stats.log').read_text().splitlines():
+    fields = [f.strip() for f in line.split('|')]
+    if len(fields) == 3 and fields[1] == 'Total' and fields[2].isdigit():
+        totals[fields[0]] = int(fields[2])
+for sid in (1002001, 1002002):
+    require(Path('/tmp/ips/fast.log').read_text().count(f'1:{sid}:1') == 1, f'missing or duplicate IPS marker {sid}')
+require(totals['ips.blocked'] == 2, 'IPS drops')
+require(permitted == totals['decoder.pkts'] == totals['ips.accepted']+2, 'VPP -> IPS discrepancy')
+require(totals['ips.accepted'] == rx['memif1/0'] + rx['memif2/1'], 'IPS -> VPP discrepancy')
+print(f'checked input={n} deny={denied} ips={permitted} blocked=2 returned={permitted-2}')
+PY
+exit "$result"

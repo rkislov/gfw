@@ -45,7 +45,7 @@ func (c *ClickHouse) missingRows(ctx context.Context, b Bulk) (Bulk, error) {
 		return Bulk{}, err
 	}
 	params := url.Values{"wanted_format": {"RowBinary"}, "wanted_structure": {"id String"},
-		"param_lo": {strconv.FormatInt(lo, 10)}, "param_hi": {strconv.FormatInt(hi, 10)}, "max_threads": {"2"}, "max_execution_time": {"7"}}
+		"param_lo": {strconv.FormatInt(lo, 10)}, "param_hi": {strconv.FormatInt(hi, 10)}, "max_threads": {receiptThreads(b.Mode == Economy)}, "max_execution_time": {"7"}}
 	data, err := c.post(ctx, `SELECT count(),groupArray(32768)(tuple(event_id,device,boot,namespace,at_ms,
  toString(kind),flow_id,zone,src,dst,sport,dport,reply_src,reply_dst,reply_sport,reply_dport,
  proto,nat,bytes,packets,reply_bytes,reply_packets,rule,revision,toString(action),toString(direction),in_ifindex,out_ifindex))

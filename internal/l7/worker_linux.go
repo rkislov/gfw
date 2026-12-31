@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	_ "embed"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"net"
@@ -26,6 +25,7 @@ type worker struct {
 	cmd  *exec.Cmd
 	conn net.Conn
 	read *bufio.Reader
+	buf  classifierBuffer
 }
 
 func classifierCommand(ctx context.Context, args ...string) *exec.Cmd {
@@ -85,7 +85,7 @@ func start() (*worker, error) {
 		conn.Close()
 		return nil, err
 	}
-	w := &worker{cmd, conn, bufio.NewReaderSize(conn, 512)}
+	w := &worker{cmd: cmd, conn: conn, read: bufio.NewReaderSize(conn, 512)}
 	conn.SetDeadline(time.Now().Add(4 * time.Second))
 	if line, err := w.read.ReadSlice('\n'); err != nil || string(line) != "ready\n" {
 		w.close()
@@ -104,11 +104,7 @@ func (w *worker) detectWithin(id uint64, packet []byte, now time.Time, timeout t
 	if len(packet) == 0 || len(packet) > 65535 {
 		return Class{}, errors.New("invalid IP length")
 	}
-	msg := make([]byte, 18+len(packet))
-	binary.BigEndian.PutUint64(msg, id)
-	binary.BigEndian.PutUint64(msg[8:], uint64(now.UnixMilli()))
-	binary.BigEndian.PutUint16(msg[16:], uint16(len(packet)))
-	copy(msg[18:], packet)
+	msg := w.buf.request(id, packet, now.UnixMilli())
 	if err := w.conn.SetDeadline(time.Now().Add(timeout)); err != nil {
 		return Class{}, err
 	}
@@ -119,9 +115,5 @@ func (w *worker) detectWithin(id uint64, packet []byte, now time.Time, timeout t
 	if err != nil {
 		return Class{}, err
 	}
-	fields := strings.Split(string(line[:len(line)-1]), "\t")
-	if len(fields) != 3 || fields[1] == "" || strings.ContainsAny(string(line), "|\r\x00") {
-		return Class{}, errors.New("invalid nDPI reply")
-	}
-	return Class{fields[0], fields[1], fields[2]}, nil
+	return classifierReply(line)
 }

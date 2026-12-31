@@ -38,6 +38,9 @@ type RXAssignment struct {
 	Queues    []int `json:"queues"`
 }
 type Plan struct {
+	l7          []byte
+	L7Bindings  int            `json:"l7_bindings,omitempty"`
+	RequireIPS  bool           `json:"require_ips,omitempty"`
 	RX          []RXAssignment `json:"rx,omitempty"`
 	HugePages2M int            `json:"huge_pages_2m,omitempty"`
 	ReturnOnly  string         `json:"return_only,omitempty"`

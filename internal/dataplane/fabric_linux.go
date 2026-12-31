@@ -2,7 +2,6 @@ package dataplane
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -13,19 +12,23 @@ import (
 	"time"
 
 	"github.com/rkislov/gfw/internal/l7"
+	"github.com/rkislov/gfw/internal/traffic"
 )
-
-func imageCount(data []byte) int {
-	width := entrySize
-	if len(data) >= 8 && string(data[:4]) == "GFW2" {
-		width = 128
-	}
-	return (len(data) - 8) / width
-}
 
 // Require an unconditional FORWARD audit before bringing up physical
 // ports. No fallback to a permissive queue or to standalone VPP routing.
 func strictHook(raw []byte) bool {
+	count := 1
+	if rawCPUs := os.Getenv("GFW_AUDIT_CPUS"); rawCPUs != "" {
+		cpus, err := l7.AuditQueueCPUs(rawCPUs, os.Getenv("GFW_AUDIT_QUEUES_PER_CPU"))
+		if err != nil {
+			return false
+		}
+		count = len(cpus)
+	}
+	return strictHookCount(raw, count)
+}
+func strictHookCount(raw []byte, count int) bool {
 	var data struct {
 		NFTables []struct {
 			Chain *struct {
@@ -50,9 +53,24 @@ func strictHook(raw []byte) bool {
 			if rule || len(r.Expr) != 2 || len(r.Expr[0]) != 1 || r.Expr[0]["counter"] == nil || len(r.Expr[1]) != 1 {
 				return false
 			}
-			var q map[string]int
-			if json.Unmarshal(r.Expr[1]["queue"], &q) != nil || len(q) != 1 || q["num"] != l7.AuditQueue {
+			var q map[string]json.RawMessage
+			if json.Unmarshal(r.Expr[1]["queue"], &q) != nil || len(q) != 1 {
 				return false
+			}
+			if count == 1 {
+				var num int
+				if json.Unmarshal(q["num"], &num) != nil || num != l7.AuditQueue {
+					return false
+				}
+			} else {
+				var expr map[string]map[string]int
+				if count < 2 || count > traffic.MaxPacketLanes || json.Unmarshal(q["num"], &expr) != nil || len(expr) != 1 {
+					return false
+				}
+				h := expr["symhash"]
+				if len(h) != 2 || h["mod"] != count || h["offset"] != l7.AuditQueue {
+					return false
+				}
 			}
 			rule = true
 		}
@@ -145,6 +163,15 @@ func bound(interfaces, bindings string, step ACLStep) bool {
 }
 
 func attachFabric(ctx context.Context, p Plan) error {
+	if p.Ports != [2]string{"host-lanp", "host-wanp"} {
+		if err := attachNativeACL(ctx, p); err != nil {
+			return err
+		}
+	}
+	return activateAudited(ctx, p)
+}
+
+func attachNativeACL(ctx context.Context, p Plan) error {
 	for _, step := range p.Bindings {
 		file, e := os.CreateTemp(Dir, "acl-*")
 		if e != nil {
@@ -184,6 +211,13 @@ func attachFabric(ctx context.Context, p Plan) error {
 			return fmt.Errorf("привязка ACL %s не подтверждена", step.Side)
 		}
 	}
+	return nil
+}
+
+func activateAudited(ctx context.Context, p Plan) error {
+	if p.Ports != [2]string{} && len(p.Bindings) != 2 {
+		return fmt.Errorf("требуются обе выходные ACL")
+	}
 	if err := fabricGuard(ctx); err != nil {
 		return err
 	}
@@ -194,6 +228,15 @@ func attachFabric(ctx context.Context, p Plan) error {
 			}
 		}
 	}
+	expected := expectedModule(p)
+	if len(p.l7) > 0 {
+		if expected.l7 == "" || p.Ports != [2]string{"host-lanp", "host-wanp"} {
+			return fmt.Errorf("VPP L7 требует обе выходные ACL AF_PACKET")
+		}
+		if err := loadModuleImage(ctx, Dir, "l7", p.l7, "gfw l7-load", expected.l7, ctl); err != nil {
+			return err
+		}
+	}
 	if p.ReturnOnly != "" {
 		if err := checkReturnMode(ctx, p.ReturnOnly); err != nil {
 			return err
@@ -202,8 +245,18 @@ func attachFabric(ctx context.Context, p Plan) error {
 			return fmt.Errorf("VPP не включил проверку ответного трафика")
 		}
 	}
+	if expected.async {
+		if out, err := ctl(ctx, "gfw wal-async"); err != nil || out != "GFW WAL async" {
+			return fmt.Errorf("не удалось включить асинхронный журнал VPP")
+		}
+	}
 	if len(p.Bindings) == 2 {
-		if err := checkModule(ctx, expectedModule(p)); err != nil {
+		if err := checkModule(ctx, expected); err != nil {
+			return err
+		}
+	}
+	if p.RequireIPS {
+		if err := checkIPSReady(ctx); err != nil {
 			return err
 		}
 	}
@@ -215,76 +268,15 @@ func attachFabric(ctx context.Context, p Plan) error {
 	return nil
 }
 
-// Only dpdk-inline has two physical egress policies. Verify before
-// activation and during service, including after the operator confirms it.
-type moduleState struct{ counts, images, guard string }
-
-func expectedModule(p Plan) moduleState {
-	if len(p.Bindings) != 2 || len(p.Bindings[0].image) == 0 || len(p.Bindings[1].image) == 0 {
-		return moduleState{}
-	}
-	wan, lan := p.Bindings[1].image, p.Bindings[0].image
-	return moduleState{guard: p.ReturnOnly, counts: fmt.Sprintf("GFW audit wan %d lan %d", imageCount(wan), imageCount(lan)), images: moduleImages(wan, lan)}
-}
-
 func checkModule(ctx context.Context, want moduleState) error {
-	if want.images == "" {
-		return fmt.Errorf("неполная политика выходного аудита VPP")
-	}
-	if want.guard != "" {
-		if out, e := ctl(ctx, "show gfw audit return-only"); e != nil || out != "GFW return "+want.guard {
-			return fmt.Errorf("VPP не подтвердил проверку ответного трафика")
-		}
-	}
-	out, err := ctl(ctx, "show gfw audit")
-	if err != nil || out != want.counts {
-		return fmt.Errorf("не подтверждены выходной аудит и обе ACL модуля GFW. Проверьте версию gfw_audit_plugin.so")
-	}
-	out, err = ctl(ctx, "show gfw audit images")
-	if err != nil || out != want.images {
-		return fmt.Errorf("содержимое или порядок выходных правил VPP не совпадает с политикой GFW")
-	}
-	return nil
-}
-
-func moduleImages(wan, lan []byte) string {
-	digest := func(a []byte) string {
-		if len(a) == 0 {
-			return "-"
-		}
-		return fmt.Sprintf("%x", sha256.Sum256(a))
-	}
-	return "GFW images wan " + digest(wan) + " lan " + digest(lan)
+	return want.check(ctx, ctl)
 }
 
 func loadModuleACL(ctx context.Context, side string, image []byte) error {
 	if (side != "wan" && side != "lan") || len(image) < 8+entrySize {
 		return fmt.Errorf("неверная сторона или ACL модуля GFW")
 	}
-	path := Dir + "/policy-" + side
-	// Replace a stale file from a killed VPP without following symlinks.
-	f, err := os.CreateTemp(Dir, "policy-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	_, err = f.Write(image)
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	if err = os.Rename(f.Name(), path); err != nil {
-		return err
-	}
-	defer os.Remove(path)
-	out, err := ctl(ctx, "gfw policy "+side)
-	if err != nil || out != fmt.Sprintf("GFW policy %s %d", side, imageCount(image)) {
-		return fmt.Errorf("VPP не подтвердил ACL модуля GFW %s: %.120s", side, out)
-	}
-	return nil
+	return loadModuleImage(ctx, Dir, side, image, "gfw policy "+side, fmt.Sprintf("GFW policy %s %d", side, imageCount(image)), ctl)
 }
 
 // A requested queue count in startup.conf does not prove that the PMD
@@ -297,6 +289,10 @@ func verifyQueues(raw string, workers, queues int) error {
 }
 
 func verifyQueuePlan(raw string, workers, queues int, rotate bool) error {
+	return verifyRX(raw, workers, queues, rotate, false, false)
+}
+
+func verifyRX(raw string, workers, queues int, rotate, af, idle bool) error {
 	if workers < 1 || workers > 32 || queues < workers || queues > 64 || queues%workers != 0 {
 		return fmt.Errorf("неверное число рабочих потоков VPP")
 	}
@@ -320,6 +316,21 @@ func verifyQueuePlan(raw string, workers, queues int, rotate bool) error {
 					worker = n
 				}
 			}
+			continue
+		}
+		if af {
+			if len(f) < 2 || f[1] != "queue" {
+				continue
+			}
+			idx := slices.Index(afNames[:], strings.TrimPrefix(f[0], "host-"))
+			mode := "(interrupt)"
+			if idle {
+				mode = "(polling)"
+			}
+			if idx < 0 || f[0] != "host-"+afNames[idx] || len(f) != 4 || f[2] != "0" || f[3] != mode || worker != idx%workers || seen[f[0]] {
+				return fmt.Errorf("неверная очередь AF_PACKET %s", f[0])
+			}
+			seen[f[0]] = true
 			continue
 		}
 		if f[0] == "host-fast0" || f[0] == "host-fast1" {
@@ -347,8 +358,12 @@ func verifyQueuePlan(raw string, workers, queues int, rotate bool) error {
 		}
 		seen[key] = true
 	}
-	if len(seen) != 2*queues+2 {
-		return fmt.Errorf("подтверждено %d из %d очередей транзита", len(seen), 2*queues+2)
+	expected := 2*queues + 2
+	if af {
+		expected = len(afNames)
+	}
+	if len(seen) != expected {
+		return fmt.Errorf("подтверждено %d из %d очередей транзита", len(seen), expected)
 	}
 	return nil
 }
@@ -358,7 +373,7 @@ func checkPlacement(ctx context.Context, c Config) error {
 	if err != nil {
 		return err
 	}
-	if err := verifyQueuePlan(raw, len(c.Inline.Workers), c.Inline.queues(), c.Inline.RotateWAN); err != nil {
+	if err := verifyRX(raw, len(c.Inline.Workers), c.Inline.queues(), c.Inline.RotateWAN, c.Engine == afInline, c.Inline.AFPacketIdle); err != nil {
 		return err
 	}
 	threads, err := ctl(ctx, "show threads")
@@ -420,7 +435,7 @@ func verifyPins(threads string, main int, workers []int, read func(string) ([]by
 		}
 		cpu, err := strconv.Atoi(mask)
 		if err != nil || cpu != expectedCPU {
-			return fmt.Errorf("привязка %s к CPU %q нарушает план DPDK", name, mask)
+			return fmt.Errorf("привязка %s к CPU %q нарушает план VPP", name, mask)
 		}
 		delete(pending, cpu)
 	}

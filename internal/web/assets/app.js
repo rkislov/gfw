@@ -77,7 +77,7 @@ async function api(path, options = {}) {
       $('app').hidden = true;
       updates.reset();
       netDiagnostics.reset();
-      stopTrafficSearch();
+      resetTraffic();
       ntpJournal.page(''); queueMonitor.page('');
       trafficReports.page('');
       tableViews.clear();

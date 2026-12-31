@@ -8,9 +8,11 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/rkislov/gfw/internal/agent"
 	"github.com/rkislov/gfw/internal/dataplane"
 	"github.com/rkislov/gfw/internal/ids"
 	"github.com/rkislov/gfw/internal/inspection"
@@ -28,6 +30,7 @@ func TestInlineAudit(t *testing.T) {
 	if _, err := os.Stat("/run/netns/lan"); err != nil {
 		t.Fatal("missing isolated audit environment")
 	}
+	writeIPSAffinity(t)
 	prof := inspection.Profile{Signatures: "policy", Files: "off"}
 	c := policy.Default()
 	c.PacketAudit = true
@@ -114,7 +117,15 @@ func TestInlineAudit(t *testing.T) {
 		}
 	}
 	c.NAT = []policy.NAT{{ID: "out", Name: "Outbound", Type: "masquerade", SourceZone: "lan", DestinationZone: "wan", Protocol: "any", Enabled: true}}
-	plan, err := dataplane.CompileInline(os.Getenv("GFW_PATH"), c, policy.Safety{LANInterface: "lan0", ManagementPort: 8443}, 1)
+	var cpus []int
+	if raw := os.Getenv("GFW_AUDIT_CPUS"); raw != "" {
+		parsed, err := l7.AuditQueueCPUs(raw, os.Getenv("GFW_AUDIT_QUEUES_PER_CPU"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cpus = parsed
+	}
+	plan, err := dataplane.CompileInlineQueues(os.Getenv("GFW_PATH"), c, policy.Safety{LANInterface: "lan0", ManagementPort: 8443}, 1, max(1, len(cpus)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +157,7 @@ func TestInlineAudit(t *testing.T) {
 		}
 	}
 	fw += fmt.Sprintf(`
-table inet lab_ips {
+table inet gfw_ips {
  chain reference {
   type filter hook forward priority -10; policy accept;
   iifname "lan0" oifname "wan0" udp dport 60000-64999 counter comment "primary"
@@ -162,8 +173,8 @@ table inet lab_ips {
  }
  chain inspect {
   type filter hook forward priority 10; policy drop;
-  %s counter queue to %d comment "inspected"
-  %s counter queue to %d comment "files"
+  %s counter %s comment "inspected"
+  %s counter %s comment "files"
  }
  chain translated {
   type filter hook postrouting priority 105; policy accept;
@@ -177,7 +188,7 @@ table inet lab_ips {
   oifname "lan0" counter comment "tx_lan"
  }
 }
-`, port, policy.GatewayMark(web.Gateway), policy.InspectionMatch(prof), prof.Queue(), policy.InspectionMatch(files), files.Queue())
+`, port, policy.GatewayMark(web.Gateway), policy.InspectionMatch(prof), ids.IPSQueues(prof.Queue()).Statement(false), policy.InspectionMatch(files), ids.IPSQueues(files.Queue()).Statement(false))
 	if duration := os.Getenv("GFW_STREAM_SECONDS"); duration != "" && duration != "0" {
 		seconds, e := strconv.Atoi(duration)
 		if e != nil || seconds < 1 || seconds > 86400 {
@@ -187,16 +198,31 @@ table inet lab_ips {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), deadline+time.Hour)
 	defer cancel()
-	col, err := traffic.Open(t.TempDir())
+	col, err := traffic.OpenService(t.TempDir(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer col.Close()
-	stop, err := l7.StartAnnotatedAudit(col, annotate)
+	if mode := os.Getenv("GFW_LAB_QUEUE_MODE"); mode != "" {
+		st, err := col.Status(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = col.SetQueueConfig(ctx, traffic.QueueConfig{Limit: st.Capacity, Mode: mode}); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("collector queue mode %s", mode)
+	}
+	lanes, stop, err := agent.StartAuditJournal(col, annotate)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer stop()
+	packets := []*traffic.Collector{col}
+	if lanes != nil {
+		packets = lanes.Queues
+	}
+	useService := lanes != nil && os.Getenv("GFW_LAB_JOURNAL_SERVICE") == "1"
 	if plan.Startup != "" {
 		closeVPP, err := col.ServeVPP("/run/gfw-agent/vpp-audit")
 		if err != nil {
@@ -210,7 +236,8 @@ table inet lab_ips {
 	}
 	defer dpi.Close()
 	dpi.Sync(c.L7Bindings(policy.Safety{LANInterface: "lan0", ManagementPort: 8443}, 1))
-	db := traffic.Connect(traffic.Destination{NativePort: os.Getenv("GFW_TEST_NATIVE_PORT"), URL: "http://127.0.0.1:8123", Database: "default", User: "default"})
+	destination := traffic.Destination{NativePort: os.Getenv("GFW_TEST_NATIVE_PORT"), URL: "http://127.0.0.1:8123", Database: "default", User: "default"}
+	db := traffic.Connect(destination)
 	defer db.Close()
 	if err = db.Init(ctx); err != nil {
 		t.Fatal(err)
@@ -237,7 +264,29 @@ table inet gfw_ch_test {
 	var cursor int64
 	var failed bool
 	ready := false
+	lossReported := false
+	var wg sync.WaitGroup
+	writers, stopWriters := context.WithCancel(ctx)
+	defer func() { stopWriters(); wg.Wait() }()
+	spools := packets
+	if lanes != nil {
+		spools = lanes.Writers()
+	}
+	failures := make(chan error, len(spools))
+	started := false
 	for ctx.Err() == nil {
+		if !started && !useService && lanes != nil && (outage == 0 || !outageStart.IsZero()) {
+			started = true
+			for _, q := range spools {
+				wg.Add(1)
+				go func() { defer wg.Done(); failures <- q.DrainPackets(writers, destination) }()
+			}
+		}
+		select {
+		case failure := <-failures:
+			t.Fatal(failure)
+		default:
+		}
 		st, e := col.Status(ctx)
 		if e != nil {
 			t.Fatal(e)
@@ -245,8 +294,10 @@ table inet gfw_ch_test {
 		if status := dpi.Status(); status.Errors > 0 || !status.Running {
 			t.Fatalf("L7 fault %+v, audit %+v", status, st.Audit)
 		}
-		if st.Audit.VPPErrors+st.Audit.Errors+st.Audit.KernelDrops+st.Audit.Rejected+st.Lost+st.Evicted+st.NFLOGLoss+st.ConntrackLoss+st.NFLOGInvalid+st.BufferOverflow != 0 {
-			t.Fatalf("collector loss %+v", st)
+		if !lossReported && st.Audit.VPPErrors+st.Audit.Errors+st.Audit.KernelDrops+st.Audit.Rejected+st.Lost+st.Evicted+st.NFLOGLoss+st.ConntrackLoss+st.NFLOGInvalid+st.BufferOverflow != 0 {
+			// Keep draining committed packets for post-test reconciliation.
+			lossReported = true
+			t.Errorf("collector loss %+v", st)
 		}
 		if !ready && st.NFLOG {
 			if e = os.WriteFile("/tmp/sdwan.mark", []byte(fmt.Sprintf("0x%08x", policy.GatewayMark(web.Gateway))), 0600); e != nil {
@@ -255,12 +306,19 @@ table inet gfw_ch_test {
 			if e = os.WriteFile("/tmp/lab.nft", []byte(fw), 0600); e != nil {
 				t.Fatal(e)
 			}
-			if e = os.WriteFile("/tmp/ready", []byte(fmt.Sprint(prof.Queue(), " ", files.Queue(), "\n")), 0600); e != nil {
+			if e = os.WriteFile("/tmp/ready", []byte(fmt.Sprint(ids.IPSQueues(prof.Queue()).First, " ", ids.IPSQueues(files.Queue()).First, " ", ids.IPSQueues(prof.Queue()).Count, "\n")), 0600); e != nil {
 				t.Fatal(e)
 			}
 			ready = true
 		}
-		batch, e := col.ExportBulk(ctx)
+		if useService && !started && outage == 0 {
+			defer serviceDelivery(t, ctx, col, destination)()
+			started = true
+		}
+		var batch traffic.Bulk
+		if !useService || !started || outage > 0 {
+			batch, e = col.ExportBulk(ctx)
+		}
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -276,6 +334,10 @@ table inet gfw_ch_test {
 					}
 					outageStart = time.Now()
 					cursor = batch.Cursor
+					if useService && !started {
+						defer serviceDelivery(t, ctx, col, destination)()
+						started = true
+					}
 				}
 				if cursor != batch.Cursor {
 					t.Fatal("advanced cursor while offline")
@@ -296,6 +358,9 @@ table inet gfw_ch_test {
 				}
 				t.Logf("ClickHouse isolated for %ds during forwarding, queued=%d cursor=%d", outage, st.Queued, cursor)
 				outage = 0
+				if useService {
+					continue
+				}
 			}
 			// A temporary receipt timeout must not tear down the reader.
 			// Retry the same frozen bytes. Never ACK a failed attempt.
@@ -313,76 +378,132 @@ table inet gfw_ch_test {
 			if e = col.Ack(ctx, batch.Cursor); e != nil {
 				t.Fatal(e)
 			}
+			if batch.Mode == traffic.Economy {
+				time.Sleep(batch.DeliveryDelay())
+			}
 			continue
 		}
 		if _, e = os.Stat("/tmp/done"); e == nil && st.Buffered == 0 && st.Queued == 0 {
+			if a := col.AsyncAuditStats(); a != nil {
+				if a.Queued != 0 {
+					time.Sleep(50 * time.Millisecond)
+					continue
+				}
+				if a.Lost != 0 || a.Saved != a.Accepted || a.Bytes != 0 {
+					t.Fatalf("incomplete asynchronous audit %+v", *a)
+				}
+			}
+			pending := false
+			for _, q := range spools {
+				state, err := q.Status(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				pending = pending || state.Queued > 0
+			}
+			if pending {
+				time.Sleep(50 * time.Millisecond)
+				continue
+			}
 			if outage != 0 {
 				t.Fatal("outage not exercised")
-			}
-			check, err := db.CheckAudit(ctx, st.Run, st.AuditWindow)
-			if err != nil || !check.Matched {
-				t.Fatalf("audit reconciliation %+v %v", check, err)
-			}
-			path, err := db.CheckPath(ctx, st.Run, st.AuditWindow)
-			if err != nil || path.Packets != check.Rows {
-				t.Fatalf("path %+v %v", path, err)
-			}
-			t.Logf("paths %+v", path)
-			if plan.Startup != "" && os.Getenv("GFW_PRIVATE_TICKETS") == "1" && (path.VPPConflicts != 0 || path.VPPOriginal == 0 || path.VPPReply == 0) {
-				t.Fatal("private VPP ticket mismatch", path)
-			}
-			t.Logf("NFQUEUE IDs %d offsets %d breaks %d, pairs %d + %d", check.QueueIDs, check.QueueOffsets, st.Audit.QueueBreaks, path.OriginalPairs, path.ReplyPairs)
-			if check.QueueIDs != check.Rows || check.QueueOffsets != 1 || st.Audit.QueueBreaks != 0 || path.InvalidRules != 0 || path.OriginalPairs != check.Original || path.ReplyPairs != check.Reply {
-				t.Fatal("inconsistent kernel IDs or direction", check, path)
-			}
-			if path.TicketPairs != path.Packets || path.Ambiguous != 0 {
-				t.Fatal("missing or ambiguous packet ticket", path)
-			}
-			if path.MissingRule+path.WrongDirection+path.TupleMismatch+path.NoTrace+path.FlowConflicts+path.RuleDeficit+path.RuleSurplus != 0 {
-				t.Fatal("unpaired firewall observation", path)
 			}
 			if plan.Startup != "" && os.Getenv("GFW_MULTI_WORKER") == "1" {
 				if st.Audit.RingFrames == 0 || st.Audit.RingRows != st.Audit.VPPEgress+st.Audit.VPPDenied {
 					t.Fatal("incomplete VPP ring", st.Audit)
 				}
-				if st.Audit.WorkerDetails[1].LAN == 0 || st.Audit.WorkerDetails[2].WAN == 0 {
+				wanWorker := 2
+				if os.Getenv("GFW_AF_INLINE") == "1" && os.Getenv("GFW_LAB_DEDICATED_RX") == "1" {
+					// lanf, lanp, wanp, wanf each have their own VPP thread.
+					wanWorker = 4
+				}
+				if st.Audit.WorkerDetails[1].LAN == 0 || st.Audit.WorkerDetails[wanWorker].WAN == 0 {
 					t.Fatal("inactive exit worker", st.Audit.WorkerDetails)
 				}
 			}
-			var total uint64
-			var before int64
-			for {
-				segments, err := col.AuditSegments(ctx, before)
+			t.Logf("latency parent %s", col.AuditTimings())
+			if a := col.AsyncAuditStats(); a != nil {
+				t.Logf("async saved %+v", *a)
+				if st.Audit.Committed != a.ForwardSaved || st.Audit.RingRows != a.VPPSaved {
+					t.Fatal("async WAL and packet counters differ", st.Audit)
+				}
+			}
+			for i, q := range spools {
+				t.Logf("latency lane=%d %s", i, q.AuditTimings())
+			}
+			checkPath := db.CheckPath
+			if lanes != nil {
+				checkPath = db.CheckLanePath
+			}
+			for _, col := range packets {
+				st, err := col.Status(ctx)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if len(segments) == 0 {
-					break
+				if st.Queued != 0 {
+					t.Fatal("undrained packet WAL", st.Queued)
 				}
-				for _, seg := range segments {
-					v, err := db.CheckAudit(ctx, seg.Run, seg.Window)
-					if err != nil || !v.Matched || !v.DirectionsMatch || v.QueueIDs != v.Rows || v.QueueOffsets != 1 {
-						t.Fatalf("segment reconciliation %+v %v", v, err)
+				if st.Audit.Errors+st.Audit.Rejected+st.Audit.KernelDrops+st.Lost+st.Evicted != 0 || !st.Audit.Ready {
+					t.Fatal("audit lane fault", st.Audit)
+				}
+				t.Logf("packet WAL %s, committed %d, original %d, reply %d", st.Run, st.Audit.Committed, st.Audit.Original, st.Audit.Reply)
+				check, err := db.CheckAudit(ctx, st.Run, st.AuditWindow)
+				if err != nil || !check.Matched {
+					t.Fatalf("audit reconciliation %+v %v", check, err)
+				}
+				path, err := checkPath(ctx, st.Run, st.AuditWindow)
+				if err != nil || path.Packets != check.Rows {
+					t.Fatalf("path %+v %v", path, err)
+				}
+				t.Logf("paths %+v", path)
+				if plan.Startup != "" && os.Getenv("GFW_PRIVATE_TICKETS") == "1" && (path.VPPConflicts != 0 || path.VPPOriginal == 0 || path.VPPReply == 0) {
+					t.Fatal("private VPP ticket mismatch", path)
+				}
+				t.Logf("NFQUEUE IDs %d offsets %d breaks %d, pairs %d + %d", check.QueueIDs, check.QueueOffsets, st.Audit.QueueBreaks, path.OriginalPairs, path.ReplyPairs)
+				if check.QueueIDs != check.Rows || check.QueueOffsets != 1 || st.Audit.QueueBreaks != 0 || path.InvalidRules != 0 || path.OriginalPairs != check.Original || path.ReplyPairs != check.Reply {
+					t.Fatal("inconsistent kernel IDs or direction", check, path)
+				}
+				if path.TicketPairs != path.Packets || path.Ambiguous != 0 {
+					t.Fatal("missing or ambiguous packet ticket", path)
+				}
+				if path.MissingRule+path.WrongDirection+path.TupleMismatch+path.NoTrace+path.FlowConflicts+path.RuleDeficit+path.RuleSurplus != 0 {
+					t.Fatal("unpaired firewall observation", path)
+				}
+				var total uint64
+				var before int64
+				for {
+					segments, err := col.AuditSegments(ctx, before)
+					if err != nil {
+						t.Fatal(err)
 					}
-					// A long run outlives the two hot ledger blocks. Reconcile
-					// every sealed segment rather than extrapolating its tail.
-					if st.Audit.Committed > check.Rows {
-						segmentPath, err := db.CheckPath(ctx, seg.Run, seg.Window)
-						if err != nil || segmentPath.OriginalPairs != v.Original || segmentPath.ReplyPairs != v.Reply || segmentPath.InvalidRules != 0 || segmentPath.TicketPairs != v.Rows || segmentPath.RuleSurplus != 0 || segmentPath.RuleDeficit != 0 {
-							t.Fatalf("segment path %+v, %v", segmentPath, err)
+					if len(segments) == 0 {
+						break
+					}
+					for _, seg := range segments {
+						v, err := db.CheckAudit(ctx, seg.Run, seg.Window)
+						if err != nil || !v.Matched || !v.DirectionsMatch || v.QueueIDs != v.Rows || v.QueueOffsets != 1 {
+							t.Fatalf("segment reconciliation %+v %v", v, err)
 						}
+						// A long run outlives the two hot ledger blocks. Reconcile
+						// every sealed segment rather than extrapolating its tail.
+						if st.Audit.Committed > check.Rows {
+							segmentPath, err := checkPath(ctx, seg.Run, seg.Window)
+							if err != nil || segmentPath.OriginalPairs != v.Original || segmentPath.ReplyPairs != v.Reply || segmentPath.InvalidRules != 0 || segmentPath.TicketPairs != v.Rows || segmentPath.RuleSurplus != 0 || segmentPath.RuleDeficit != 0 {
+								t.Fatalf("segment path %+v, %v", segmentPath, err)
+							}
+						}
+						total += v.Unique
+						before = seg.ID
 					}
-					total += v.Unique
-					before = seg.ID
 				}
+				if st.Audit.QueueSeen != st.Audit.Committed {
+					t.Fatalf("NFQUEUE %d, committed %d", st.Audit.QueueSeen, st.Audit.Committed)
+				}
+				if total != st.Audit.Committed {
+					t.Fatalf("verified %d of %d", total, st.Audit.Committed)
+				}
+				t.Logf("reconciled %d unique packet IDs", total)
 			}
-			if st.Audit.QueueSeen != st.Audit.Committed {
-				t.Fatalf("NFQUEUE %d, committed %d", st.Audit.QueueSeen, st.Audit.Committed)
-			}
-			if total != st.Audit.Committed {
-				t.Fatalf("verified %d of %d", total, st.Audit.Committed)
-			}
-			t.Logf("reconciled %d unique packet IDs", total)
 			t.Logf("audit %+v L7 %+v", st.Audit, dpi.Status())
 			if dpi.Status().Errors > 0 || dpi.Status().Denied == 0 || dpi.Status().Classified < 3 {
 				t.Fatal("L7 not enforced")

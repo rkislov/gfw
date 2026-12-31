@@ -9,8 +9,25 @@ const trafficProtocols = {1: 'ICMP', 6: 'TCP', 17: 'UDP', 50: 'ESP', 58: 'ICMPv6
 const trafficSystemRules = {'@local':'Подключение к шлюзу до фильтрации', '@quarantine': 'Карантин IP', '@default': 'Блокировка по умолчанию', '@invalid': 'Некорректное состояние'};
 let trafficConfigLoaded = false, trafficSession = 0, trafficRequest = 0, trafficPage = 1, trafficHasNext = false;
 
-const trafficNumber = n => Number(n).toLocaleString('ru-RU');
-let previousTraffic, trafficPoll=0, activityBusy=false;
+const trafficFormatter = new Intl.NumberFormat('ru-RU');
+const trafficNumber = n => trafficFormatter.format(Number(n));
+const trafficTime = new Intl.DateTimeFormat('ru-RU',{
+  year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit'
+});
+const trafficRegions = Intl.DisplayNames && new Intl.DisplayNames(['ru'],{type:'region'});
+let previousTraffic, trafficPoll=0, activityBusy=false, queueState, queuePollBusy=false, trafficStorage;
+const queueModes={
+  balanced:'После подтверждения малой партии пауза 10–150 мс.',
+  economy:'Последовательная отправка частей и пауза 50–400 мс после подтверждения малой партии.',
+  latency:'Пауза 10–40 мс после подтверждения малой партии. Число запросов может увеличиться.'
+};
+
+// An idle NFQUEUE worker is normal when the active policy has no packet audit.
+function packetAuditStatus(audit, flow) {
+  if (audit.ready) return 'Обработчик аудита готов';
+  if (!flow) return 'Состояние политики аудита неизвестно';
+  return flow.packet_audit ? 'Обработчик аудита неактивен' : 'Аудит пакетов отключён';
+}
 
 function trafficWarning(state) {
   const a=state?.agent;
@@ -102,47 +119,103 @@ function trafficPlots(points,box,plots,span,maxGap,minutes) {
   }
 }
 
-async function renderDelivery(state,session,seq) {
-  const a=state.agent;
+function queuePercent(used,capacity) {
+  const percent=used/capacity*100;
+  return percent>0 && percent<0.1 ? '<0,1%' : trafficNumber(Math.floor(percent*10)/10)+'%';
+}
+
+function renderQueueReserve() {
+  const a=queueState, reserve=$('queue-allocated');
+  if (!a?.outage_rows) {
+    reserve.textContent=a ? 'Оценка появится после поступления событий.' : 'Нет данных агента';
+    return;
+  }
+  const minutes=Number($('audit-outage').value);
+  const rows=Math.ceil(a.outage_rows*minutes/5), bytes=Math.ceil(a.outage_bytes*minutes/5);
+  const tight=rows>a.capacity-a.queued || bytes>a.disk_mib*2**20-a.disk_used_bytes;
+  reserve.replaceChildren('На '+minutes+' мин при текущем потоке потребуется ещё около ',trafficNumber(rows),' событий и ',
+    dataUnits.bytes(bytes),' без учёта индексов.');
+  if (tight) reserve.append(node('strong',' Текущего резерва может не хватить.','text-amber-700'));
+}
+
+function reviewQueue() {
+  const form=$('queue-form'), a=queueState, preview=$('queue-preview');
+  const {limit,disk_mib:disk,queue_mode:mode}=form.elements;
+  const busy=!!form.dataset.busy;
+  const profiles=!!a && Object.hasOwn(queueModes,a.queue_mode);
+  const active=a && JSON.stringify([a.capacity,a.disk_mib,a.queue_mode]);
+  $('queue-mode-label').hidden=!profiles;
+  mode.disabled=busy || !profiles;
+  limit.disabled=disk.disabled=busy || !a;
+  $('queue-cancel').disabled=busy || !a || !form.dataset.editing;
+  if (a && !form.dataset.editing) {
+    form.dataset.active=active;
+    limit.value=a.capacity;
+    disk.value=a.disk_mib;
+    if (profiles) mode.value=a.queue_mode;
+  }
+  $('queue-profile').textContent=profiles ? ' · '+mode.querySelector('[value="'+a.queue_mode+'"]').textContent : '';
+  $('queue-mode-help').textContent=profiles ? queueModes[mode.value]+' При наличии остатка отправка продолжается сразу. Фиксация WAL и сверка сохраняются.' : '';
+  const rows=limit.valueAsNumber, mib=disk.valueAsNumber;
+  const minRows=Math.max(10000,a?.queued || 0);
+  const minDisk=Math.max(64,Math.ceil((a?.disk_allocated_bytes || 0)/2**20));
+  const stale=a && form.dataset.editing && form.dataset.active!==active;
+  const invalid=!a || stale || !limit.validity.valid || !disk.validity.valid || rows<minRows || mib<minDisk;
+  const changed=a && (rows!==a.capacity || mib!==a.disk_mib || profiles && mode.value!==a.queue_mode);
+  form.querySelector('[type=submit]').disabled=busy || invalid || !changed;
+  preview.classList.toggle('text-red-700',invalid);
+  if (!a) preview.textContent='Дождитесь актуального состояния очереди.';
+  else if (stale) preview.textContent='Настройки на шлюзе изменились. Нажмите «Отменить», чтобы загрузить текущие значения.';
+  else if (invalid) preview.textContent='С учётом текущей очереди укажите от '+trafficNumber(minRows)+' до 10 000 000 событий и от '+trafficNumber(minDisk)+' до 32 768 МиБ. Используйте целые числа.';
+  else preview.replaceChildren(changed ? 'После сохранения останется места для ' : 'Свободно для ',
+    trafficNumber(rows-a.queued),' событий. Запас диска в пределах лимита · ',dataUnits.bytes(Math.max(0,mib*2**20-a.disk_used_bytes)),'.');
+}
+
+$('queue-cancel').onclick=()=>{
+  delete $('queue-form').dataset.editing;
+  $('queue-note').textContent='';
+  reviewQueue();
+};
+
+async function renderDelivery(state,session,seq,background) {
+  const a=state.agent || {};
   const connected=state.ready && !state.error;
   const capacity=!state.agent_error && a.capacity;
-  $('delivery-state').textContent=state.error ? 'Ошибка доставки' : connected ? 'ClickHouse подключён' : state.config?.url ? 'Подключение…' : 'Отключена';
+  $('log-delivery-state').textContent=state.agent_error ? 'Агент недоступен' : state.error ? 'Ошибка доставки' : state.ack_pending ? 'Ожидается подтверждение' : connected ? 'ClickHouse подключён' : state.config?.url ? 'Подключение…' : 'Отключена';
   $('delivery-write').textContent=Date.parse(state.last_write)>0 ? 'Последняя запись '+new Date(state.last_write).toLocaleTimeString('ru-RU') : 'Нет подтверждённых записей';
-  $('delivery-size').textContent=capacity ? trafficNumber(a.queued)+' / '+trafficNumber(capacity) : 'Нет данных';
+  $('delivery-batch').textContent=state.last_batch_rows ? trafficNumber(state.last_batch_rows)+' строк за '+trafficNumber(state.last_delivery_ms || 0)+' мс'+(state.next_poll_ms?' · Пауза '+trafficNumber(state.next_poll_ms)+' мс':'') : '';
+  $('delivery-size').textContent=capacity ? trafficNumber(a.queued)+' / '+trafficNumber(capacity)+' · '+queuePercent(a.queued,capacity) : 'Нет данных';
+  $('queue-buffer').textContent=capacity ? 'В памяти · '+trafficNumber(a.buffered || 0)+(a.flight_rows?' · На подтверждении · '+trafficNumber(a.flight_rows):'') : '';
   $('delivery-load').max=capacity || 1;
   $('delivery-load').value=capacity ? a.queued : 0;
   const metrics=capacity && a.disk_mib;
   const rate=n=>trafficNumber(Math.round(n*100)/100)+' соб./с';
   $('queue-disk').replaceChildren(metrics ? dataUnits.bytes(a.disk_used_bytes,a.disk_mib*2**20) : 'Нет данных');
+  if (metrics) $('queue-disk').append(' · '+queuePercent(a.disk_used_bytes,a.disk_mib*2**20));
   $('queue-disk-load').max=metrics ? a.disk_mib*2**20 : 1;
   $('queue-disk-load').value=metrics ? a.disk_used_bytes : 0;
-  $('queue-allocated').replaceChildren();
-  if(metrics)$('queue-allocated').append('Выделено · ',dataUnits.bytes(a.disk_allocated_bytes));
-  if (metrics && a.outage_rows>0) {
-    const minutes=Number($('audit-outage').value);
-    const rows=Math.ceil(a.outage_rows*minutes/5), bytes=Math.ceil(a.outage_bytes*minutes/5);
-    const tight=rows>capacity-a.queued || bytes>a.disk_mib*2**20-a.disk_used_bytes;
-    const reserve=node('span','',tight?'block text-amber-700':'block');
-    reserve.append('Если ClickHouse недоступен '+minutes+' мин, при текущем потоке потребуется ещё около ',trafficNumber(rows),' событий и ',dataUnits.bytes(bytes),' без учёта индексов.',tight?' Лимита очереди может не хватить.':'');
-    $('queue-allocated').append(reserve);
-  }
+  $('queue-space').replaceChildren();
+  if(metrics)$('queue-space').append('Выделено · ',dataUnits.bytes(a.disk_allocated_bytes));
+  queueState=metrics ? a : null;
+  reviewQueue();
+  renderQueueReserve();
   $('queue-rate').textContent=metrics ? rate(a.write_rate) : 'Нет данных';
   $('queue-ack').textContent=metrics ? 'Подтверждено ClickHouse · '+rate(a.ack_rate) : '';
-  $('queue-eta').textContent=!metrics ? 'Нет данных' : a.fill_seconds==null ? 'Очередь не растёт' : queueDuration(a.fill_seconds);
+  const draining=a.fill_seconds==null && a.drain_seconds>0 && a.queued>0;
+  $('queue-forecast').textContent=draining ? 'До разгрузки очереди' : 'До заполнения очереди';
+  $('queue-eta').textContent=!metrics ? 'Нет данных' : draining ? queueDuration(a.drain_seconds) : a.fill_seconds==null ? 'Очередь не растёт' : queueDuration(a.fill_seconds);
   $('queue-factor').textContent=!metrics ? '' : a.fill_seconds==null ? 'По текущей скорости' : a.fill_limit==='disk' ? 'По объёму на диске' : 'По числу событий';
   renderQueueCharts(capacity && a.history);
   const warning=trafficWarning(state);
   $('delivery-warning').textContent=warning;
-  const queue=$('queue-form'),retention=$('retention-form');
-  if (!queue.dataset.editing && metrics) {
-    queue.elements.limit.value=capacity;
-    queue.elements.disk_mib.value=a.disk_mib;
-  }
-  if (!queue.dataset.busy) queue.querySelector('button').disabled=!metrics;
-  let storage;
-  if (connected) {
+  const retention=$('retention-form');
+  // Storage totals change much more slowly than queue health.
+  let storage=background && connected && trafficStorage?.expires>Date.now() ? trafficStorage.data : null;
+  if (connected && !storage) {
     try { storage=await api('/traffic/storage'); } catch { /* Optional metadata access. */ }
+    if (session===trafficSession && seq===trafficPoll) trafficStorage={data:storage,expires:Date.now()+60000};
   }
+  if (!connected) trafficStorage=null;
   if (session!==trafficSession || seq!==trafficPoll) return;
   const disk=storage?.disk;
   if(disk)$('delivery-space').replaceChildren('Свободно ',dataUnits.bytes(disk.free_space),' из ',dataUnits.bytes(disk.total_space));
@@ -159,14 +232,20 @@ async function renderDelivery(state,session,seq) {
 
 for (const name of ['queue','retention']) {
   const form=$(name+'-form'),note=$(name+'-note');
-  form.oninput=()=>{form.dataset.editing='1'; note.textContent='';};
+  form.oninput=()=>{
+    form.dataset.editing='1';
+    note.textContent='';
+    if (name==='queue') reviewQueue();
+  };
   form.onsubmit=async e=>{
     e.preventDefault();
+    if (form.dataset.busy || form.querySelector('button').disabled) return;
     if (name==='retention' && !confirm('Изменить срок хранения журнала? ClickHouse сможет удалить события старше указанного срока.')) return;
     const session=trafficSession;
-    const data=Object.fromEntries([...new FormData(form)].map(([key,v])=>[key,Number(v)]));
+    const data=Object.fromEntries([...new FormData(form)].map(([key,v])=>[key,key==='queue_mode'?v:Number(v)]));
     form.dataset.busy='1';
     form.querySelector('button').disabled=true;
+    if (name==='queue') reviewQueue();
     try {
       await api('/traffic/'+name,{method:'PUT',body:JSON.stringify(data)});
       if (session!==trafficSession) return;
@@ -175,8 +254,11 @@ for (const name of ['queue','retention']) {
     } catch (err) {
       if (session===trafficSession) note.textContent=err.message;
     } finally {
-      delete form.dataset.busy;
-      if (session===trafficSession) void refreshTraffic();
+      if (session===trafficSession) {
+        delete form.dataset.busy;
+        if (name==='queue') reviewQueue();
+        void refreshTraffic();
+      }
     }
   };
 }
@@ -213,15 +295,18 @@ async function refreshActivity() {
 $('traffic-activity').ontoggle=refreshActivity;
 setInterval(()=>{
   if (document.hidden || $('app').hidden || !isAdmin()) return;
-  if (!$('page-logsettings').hidden) void refreshTraffic();
+  if (!$('page-logsettings').hidden && !queuePollBusy) void refreshTraffic(true);
   if ($('traffic-live').checked && trafficPage===1 && !$('traffic-detail').open && !$('traffic-activity').contains(document.activeElement)) void refreshActivity();
 },10000);
 
-async function refreshTraffic() {
+async function refreshTraffic(background=false) {
   const seq=++trafficPoll;
   const session = trafficSession;
+  queuePollBusy=true;
   try {
-    const state = await api('/traffic/status');
+    const [state, flow] = await Promise.all([
+      api('/traffic/status'), api('/firewall/flow', {signal: AbortSignal.timeout(4000)}).catch(() => null)
+    ]);
     if (session !== trafficSession || seq!==trafficPoll) return;
     if (!trafficConfigLoaded && state.config) {
       for (const field of ['url', 'database', 'user', 'native_port']) {
@@ -229,16 +314,16 @@ async function refreshTraffic() {
       }
       trafficConfigLoaded = true;
     }
-    const agent = state.agent;
+    const agent = state.agent || {};
     const parts = [];
     renderTransitAudit(state);
-    void renderDelivery(state,session,seq);
+    const delivery=renderDelivery(state,session,seq,background===true);
     if (!state.agent_error) {
       parts.push(`conntrack ${agent.conntrack ? 'активен' : 'неактивен'}`, `NFLOG ${agent.nflog ? 'активен' : 'неактивен'}`);
       if (agent.conntrack_loss || agent.nflog_loss) parts.push('Сигналы потерь conntrack / NFLOG '+trafficNumber(agent.conntrack_loss)+' / '+trafficNumber(agent.nflog_loss));
       if (agent.audit) {
         const a = agent.audit;
-        parts.push('Обработчик аудита ' + (a.ready ? 'готов' : 'недоступен'),
+        parts.push(packetAuditStatus(a, flow),
           'Записано пакетов на диск ' + trafficNumber(a.committed),
           'Прямые / ответные ' + trafficNumber(a.original || 0) + ' / ' + trafficNumber(a.reply || 0),
           'Пакетов в транзакции в среднем ' + (a.batches ? (a.committed/a.batches).toLocaleString('ru-RU',{maximumFractionDigits:1}) : '—'),
@@ -269,8 +354,16 @@ async function refreshTraffic() {
     if (state.ack_failures) parts.push(`Ошибок подтверждения от агента ${trafficNumber(state.ack_failures)}`);
     $('traffic-status').textContent = parts.join(' · ');
     $('traffic-health-error').textContent = [state.agent_error, agent.error, state.error].filter(Boolean).join(' · ');
+    await delivery;
   } catch (err) {
-    if (session === trafficSession) $('traffic-health-error').textContent = err.message;
+    if (session === trafficSession && seq===trafficPoll) {
+      queueState=null;
+      reviewQueue();
+      $('log-delivery-state').textContent='Нет свежих данных';
+      $('traffic-health-error').textContent = err.message;
+    }
+  } finally {
+    if (seq===trafficPoll) queuePollBusy=false;
   }
 }
 
@@ -284,9 +377,11 @@ const trafficFields = {
   port:'Порт (оба направления)',sport:'Порт источника',dport:'Порт назначения',
   rule:'Правило',proto:'Протокол',action:'Действие',direction:'Направление',
   user:'Пользователь портала',application:'Приложение nDPI',category:'Категория nDPI',group:'Группа L7',master:'Базовый протокол L7',
+  l7_action:'Решение L7 в VPP',l7_ordinal:'Номер группы L7 в VPP',
   nat:'NAT',kind:'Событие',event_id:'ID события',flow_id:'ID соединения',trace:'Отпечаток заголовка',packet_id:'ID пакета и связанные решения',kernel_us:'Метка ядра, мкс',device:'Устройство'
 };
 const trafficChoices = {
+  l7_action:{allow:'Разрешено',log:'Наблюдение',drop:'Отброшено',except:'Исключение',error:'Ошибка проверки'},
   kind:{flow:'Все соединения',...trafficKinds},action:{observed:'До фильтрации',allow:'Разрешено L7',log:'Наблюдение',limit:'Ограничение скорости',...trafficActions,...natActions},proto:trafficProtocols,
   nat:{nat:'Любой NAT',snat:'SNAT · источник',dnat:'DNAT · назначение',masquerade:'Masquerade'},
   direction:{wan:'VPP → WAN',lan:'VPP → LAN',original:'Прямой пакет',reply:'Ответный пакет',input:'Входящий',output:'Исходящий',forward:'Транзит',nat:'Срабатывания NAT'}
@@ -294,6 +389,7 @@ const trafficChoices = {
 const trafficOperators = {eq:'равно',ne:'не равно',has:'содержит',lacks:'не содержит'};
 const trafficFilters = [];
 let trafficDebounce, trafficController, trafficLiveTimer;
+let trafficWindow, trafficRendered, trafficColumns;
 function trafficRules() {
   const rules = new Map(Object.entries(trafficSystemRules));
   for (const r of snapshot?.config.rules || []) rules.set(r.id,r.name);
@@ -376,7 +472,7 @@ function trafficSourceFlag(event) {
   const code=event.src_country;
   if(!/^[A-Z]{2}$/.test(code||''))return '';
   const flag=node('span',String.fromCodePoint(...[...code].map(c=>127397+c.charCodeAt(0))),'source-flag');
-  flag.title=new Intl.DisplayNames(['ru'],{type:'region'}).of(code)+' ('+code+')';
+  flag.title=trafficRegions ? trafficRegions.of(code)+' ('+code+')' : code;
   flag.setAttribute('role','img');flag.setAttribute('aria-label',flag.title);
   return flag;
 }
@@ -426,6 +522,8 @@ function trafficDetails(event) {
     ['Ответ, пакеты / объём',packetVolume(event.reply_packets,event.reply_bytes)],
     ...(event.rule?.startsWith('@nat-') ? [['Правило NAT',trafficNATName(event)]] : []),
     ...(event.kind==='l7' ? [['Пользователь',event.user||'—'],['Приложение',event.application],['Базовый протокол',event.master],['Категория',event.category],['Группа',event.group]] : []),
+    ...(event.kind==='vpp' && event.l7_action ? [['Приложение nDPI',event.application],['Решение L7',trafficChoices.l7_action[event.l7_action] || event.l7_action],
+      ['Группа L7',event.group],['Номер группы L7',event.l7_ordinal === 0 ? '0 · без группы' : event.l7_ordinal]] : []),
     ...(event.packet_id ? [['ID пакета',event.packet_id]] : []),
     ...(event.packet_candidate ? [['Возможная связь с пакетом',event.packet_candidate]] : []),
     ...(event.trace ? [['Отпечаток заголовка',event.trace]] : []),
@@ -499,7 +597,7 @@ function trafficDetails(event) {
   }
   $('traffic-detail').showModal();
 }
-function trafficRow(event) {
+function trafficRow(event,rules) {
   const row = node('tr');
   const filter = (field,value,label) => {
     if (!value) return '—';
@@ -509,7 +607,7 @@ function trafficRow(event) {
     b.onclick = () => addTrafficFilter(field,'eq',String(value));
     return b;
   };
-  row.append(node('td',new Date(event.at_ms).toLocaleString('ru-RU')));
+  row.append(node('td',trafficTime.format(event.at_ms)));
   const kind = node('span',event.kind==='destroy' ? trafficKinds.destroy : trafficActions[event.action] || trafficKinds[event.kind] || event.kind,'verdict');
   const translation = event.direction === 'nat' && Object.hasOwn(natActions,event.action);
   if (event.kind==='vpp' && event.action==='drop') {
@@ -560,12 +658,20 @@ function trafficRow(event) {
   if (event.kind==='vpp' && event.rule) {
     const title = event.rule==='@default' ? 'Запрет по умолчанию' : event.rule==='@unsupported' ? 'Неподдерживаемый пакет' : event.rule==='@state' ? 'Нет состояния для ответа' : event.rule==='@clock' ? 'Ошибка часов VPP' : event.rule;
     rule.append(filter('rule',event.rule,'VPP · '+title));
+    if (event.l7_action) {
+      const decision = node('small');
+      decision.append(filter('application',event.application,'L7 · '+event.application),' · ',
+        filter('l7_action',event.l7_action,trafficChoices.l7_action[event.l7_action]));
+      if (event.l7_ordinal != null) decision.append(' · ',filter('l7_ordinal',String(event.l7_ordinal),event.l7_ordinal === 0 ? 'Без группы' : '№'+event.l7_ordinal));
+      if (event.group) decision.append(' ',filter('group',event.group));
+      rule.append(node('br'),decision);
+    }
   } else if (event.rule) {
     const current = !dirty && snapshot?.revision === event.revision;
     const limit = /^lim-([ncs])-(.+)$/.exec(event.rule);
     const id = limit ? limit[2] : event.rule;
-    const name = current && snapshot.config.rules.find(r => r.id === id)?.name;
-    const nat = trafficNATName(event);
+    const name = current && !id.startsWith('@nat-') && rules?.get(id);
+    const nat = id.startsWith('@nat-') && (event.rule_name || current && rules?.get(id));
     const label = limit ? 'Лимит ' + ({n:'новых соединений',c:'состояний',s:'TCP SYN'}[limit[1]]) + ' · ' + (name || id) :
       name || nat || trafficSystemRules[id] || (id.startsWith('@feed-') ? 'Security Feed' : id);
     rule.append(filter('rule',event.rule,label));
@@ -578,20 +684,23 @@ function stopTrafficSearch() {
   clearTimeout(trafficDebounce);
   trafficRequest++;
   trafficController?.abort();
+  $('traffic-results').removeAttribute('aria-busy');
+}
+function trafficPaused() {
+  return document.hidden || $('traffic-detail').open || $('traffic-rows').contains(document.activeElement);
 }
 function scheduleLiveTraffic() {
   clearTimeout(trafficLiveTimer);
   if (!$('traffic-live').checked || trafficPage !== 1 || $('page-traffic').hidden || $('app').hidden) return;
   trafficLiveTimer = setTimeout(() => {
-    if (document.hidden || $('traffic-detail').open || $('traffic-rows').contains(document.activeElement)) {
+    if (trafficPaused()) {
       scheduleLiveTraffic();
     } else void searchTraffic(1,true);
-  },5000);
+  },Number($('traffic-interval').value)*1000);
 }
-async function searchTraffic(page = trafficPage, background = false) {
+async function searchTraffic(page = trafficPage, background = false, back = false) {
   stopTrafficSearch();
   if ($('page-traffic').hidden || !canView('traffic') || $('app').hidden) return;
-  trafficPage = page;
   const request = trafficRequest;
   const query = new URLSearchParams(new FormData(trafficSearchForm));
   const q = query.get('q').trim().toLowerCase();
@@ -608,20 +717,42 @@ async function searchTraffic(page = trafficPage, background = false) {
     if (field === 'rule' && op === 'eq' && query.get('match') === 'all') query.append('rule',value);
     else query.append('filter',field+':'+op+':'+value);
   }
+  // Keep the seek keys scoped to the exact filters, including resolved rule IDs.
+  // A fresh first page always opens a new window. Back uses its saved upper bound.
+  const filters=query.toString();
+  const reuse=trafficWindow?.filters===filters && (back || page>1);
+  if (!reuse || (!trafficWindow.legacy && !trafficWindow.keys[page])) page=1;
+  const cursor=reuse && trafficWindow.keys[page];
+  if (!reuse || !trafficWindow.legacy) query.set('pagination','cursor');
+  if (cursor) query.set('cursor',cursor);
   query.set('page',String(page));
   if (!background) {
     $('traffic-results-note').textContent = 'Поиск…';
-    $('traffic-pagination').hidden = $('traffic-results').hidden = true;
+    if (!reuse) $('traffic-pagination').hidden = $('traffic-results').hidden = true;
+    $('traffic-results').setAttribute('aria-busy','true');
   }
   trafficController = new AbortController();
   try {
-    const events = await api('/traffic/events?' + query,{signal:trafficController.signal});
-    if (request !== trafficRequest) return;
-    trafficHasNext = events.length > 100 && page < 10000;
+    const result = await api('/traffic/events?' + query,{signal:trafficController.signal});
+    if (request !== trafficRequest || (background && trafficPaused())) return;
+    const legacy=Array.isArray(result), events=legacy ? result : result.events;
+    if (!Array.isArray(events)) throw new Error('Сервер не вернул список событий');
+    const keys=reuse ? trafficWindow.keys : [];
+    keys.length=page+1;
+    if (page===1 && result.start_cursor) keys[1]=result.start_cursor;
+    if (result.next_cursor) keys[page+1]=result.next_cursor;
+    trafficWindow={filters,keys,legacy};
+    trafficPage=page;
+    trafficHasNext = (legacy ? events.length>100 : !!result.next_cursor) && page<10000;
     const visible = events.slice(0,100);
-    $('traffic-rows').replaceChildren(...visible.map(trafficRow));
-    $('traffic-columns').replaceChildren();
-    tableColumns('traffic',$('traffic-rows').closest('table'),$('traffic-columns'),[0,4,5,7])();
+    const signature=JSON.stringify([dirty,snapshot?.revision,visible]);
+    if (!background || trafficRendered!==signature) {
+      const rules=!dirty && snapshot && visible.some(e=>e.rule && snapshot.revision===e.revision) ? trafficRules() : null;
+      $('traffic-rows').replaceChildren(...visible.map(event=>trafficRow(event,rules)));
+      trafficColumns ??= tableColumns('traffic',$('traffic-rows').closest('table'),$('traffic-columns'),[0,4,5,7]);
+      trafficColumns();
+      trafficRendered=signature;
+    }
     $('traffic-results').hidden = !visible.length;
     $('traffic-results-note').textContent = (visible.length ? 'Событий на странице · ' + visible.length : 'Нет событий') +
       ' · ' + new Date().toLocaleTimeString('ru-RU') + (page > 1 ? ' · автообновление приостановлено' : '');
@@ -630,9 +761,12 @@ async function searchTraffic(page = trafficPage, background = false) {
     $('traffic-next').disabled = !trafficHasNext;
     $('traffic-page-label').textContent = 'Страница ' + page;
   } catch (err) {
-    if (request === trafficRequest) $('traffic-results-note').textContent = err.message;
+    if (request === trafficRequest) $('traffic-results-note').textContent = err.message+(!$('traffic-results').hidden?' · Показаны предыдущие данные.':'');
   } finally {
-    if (request === trafficRequest) scheduleLiveTraffic();
+    if (request === trafficRequest) {
+      $('traffic-results').removeAttribute('aria-busy');
+      scheduleLiveTraffic();
+    }
   }
 }
 for (const [key,label] of Object.entries(trafficFields)) $('traffic-field').append(new Option(label,key));
@@ -640,9 +774,11 @@ $('traffic-field').onchange = fillTrafficChoices;
 fillTrafficChoices();
 $('traffic-add').onclick = submitTrafficFilter;
 $('traffic-live').onchange = () => {
+  $('traffic-interval').disabled=!$('traffic-live').checked;
   if ($('traffic-live').checked) void searchTraffic(1);
   else clearTimeout(trafficLiveTimer);
 };
+$('traffic-interval').onchange=scheduleLiveTraffic;
 for (const key of ['hours','match']) trafficSearchForm.elements[key].onchange = () => void searchTraffic(1);
 trafficSearchForm.elements.q.oninput = () => {
   stopTrafficSearch();
@@ -652,10 +788,12 @@ $('traffic-value').onkeydown = event => {
   if (event.key === 'Enter') { event.preventDefault(); submitTrafficFilter(); }
 };
 $('traffic-clear').onclick = () => {
-  const {hours} = trafficSearchForm.elements, period = hours.value, live = $('traffic-live').checked;
+  const {hours} = trafficSearchForm.elements, period = hours.value, live = $('traffic-live').checked, interval=$('traffic-interval').value;
   trafficSearchForm.reset();
   hours.value = period;
   $('traffic-live').checked = live;
+  $('traffic-interval').value=interval;
+  $('traffic-interval').disabled=!live;
   fillTrafficChoices();
   void searchTraffic(1);
 };
@@ -665,27 +803,28 @@ function resetTraffic() {
   trafficSession++;
   $('audit-auto').checked=false;
   clearInterval(auditTimer);
-  $('audit-path').textContent='';
+  renderAuditWriters({});
   renderTransitAudit({});
-  $('audit-history').replaceChildren();
-  $('audit-history-panel').hidden=true;
-  $('traffic-check-result').textContent='';
-  $('audit-segment').replaceChildren();
   $('audit-outage').value='5';
-  $('audit-verify').disabled=true;
-  previousTraffic=null;
+  previousTraffic=queueState=trafficStorage=null;
+  queuePollBusy=false;
   $('queue-history').replaceChildren();
   for (const id of ['queue-form','retention-form']) {
     $(id).reset();
     delete $(id).dataset.editing;
+    delete $(id).dataset.busy;
     $(id).querySelector('button').disabled=true;
   }
+  reviewQueue();
   $('traffic-activity').open=false;
-  for (const id of ['delivery-warning','delivery-state','delivery-space','delivery-size','delivery-volume','delivery-write','queue-disk','queue-allocated','queue-rate','queue-ack','queue-factor','queue-eta','queue-note','retention-note','activity-src','activity-proto','activity-note']) $(id).replaceChildren();
+  for (const id of ['delivery-warning','log-delivery-state','delivery-space','delivery-size','delivery-volume','delivery-write','delivery-batch','queue-disk','queue-allocated','queue-buffer','queue-space','queue-rate','queue-ack','queue-factor','queue-eta','queue-note','retention-note','activity-src','activity-proto','activity-note']) $(id).replaceChildren();
   $('queue-disk-load').value=$('delivery-load').value=0;
   trafficConfigLoaded = false;
   trafficConfigForm.reset();
   trafficSearchForm.reset();
+  $('traffic-interval').disabled=false;
+  $('traffic-columns').replaceChildren();
+  trafficColumns=null;
   fillTrafficChoices();
   trafficPage = 1;
   trafficHasNext = false;
@@ -699,6 +838,7 @@ trafficSearchForm.addEventListener('submit', event => {
 });
 trafficSearchForm.addEventListener('reset', () => {
   stopTrafficSearch();
+  trafficWindow=trafficRendered=null;
   trafficFilters.length = 0;
   $('traffic-chips').replaceChildren();
   $('traffic-fields').replaceChildren();
@@ -709,7 +849,7 @@ trafficSearchForm.addEventListener('reset', () => {
   $('traffic-pagination').hidden = true;
   $('traffic-results-note').textContent = 'Задайте фильтры и нажмите «Найти».';
 });
-$('traffic-prev').addEventListener('click', () => { if (trafficPage > 1) void searchTraffic(trafficPage - 1); });
+$('traffic-prev').addEventListener('click', () => { if (trafficPage > 1) void searchTraffic(trafficPage - 1,false,true); });
 $('traffic-next').addEventListener('click', () => { if (trafficHasNext) void searchTraffic(trafficPage + 1); });
 trafficConfigForm.addEventListener('submit', async event => {
   event.preventDefault();
@@ -818,11 +958,52 @@ $('connections-all').addEventListener('change',event=>{
  $('connections-delete').disabled=!$('connections-rows').querySelector('input:checked');
 });
 
-$('audit-outage').onchange=()=>void refreshTraffic();
-const auditSelect=$('audit-segment');
-let auditBefore=0;
+$('audit-outage').onchange=renderQueueReserve;
+const auditSelect=$('audit-segment'), auditWriter=$('audit-writer');
+let auditBefore=0, auditScope=0, auditWritersKey='', auditTimer, checkingAudit=false;
+function resetAuditRange() {
+  // Segment IDs are unique only within one WAL. Drop late replies after
+  // changing writer, collector run or session, even for an identical ID.
+  auditScope++;
+  checkingAudit=false;
+  auditBefore=0;
+  auditSelect.replaceChildren();
+  $('audit-verify').disabled=$('audit-older').disabled=true;
+  $('audit-latest').disabled=$('traffic-check-audit').disabled=false;
+  $('traffic-check-result').textContent=$('audit-path').textContent='';
+}
+auditWriter.onchange=resetAuditRange;
+function renderAuditWriters({agent,sample}) {
+  const count=agent?.audit?.queues||0;
+  const writers=(agent?.journals||[]).slice(0,count);
+  const key=JSON.stringify([agent?.run,writers.map(j=>[j.writer,j.run])]);
+  if (!agent || key!==auditWritersKey) {
+    auditWritersKey=key;
+    resetAuditRange();
+    $('audit-history').replaceChildren();
+    $('audit-history-panel').hidden=true;
+    $('audit-writer-label').hidden=!writers.length;
+    auditWriter.replaceChildren(...writers.map(j=>new Option('',j.writer)));
+    const first=writers.find(j=>j.audit_window?.first);
+    if(first)auditWriter.value=String(first.writer);
+  }
+  writers.forEach((j,i)=>{
+    const label='NFQUEUE №'+j.writer+' · '+(j.audit_window?.first?'в очереди '+trafficNumber(j.queued):'нет пакетов');
+    if(auditWriter.options[i].text!==label)auditWriter.options[i].text=label;
+  });
+  const note=$('audit-background');
+  note.hidden=!writers.length;
+  const states={paired:'пакеты и решения совпали',linux_paired:'решения Linux подтверждены',pending:'ожидание выгрузки',uncertain:'неоднозначные совпадения',mismatch:'расхождения',errors:'ошибки коллектора',unavailable:'нет данных'};
+  note.textContent=writers.length?'Фоновая сверка обходит все непустые очереди NFQUEUE. Для ручной сверки и сохранённых диапазонов используется выбранная очередь.':'';
+  if(writers.length && sample?.writer && sample.run===agent.run && sample.at_ms){
+    note.textContent+=' Последняя проверка · №'+sample.writer+' · '+new Date(sample.at_ms).toLocaleString('ru-RU')+' · '+(states[sample.state]||'нет данных')+'.';
+  }
+}
+function auditQuery(query) {
+  return '/traffic/audit-check?'+query+(auditWriter.value?'&writer='+encodeURIComponent(auditWriter.value):'');
+}
 async function auditSegments(before){
-  const session=trafficSession;
+  const scope=auditScope;
   if(checkingAudit)return;
   checkingAudit=true;
   const path=$('audit-path');
@@ -830,20 +1011,19 @@ async function auditSegments(before){
   const out=$('traffic-check-result');
   for(const id of ['audit-latest','audit-older','audit-verify']) $(id).disabled=true;
   try {
-    const {segments}=await api('/traffic/audit-check?before='+before);
-    if(session!==trafficSession)return;
+    const {segments}=await api(auditQuery('before='+before));
+    if(scope!==auditScope)return;
     if(!segments.length){out.textContent='Более ранних диапазонов нет';return;}
     auditSelect.replaceChildren(...segments.map(({id,run,window:w})=>
       new Option(new Date(w.min_ms).toLocaleString('ru-RU')+' · '+run.slice(0,8)+' · № '+w.first+'–'+w.last,id)));
     auditBefore=segments.at(-1).id;
     $('audit-older').disabled=segments.length<32;
     out.textContent='';
-  } catch(e) {if(session===trafficSession)out.textContent=e.message;}
-  finally {checkingAudit=false;$('audit-latest').disabled=false;$('audit-verify').disabled=!auditSelect.value;}
+  } catch(e) {if(scope===auditScope)out.textContent=e.message;}
+  finally {if(scope===auditScope){checkingAudit=false;$('audit-latest').disabled=false;$('audit-verify').disabled=!auditSelect.value;}}
 }
 $('audit-latest').onclick=()=>auditSegments(0);
 $('audit-older').onclick=()=>auditSegments(auditBefore);
-let auditTimer, checkingAudit=false;
 $('audit-auto').onchange=function(){
   clearInterval(auditTimer);
   if(!this.checked)return;
@@ -859,12 +1039,12 @@ $('traffic-check-audit').onclick=$('audit-verify').onclick=async function(){
   const path=$('audit-path');
   path.textContent='';
   const out=$('traffic-check-result');
-  const session=trafficSession;
+  const scope=auditScope;
   this.disabled=true;
   out.textContent='Сверяем журнал агента и ClickHouse…';
   try {
-    const {result:r,audit:a,queued,buffered,path:p,path_error}=await api('/traffic/audit-check?path=1'+(this.id==='audit-verify'?'&segment='+auditSelect.value:''));
-    if(session!==trafficSession)return;
+    const {result:r,audit:a,queued,buffered,path:p,path_error}=await api(auditQuery('path=1'+(this.id==='audit-verify'?'&segment='+auditSelect.value:'')));
+    if(scope!==auditScope)return;
     const w=r.window;
     path.textContent=p?[
       'По отпечатку · из '+trafficNumber(p.packets)+' пакетов',
@@ -884,7 +1064,7 @@ $('traffic-check-audit').onclick=$('audit-verify').onclick=async function(){
       'неоднозначная связь с L7 или VPP '+trafficNumber(p.shared_trace||0),
       'Этапы зависят от правила. Отпечатки могут повторяться.'
     ].join(' · '):(path_error||'');
-    const label=r.matched?'Диапазон совпадает':queued||buffered?'Есть расхождение, очередь ещё обрабатывается':'Есть расхождение';
+    const label=(auditWriter.value?'NFQUEUE №'+auditWriter.value+' · ':'')+(r.matched?'Диапазон совпадает':queued||buffered?'Есть расхождение, очередь ещё обрабатывается':'Есть расхождение');
     out.textContent=[label,'№ '+w.first+'–'+w.last,
       'Прямые '+trafficNumber(r.original)+' из '+trafficNumber(w.original),
       'Ответные '+trafficNumber(r.reply)+' из '+trafficNumber(w.reply),
@@ -901,8 +1081,8 @@ $('traffic-check-audit').onclick=$('audit-verify').onclick=async function(){
     history.prepend(line);
     if(history.childElementCount>10)history.lastElementChild.remove();
     $('audit-history-panel').hidden=false;
-  } catch(e) {if(session===trafficSession)out.textContent=e.message;}
-  finally {checkingAudit=false;this.disabled=this.id==='audit-verify'&&!auditSelect.value;}
+  } catch(e) {if(scope===auditScope)out.textContent=e.message;}
+  finally {if(scope===auditScope){checkingAudit=false;this.disabled=this.id==='audit-verify'&&!auditSelect.value;}}
 };
 
 function renderTransitAudit(state){
@@ -914,6 +1094,7 @@ function renderTransitAudit(state){
     if(state.agent_error)receipt.textContent='Нет данных агента для сверки';
     return;
   }
+  renderAuditWriters(state);
   const r=state.receipt;
   const metric=(label,value,note)=>{
     const card=node('div');

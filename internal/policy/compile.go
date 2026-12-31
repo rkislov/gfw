@@ -431,7 +431,7 @@ func emitNAT(b *strings.Builder, c Config, s *Safety, revision *int64) {
 	}
 	b.WriteString("  }\n")
 }
-func compile(c Config, safety *Safety, revision *int64) (string, error) {
+func compile(c Config, safety *Safety, revision *int64, lanes int) (string, error) {
 	c = Canonical(c)
 	if err := Validate(c); err != nil {
 		return "", err
@@ -454,7 +454,11 @@ func compile(c Config, safety *Safety, revision *int64) (string, error) {
 	}
 	if c.PacketAudit {
 		emitAuditHooks(&b, c, revision)
-		fmt.Fprintf(&b, "  chain packet_audit {\n    type filter hook forward priority -5; policy drop;\n    counter queue to %d\n  }\n", l7.AuditQueue)
+		queue := strconv.Itoa(l7.AuditQueue)
+		if lanes > 1 {
+			queue = fmt.Sprintf("symhash mod %d offset %d", lanes, l7.AuditQueue)
+		}
+		fmt.Fprintf(&b, "  chain packet_audit {\n    type filter hook forward priority -5; policy drop;\n    counter queue to %s\n  }\n", queue)
 	}
 	emitSets(&b, c)
 	if c.Quarantine != nil {

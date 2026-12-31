@@ -227,8 +227,37 @@ def client():
                 assert b"GFW-file-marker" not in data and b"GFW-safe-sample" not in data
 
 
+NATIVE = int(os.getenv("GFW_LAB_VPP_L7") == "1")
+
+
+def native():
+    # The two original packets both pass Linux IPS. The additional VPP
+    # policy must block just the first request and the second reply.
+    assert NATIVE and DNS and ACL == 10000 and os.getenv("GFW_AUDIT_LAB") == "isolated"
+    def endpoint(side, host, port):
+        ns = os.open("/run/netns/" + side, os.O_RDONLY)
+        try:
+            os.setns(ns, 0)
+        finally:
+            os.close(ns)
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(4)
+        s.bind((host, port))
+        return s
+
+    lan = [endpoint("lan", "192.0.2.2", port) for port in (8052, 8053)]
+    targets = ("198.51.100.3", WAN)
+    wan = [endpoint("wan", addr, PORT) for addr in targets]
+    for i, sender in enumerate(lan):
+        sender.sendto(datagram(8052+i), (targets[i], PORT))
+    data, peer = wan[1].recvfrom(1500)
+    assert data == datagram(8053) and peer == ("198.51.100.1", 8053)
+    wan[1].sendto(datagram(8053, True), peer)
+    assert not select.select(wan + lan, [], [], 2)[0], "prohibited packet arrived"
+
+
 def verify():
-    nft = json.loads(subprocess.check_output(["nft", "-j", "list", "table", "inet", "lab_ips"]))
+    nft = json.loads(subprocess.check_output(["nft", "-j", "list", "table", "inet", "gfw_ips"]))
     counts = {}
     for entry in nft["nftables"]:
         rule = entry.get("rule", {})
@@ -250,13 +279,13 @@ def verify():
                       for expr in rule["expr"] if "counter" in expr}
             tcp[side] = probes["client" if side == "lan" else "server"]
         print("TCP at origin", tcp)
-        assert tcp == {"lan": counts["stream"] + counts["web"], "wan": counts["replies"] - COUNT}
+        assert tcp == {"lan": counts["stream"] + counts["web"], "wan": counts["replies"] - COUNT - NATIVE}
         print("UDP at origin", sent)
-        assert sent == {"lan": PRIMARY + SCALE + COUNT + 2, "wan": COUNT}
+        assert sent == {"lan": PRIMARY + SCALE + COUNT + 2 + 2*NATIVE, "wan": COUNT + NATIVE}
         assert sent["lan"] == counts["primary"] + counts["scale"] + counts["echo"] + counts["denied"]
     assert counts["scale_snat"] == SCALE and counts["primary_leaks"] == 0
     assert counts["default_syn"] == 1 and counts["sdwan_syn"] == 2, "SD-WAN selection"
-    assert counts["echo"] == COUNT + 1 and counts["denied"] == 1
+    assert counts["echo"] == COUNT + 1 + 2*NATIVE and counts["denied"] == 1
     assert counts["stream"] > 0 and counts["replies"] > COUNT
     assert counts["inspected"] == counts["stream"] + counts["echo"] + (SCALE if ACL else 0) + counts["replies"] - counts["web_replies"]
     assert 0 < counts["files"] < counts["web"] + counts["web_replies"]
@@ -287,7 +316,7 @@ def verify():
         assert int(result["ports"]) == int(result["n"]) == counts["scale"] == SCALE
         assert int(result["wrong"]) == 0
         assert int(query("""SELECT count() AS n FROM gfw_traffic_v1 WHERE kind='packet' AND proto=17 AND
-         ((direction='reply' AND rule='pass-lan') OR (direction='original' AND rule='pass-wan' AND dport<10000))""")[0]["n"]) == 2*COUNT+2
+         ((direction='reply' AND rule='pass-lan') OR (direction='original' AND rule='pass-wan' AND dport<10000))""")[0]["n"]) == 2*COUNT+2+NATIVE
     if os.environ["GFW_PATH"] != "linux":
         # Post-ACL, post-NAT VPP output. Ignore local IPv6 control traffic.
         output = query("""SELECT direction, count() AS n, uniqExact(event_id) AS ids,
@@ -310,7 +339,7 @@ def verify():
                     AND (kind IN ('packet','vpp') OR (kind='rule' AND direction IN ('forward','reply')))
                   GROUP BY ticket)""")[0]
             print("Private ID both directions",witness)
-            assert int(witness["n"])==int(witness["exact"])==2*COUNT
+            assert int(witness["n"])==int(witness["exact"])==2*COUNT+3*NATIVE
         assert all(r["n"] == r["ids"] and not int(r["wrong"]) and not int(r["forbidden"]) for r in output)
         dropped = SCALE-SCALE//32 if ACL else 0
         if ACL and os.environ.get("GFW_MODULE_ACL") == "1":
@@ -322,7 +351,53 @@ def verify():
             print("GFW module decisions",observed)
             assert int(observed["n"])==int(observed["rules"])==SCALE and int(observed["denied"])==dropped and int(observed["wrong"])==0
         assert {r["direction"]: int(r["n"]) for r in output} == {
-            "wan": counts["tx_wan"]-dropped, "lan": counts["tx_lan"]}
+            "wan": counts["tx_wan"]-dropped-NATIVE, "lan": counts["tx_lan"]-NATIVE}
+        if NATIVE:
+            groups = query("""SELECT rule,direction,action,count() AS n,uniqExact(event_id) AS ids,
+                countIf(f[3]!='DNS' OR f[5]!=concat('DNS ',direction) OR f[12]!='1'
+                    OR f[11]!=if(startsWith(rule,'vpp-deny-'),'drop',if(direction='wan','log','allow'))
+                    OR length(f[7])!=32 OR (rule='vpp-deny-wan' AND (sport!=8052 OR dport!=53))
+                    OR (rule='vpp-deny-lan' AND (sport!=53 OR dport!=8053))) AS bad
+                FROM (SELECT *,splitByChar('|',flow_id) AS f FROM gfw_traffic_v1
+                    WHERE kind='vpp' AND (startsWith(rule,'pass-') OR startsWith(rule,'vpp-deny-') OR length(f)>=11))
+                GROUP BY rule,direction,action""")
+            assert all(r["n"]==r["ids"] and not int(r["bad"]) for r in groups), groups
+            assert {(r["rule"],r["direction"],r["action"]): int(r["n"]) for r in groups} == {
+                ("pass-wan","wan","egress"): COUNT+1, ("pass-lan","lan","egress"): COUNT,
+                ("vpp-deny-wan","wan","drop"): 1, ("vpp-deny-lan","lan","drop"): 1}, groups
+            print("Native L7 decisions",groups)
+            # Include Linux and IPS denies, VPP ACL denies and both native
+            # L7 drops. The external peer and ports are stable across the
+            # dedicated fixture's SNAT. Never compare only aggregate sums.
+            paths = query("""SELECT rev, sum(p) AS packets,
+                    countIf(p!=1 OR r!=1 OR length(trace)!=32) AS bad,
+                    countIf(v!=expected) AS wrong_exit
+                FROM (SELECT direction IN ('reply','lan') AS rev, if(rev,src,dst) AS remote_ip,
+                    sport,dport,splitByChar('|',flow_id)[7] AS trace,
+                    countIf(kind='packet') AS p, countIf(kind='rule') AS r,countIf(kind='vpp') AS v,
+                    if(NOT rev AND (dport IN (9001,9002) OR dport BETWEEN 60000 AND 64999),0,1) AS expected
+                  FROM gfw_traffic_v1 WHERE
+                    (kind IN ('vpp','packet') OR (kind='rule' AND direction IN ('forward','reply'))) AND proto=17
+                  GROUP BY rev,remote_ip,sport,dport,trace) GROUP BY rev ORDER BY rev""")
+            print("UDP packet and rule paths", paths)
+            assert {int(r["rev"]): int(r["packets"]) for r in paths} == {0: sent["lan"], 1: sent["wan"]}
+            assert all(int(r["bad"]) == int(r["wrong_exit"]) == 0 for r in paths)
+            # Separate the forbidden HTTP name from the file-marker case.
+            # Retransmission counts depend on the kernel and IPS timing.
+            web_flows = query("""SELECT groupArrayIf(action,kind='l7') AS decisions,
+                    groupArrayIf(splitByChar('|',flow_id)[5],kind='l7') AS groups_l7,
+                    countIf(kind='packet') AS p, countIf(kind='rule') AS r, countIf(kind='vpp') AS v
+                FROM gfw_traffic_v1 WHERE
+                    (kind IN ('l7','packet','vpp') OR (kind='rule' AND direction IN ('forward','reply')))
+                    AND proto=6 AND (sport=8080 OR dport=8080)
+                GROUP BY if(dport=8080,sport,dport)""")
+            print("HTTP paths", web_flows)
+            assert all(int(f["p"]) == int(f["r"]) >= int(f["v"]) for f in web_flows)
+            assert sorted((f["decisions"], f["groups_l7"], int(f["p"]) > int(f["v"]))
+                          for f in web_flows) == [
+                (["drop"], ["Forbidden"], True), (["log"], ["Web"], False), (["log"], ["Web"], True)]
+            forbidden, = [f for f in web_flows if f["decisions"] == ["drop"]]
+            assert int(forbidden["p"]) - int(forbidden["v"]) == counts["web"] + counts["web_replies"] - counts["files"]
     rows = query("""SELECT kind, direction, if(kind='packet','',rule) AS matched,action,count() AS n,uniqExact(event_id) AS ids
              FROM gfw_traffic_v1 WHERE kind='packet' OR (kind='rule' AND direction IN ('forward','reply'))
              GROUP BY kind,direction,matched,action""")
@@ -391,24 +466,28 @@ def verify():
       GROUP BY proto""")
     print("Kernel timestamps",stamps)
     assert int(gaps[0]["mismatches"]) == 0
-    sequence = query("""SELECT count() AS n, uniqExact(event_id) AS ids,
+    sequences = query("""SELECT count() AS n, uniqExact(event_id) AS ids,
         min(toUInt64(splitByString('-p-',event_id)[2])) AS first_id,
         max(toUInt64(splitByString('-p-',event_id)[2])) AS last_id
-        FROM gfw_traffic_v1 WHERE kind='packet'""")[0]
-    assert int(sequence["first_id"]) == 1
-    assert int(sequence["last_id"]) == int(sequence["n"]) == int(sequence["ids"])
+        FROM gfw_traffic_v1 WHERE kind='packet' GROUP BY substring(event_id,1,32)""")
+    cpus = os.getenv("GFW_AUDIT_CPUS")
+    expected = len(cpus.split(",")) * int(os.getenv("GFW_AUDIT_QUEUES_PER_CPU") or "1") if cpus else 1
+    assert len(sequences) == expected
+    for sequence in sequences:
+        assert int(sequence["first_id"]) == 1
+        assert int(sequence["last_id"]) == int(sequence["n"]) == int(sequence["ids"])
     assert actual == {("rule","forward","deny","drop"): 1,
                       ("rule","forward","echo","accept"): counts["echo"] + (SCALE if ACL else 0),
                       ("rule","forward","stream","accept"): counts["stream"],
-                      ("rule","reply","echo","accept"): COUNT,
-                      ("rule","reply","stream","accept"): counts["replies"]-COUNT-counts["web_replies"],
+                      ("rule","reply","echo","accept"): COUNT+NATIVE,
+                      ("rule","reply","stream","accept"): counts["replies"]-COUNT-NATIVE-counts["web_replies"],
                       ("rule","forward","web","accept"): counts["web"],
                       ("rule","reply","web","accept"): counts["web_replies"],
                       ("packet","original","","observed"): counts["echo"]+counts["stream"]+counts["web"]+1+SCALE+PRIMARY,
                       ("packet","reply","","observed"): counts["replies"]}
     assert int(query(f"""SELECT count() AS n FROM gfw_traffic_v1 WHERE kind='rule'
         AND rule='echo' AND direction='reply' AND src='198.51.100.2' AND dst='192.0.2.2'
-        AND sport={PORT} AND splitByChar('|',flow_id)[1]!=''""")[0]["n"]) == COUNT
+        AND sport={PORT} AND splitByChar('|',flow_id)[1]!=''""")[0]["n"]) == COUNT+NATIVE
     assert int(query("""SELECT count() AS n FROM gfw_traffic_v1 WHERE kind='rule'
         AND direction='nat' AND action='masquerade' AND nat=1""")[0]["n"]) > 0
 
@@ -453,8 +532,8 @@ def verify():
               GROUP BY id
             )""")[0]
         print("DNS coverage", coverage)
-        assert int(coverage["packets"]) == COUNT and int(coverage["bad"]) == 0
+        assert int(coverage["packets"]) == COUNT+2*NATIVE and int(coverage["bad"]) == 0
 
 
 if __name__ == "__main__":
-    {"server": server, "client": client, "verify": verify}[sys.argv[1]]()
+    {"server": server, "client": client, "native": native, "verify": verify}[sys.argv[1]]()

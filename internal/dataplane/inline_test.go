@@ -100,3 +100,29 @@ func TestScheduledPrimaryPreserved(t *testing.T) {
 		t.Fatal("scheduled condition stripped from static ACL")
 	}
 }
+
+func TestInlineAuditQueues(t *testing.T) {
+	c := policy.Default()
+	c.PacketAudit = true
+	c.Zones[0].Interfaces = []string{"lan0"}
+	s := policy.Safety{LANInterface: "lan0", ManagementPort: 8443}
+	for _, engine := range []string{"linux", "vpp", "dpdk"} {
+		old, err := CompileInline(engine, c, s, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := CompileInlineQueues(engine, c, s, 1, 4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const expr = "counter queue to symhash mod 4 offset 43150"
+		if strings.Count(plan.NFT, expr) != 1 || strings.Replace(plan.NFT, expr, "counter queue to 43150", 1) != old.NFT {
+			t.Fatal("policy changed outside the strict queue", engine)
+		}
+		for _, count := range []int{-1, 0, 9} {
+			if _, err := CompileInlineQueues(engine, c, s, 1, count); err == nil {
+				t.Fatal("accepted queue count", count)
+			}
+		}
+	}
+}

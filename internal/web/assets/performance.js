@@ -122,11 +122,18 @@ const performanceView = (() => {
     $('dp-auto-info').textContent='';
     $('dp-save').disabled=true;dpJSON='';
     $('dp-plan').textContent='';
-    const inline=$('dp-mode').value==='dpdk-inline';
+    const af=$('dp-mode').value==='af-packet-inline';
+    const inline=af||$('dp-mode').value==='dpdk-inline';
+    $('dp-af-note').hidden=!af;
+    $('dp-l7-help').hidden=!af;
+    $('dp-vfio-note').hidden=af;
+    $('dp-auto').textContent=af?'Подставить экономный профиль':'Подобрать CPU, очереди и RSS';
+    for(const id of ['dp-af-rx','dp-af-idle','dp-require-ips']) $(id).closest('label').hidden=!af;
+    for(const id of ['dp-queues','dp-tx-queues','dp-rotate','dp-rss','dp-descriptors']) $(id).closest('label').hidden=af;
     $('dp-inline').hidden=!inline;
     for(const id of ['dp-in','dp-out','dp-routes','dp-policy','dp-mirror']) $(id).closest('label').hidden=inline;
     $('dp-copy').closest('fieldset').hidden=inline;
-    $('dp-adapters').hidden=$('dp-pci-box').hidden=!inline&&$('dp-mode').value!=='dpdk';
+    $('dp-adapters').hidden=$('dp-pci-box').hidden=af||(!inline&&$('dp-mode').value!=='dpdk');
   };
   const dpDevices=[$('dp-dev0'),$('dp-dev1')];
   function renderAdapters(adapters){
@@ -156,9 +163,22 @@ const performanceView = (() => {
   };
   $('dp-auto').onclick=()=>{
     dpProfile.oninput();
+    const note=$('dp-auto-info');
+    if($('dp-mode').value==='af-packet-inline'){
+      const plan=dpView?.PacketSuggestion, cpu=dpView?.CPU;
+      if(!plan||!cpu?.active||!cpu.panel?.length||[plan.Main,...plan.Workers].some(id=>cpu.panel.includes(id))){
+        note.textContent='Подбор недоступен. Проверьте резерв CPU для панели и наличие трёх свободных ядер на одном узле NUMA.';return;
+      }
+      $('dp-cpu').value=plan.Main;
+      $('dp-workers').value=plan.Workers.join(' ');
+      $('dp-af-rx').value=plan.RX;
+      $('dp-af-idle').checked=true;
+      $('dp-buffers').value=plan.Buffers;
+      note.textContent='Черновик AF_PACKET · CPU '+cpu.panel.join(', ')+' в резерве для панели. Проверьте план перед сохранением.';
+      return;
+    }
     const ids=$('dp-pci').value.trim().split(/\s+/);
     const ports=ids.map(id=>dpView?.Adapters?.find(p=>p.PCI===id&&!p.Reason&&p.Driver==='vfio-pci'));
-    const note=$('dp-auto-info');
     if(ids.length!==2||ids[0]===ids[1]||!ports.every(Boolean)||ports[0].NUMA!==ports[1].NUMA){
       note.textContent='Выберите два выделенных порта на одном узле NUMA и подставьте пару PCI.';return;
     }
@@ -194,7 +214,11 @@ const performanceView = (() => {
     $('dp-policy').value=$('dp-policy').defaultValue;
     $('dp-rotate').checked=false;
     $('dp-return').value=$('dp-rss').value='';
-    for(const id of ['dp-lan','dp-wan','dp-workers','dp-queues','dp-tx-queues','dp-descriptors','dp-buffers']) $(id).value=$(id).defaultValue;
+    $('dp-af-rx').selectedIndex=0;
+    $('dp-af-idle').checked=false;
+    $('dp-require-ips').checked=false;
+    for(const id of ['dp-lan','dp-wan','dp-cpu','dp-workers','dp-queues','dp-tx-queues','dp-buffers']) $(id).value=$(id).defaultValue;
+    $('dp-descriptors').selectedIndex=0;
     dpZones.forEach(el=>el.replaceChildren());
   });
   $('dp-check').onclick=async()=>{
@@ -202,12 +226,17 @@ const performanceView = (() => {
     const text=k=>$('dp-'+k).value.trim();
     try{
       const common={engine:text('mode'),cpu:Number(text('cpu')),ha:$('dp-ha').checked};
-      const inline=common.engine==='dpdk-inline';
+      const af=common.engine==='af-packet-inline';
+      const inline=af||common.engine==='dpdk-inline';
       if(inline&&!/^\d+(?:\s+\d+)*$/.test(text('workers')))throw new Error('Укажите номера рабочих CPU через пробел.');
       const payload=JSON.stringify(inline?{
-        ...common,pci:text('pci').split(/\s+/),
+        ...common,pci:af?[]:text('pci').split(/\s+/),
         policy:{stateful:true,packet_audit:true,default_input:'drop',default_forward:'drop',zones:JSON.parse($('dp-policy').defaultValue).zones.map(z=>({...z,interfaces:[]})),rules:[]},
-        inline:{rotate_wan:$('dp-rotate').checked||undefined,return_only:text('return'),rss:text('rss')||undefined,rx_queues:Number(text('queues')),tx_queues:Number(text('tx-queues')),descriptors:Number(text('descriptors')),buffers_per_numa:Number(text('buffers')),workers:text('workers').split(/\s+/).map(Number),lan:JSON.parse(text('lan')),wan:JSON.parse(text('wan'))}
+        inline:{
+          ...(af?{af_packet_rx:Number(text('af-rx')),af_packet_idle:$('dp-af-idle').checked||undefined,require_ips:$('dp-require-ips').checked||undefined}
+            :{rotate_wan:$('dp-rotate').checked||undefined,rss:text('rss')||undefined,rx_queues:Number(text('queues')),tx_queues:Number(text('tx-queues')),descriptors:Number(text('descriptors'))}),
+          return_only:text('return'),buffers_per_numa:Number(text('buffers')),workers:text('workers').split(/\s+/).map(Number),lan:JSON.parse(text('lan')),wan:JSON.parse(text('wan'))
+        }
       }:{...common,inside:text('in'),outside:text('out'),
         pci:text('mode')==='dpdk'?text('pci').split(/\s+/):[],mirror:$('dp-mirror').checked,
         routes:text('routes').split('\n').filter(Boolean).map(row=>{
@@ -223,8 +252,8 @@ const performanceView = (() => {
         'RSS · '+$('dp-rss').selectedOptions[0].textContent+' · подтвердите поддержку на обоих портах',
         ...plan.rx.map(r=>'Поток '+r.worker+' · CPU '+r.cpu+(r.wan_queues?' · LAN '+r.queues.join(', ')+' · WAN '+r.wan_queues.join(', '):' · RX на обоих портах '+r.queues.join(', '))), ''
       ]:[];
-      $('dp-plan').textContent=[...placement,plan.startup,...(plan.interfaces||[]),...plan.commands,
-        ...(plan.Bindings||[]).flatMap(b=>[b.Create,b.Attach]),...(plan.return_only?['gfw return-only '+plan.return_only]:[]),...(plan.Activate||[])].join('\n');
+      $('dp-plan').textContent=[...placement,...(plan.l7_bindings?['VPP · правил с L7 — '+plan.l7_bindings]:[]),...(plan.require_ips?['При запуске и во время работы требуется готовность IPS.']:[]),plan.startup,...(plan.interfaces||[]),...plan.commands,
+        ...(plan.Bindings||[]).flatMap(b=>af?['ACL '+b.Side.toUpperCase()+' · '+b.Count+' записей в модуле аудита GFW']:[b.Create,b.Attach]),...(plan.return_only?['gfw return-only '+plan.return_only]:[]),...(plan.Activate||[])].join('\n');
       $('dp-save').disabled=false;
     }catch(e){$('dp-plan').textContent=e.message;}
   };

@@ -1,0 +1,211 @@
+"""Functional NAT, nDPI, IPS and rule checks for the disconnected VPP lab."""
+import ctypes
+import os
+import resource
+import selectors
+import socket
+import struct
+import time
+from contextlib import ExitStack
+
+LAN = "192.0.2.2"
+WAN = "198.51.100.2"
+DENY = "198.51.100.3"
+NAT = "198.51.100.10"
+PORTS = range(10000, 20000)
+ALLOWED = {port for n, port in enumerate(PORTS) if n % 32 == 31}
+
+
+def enter(ns):
+    fd = os.open("/run/netns/" + ns, os.O_RDONLY)
+    try:
+        if hasattr(os, "setns"):
+            os.setns(fd, 0)
+        else:
+            libc = ctypes.CDLL(None, use_errno=True)
+            if libc.setns(fd, 0) != 0:
+                err = ctypes.get_errno()
+                raise OSError(err, os.strerror(err))
+    finally:
+        os.close(fd)
+    check({iface for _, iface in socket.if_nameindex()} == {"lo", "eth0"}, "invalid_namespace")
+
+
+def bound(ip, port, kind=socket.SOCK_DGRAM):
+    sock = socket.socket(socket.AF_INET, kind)
+    try:
+        if kind == socket.SOCK_STREAM:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        else:
+            # Match rate.c's IPv4 DF setting for the DNS trace controls.
+            sock.setsockopt(socket.IPPROTO_IP, getattr(socket, "IP_MTU_DISCOVER", 10), 2)
+        sock.bind((ip, port))
+        sock.settimeout(2)
+        return sock
+    except Exception:
+        sock.close()
+        raise
+
+
+def check(ok, detail):
+    if not ok:
+        raise ValueError(detail)
+
+
+def exchange(client_port, dest, port, request, response=None, deny_reply=False):
+    enter("wan")
+    with bound(dest, port) as server:
+        enter("lan")
+        with bound(LAN, client_port) as client:
+            check(client.sendto(request, (dest, port)) == len(request), "short_send")
+            if response is not None:
+                payload, addr = server.recvfrom(65535)
+                check(payload == request and addr[0] == NAT, f"invalid_request_from_{addr}")
+                # Use the observed mapping, even if the NAT changed the port.
+                check(server.sendto(response, addr) == len(response), "short_reply")
+                if not deny_reply:
+                    check(client.recvfrom(65535) == (response, (dest, port)), "invalid_reply")
+            with selectors.DefaultSelector() as sel:
+                sel.register(server, selectors.EVENT_READ, "wan")
+                sel.register(client, selectors.EVENT_READ, "lan")
+                for key, _ in sel.select(0.5):
+                    raise ValueError(f"unexpected_packet_on_{key.data}")
+            if response is None:
+                return "request=blocked"
+            reply = "blocked" if deny_reply else "ok"
+            return f"request=ok nat={addr[0]}:{addr[1]} reply={reply}"
+
+
+def dns(client_port, dest=WAN, deny_reply=False):
+    question = b"\x05audit\x07example\x00\x00\x01\x00\x01"
+    query = struct.pack("!6H", client_port, 0x0100, 1, 0, 0, 0) + question
+    answer = struct.pack("!6H", client_port, 0x8180, 1, 1, 0, 0) + question
+    answer += struct.pack("!HHHIH4s", 0xc00c, 1, 1, 60, 4, socket.inet_aton("192.0.2.42"))
+    return exchange(client_port, dest, 53, query, None if dest == DENY else answer, deny_reply)
+
+
+def read_exact(sock, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = sock.recv(size - len(data))
+        check(chunk, "premature_eof")
+        data.extend(chunk)
+    return data
+
+
+def web():
+    request = b"GET /audit HTTP/1.1\r\nHost: audit.example\r\nConnection: close\r\n\r\n"
+    body = b"gfw-test" * 512
+    response = (f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n"
+                "Content-Type: text/plain\r\nConnection: close\r\n\r\n").encode() + body
+    enter("wan")
+    with bound(WAN, 8080, socket.SOCK_STREAM) as listener:
+        listener.listen(1)
+        enter("lan")
+        with bound(LAN, 8060, socket.SOCK_STREAM) as client:
+            client.connect((WAN, 8080))
+            peer, addr = listener.accept()
+            with peer:
+                peer.settimeout(2)
+                check(addr[0] == NAT, f"invalid_nat_{addr}")
+                client.sendall(request)
+                check(read_exact(peer, len(request)) == request, "invalid_get")
+                peer.sendall(response)
+                peer.shutdown(socket.SHUT_WR)
+                check(read_exact(client, len(response)) == response, "invalid_download")
+                check(client.recv(1) == b"", "unexpected_response_bytes")
+                client.shutdown(socket.SHUT_WR)
+                check(peer.recv(1) == b"", "unexpected_request_bytes")
+                return f"nat={addr[0]}:{addr[1]} get=ok download={len(body)}"
+
+
+def acl():
+    # Bind the denied ports too, so any leak is measured directly and never
+    # triggers an ICMP port-unreachable packet or a false reverse-path hit.
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft != resource.RLIM_INFINITY and soft < len(PORTS) + 32:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (len(PORTS) + 32, hard))
+    with ExitStack() as stack:
+        sel = stack.enter_context(selectors.DefaultSelector())
+        enter("wan")
+        for port in PORTS:
+            server = stack.enter_context(bound(WAN, port))
+            server.setblocking(False)
+            sel.register(server, selectors.EVENT_READ, port)
+        enter("lan")
+        client = stack.enter_context(bound(LAN, 8077))
+        sent = bad = duplicates = send_errors = 0
+        seen = set()
+
+        def payload(port):
+            return b"acl%05d" % (port - PORTS.start)
+
+        def collect(timeout):
+            nonlocal bad, duplicates
+            for key, _ in sel.select(timeout):
+                data, addr = key.fileobj.recvfrom(65535)
+                port = key.data
+                if addr[0] != NAT or data != payload(port):
+                    bad += 1
+                if port in seen:
+                    duplicates += 1
+                seen.add(port)
+
+        start = time.monotonic()
+        for first in range(PORTS.start, PORTS.stop, 4):
+            # At most four datagrams per millisecond, no catch-up bursts.
+            due = time.monotonic() + 0.001
+            for port in range(first, first + 4):
+                data = payload(port)
+                try:
+                    check(client.sendto(data, (WAN, port)) == len(data), "short_send")
+                    sent += 1
+                except OSError:
+                    send_errors += 1
+            collect(0)
+            time.sleep(max(0, due - time.monotonic()))
+        pps = round(sent / (time.monotonic() - start))
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            collect(max(0, deadline - time.monotonic()))
+        missed, leaks = ALLOWED - seen, seen - ALLOWED
+        detail = (f"sent={sent} pps={pps} delivered={len(seen)} expected={len(ALLOWED)} "
+                  f"missing={len(missed)} leaked={len(leaks)} duplicates={duplicates} "
+                  f"invalid={bad} send_errors={send_errors}")
+        if missed or leaks:
+            detail += " sample=" + ",".join(payload(i).decode() for i in sorted(missed | leaks)[:5])
+        check(sent == len(PORTS) and seen == ALLOWED and not (duplicates or bad), detail)
+        return detail
+
+
+def main():
+    if (os.getenv("GFW_AUDIT_LAB") != "isolated" or os.getenv("GFW_DIRECT_LAB") != "1"
+            or os.geteuid() != 0
+            or {iface for _, iface in socket.if_nameindex()} != {"lo", "lanp", "wanp"}):
+        raise SystemExit("requires the isolated GFW qualification container")
+    namespaces = {os.stat(p).st_ino for p in ("/proc/self/ns/net", "/run/netns/lan", "/run/netns/wan")}
+    check(len(namespaces) == 3, "distinct network namespaces required")
+    tests = {
+        "dns": lambda: dns(8044),
+        "dns-deny-wan": lambda: dns(8045, DENY),
+        "dns-deny-lan": lambda: dns(8053, deny_reply=True),
+        "ips-request": lambda: exchange(8052, WAN, 9002, b"audit-deny"),
+        "ips-return": lambda: exchange(8054, WAN, 9003, b"return-test", b"return-deny", True),
+        "default-deny": lambda: exchange(8055, WAN, 9004, b"default-test"),
+        "web": web,
+        "acl": acl,
+    }
+    failed = 0
+    for name, run in tests.items():
+        try:
+            result = run()
+            print(f"test={name} status=ok {result}", flush=True)
+        except Exception as exc:
+            failed += 1
+            print(f"test={name} status=fail error={type(exc).__name__} {exc}", flush=True)
+    print(f"tests={len(tests)} failures={failed}", flush=True)
+    return int(failed != 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

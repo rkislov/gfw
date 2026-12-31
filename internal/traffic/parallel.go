@@ -109,7 +109,11 @@ func (c *ClickHouse) insertIndexed(ctx context.Context, b Bulk, offsets []int) e
 	// per-part hashes or reuse unrelated acknowledgements across flights.
 	if b.Protected {
 		for i, part := range parts {
-			wg.Go(func() { issues[i] = c.InsertBulk(ctx, part) })
+			if b.Mode == Economy {
+				issues[i] = c.InsertBulk(ctx, part)
+			} else {
+				wg.Go(func() { issues[i] = c.InsertBulk(ctx, part) })
+			}
 		}
 		wg.Wait()
 		return errors.Join(issues...)
@@ -119,7 +123,11 @@ func (c *ClickHouse) insertIndexed(ctx context.Context, b Bulk, offsets []int) e
 		key := sha256.Sum256(part.Body)
 		keys[i] = key
 		if !w.confirmed[key] {
-			wg.Go(func() { issues[i] = c.InsertBulk(ctx, part) })
+			if b.Mode == Economy {
+				issues[i] = c.InsertBulk(ctx, part)
+			} else {
+				wg.Go(func() { issues[i] = c.InsertBulk(ctx, part) })
+			}
 		}
 	}
 	wg.Wait()

@@ -502,23 +502,28 @@ const [syncOverview, resetOverview] = (() => {
     if (!signal.aborted && active()) metricsTimer = setTimeout(() => collectMetrics(signal), sampleMS);
   }
 
-  function renderDeliveryWidget(state){
+  function renderDeliveryWidget(state, flow){
     const status=$('delivery-state'), box=$('overview-packet-chart');
     const t=state?.agent, a=t?.audit;
     box.replaceChildren();
     renderRows('overview-delivery',[]);
     if(!a || state.agent_error){
+      status.classList.toggle('text-red-700', Boolean(state?.agent_error));
       status.textContent=state?.agent_error || 'Нет данных коллектора';
       return;
     }
-    const issues=[];
-    if(!a.ready) issues.push('Обработчик аудита неактивен');
-    if(!state.ready || state.error) issues.push('Доставка в ClickHouse не подтверждена');
+    const issues=[], notes=[];
+    if (!a.ready) (flow?.packet_audit ? issues : notes).push(packetAuditStatus(a, flow));
+    if (state.error) issues.push('Ошибка доставки в ClickHouse');
+    else if (!state.config?.url) notes.push('Доставка в ClickHouse отключена');
+    else if (!state.ready) notes.push('Подключение к ClickHouse…');
+    else if (!state.receipt) notes.push('Ожидается первая сверка с ClickHouse');
+    else notes.push('Последняя доставка в ClickHouse подтверждена');
     if(a.kernel_drops || a.rejected || a.errors || a.vpp_errors || t.lost || t.buffer_overflow || t.nflog_invalid || t.nflog_loss || t.conntrack_loss || t.error) issues.push('Есть отказы или ошибки сбора с запуска агента');
     if(t.evicted) issues.push('Вытеснено из очереди за всё время · '+trafficNumber(t.evicted));
     if(state.ack_pending) issues.push('Ожидается подтверждение очереди');
     status.classList.toggle('text-red-700',issues.length>0);
-    status.textContent=issues.join(' · ') || (state.receipt ? 'Строгий аудит · Linux FORWARD' : 'Ожидается первая сверка с ClickHouse');
+    status.textContent=issues.concat(notes).join(' · ');
     const rows=[
       ['На диске с запуска · прямые / ответные',trafficNumber(a.original)+' / '+trafficNumber(a.reply),'logsettings'],
       ['Очередь всех событий',trafficNumber(t.queued)+' из '+trafficNumber(t.capacity),'logsettings'],
@@ -545,7 +550,7 @@ const [syncOverview, resetOverview] = (() => {
       firewall: '/changes/state', services: '/services/state', fess: '/fess/state', ids: '/ids/state',
       xdp: '/xdp/state', flow: '/firewall/flow', capture: '/captures', traffic: '/traffic/status'
     });
-    if (enabled('delivery')) requests.traffic='/traffic/status';
+    if (enabled('delivery')) Object.assign(requests, {traffic:'/traffic/status', flow:'/firewall/flow'});
     if (enabled('feed')) Object.assign(requests,{feed:'/feed',ids:'/ids/state'});
     if (enabled('ioc')) Object.assign(requests, {feed: '/feed', ids: '/ids/state', xdp:'/xdp/state', services:'/services/state'});
     const bounded = AbortSignal.any([signal, AbortSignal.timeout(7000)]);
@@ -565,7 +570,7 @@ const [syncOverview, resetOverview] = (() => {
         ['Ошибки',format.format(s.errors),'firewall']
       ]:[['Анализ L7',data.firewall?'Выключен':'Нет данных','ndpi']]);
     }
-    if(enabled('delivery')) renderDeliveryWidget(data.traffic);
+    if(enabled('delivery')) renderDeliveryWidget(data.traffic, data.flow);
     if(enabled('security'))renderSecurity(data.security?.series);
     if(enabled('feed'))renderSnapshot(data.feed,data.ids);
     if (enabled('modules')) renderServices(data);

@@ -134,14 +134,14 @@ func (c *Collector) restoreHandoff() {
 }
 
 func (c *Collector) CanReload() bool {
-	return c.handoff != nil && c.AuditReady() && c.nflog.Load() && c.conntrack.Load() && c.buffered.Load() < normalBatch
+	return c.handoff != nil && c.lanes.Load() == nil && c.AuditReady() && c.nflog.Load() && c.conntrack.Load() && c.buffered.Load() < normalBatch
 }
 
 // CloseForExec consumes the collector, including on error. Any failure must
 // terminate the service, so systemd can recover under the normal startup path.
 func (c *Collector) CloseForExec(stop func()) (string, error) {
 	h := c.handoff
-	if h == nil || !h.saving.CompareAndSwap(false, true) {
+	if h == nil || c.lanes.Load() != nil || !h.saving.CompareAndSwap(false, true) {
 		return "", errors.New("invalid reload")
 	}
 	// Keep the same open file description locked throughout exec.

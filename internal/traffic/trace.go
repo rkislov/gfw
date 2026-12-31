@@ -87,7 +87,9 @@ func HeaderTrace(ip []byte) string {
 
 func traceDigest(tag []byte) string {
 	sum := sha256.Sum256(tag)
-	return hex.EncodeToString(sum[:16])
+	var digest [32]byte
+	hex.Encode(digest[:], sum[:16])
+	return string(digest[:])
 }
 
 // SetKernelStamp reads an optional NFQUEUE or NFLOG timeval in network order.
@@ -117,34 +119,49 @@ func (e *Event) SetTicket(mark uint32) {
 // Preserve the 28-column RowBinary ABI and existing L7 field positions.
 // Append the header key, kernel time, FORWARD ticket and optional NFQUEUE ID + 1.
 func (e *Event) wireFlow() string {
+	var buf [128]byte
+	return string(e.appendWireFlow(buf[:0]))
+}
+
+// Append to the caller's row scratch space. A strict packet typically has
+// three numeric suffixes. Avoid building a new string for every field.
+func (e *Event) appendWireFlow(dst []byte) []byte {
+	dst = append(dst, e.FlowID...)
+	if e.Kind == "vpp" && e.L7Ordinal != nil {
+		return e.appendVPPFlow(dst)
+	}
 	if e.Trace == "" && e.QueueIDPlusOne == 0 {
-		return e.FlowID
+		return dst
 	}
 	fields := strings.Count(e.FlowID, "|")
 	if fields > 5 {
-		return e.FlowID
+		return dst
 	}
-	v := e.FlowID + strings.Repeat("|", 6-fields) + e.Trace
+	dst = append(dst, "||||||"[:6-fields]...)
+	dst = append(dst, e.Trace...)
 	if e.KernelUS > 0 || e.Ticket != 0 || e.QueueIDPlusOne > 0 {
-		v += "|" + strconv.FormatInt(e.KernelUS, 10)
+		dst = strconv.AppendInt(append(dst, '|'), e.KernelUS, 10)
 	}
 	if e.Ticket != 0 {
-		v += "|" + strconv.FormatUint(uint64(e.Ticket), 10)
+		dst = strconv.AppendUint(append(dst, '|'), uint64(e.Ticket), 10)
 	}
 	if e.QueueIDPlusOne > 0 {
 		if e.Ticket == 0 {
-			v += "|"
+			dst = append(dst, '|')
 		}
-		v += "|" + strconv.FormatUint(e.QueueIDPlusOne, 10)
+		dst = strconv.AppendUint(append(dst, '|'), e.QueueIDPlusOne, 10)
 	}
-	return v
+	return dst
 }
 
 func (e *Event) unpackFlow() {
 	if !strings.Contains(e.FlowID, "|") {
 		return
 	}
-	v := strings.SplitN(e.FlowID, "|", 10)
+	v := strings.SplitN(e.FlowID, "|", 12)
+	if len(v) == 12 && e.Kind == "vpp" {
+		e.unpackVPPFlow(v)
+	}
 	if len(v) == 10 && e.Kind == "packet" {
 		if n, err := strconv.ParseUint(v[9], 10, 64); err == nil && n > 0 && n <= 1<<32 {
 			e.QueueIDPlusOne = n

@@ -21,10 +21,14 @@ type InlinePlan struct {
 }
 
 func CompileInline(engine string, c policy.Config, s policy.Safety, rev int64) (InlinePlan, error) {
+	return CompileInlineQueues(engine, c, s, rev, 1)
+}
+
+func CompileInlineQueues(engine string, c policy.Config, s policy.Safety, rev int64, lanes int) (InlinePlan, error) {
 	if !c.PacketAudit || rev < 1 {
 		return InlinePlan{}, fmt.Errorf("требуется аудит пакетов и положительная ревизия")
 	}
-	nft, err := policy.CompileLogged(c, s, rev)
+	nft, err := policy.CompileLoggedQueues(c, s, rev, lanes)
 	if err != nil {
 		return InlinePlan{}, err
 	}
@@ -69,7 +73,7 @@ func CompileInline(engine string, c policy.Config, s policy.Safety, rev int64) (
 			// V3 retires partially filled blocks on a timer. When VPP waits
 			// for a durable ACK this can exhaust the block ring at low pps.
 			// V2 reuses individual slots. These veth legs use a 1500-byte MTU.
-			p.Commands = append(p.Commands, "create host-interface name "+n+" v2 rx-size 2048 rx-per-block 8192")
+			p.Commands = append(p.Commands, hostRing(n, 0))
 			p.Activate = append(p.Activate, "set interface state host-"+n+" up")
 		}
 		if engine == "dpdk" {

@@ -22,11 +22,7 @@ func ipsSnapshot(c ids.Config) Snapshot {
 		names = append(names, strconv.Quote(name))
 	}
 	queue := func(number int) string {
-		q := fmt.Sprintf("counter queue num %d", number)
-		if c.FailurePolicy == "open" {
-			q += " bypass"
-		}
-		return q
+		return "counter " + ids.IPSQueues(number).Statement(c.FailurePolicy == "open")
 	}
 	var overrides strings.Builder
 	for _, profile := range inspection.All() {
@@ -162,7 +158,7 @@ func (m *Manager) ipsState(c ids.Config, observed *Snapshot, s *IDSState) {
 	} else {
 		s.FailurePolicy = c.FailurePolicy
 	}
-	s.IPSQueue = ids.QueueNumber
+	s.IPSQueue = ids.IPSQueues(ids.QueueNumber).First
 	if m.ips == nil {
 		s.IPSError = "Агент не поддерживает таблицу NFQUEUE"
 		return

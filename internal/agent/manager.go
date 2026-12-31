@@ -137,6 +137,7 @@ type Manager struct {
 	xdpRetry     time.Time
 	capture      *capture.Manager
 	stopAudit    func()
+	auditTarget  int
 	dpiExpected  bool
 	auditSocket  string
 	traffic      *traffic.Collector
@@ -241,7 +242,21 @@ func (m *Manager) plan(c policy.Config, revision int64) (Plan, error) {
 		}
 	}
 	if m.hasTraffic() {
-		text, err = policy.CompileLogged(c, m.safety, revision)
+		queues := 1
+		if c.PacketAudit {
+			// Only compile a fan-out to sockets actually bound by the collector.
+			// An older service has no queues field and listens on the base ID.
+			state := m.auditState()
+			stats := state.Audit
+			if m.auditSocket != "" && !stats.Ready {
+				return Plan{}, errors.New("служба строгого аудита не готова")
+			}
+			queues = max(1, stats.Queues)
+			if state.TargetQueues > 0 {
+				queues = min(queues, state.TargetQueues)
+			}
+		}
+		text, err = policy.CompileLoggedQueues(c, m.safety, revision, queues)
 	} else {
 		text, err = policy.CompileManaged(c, m.safety)
 	}

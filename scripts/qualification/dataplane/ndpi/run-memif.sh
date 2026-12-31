@@ -1,0 +1,64 @@
+#!/bin/bash
+# Linux lab only. Pass a staged directory containing trusted test artifacts.
+# Do not mount a host network or the host's runtime directory into either job.
+set -euo pipefail
+stage=${1:?usage: run-memif.sh /path/to/lab [rates]}
+rates=${2:-100:60}
+[[ $EUID == 0 && $stage == /* && $stage != / && $stage != *:* ]]
+for f in audit.test suricata memif.so ring.so gfw_audit_plugin.so vpp-memif.sh rate.c direct.py memif.yaml all.rules.gz;do
+ [[ -s "$stage/$f" ]] || { echo "Missing $stage/$f" >&2;exit 1; }
+done
+source "$(dirname "$0")/hugepages.sh"
+run_dir=$(mktemp -d /run/gfw-memif.XXXXXXXX)
+cleanup() {
+ local rc=$? file id
+ trap '' INT TERM HUP
+ # On timeout the IPS container may still own pages. Release its mappings
+ # before stopping the database and trying to restore the host's pool.
+ for file in "$run_dir/engine" "$run_dir/database";do
+   if [[ -s $file ]];then
+     id=$(cat "$file" 2>/dev/null) || id=
+     if [[ $id =~ ^[0-9a-f]{64}$ ]] && podman container exists "$id"; then
+       podman stop --ignore -t 10 "$id" >/dev/null || rc=1
+     fi
+   fi
+   if [[ -e $file ]];then unlink "$file" 2>/dev/null || [[ ! -e $file ]] || rc=1;fi
+ done
+ rmdir -- "$run_dir" || rc=1
+ hp_cleanup || rc=1
+ exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+hp_prepare
+db_cpu=1
+if [[ ${GFW_LAB_TX_CPU:-2} == 1 ]];then db_cpu=2;fi
+if [[ ${GFW_LAB_SHARE:-0} == 1 ]];then
+ [[ ${GFW_LAB_REMOTE:-0} == 1 && ${GFW_LAB_TX_CPU:-2} == 2 ]]
+ # Leave the external relay and WAL senders on CPU 1.
+ db_cpu=4,5
+fi
+db=$(podman run --cidfile "$run_dir/database" --pull=never --network none --cpuset-cpus="$db_cpu" --memory=4g -d --rm docker.io/clickhouse/clickhouse-server:25.8)
+sql(){ podman exec "$db" clickhouse-client -q "$1"; }
+for i in {1..100}; do if sql "SELECT 1" >/dev/null 2>&1;then break; fi; sleep .3;done
+sql "SELECT 1" >/dev/null
+rc=0
+lab_name=()
+if [[ ${GFW_LAB_REMOTE:-0} == 1 ]];then lab_name=(--name gfw-hp25);fi
+timeout 15m podman run --rm --pull=never "${lab_name[@]}" --cidfile "$run_dir/engine" --network "container:$db" "${hp_args[@]}" \
+ --cpuset-cpus=1-7 --memory=7g --ulimit nofile=65536:65536 --ulimit memlock=1073741824:1073741824 \
+ --security-opt apparmor=unconfined --tmpfs /run/netns:rw,mode=755 \
+ --cap-add=NET_ADMIN --cap-add=SYS_ADMIN --cap-add=NET_RAW \
+ -e GFW_AUDIT_LAB=isolated -e GFW_DIRECT_LAB=1 -e GFW_AUDIT_ASYNC=1 -e GFW_PACKET_WAL=segments \
+ -e GFW_TEST_NATIVE_PORT=9000 -e GFW_LAB_QUEUE_MODE="${GFW_LAB_QUEUE_MODE:-economy}" -e GFW_RATE_FLOWS=64 \
+ -e GFW_LAB_SHARE="${GFW_LAB_SHARE:-0}" \
+ -e GFW_IPS_QUEUES=2 -e GFW_RATE_MAPS=1 -v "$stage/suricata:/usr/bin/suricata:ro" \
+ -e GFW_LAB_BURST="${GFW_LAB_BURST:-0}" -e GFW_LAB_TX_CPU="${GFW_LAB_TX_CPU:-2}" \
+ -e GFW_LAB_REMOTE="${GFW_LAB_REMOTE:-0}" \
+ -e ET_OPEN=1 -e RATES="$rates" -v "$stage:/lab:ro" --entrypoint /bin/bash \
+ localhost/gfw-vpp:202nft /lab/vpp-memif.sh || rc=$?
+if [[ $(sql 'EXISTS TABLE gfw_traffic_v1') == 1 ]]; then
+ sql "SELECT direction, action, if(startsWith(rule,'acl'),'scale',rule) family,count(), uniqExact(rule)
+ FROM gfw_traffic_v1 WHERE kind='vpp' GROUP BY direction,action,family ORDER BY direction,family"
+fi
+exit "$rc"

@@ -1,0 +1,740 @@
+/* Isolated VPP/memif lab only.
+ * cc -O3 -std=gnu11 -pthread rate.c -o /lab/rate
+ * GFW_AUDIT_LAB=isolated GFW_DIRECT_LAB=1 GFW_RATE_FLOWS=64 GFW_RATE_CPUS=2,3 \
+ *     /lab/rate <IPv4 Mbit/s per direction> <seconds>
+ */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/file.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+enum { SIZE = 1400, BITS = (SIZE + 28) * 8, BURST = 8, RX_BATCH = 16, MAX_FLOWS = 256 };
+#define SECOND UINT64_C(1000000000)
+#define LAN "192.0.2.2"
+#define WAN "198.51.100.2"
+#define NAT "198.51.100.10"
+
+struct counts {
+    _Alignas(64) uint8_t *sent;
+    uint64_t tx, txerr;
+    _Alignas(64) uint8_t *seen;
+    uint64_t unique, dup, bad, peer, rxerr, live, last_rx;
+};
+
+static struct counts query, reply;
+static unsigned flows;
+static int clients[MAX_FLOWS];
+static int client_cpu = 2, server_cpu = 3;
+static int64_t server_drops;
+/* Optional connected UDP descriptor passed only to this test process.
+ * The VPP and IPS processes never receive a host network descriptor. */
+static int relay = -1;
+static uint64_t remote_replies, remote_errors;
+/* Written by WAN only. Each SNAT port identifies exactly one active flow. */
+static uint16_t nat_port[MAX_FLOWS], port_owner[65536];
+static uint32_t total;
+static uint8_t question[SIZE], answer[SIZE];
+static _Atomic int ready, server_done;
+static int server_fd;
+static _Atomic uint64_t end;
+
+static void die(const char *what) {
+    perror(what);
+    exit(2);
+}
+
+static uint64_t now(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) die("clock_gettime");
+    return (uint64_t)ts.tv_sec * SECOND + ts.tv_nsec;
+}
+
+static struct sockaddr_in addr(const char *ip, int port) {
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
+    if (inet_pton(AF_INET, ip, &a.sin_addr) != 1) die("inet_pton");
+    return a;
+}
+
+static void enter(const char *ns) {
+    int fd = open(ns, O_RDONLY | O_CLOEXEC);
+    if (fd < 0 || setns(fd, CLONE_NEWNET)) die(ns);
+    close(fd);
+}
+
+static int udp(const char *ip, int port) {
+    int s = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (s < 0) die("socket");
+    int buf = 8 << 20, df = IP_PMTUDISC_DO;
+    if (setsockopt(s, SOL_SOCKET, SO_RCVBUF, &buf, sizeof buf) ||
+        setsockopt(s, SOL_SOCKET, SO_SNDBUF, &buf, sizeof buf) ||
+        setsockopt(s, IPPROTO_IP, IP_MTU_DISCOVER, &df, sizeof df))
+        die("UDP socket options");
+    socklen_t len = sizeof df;
+    if (getsockopt(s, IPPROTO_IP, IP_MTU_DISCOVER, &df, &len)) die("IP_MTU_DISCOVER");
+    if (df != IP_PMTUDISC_DO) {
+        fprintf(stderr, "expected DF on %s:%d\n", ip, port);
+        exit(2);
+    }
+    /* Protect against short scheduling stalls without changing sysctls. */
+    /* A single test responder receives all flows. A VPP worker sharing
+     * its CPU can flush a large burst on resuming from IPS backpressure.
+     * Bound this allowance to the external test, on that one socket. */
+    int minimum = port == 53 ? (relay >= 0 ? 256 : 64) << 20 : (64 << 20) / (int)flows;
+    len = sizeof buf;
+    if (getsockopt(s, SOL_SOCKET, SO_RCVBUF, &buf, &len)) die("SO_RCVBUF");
+    if (buf < 2 * minimum) {
+        buf = minimum;
+        if (setsockopt(s, SOL_SOCKET, SO_RCVBUFFORCE, &buf, sizeof buf)) die("receiver buffer");
+        if (getsockopt(s, SOL_SOCKET, SO_RCVBUF, &buf, &len)) die("receiver buffer readback");
+        if (buf < 2 * minimum) {
+            fprintf(stderr, "insufficient UDP receive buffer on port %d\n", port);
+            exit(2);
+        }
+    }
+    struct sockaddr_in a = addr(ip, port);
+    if (bind(s, (struct sockaddr *)&a, sizeof a)) die(ip);
+    return s;
+}
+
+/* Read per-socket drops once, before close. Unlike ancillary SO_RXQ_OVFL
+ * data this includes tail drops even if no subsequent packet arrived.
+ * The two threads are in different namespaces; /proc/self would be wrong. */
+static int64_t udp_drops(const int *fds, unsigned count) {
+    uint64_t inode[MAX_FLOWS];
+    for (unsigned i = 0; i < count; ++i) {
+        struct stat st;
+        if (fstat(fds[i], &st)) return -1;
+        inode[i] = st.st_ino;
+    }
+    FILE *f = fopen("/proc/thread-self/net/udp", "r");
+    if (!f) return -1;
+    char line[1024];
+    int64_t drops = 0;
+    unsigned found = 0;
+    while (fgets(line, sizeof line, f)) {
+        uint64_t id;
+        uint32_t n;
+        if (sscanf(line, "%*s %*s %*s %*s %*s %*s %*s %*s %*s %" SCNu64
+                         " %*s %*s %" SCNu32, &id, &n) != 2 || !id) continue;
+        for (unsigned i = 0; i < count; ++i) {
+            if (id == inode[i]) {
+                inode[i] = 0;
+                drops += n;
+                ++found;
+                break;
+            }
+        }
+    }
+    fclose(f);
+    return found == count ? drops : -1;
+}
+
+static void put16(uint8_t *p, unsigned n) {
+    p[0] = n >> 8;
+    p[1] = n;
+}
+
+static void hex8(uint8_t *p, uint32_t n) {
+    for (int i = 7; i >= 0; --i, n >>= 4)
+        p[i] = "0123456789abcdef"[n & 15];
+}
+
+/* ID wraps after 65536 queries per flow. The QNAME carries the full global
+ * counter and a run tag.
+ * EDNS padding consists entirely of zero octets in both directions. */
+static void dns(uint8_t *p, int response, uint32_t tag) {
+    static const uint8_t name[] = {
+        5,'a','u','d','i','t',7,'e','x','a','m','p','l','e',0, 0,1, 0,1
+    };
+    static const uint8_t rr[] = {
+        0xc0,12, 0,1, 0,1, 0,0,0,60, 0,4, 192,0,2,42
+    };
+    put16(p+2, response ? 0x8180 : 0x0100);
+    put16(p+4, 1);
+    put16(p+6, response);
+    put16(p+10, 1);
+    p[12] = p[21] = 8;
+    hex8(p+22, tag);
+    memcpy(p+30, name, sizeof name);
+    unsigned off = 30 + sizeof name;
+    if (response) {
+        memcpy(p+off, rr, sizeof rr);
+        off += sizeof rr;
+    }
+    put16(p+off+1, 41);
+    put16(p+off+3, SIZE);
+    put16(p+off+9, SIZE-off-11);
+    put16(p+off+11, 12);
+    put16(p+off+13, SIZE-off-15);
+}
+
+static void stamp(uint8_t *p, uint32_t seq) {
+    put16(p, seq / flows);
+    hex8(p+13, seq);
+}
+
+static int member(const uint8_t *bits, uint32_t i) {
+    return (bits[i >> 3] >> (i & 7)) & 1;
+}
+
+static void mark(uint8_t *bits, uint32_t i) {
+    bits[i >> 3] |= (uint8_t)(1U << (i & 7));
+}
+
+/* Optional per-run evidence for reconciliation. The launcher starts with
+ * no file. Append two bitmaps (requests then replies), each ceil(planned/8)
+ * bytes and indexed by the global zero-based sequence, least bit first. */
+static void save_maps(size_t bytes) {
+    const char *enabled = getenv("GFW_RATE_MAPS");
+    if (!enabled || strcmp(enabled, "1")) return;
+    const char *path = "/tmp/rate.sent";
+    int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW |
+                        O_NONBLOCK | O_CLOEXEC, 0600);
+    if (fd < 0) die(path);
+    struct stat st;
+    if (fstat(fd, &st)) die(path);
+    if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
+        (st.st_mode & 0022)) {
+        fprintf(stderr, "unsafe lab bitmap destination\n");
+        exit(2);
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB)) die(path);
+    const uint8_t *maps[2] = { query.sent, reply.sent };
+    for (unsigned i = 0; i < 2; ++i) {
+        for (size_t off = 0; off < bytes;) {
+            ssize_t n = write(fd, maps[i] + off, bytes - off);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) die(path);
+            off += (size_t)n;
+        }
+    }
+    if (fsync(fd) || close(fd)) die(path);
+}
+
+static int sequence(const uint8_t *expected, const uint8_t *p, uint32_t *seq) {
+    uint32_t n = 0;
+    for (int i = 13; i < 21; ++i) {
+        uint8_t b = p[i];
+        if (b >= '0' && b <= '9') n = (n << 4) | (b - '0');
+        else if (b >= 'a' && b <= 'f') n = (n << 4) | (b - 'a' + 10);
+        else return 0;
+    }
+    /* The lowercase hex label was fully validated above. Check the ID
+     * and both immutable spans including every byte of the EDNS padding. */
+    uint16_t id = (uint16_t)(n / flows);
+    if (n >= total || p[0] != (uint8_t)(id >> 8) || p[1] != (uint8_t)id ||
+        memcmp(p+2, expected+2, 11) || memcmp(p+21, expected+21, SIZE-21)) return 0;
+    *seq = n;
+    return 1;
+}
+
+static int valid(struct counts *c, const uint8_t *expected, const uint8_t *p,
+                 uint16_t port, unsigned client, uint32_t *seq) {
+    uint32_t n;
+    if (!sequence(expected, p, &n)) { ++c->bad; return 0; }
+    unsigned flow = n % flows;
+    if (c == &query) {
+        if ((nat_port[flow] && nat_port[flow] != port) ||
+            (port_owner[port] && port_owner[port] != flow + 1)) {
+            ++c->peer;
+            return 0;
+        }
+        nat_port[flow] = port;
+        port_owner[port] = flow + 1;
+    } else if (flow != client) {
+        ++c->peer; /* Correct DNS response delivered to the wrong LAN port. */
+        return 0;
+    }
+    if (member(c->seen, n)) { ++c->dup; return 0; }
+    mark(c->seen, n);
+    ++c->unique;
+    *seq = n;
+    return 1;
+}
+
+static void send_request(uint32_t seq, const struct sockaddr_in *dst, const uint8_t *payload) {
+    /* Keep both sockets unconnected. A connected UDP socket can allocate
+     * sequential IPv4 IDs even for DF datagrams, changing the audit trace. */
+    ssize_t n = sendto(clients[seq % flows], payload, SIZE, MSG_DONTWAIT,
+                       (const struct sockaddr *)dst, sizeof *dst);
+    if (n != SIZE) { ++query.txerr; return; }
+    mark(query.sent, seq);
+    ++query.tx;
+}
+
+static void wait_rx(int fd, int ms) {
+    struct pollfd p = { .fd = fd, .events = POLLIN };
+    if (poll(&p, 1, ms) < 0 && errno != EINTR) die("poll");
+}
+
+static int pending(int fd) {
+    struct pollfd p = { .fd = fd, .events = POLLIN };
+    int n;
+    do { n = poll(&p, 1, 0); } while (n < 0 && errno == EINTR);
+    if (n < 0) die("poll pending");
+    return n != 0;
+}
+
+static void verify_relay(uint32_t *tag, const char *text, unsigned rate, unsigned seconds) {
+    struct sockaddr_in local, peer;
+    socklen_t len = sizeof local;
+    int type = 0;
+    socklen_t optlen = sizeof type;
+    static const unsigned stages[][2] = {
+        {10,1}, {100,5}, {100,30}, {250,4}, {250,60},
+        {350,30}, {400,30}, {500,2}, {500,30}, {750,15},
+        {1000,1}, {1000,5}, {1000,15}, {1000,30}
+    };
+    int allowed = 0;
+    for (size_t i = 0; i < sizeof stages / sizeof *stages; ++i)
+        if (rate == stages[i][0] && seconds == stages[i][1]) allowed = 1;
+    if (strlen(text) != 8 || strspn(text,"0123456789abcdef") != 8 ||
+        flows != 64 || !allowed || total > flows * 65536U ||
+        getsockopt(3,SOL_SOCKET,SO_TYPE,&type,&optlen) || type != SOCK_DGRAM ||
+        getsockname(3,(struct sockaddr *)&local,&len) || len != sizeof local ||
+        getpeername(3,(struct sockaddr *)&peer,&len) || len != sizeof peer ||
+        local.sin_family != AF_INET || peer.sin_family != AF_INET ||
+        local.sin_addr.s_addr != inet_addr("10.2.0.36") || ntohs(local.sin_port) != 41236 ||
+        peer.sin_addr.s_addr != inet_addr("10.2.0.4") || ntohs(peer.sin_port) != 41204) {
+        fprintf(stderr, "expected private connected test socket and a bounded trial\n");
+        exit(2);
+    }
+    *tag = (uint32_t)strtoul(text, NULL, 16);
+    relay = 3;
+}
+
+struct messages {
+    struct mmsghdr msg[RX_BATCH];
+    struct iovec vec[RX_BATCH];
+    struct sockaddr_in peer[RX_BATCH];
+    uint8_t data[RX_BATCH][SIZE];
+};
+
+static void init_messages(struct messages *m, const uint8_t *template) {
+    memset(m, 0, sizeof *m);
+    for (unsigned i = 0; i < RX_BATCH; ++i) {
+        m->vec[i] = (struct iovec){ .iov_base = m->data[i], .iov_len = SIZE };
+        m->msg[i].msg_hdr = (struct msghdr){
+            .msg_name = &m->peer[i], .msg_namelen = sizeof m->peer[i],
+            .msg_iov = &m->vec[i], .msg_iovlen = 1
+        };
+        if (template) memcpy(m->data[i], template, SIZE);
+    }
+}
+
+/* Preserve the entire payload from the external generator. Forward each
+ * validated sequence once, with the same 64-port mapping as the local test.
+ * There is no local substitute for an absent or damaged packet. */
+static uint32_t relay_requests(const struct sockaddr_in *dst, uint64_t *start,
+                               uint64_t *deadline, unsigned seconds) {
+    struct messages in;
+    init_messages(&in, NULL);
+    for (int i = 0; i < RX_BATCH; ++i) {
+        in.msg[i].msg_hdr.msg_name = NULL; /* connected to the expected peer */
+        in.msg[i].msg_hdr.msg_namelen = 0;
+    }
+    uint32_t count = 0;
+    uint64_t limit = now() + 40*SECOND;
+    fprintf(stderr, "RELAY_READY\n");
+    fflush(stderr);
+    while (count < total && now() < limit) {
+        int n = recvmmsg(relay, in.msg, RX_BATCH, MSG_DONTWAIT | MSG_TRUNC, NULL);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+            wait_rx(relay, 10);
+            continue;
+        }
+        if (n < 0) die("relay recvmmsg");
+        if (!count && n) {
+            *start = now();
+            *deadline = *start + seconds*SECOND;
+            limit = *deadline + 6*SECOND;
+        }
+        for (int i = 0; i < n; ++i) {
+            uint32_t seq;
+            if (in.msg[i].msg_len != SIZE || !sequence(question, in.data[i], &seq) ||
+                member(query.sent,seq)) {
+                fprintf(stderr, "invalid, duplicate or wrong trial datagram\n");
+                exit(2);
+            }
+            send_request(seq, dst, in.data[i]);
+            count++;
+        }
+    }
+    return count;
+}
+
+static int check_peer(struct counts *c, const struct sockaddr_in *peer,
+                      const struct sockaddr_in *from, socklen_t len, unsigned size) {
+    if (len != sizeof *from || from->sin_family != AF_INET ||
+        from->sin_addr.s_addr != peer->sin_addr.s_addr ||
+        !from->sin_port || (peer->sin_port && from->sin_port != peer->sin_port)) {
+        ++c->peer;
+        return 0;
+    }
+    if (size != SIZE) { ++c->bad; return 0; }
+    return 1;
+}
+
+static int receive_many(int fd, struct messages *in, unsigned count, struct counts *c) {
+    int n = recvmmsg(fd, in->msg, count, MSG_DONTWAIT | MSG_TRUNC, NULL);
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) ++c->rxerr;
+    return n;
+}
+
+/* Sample the same send/drain boundary on both receivers immediately after
+ * the non-blocking read. Only count verified unique packets in that batch.
+ * Receiver-local fields are read by main only after joining both threads. */
+static void received(struct counts *c, uint64_t before, int sending) {
+    if (before == c->unique) return;
+    if (sending) c->live = c->unique;
+    else c->last_rx = now();
+}
+
+static void send_answers(int fd, struct messages *out, const uint32_t *seq, int count) {
+    for (int i = 0; i < count; ) {
+        int n = sendmmsg(fd, out->msg+i, count-i, MSG_DONTWAIT);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { ++reply.txerr; ++i; continue; }
+        for (int j = 0; j < n; ++j, ++i) {
+            if (out->msg[i].msg_len != SIZE) { ++reply.txerr; continue; }
+            mark(reply.sent, seq[i]);
+            ++reply.tx;
+        }
+    }
+}
+
+static void parse_cpus(const char *s) {
+    if (!s) return;
+    char *comma, *tail = NULL;
+    long a = strtol(s, &comma, 10);
+    long b = *comma == ',' ? strtol(comma+1, &tail, 10) : 0;
+    if (a <= 0 || a >= CPU_SETSIZE || b <= 0 || b >= CPU_SETSIZE || a == b || !tail || *tail) {
+        fprintf(stderr, "GFW_RATE_CPUS needs two distinct positive CPUs (client,server)\n");
+        exit(2);
+    }
+    client_cpu = (int)a;
+    server_cpu = (int)b;
+}
+
+static void pin(int cpu) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu,&set);
+    if (sched_setaffinity(0,sizeof set,&set)) die("affinity");
+}
+
+static void *responder(void *unused) {
+    (void)unused;
+    pin(server_cpu);
+    enter("/run/netns/wan");
+    int fd = udp(WAN, 53);
+    server_fd = fd;
+    struct sockaddr_in peer = addr(NAT, 0); /* SNAT may remap the source port. */
+    uint8_t expected[SIZE];
+    struct messages in, out;
+    uint32_t seq[RX_BATCH];
+    memcpy(expected, question, SIZE);
+    init_messages(&in, NULL);
+    init_messages(&out, answer);
+    atomic_store(&ready, 1);
+    while (now() < atomic_load(&end)) {
+        int n = receive_many(fd, &in, RX_BATCH, &query);
+        if (n <= 0) {
+            wait_rx(fd, 10);
+            continue;
+        }
+        int sending = atomic_load(&end) == UINT64_MAX;
+        uint64_t before = query.unique;
+        int count = 0;
+        for (int i = 0; i < n; ++i) {
+            struct sockaddr_in *from = &in.peer[i];
+            if (!check_peer(&query, &peer, from, in.msg[i].msg_hdr.msg_namelen, in.msg[i].msg_len) ||
+                !valid(&query, expected, in.data[i], ntohs(from->sin_port), 0, &seq[count])) continue;
+            out.peer[count] = *from;
+            stamp(out.data[count], seq[count]);
+            ++count;
+        }
+        received(&query, before, sending);
+        send_answers(fd, &out, seq, count);
+    }
+    /* No further sends after this point. Let the client finish its last
+     * read first. Both sockets remain open until the final backlog check. */
+    atomic_store(&server_done, 1);
+    server_drops = udp_drops(&fd, 1);
+    return NULL;
+}
+
+/* Level-triggered epoll rotates ready sockets. Bound receive work per
+ * iteration so a busy LAN queue cannot starve the next send deadline. */
+static void responses(int ep, const struct sockaddr_in *peer, struct messages *in, int wait_ms) {
+    struct epoll_event events[RX_BATCH];
+    int n = epoll_wait(ep, events, RX_BATCH, wait_ms);
+    if (n < 0 && errno != EINTR) die("epoll_wait");
+    for (int i = 0; i < n; ++i) {
+        unsigned flow = events[i].data.u32;
+        /* With many round-robin flows most ready sockets carry one reply.
+         * Never issue another syscall just to discover an empty socket. */
+        int count = receive_many(clients[flow], in, RX_BATCH / n, &reply);
+        if (count <= 0) continue;
+        int sending = atomic_load(&end) == UINT64_MAX;
+        uint64_t before = reply.unique;
+        for (int j = 0; j < count; ++j) {
+            uint32_t seq;
+            if (check_peer(&reply, peer, &in->peer[j], in->msg[j].msg_hdr.msg_namelen, in->msg[j].msg_len))
+                if (valid(&reply, answer, in->data[j], ntohs(in->peer[j].sin_port), flow, &seq)
+                    && relay >= 0) {
+                    if (send(relay, in->data[j], SIZE, MSG_DONTWAIT) == SIZE) remote_replies++;
+                    else remote_errors++;
+                }
+        }
+        received(&reply, before, sending);
+    }
+}
+
+/* For the high-rate test the pacer only transmits. The reader is the
+ * sole owner of reply.seen and the receive counters until pthread_join. */
+struct reply_reader {
+    int ep, cpu;
+    struct sockaddr_in peer;
+    _Atomic uint32_t received;
+};
+
+static void *read_replies(void *arg) {
+    struct reply_reader *rx = arg;
+    struct messages in;
+    pin(rx->cpu);
+    init_messages(&in, NULL);
+    while (!atomic_load(&server_done)) {
+        responses(rx->ep, &rx->peer, &in, 10);
+        atomic_store(&rx->received, (uint32_t)reply.unique);
+    }
+    return NULL;
+}
+
+static int report(const char *name, const struct counts *c) {
+    uint64_t lost = 0, extra = 0;
+    uint32_t by_flow[MAX_FLOWS] = {0};
+    uint8_t incomplete[MAX_FLOWS] = {0};
+    for (uint32_t i = 0; i < total; ++i) {
+        int sent = member(c->sent, i), seen = member(c->seen, i);
+        lost += sent && !seen;
+        extra += seen && !sent;
+        unsigned flow = i % flows;
+        by_flow[flow] += sent;
+        if (!sent || !seen) incomplete[flow] = 1;
+    }
+    unsigned complete = 0;
+    for (unsigned i = 0; i < flows; ++i) complete += !incomplete[i];
+    printf(" %s_complete_flows=%u", name, complete);
+    printf(" %s_by_flow=", name);
+    for (unsigned i = 0; i < flows; ++i) printf("%s%u", i ? "," : "", by_flow[i]);
+    printf(" %s_tx=%" PRIu64 " %s_unique=%" PRIu64 " %s_lost=%" PRIu64
+           " %s_dup=%" PRIu64 " %s_extra=%" PRIu64 " %s_bad=%" PRIu64
+           " %s_peer=%" PRIu64 " %s_txerr=%" PRIu64 " %s_rxerr=%" PRIu64,
+           name,c->tx, name,c->unique, name,lost, name,c->dup, name,extra,
+           name,c->bad, name,c->peer, name,c->txerr, name,c->rxerr);
+    return lost || extra || c->dup || c->bad || c->peer || c->txerr || c->rxerr;
+}
+
+static unsigned number(const char *arg, unsigned max) {
+    char *endptr;
+    unsigned long n = strtoul(arg, &endptr, 10);
+    if (!n || n > max || *endptr) {
+        fprintf(stderr, "expected integer in 1..%u\n", max);
+        exit(2);
+    }
+    return (unsigned)n;
+}
+
+int main(int argc, char **argv) {
+    const char *lab = getenv("GFW_AUDIT_LAB"), *direct = getenv("GFW_DIRECT_LAB");
+    if (!lab || strcmp(lab, "isolated") || !direct || strcmp(direct, "1")) {
+        fprintf(stderr, "requires GFW_AUDIT_LAB=isolated GFW_DIRECT_LAB=1\n");
+        return 2;
+    }
+    if (argc != 3 || geteuid() != 0) {
+        fprintf(stderr, "usage (isolated lab, root): %s Mbps seconds\n", argv[0]);
+        return 2;
+    }
+    unsigned rate = number(argv[1], 10000), seconds = number(argv[2], 3600);
+    parse_cpus(getenv("GFW_RATE_CPUS"));
+    const char *count = getenv("GFW_RATE_FLOWS");
+    flows = count ? number(count, MAX_FLOWS) : 1;
+    uint64_t target = (uint64_t)rate * 1000000 * seconds / BITS;
+    if (target < flows || target > UINT32_MAX) {
+        fprintf(stderr, "need at least one request per flow and 32-bit serials\n");
+        return 2;
+    }
+    total = (uint32_t)target;
+    const unsigned drain = 60;
+    const char *external = getenv("GFW_RATE_RELAY");
+    alarm(seconds + drain + (external ? 52 : 8));
+    struct stat lan, wan;
+    if (stat("/run/netns/lan", &lan) || stat("/run/netns/wan", &wan)) die("netns");
+    if (lan.st_dev == wan.st_dev && lan.st_ino == wan.st_ino) {
+        fprintf(stderr, "lan and wan namespaces must be distinct\n");
+        return 2;
+    }
+    size_t bytes = (target + 7) / 8;
+    uint8_t *maps = calloc(4, bytes);
+    if (!maps) die("calloc");
+    query.sent = maps;
+    query.seen = maps + bytes;
+    reply.sent = maps + 2*bytes;
+    reply.seen = maps + 3*bytes;
+    uint32_t tag = (uint32_t)now() ^ (uint32_t)getpid();
+    if (external) verify_relay(&tag, external, rate, seconds);
+    dns(question, 0, tag);
+    dns(answer, 1, tag);
+    enter("/run/netns/lan");
+    struct sockaddr_in dst = addr(WAN, 53);
+    struct messages in;
+    init_messages(&in, NULL);
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    if (ep < 0) die("epoll_create1");
+    for (unsigned i = 0; i < flows; ++i) {
+        clients[i] = udp(LAN, flows == 1 ? 8044 : 20000 + i);
+        struct epoll_event ev = { .events = EPOLLIN, .data.u32 = i };
+        if (epoll_ctl(ep, EPOLL_CTL_ADD, clients[i], &ev)) die("epoll_ctl");
+    }
+    pthread_t thread, reader;
+    const char *cpu = getenv("GFW_RATE_RX_CPU");
+    struct reply_reader rx = {.ep=ep, .cpu=cpu ? (int)number(cpu,CPU_SETSIZE-1) : 0, .peer=dst};
+    atomic_store(&end, UINT64_MAX);
+    int err = pthread_create(&thread, NULL, responder, NULL);
+    if (err) { errno = err; die("pthread_create"); }
+    if (rx.cpu) {
+        err = pthread_create(&reader, NULL, read_replies, &rx);
+        if (err) { errno = err; die("pthread_create receiver"); }
+    }
+    pin(client_cpu);
+    /* Only the pacer's thread uses a fine-grained timer. */
+    if (prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL)) die("PR_SET_TIMERSLACK");
+    while (!atomic_load(&ready)) usleep(1000);
+
+    /* Absolute per-packet deadlines with integer remainder carry. Never
+     * transmit ahead of schedule, even while catching up after preemption. */
+    const unsigned step = BITS * 1000 / rate, remainder = BITS * 1000 % rate;
+    const unsigned slack = step > 75000 ? 0 : (step > 15000 ? 75000 : step * 5);
+    uint64_t start = now(), deadline = start + (uint64_t)seconds * SECOND;
+    uint64_t next = start;
+    unsigned fraction = 0;
+    uint32_t sent = 0;
+    if (external) {
+        if (!rx.cpu) { fprintf(stderr,"external mode needs a reply reader\n"); return 2; }
+        sent = relay_requests(&dst, &start, &deadline, seconds);
+    }
+    while (!external && sent < total) {
+        uint64_t t = now();
+        if (t >= deadline + SECOND/10) break;
+        if (t < next) {
+            /* Let IPS run on shared cores while packets are not due. At
+             * 1 Gbit/s one interval is 11424 ns, up to 6 packets per wake. */
+            uint64_t wake = next + slack < deadline ? next + slack : next;
+            struct timespec ts = { .tv_sec = wake / SECOND, .tv_nsec = wake % SECOND };
+            int rc = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+            if (rc && rc != EINTR) { errno = rc; die("clock_nanosleep"); }
+            continue;
+        }
+        for (int i = 0; i < BURST && sent < total && t >= next; ++i) {
+            stamp(question, sent);
+            send_request(sent++, &dst, question);
+            next += step;
+            fraction += remainder;
+            if (fraction >= rate) {
+                fraction -= rate;
+                ++next;
+            }
+        }
+        if (!rx.cpu && sent < total) responses(ep, &dst, &in, 0);
+    }
+    uint64_t finished = now();
+    /* Keep the responder and all client ports alive for delayed packets.
+     * Shorten the drain only after every successful request has a reply.
+     * Leave a quiet window to catch duplicates after the last reply. */
+    uint64_t stop = finished + drain*SECOND, complete = 0;
+    atomic_store(&end, stop);
+    if (getenv("GFW_RATE_NOTIFY") && write(3, "sent\n", 5) != 5)
+        die("notify sender completion");
+    while (!atomic_load(&server_done)) {
+        if (!complete && query.tx == (rx.cpu ? atomic_load(&rx.received) : reply.unique)) {
+            complete = now();
+            if (complete + SECOND/10 < stop) {
+                stop = complete + SECOND/10;
+                atomic_store(&end, stop);
+            }
+        }
+        if (rx.cpu) usleep(1000);
+        else responses(ep, &dst, &in, 10);
+    }
+    if (rx.cpu) {
+        err = pthread_join(reader, NULL);
+        if (err) { errno = err; die("pthread_join receiver"); }
+    }
+    err = pthread_join(thread, NULL);
+    if (err) { errno = err; die("pthread_join"); }
+    uint64_t joined = now();
+    int server_pending = pending(server_fd), client_pending = pending(ep);
+    close(server_fd);
+    close(ep);
+    int64_t client_drops = udp_drops(clients, flows);
+    unsigned mapped = 0;
+    for (unsigned i = 0; i < flows; ++i) {
+        close(clients[i]);
+        mapped += nat_port[i] != 0;
+    }
+    alarm(0);
+    save_maps(bytes);
+    double elapsed = (finished > deadline ? finished-start : deadline-start)/1e9;
+    printf("mbps=%u seconds=%u planned=%u unsent=%u send_ms=%.2f q_mbps=%.3f r_mbps=%.3f",
+           rate, seconds, total, total-sent, (finished-start)/1e6,
+           (double)query.tx * BITS / 1e6 / elapsed, (double)reply.unique * BITS / 1e6 / elapsed);
+    printf(" live_replies=%" PRIu64 " live_mbps=%.3f", reply.live, (double)reply.live * BITS / 1e6 / elapsed);
+    printf(" drain_ms=%.2f rx_cpu=%d", ((complete ? complete : stop) - finished) / 1e6,
+           rx.cpu ? rx.cpu : client_cpu);
+    /* Legacy r_mbps uses the send interval. For end-to-end goodput include
+     * the delayed tail or the full timeout, excluding the duplicate guard. */
+    uint64_t last = query.last_rx > reply.last_rx ? query.last_rx : reply.last_rx;
+    if (last < finished) last = finished;
+    if (last < deadline) last = deadline;
+    if (!complete && last < stop) last = stop;
+    double delivery = (last-start)/1e9;
+    printf(" live_queries=%" PRIu64 " q_live_mbps=%.3f r_live_mbps=%.3f"
+           " tail_queries=%" PRIu64 " tail_replies=%" PRIu64
+           " total_ms=%.2f q_avg_mbps=%.3f r_avg_mbps=%.3f wall_ms=%.2f"
+           " drain_timeout=%d server_pending=%d client_pending=%d",
+           query.live, query.live * BITS / 1e6 / elapsed, reply.live * BITS / 1e6 / elapsed,
+           query.unique-query.live, reply.unique-reply.live,
+           delivery*1000, query.unique * BITS / 1e6 / delivery, reply.unique * BITS / 1e6 / delivery,
+           (joined-start)/1e6, !complete, server_pending, client_pending);
+    int failed = report("q", &query);
+    failed |= report("r", &reply);
+    if (external) {
+        printf(" relay_tx=%" PRIu64 " relay_errors=%" PRIu64,remote_replies,remote_errors);
+        failed |= remote_errors || remote_replies != total || pending(relay);
+        close(relay);
+    }
+    printf(" flows=%u nat_flows=%u nat_errors=%" PRIu64
+           " client_cpu=%d server_cpu=%d client_udp_drops=%" PRId64
+           " server_udp_drops=%" PRId64 "\n", flows, mapped, query.peer,
+           client_cpu, server_cpu, client_drops, server_drops);
+    free(maps);
+    return failed || !complete || server_pending || client_pending ||
+           mapped != flows || sent < total || query.tx != total || reply.tx != total ||
+           client_drops > 0 || server_drops > 0;
+}

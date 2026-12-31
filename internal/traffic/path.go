@@ -40,6 +40,51 @@ type PathReport struct {
 }
 
 func (c *ClickHouse) CheckPath(ctx context.Context, run string, w AuditWindow) (PathReport, error) {
+	return c.checkPath(ctx, run, w, false)
+}
+
+func (c *ClickHouse) CheckLanePath(ctx context.Context, run string, w AuditWindow) (PathReport, error) {
+	return c.checkPath(ctx, run, w, true)
+}
+
+func (c *ClickHouse) checkPath(ctx context.Context, run string, w AuditWindow, striped bool) (PathReport, error) {
+	p, err := c.pathWindow(ctx, run, w, striped)
+	if err != nil || (p.MissingRule == 0 && p.RuleDeficit == 0) {
+		return p, err
+	}
+	// Older WALs used dequeue time for packet.At but kernel time for
+	// NFLOG. Look only at the target serials for evidence of skew. Never
+	// infer a verdict or merge two reports. Re-run all joins and limits
+	// once, and only if a kernel timestamp was outside the search window.
+	params := url.Values{
+		"param_prefix": {run + "-p-"}, "param_low": {strconv.FormatUint(w.First, 10)}, "param_high": {strconv.FormatUint(w.Last, 10)},
+		"param_start": {strconv.FormatInt(w.MinMS, 10)}, "param_end": {strconv.FormatInt(w.MaxMS, 10)},
+		"max_threads": {"1"}, "max_execution_time": {"6"}, "max_bytes_to_read": {"536870912"}, "max_memory_usage": {"268435456"},
+	}
+	raw, err := c.request(ctx, `WITH intDiv(toInt64OrZero(splitByChar('|',flow_id)[8]),1000) AS kernel_ms
+ SELECT min(kernel_ms) AS first_ms, max(kernel_ms) AS last_ms
+ FROM gfw_traffic_v1 WHERE kind='packet' AND at_ms BETWEEN {start:Int64} AND {end:Int64}
+ AND startsWith(event_id,{prefix:String}) AND toUInt64OrZero(substring(event_id,36)) BETWEEN {low:UInt64} AND {high:UInt64}
+ AND kernel_ms BETWEEN 1 AND 8589934591999 FORMAT JSONEachRow`, nil, params)
+	if err != nil {
+		return PathReport{}, err
+	}
+	var bounds struct {
+		First *int64 `json:"first_ms"`
+		Last  *int64 `json:"last_ms"`
+	}
+	if json.Unmarshal(raw, &bounds) != nil || bounds.First == nil || bounds.Last == nil ||
+		*bounds.First < 0 || *bounds.Last < *bounds.First || *bounds.Last >= (1<<33)*1000 {
+		return PathReport{}, errRow
+	}
+	if *bounds.First == 0 || (*bounds.First >= w.MinMS-2000 && *bounds.Last <= w.MaxMS+2000) {
+		return p, nil
+	}
+	w.MinMS, w.MaxMS = min(w.MinMS, *bounds.First), max(w.MaxMS, *bounds.Last)
+	return c.pathWindow(ctx, run, w, striped)
+}
+
+func (c *ClickHouse) pathWindow(ctx context.Context, run string, w AuditWindow, striped bool) (PathReport, error) {
 	var p PathReport
 	if !validWindow(run, w) {
 		return p, errRow
@@ -54,9 +99,35 @@ func (c *ClickHouse) CheckPath(ctx context.Context, run string, w AuditWindow) (
 		// Three nested GROUP BY stages retain observation, tuple and trace
 		// keys. Bound blocks and spill before competing with ingest for RAM.
 		"max_threads": {"1"}, "max_block_size": {"8192"}, "max_execution_time": {"45"}, "max_bytes_to_read": {"536870912"}, "max_memory_usage": {"268435456"}, "max_bytes_before_external_group_by": {"50331648"}}
+	params.Set("param_group", run+"-")
+	if striped {
+		params.Set("param_group", run[:30])
+		// A lane shares the time range with up to eight readers. Allow
+		// a bounded scan of their neighbouring rows without increasing
+		// the memory, spill, timeout or concurrency limits.
+		params.Set("max_bytes_to_read", strconv.FormatInt(int64(MaxPacketLanes)<<29, 10))
+	}
 	// FORWARD and its rule share the pre-SNAT tuple. Egress may have a
 	// different tuple, so attribute VPP and L7 only on a unique fingerprint.
 	parts := 1 + int((w.Last-w.First)/16384)
+	if striped {
+		// A quiet queue can span millions of neighbouring observations.
+		// Partition on the actual input cardinality, not its own serials.
+		raw, err := reader.request(ctx, `SELECT count() AS observations FROM gfw_traffic_v1
+ WHERE at_ms BETWEEN {start:Int64} AND {end:Int64} AND startsWith(event_id,{group:String})
+ AND (kind IN ('packet','l7','vpp') OR (kind='rule' AND direction IN ('forward','reply','nat')))
+ FORMAT JSONEachRow`, nil, params)
+		if err != nil {
+			return p, err
+		}
+		var size struct {
+			Observations *uint64 `json:"observations"`
+		}
+		if json.Unmarshal(raw, &size) != nil || size.Observations == nil || *size.Observations > 256*98304 {
+			return p, errRow
+		}
+		parts = max(parts, 1+int(*size.Observations/98304))
+	}
 	raw, err := reader.pathParts(ctx, `WITH match(tag,'^[0-9a-f]{32}$') AS tagged,
  (tagged AND total_p=1 AND total_l<=1 AND total_v<=1) AS unique_path,
  (total_p=1 AND total_r=1 AND absent=1) AS different_tuple
@@ -114,7 +185,7 @@ func (c *ClickHouse) CheckPath(ctx context.Context, run string, w AuditWindow) (
  countIf(kind='vpp' AND stamp>=9223372036854775808) AS marked_at,countIf(kind='l7') AS l7_at,countIf(kind='vpp') AS vpp_at
  FROM gfw_traffic_v1 WHERE at_ms BETWEEN {start:Int64} AND {end:Int64}
  AND cityHash64(splitByChar('|',flow_id)[7]) % {parts:UInt64} = {part:UInt64}
- AND startsWith(event_id,{run:String}) AND (kind IN ('packet','l7','vpp') OR (kind='rule' AND direction IN ('forward','reply','nat')))
+ AND startsWith(event_id,{group:String}) AND (kind IN ('packet','l7','vpp') OR (kind='rule' AND direction IN ('forward','reply','nat')))
  GROUP BY device,boot,namespace,tag,proto,src,dst,sport,dport,stamp
  ) GROUP BY device,boot,namespace,tag,proto,src,dst,sport,dport
  ) GROUP BY device,boot,namespace,tag,proto HAVING n>0 OR marked>0
@@ -150,7 +221,7 @@ func (c *ClickHouse) CheckPath(ctx context.Context, run string, w AuditWindow) (
       min(length(splitByChar('|',flow_id)[7])) AS width,
       (np=1 AND nr=1 AND accepted=1 AND v=1 AND valid_vpp=1 AND linux_flows=1 AND replies=reverse_rules AND traces=1 AND width=32) AS ok
      FROM gfw_traffic_v1
-     WHERE at_ms BETWEEN {start:Int64} AND {end:Int64} AND startsWith(event_id,{run:String})
+     WHERE at_ms BETWEEN {start:Int64} AND {end:Int64} AND startsWith(event_id,{group:String})
       AND (kind IN ('vpp','packet') OR (kind='rule' AND direction IN ('forward','reply')))
       AND ticket BETWEEN 2684354560 AND 2952790015
       AND ticket % {parts:UInt64} = {part:UInt64}

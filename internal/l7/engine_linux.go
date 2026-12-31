@@ -55,14 +55,16 @@ type Engine struct {
 	table                                                       atomic.Pointer[rules]
 	closed, dead                                                atomic.Bool
 	wg                                                          sync.WaitGroup
-	stop                                                        chan struct{}
+	reader                                                      sync.WaitGroup
 	workers                                                     []*shard
 	packets, hits, denied, limited, faults, unknown, classified atomic.Uint64
 	backpressure, timeouts                                      atomic.Uint64
 }
 type shard struct {
-	mark     uint32
-	buffered int
+	replies                [32 * 40]byte
+	replyBytes, replyCount int
+	mark                   uint32
+	buffered               int
 	*Engine
 	input  chan frame
 	worker *worker
@@ -84,7 +86,7 @@ func Open(c *traffic.Collector) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	e := &Engine{fd: fd, collector: c, stop: make(chan struct{})}
+	e := &Engine{fd: fd, collector: c}
 	// Respect a smaller cpuset after the panel reservation. Do not
 	// subtract the panel twice if the process is already pinned.
 	cpus := tuning.CurrentCPUs()
@@ -99,7 +101,7 @@ func Open(c *traffic.Collector) (*Engine, error) {
 		e.workers = append(e.workers, s)
 		e.wg.Go(s.run)
 	}
-	e.wg.Go(e.read)
+	e.reader.Go(e.read)
 	return e, nil
 }
 func (e *Engine) Sync(set map[uint64]Binding) {
@@ -117,7 +119,12 @@ func (e *Engine) Close() {
 	if e == nil || e.closed.Swap(true) {
 		return
 	}
-	close(e.stop)
+	// The socket must outlive the reader and every individual verdict,
+	// including the last partial batch of a busy shard.
+	e.reader.Wait()
+	for _, s := range e.workers {
+		close(s.input)
+	}
 	e.wg.Wait()
 	unix.Close(e.fd)
 }
@@ -135,20 +142,47 @@ func (e *Engine) answer(id uint32, pass bool, mark ...uint32) {
 		e.faults.Add(1)
 	}
 }
+
+// An asynchronous verdict error is itself a netlink message. Replying to it
+// with a fabricated packet ID can elicit another error indefinitely.
+func (e *Engine) decodeMessage(b []byte) (frame, bool) {
+	f, ok := decode(e.collector, b)
+	if !f.hasID {
+		ack := len(b) >= 20 && native.Uint16(b[4:]) == unix.NLMSG_ERROR &&
+			native.Uint32(b) >= 20 && native.Uint32(b) <= uint32(len(b)) && native.Uint32(b[16:]) == 0
+		if !ack {
+			e.faults.Add(1)
+		}
+		return f, false
+	}
+	e.packets.Add(1)
+	if !ok {
+		e.faults.Add(1)
+		e.answer(f.id, false)
+	}
+	return f, ok
+}
+
 func (e *Engine) read() {
 	defer e.dead.Store(true)
 	buf := make([]byte, 128<<10)
 	seed := maphash.MakeSeed()
 	poll := []unix.PollFd{{Fd: int32(e.fd), Events: unix.POLLIN}}
+	// Once readable, drain the FIFO directly. MSG_DONTWAIT tells us
+	// when another poll is necessary, without polling for each packet.
+	wait := true
 	for !e.closed.Load() {
-		ready, err := unix.Poll(poll, 100)
-		if errors.Is(err, unix.EINTR) || ready == 0 {
-			continue
-		}
-		if err != nil {
-			return
+		if wait {
+			ready, err := unix.Poll(poll, 100)
+			if errors.Is(err, unix.EINTR) || ready == 0 {
+				continue
+			}
+			if err != nil {
+				return
+			}
 		}
 		n, from, err := unix.Recvfrom(e.fd, buf, unix.MSG_DONTWAIT)
+		wait = err != nil
 		if err == unix.EINTR || err == unix.EAGAIN {
 			continue
 		}
@@ -162,11 +196,8 @@ func (e *Engine) read() {
 		if from.(*unix.SockaddrNetlink).Pid != 0 {
 			continue
 		}
-		e.packets.Add(1)
-		f, ok := decode(e.collector, buf[:n])
+		f, ok := e.decodeMessage(buf[:n])
 		if !ok {
-			e.faults.Add(1)
-			e.answer(f.id, false)
 			continue
 		}
 		s := e.workers[maphash.String(seed, f.event.FlowID)%uint64(len(e.workers))]
@@ -182,9 +213,6 @@ func (e *Engine) read() {
 				select {
 				case s.input <- f:
 					continue
-				case <-e.stop:
-					f.release()
-					return
 				case <-time.After(100 * time.Millisecond):
 				}
 			}
@@ -194,27 +222,41 @@ func (e *Engine) read() {
 		}
 	}
 }
+
+// Drain only immediately available frames. Flush before a classifier
+// round trip so an unknown flow cannot hold up an already decided one.
+func (s *shard) flush() {
+	if s.replyCount == 0 {
+		return
+	}
+	if err := sendVerdicts(s.fd, s.replies[:s.replyBytes]); err != nil {
+		s.faults.Add(uint64(s.replyCount))
+	}
+	s.replyBytes, s.replyCount = 0, 0
+}
 func (s *shard) run() {
 	defer func() {
+		s.flush()
 		if s.worker != nil {
 			s.worker.close()
 		}
 	}()
-	for !s.closed.Load() {
-		select {
-		case <-s.stop:
-			return
-		case f := <-s.input:
-			table := s.table.Load()
-			if table == nil || (*table)[f.label] == nil {
-				f.release()
-				s.faults.Add(1)
-				s.answer(f.id, false)
-				continue
-			}
-			ok := s.handle(f, (*table)[f.label], time.Now())
-			f.release()
-			s.answer(f.id, ok, s.mark)
+	for f := range s.input {
+		table := s.table.Load()
+		ok := false
+		if table == nil || (*table)[f.label] == nil {
+			s.faults.Add(1)
+		} else {
+			ok = s.handle(f, (*table)[f.label], time.Now())
+		}
+		f.release()
+		if !ok {
+			s.denied.Add(1)
+		}
+		s.replyBytes = len(appendVerdict(s.replies[:s.replyBytes], Queue, f.id, ok, s.mark))
+		s.replyCount++
+		if s.replyCount == 32 || len(s.input) == 0 {
+			s.flush()
 		}
 	}
 }
@@ -255,6 +297,7 @@ func (s *shard) handle(f frame, d *dispatch, now time.Time) bool {
 		if d.exempt(f.event.Source, f.event.Destination) {
 			v.result = decision{action: "allow"}
 		} else {
+			s.flush()
 			if s.worker == nil {
 				if now.Before(s.retry) {
 					s.faults.Add(1)

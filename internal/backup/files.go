@@ -289,6 +289,9 @@ func (l layout) queue(f files, restore bool) error {
 		if err = db.QueryRow("SELECT capacity,limit_mib FROM queue_config,queue_disk").Scan(&cfg.Limit, &cfg.DiskMiB); err != nil {
 			return err
 		}
+		if cfg.Mode, err = traffic.ReadQueueMode(context.Background(), db); err != nil {
+			return err
+		}
 		f["queue-limit"], err = json.Marshal(cfg)
 		return err
 	}

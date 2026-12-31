@@ -59,14 +59,15 @@ func ensureBlockColumn(tx *sql.Tx) error {
 const queueSize = "COALESCE((SELECT max(seq) FROM spool)-(SELECT seq-n FROM spool ORDER BY seq LIMIT 1),0)"
 
 type QueueConfig struct {
-	Limit   int `json:"limit"`
-	DiskMiB int `json:"disk_mib,omitempty"`
+	Mode    string `json:"queue_mode,omitempty"`
+	Limit   int    `json:"limit"`
+	DiskMiB int    `json:"disk_mib,omitempty"`
 }
 
 var ErrQueueLimit = errors.New("Укажите от 10 000 до 10 000 000 событий и от 64 до 32 768 МиБ. Лимиты должны вмещать текущую очередь и выделенный файл базы")
 
 func StoreQueueConfig(ctx context.Context, db *sql.DB, cfg QueueConfig) error {
-	if cfg.Limit < 10000 || cfg.Limit > 10000000 || (cfg.DiskMiB != 0 && (cfg.DiskMiB < 64 || cfg.DiskMiB > 32768)) {
+	if (cfg.Mode != "" && !ValidQueueMode(cfg.Mode)) || cfg.Limit < 10000 || cfg.Limit > 10000000 || (cfg.DiskMiB != 0 && (cfg.DiskMiB < 64 || cfg.DiskMiB > 32768)) {
 		return ErrQueueLimit
 	}
 	tx, err := db.BeginTx(ctx, nil)
@@ -102,14 +103,61 @@ func StoreQueueConfig(ctx context.Context, db *sql.DB, cfg QueueConfig) error {
 			return err
 		}
 	}
+	if cfg.Mode != "" {
+		if _, err = tx.ExecContext(ctx, deliverySchema); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, "UPDATE queue_delivery SET mode=? WHERE id=1", cfg.Mode); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
 func (c *Collector) SetQueueConfig(ctx context.Context, cfg QueueConfig) error {
+	if c.deliverySet != nil {
+		return c.deliverySet.parent.SetQueueConfig(ctx, cfg)
+	}
+	c.journals.Lock()
+	defer c.journals.Unlock()
+	// No in-flight publication may straddle a limit change. All normal
+	// transactions take just their own writer lock.
+	for _, w := range c.JournalWriters() {
+		w.publish.Lock()
+		defer w.publish.Unlock()
+	}
+	set := c.lanes.Load()
+	if set != nil {
+		used := set.budget.used
+		if used.rows > cfg.Limit || cfg.DiskMiB != 0 && used.bytes > int64(cfg.DiskMiB)<<20 {
+			return ErrQueueLimit
+		}
+	} else if c.inactiveDisk != 0 && cfg.DiskMiB != 0 {
+		var usage journalUsage
+		if err := c.reader.QueryRowContext(ctx, journalSizeSQL).Scan(&usage.rows, &usage.bytes); err != nil {
+			return err
+		}
+		if usage.bytes+c.inactiveDisk > int64(cfg.DiskMiB)<<20 {
+			return ErrQueueLimit
+		}
+	}
 	if err := StoreQueueConfig(ctx, c.db, cfg); err != nil {
 		return err
 	}
-	c.notifySpace()
+	if set != nil {
+		set.budget.mu.Lock()
+		set.budget.limit.rows = cfg.Limit
+		if cfg.DiskMiB != 0 {
+			set.budget.limit.bytes = int64(cfg.DiskMiB) << 20
+		}
+		set.budget.mu.Unlock()
+		if cfg.Mode != "" {
+			set.mode.Store(cfg.Mode)
+		}
+		set.notifySpace()
+	} else {
+		c.notifySpace()
+	}
 	return nil
 }
 
@@ -157,6 +205,11 @@ func (r *queueRates) report(now time.Time, s *Status) {
 			acks += b.acks
 			payload += b.payload
 		}
+	}
+	s.DrainSeconds = nil
+	if acks > writes && s.Queued > 0 {
+		seconds := int64(math.Ceil(float64(s.Queued) * span / float64(acks-writes)))
+		s.DrainSeconds = &seconds
 	}
 	s.FillSeconds = nil
 	s.WriteRate = float64(writes) / span

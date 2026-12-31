@@ -5,6 +5,7 @@ package policy
 import (
 	"errors"
 	"fmt"
+	"github.com/rkislov/gfw/internal/traffic"
 	"net/netip"
 	"regexp"
 	"strings"
@@ -241,7 +242,7 @@ func (s Safety) Validate() error {
 
 // Compile is an offline preview without a host's protected management rule.
 func Compile(c Config) (string, error) {
-	return compile(c, nil, nil)
+	return compile(c, nil, nil, 1)
 }
 
 // CompileManaged always inserts root-configured management protection before
@@ -250,14 +251,23 @@ func CompileManaged(c Config, safety Safety) (string, error) {
 	if err := safety.Validate(); err != nil {
 		return "", err
 	}
-	return compile(c, &safety, nil)
+	return compile(c, &safety, nil, 1)
 }
 
 func CompileLogged(c Config, safety Safety, revision int64) (string, error) {
+	return CompileLoggedQueues(c, safety, revision, 1)
+}
+
+// CompileLoggedQueues accepts a trusted runtime queue count. The count is
+// never taken from an imported policy or from a web request.
+func CompileLoggedQueues(c Config, safety Safety, revision int64, lanes int) (string, error) {
+	if lanes < 1 || lanes > traffic.MaxPacketLanes || (lanes > 1 && !c.PacketAudit) {
+		return "", errors.New("invalid strict audit queue count")
+	}
 	if err := safety.Validate(); err != nil {
 		return "", err
 	}
-	return compile(c, &safety, &revision)
+	return compile(c, &safety, &revision, lanes)
 }
 
 var accessName = regexp.MustCompile("^[a-zA-Z0-9_-]{1,64}$")

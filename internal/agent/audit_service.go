@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rkislov/gfw/internal/agentclient"
@@ -19,8 +20,9 @@ import (
 // The collector owns the netlink sockets and durable queue across agent
 // restarts. Only the privileged agent may reach its control endpoints.
 type auditState struct {
-	Audit traffic.AuditStats `json:"audit"`
-	DPI   *l7.Status         `json:"dpi"`
+	TargetQueues int                `json:"target_queues,omitempty"`
+	Audit        traffic.AuditStats `json:"audit"`
+	DPI          *l7.Status         `json:"dpi"`
 }
 
 func (m *Manager) SetAuditSocket(path string) { m.auditSocket = path }
@@ -41,6 +43,7 @@ func (m *Manager) auditState() (s auditState) {
 	} else {
 		if m.traffic != nil {
 			s.Audit = m.traffic.PacketAuditStats()
+			s.TargetQueues = m.auditTarget
 		}
 		s.DPI = m.dpi.Status()
 	}
@@ -50,13 +53,31 @@ func (m *Manager) l7Running() bool {
 	s := m.auditState().DPI
 	return s != nil && s.Running
 }
+
+// One transport and copy-buffer pool per local collector. Clear traffic
+// data before retaining a scratch buffer for another request.
+type auditProxyBuffers struct{ pool sync.Pool }
+
+func (p *auditProxyBuffers) Get() []byte {
+	if v := p.pool.Get(); v != nil {
+		return v.([]byte)
+	}
+	return make([]byte, 64<<10)
+}
+
+func (p *auditProxyBuffers) Put(buf []byte) {
+	clear(buf)
+	p.pool.Put(buf)
+}
+
 func registerAuditProxy(mux *http.ServeMux, socket string) {
+	buffers := new(auditProxyBuffers)
 	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
-	}, IdleConnTimeout: 15 * time.Second, ResponseHeaderTimeout: 30 * time.Second}
-	for _, route := range []string{"GET /v1/traffic/status", "GET /v1/traffic/batch", "GET /v1/traffic/segments", "PUT /v1/traffic/queue", "POST /v1/traffic/ack"} {
+	}, DisableCompression: true, MaxIdleConnsPerHost: 8, IdleConnTimeout: 15 * time.Second, ResponseHeaderTimeout: 30 * time.Second}
+	for _, route := range []string{"GET /v1/traffic/status", "GET /v1/traffic/batch", "GET /v1/traffic/segments", "PUT /v1/traffic/queue", "POST /v1/traffic/ack", "POST /v1/traffic/journal-ack"} {
 		_, path, _ := strings.Cut(route, " ")
-		mux.Handle(route, &httputil.ReverseProxy{Transport: transport, Rewrite: func(p *httputil.ProxyRequest) {
+		mux.Handle(route, &httputil.ReverseProxy{Transport: transport, BufferPool: buffers, Rewrite: func(p *httputil.ProxyRequest) {
 			u := p.Out.URL
 			u.Scheme, u.Host, u.Path, u.RawPath, u.Opaque = "http", "collector", path, "", ""
 			p.Out.Host = "collector"
@@ -116,17 +137,16 @@ func RunAuditService(ctx context.Context, dir, socket string) error {
 	}
 	return serveAudit(ctx, c, socket, nil, nil)
 }
-func serveAudit(ctx context.Context, c *traffic.Collector, socket string, reload <-chan os.Signal, replace func(*Manager, func() error) (bool, error)) error {
-	var err error
+func serveAudit(ctx context.Context, c *traffic.Collector, socket string, reload <-chan os.Signal, replace func(*Manager, func() error) (bool, error)) (err error) {
 	consumed := false
 	defer func() {
 		if !consumed {
-			c.Close()
+			err = errors.Join(err, c.Close())
 		}
 	}()
 	m := &Manager{traffic: c, backend: NFT{Path: "/usr/sbin/nft"}, now: time.Now}
 	defer m.StopQueues()
-	if err = m.ensureAudit(); err != nil {
+	if err = m.startServiceAudit(); err != nil {
 		return err
 	}
 	if os.Getenv("GFW_VPP_AUDIT") == "1" {

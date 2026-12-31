@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"time"
 
 	"github.com/rkislov/gfw/internal/traffic"
 )
@@ -41,7 +42,17 @@ func registerTraffic(mux *http.ServeMux, m *Manager) {
 			jsonResponse(w, 400, map[string]string{"error": "invalid segment"})
 			return
 		}
-		list, err := m.traffic.AuditSegments(r.Context(), before)
+		source := m.traffic
+		if id := r.URL.Query().Get("writer"); id != "" {
+			index, parseErr := strconv.Atoi(id)
+			writers := m.traffic.JournalWriters()
+			if parseErr != nil || index < 1 || index >= len(writers) || index > m.traffic.PacketAuditStats().Queues {
+				http.Error(w, "invalid packet journal", 400)
+				return
+			}
+			source = writers[index]
+		}
+		list, err := source.AuditSegments(r.Context(), before)
 		if err != nil {
 			jsonResponse(w, 503, map[string]string{"error": "audit history unavailable"})
 			return
@@ -75,16 +86,38 @@ func registerTraffic(mux *http.ServeMux, m *Manager) {
 		jsonResponse(w, 200, s)
 	})
 	mux.HandleFunc("GET /v1/traffic/batch", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		writers := m.traffic.JournalWriters()
+		idx := 0
+		if q.Has("writer") {
+			var err error
+			idx, err = strconv.Atoi(q.Get("writer"))
+			if err != nil || idx < 1 || idx >= len(writers) || q.Get("format") != "rowbinary-v1" || q.Get("run") != m.traffic.JournalRun() {
+				http.Error(w, "invalid journal", http.StatusConflict)
+				return
+			}
+		}
 		if r.URL.Query().Get("format") == "rowbinary-v1" {
-			b, err := m.traffic.ExportBulk(r.Context())
-			if err != nil {
+			source := writers[idx]
+			b, err := source.ExportBulk(r.Context())
+			if err == nil && b.Count == 0 && q.Get("wait") == "1" && source.WaitForWrite(r.Context(), 2*time.Second) {
+				b, err = source.ExportBulk(r.Context())
+			}
+			if err != nil || idx > 0 && b.Count > 0 && !b.Protected {
 				jsonResponse(w, 503, map[string]string{"error": "traffic spool unavailable"})
 				return
+			}
+			if len(writers) > 1 {
+				w.Header().Set("X-GFW-Run", m.traffic.JournalRun())
+				w.Header().Set("X-GFW-Writers", strconv.Itoa(len(writers)))
+				w.Header().Set("X-GFW-Writer", strconv.Itoa(idx))
 			}
 			w.Header().Set("Content-Type", "application/octet-stream")
 			w.Header().Set("Content-Length", strconv.Itoa(len(b.Body)))
 			w.Header().Set("X-GFW-Replay", strconv.FormatBool(b.Replay))
 			w.Header().Set("X-GFW-Protected", strconv.FormatBool(b.Protected))
+			w.Header().Set("X-GFW-Remaining", strconv.FormatInt(b.Remaining, 10))
+			w.Header().Set("X-GFW-Mode", b.Mode)
 			w.Header().Set("X-GFW-Count", strconv.Itoa(b.Count))
 			w.Header().Set("X-GFW-Cursor", strconv.FormatInt(b.Cursor, 10))
 			w.Header().Set("X-GFW-Last", b.LastID)
@@ -97,6 +130,21 @@ func registerTraffic(mux *http.ServeMux, m *Manager) {
 			return
 		}
 		jsonResponse(w, 200, b)
+	})
+	// A separate route prevents an older agent from interpreting a child
+	// cursor as a request to release a prefix of the primary spool.
+	mux.HandleFunc("POST /v1/traffic/journal-ack", func(w http.ResponseWriter, r *http.Request) {
+		var in traffic.JournalACK
+		writers := m.traffic.JournalWriters()
+		if jsonRequest(w, r, &in) != nil || in.Writer < 1 || in.Writer >= len(writers) || in.Run != m.traffic.JournalRun() {
+			http.Error(w, "invalid journal", http.StatusConflict)
+			return
+		}
+		if err := writers[in.Writer].AckJournal(r.Context(), in.Cursor, in.Digest); err != nil {
+			http.Error(w, "journal acknowledgement failed", http.StatusConflict)
+			return
+		}
+		jsonResponse(w, 200, map[string]bool{"ok": true})
 	})
 	mux.HandleFunc("POST /v1/traffic/ack", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {

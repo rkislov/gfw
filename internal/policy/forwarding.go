@@ -67,7 +67,8 @@ func emitGateways(b *strings.Builder, c Config, tag string) {
 	}
 	// After DNAT, before route lookup. Filter, NFQUEUE and NAT still run as usual.
 	b.WriteString("  chain route_select {\n    type filter hook prerouting priority -90; policy accept;\n    ct direction reply return\n    ct status dnat return\n    fib daddr type local return\n    meta mark != 0 return\n")
-	for _, r := range c.Rules[:last+1] {
+	for i := 0; i <= last; i++ {
+		r := c.Rules[i]
 		if !r.Enabled || r.Chain != "forward" {
 			continue
 		}
@@ -81,8 +82,24 @@ func emitGateways(b *strings.Builder, c Config, tag string) {
 			}
 		}
 		for _, proto := range ps {
-			match := strings.Join(ruleMatch(c, r, proto), " ")
-			match = strings.Replace(match, "oifname @", "fib daddr . mark oifname @", 1)
+			// Only the route preselector returns here. FORWARD still evaluates,
+			// counts and logs the original rules individually, in order.
+			end := routePortEnd(c, i, last)
+			parts := ruleMatch(c, r, proto)
+			if end > i {
+				parts[len(parts)-1] += fmt.Sprintf("-%d", c.Rules[end].DestinationPort)
+				i = end
+			}
+			// A veth send can run this hook synchronously on the VPP worker.
+			// Avoid a FIB lookup for every unrelated address and port.
+			for j, part := range parts {
+				if strings.HasPrefix(part, "oifname @") {
+					copy(parts[j:], parts[j+1:])
+					parts[len(parts)-1] = "fib daddr . mark " + part
+					break
+				}
+			}
+			match := strings.Join(parts, " ")
 			if r.L7.UsesSDWAN() {
 				// Pin only new, unmarked flows. Never change the current connection
 				// on detection or expiry. The group itself still follows SLA failover.
@@ -96,6 +113,33 @@ func emitGateways(b *strings.Builder, c Config, tag string) {
 		}
 	}
 	b.WriteString("  }\n")
+}
+
+// Collapse only consecutive, identical return predicates in route_select.
+// Compare the emitted matches with the port normalised, including negation
+// and all zone, family and group conditions. Never cross a route decision.
+func routePortEnd(c Config, start, last int) int {
+	r := c.Rules[start]
+	if r.Gateway != "" || r.Service != "" || r.DestinationPort == 0 ||
+		(r.Protocol != "udp" && r.Protocol != "tcp") || r.Schedule != nil || r.AccessGroup != "" {
+		return start
+	}
+	key := strings.Join(ruleMatch(c, r, r.Protocol), " ")
+	end := start
+	for end < last {
+		n := c.Rules[end+1]
+		if !n.Enabled || n.Chain != "forward" || n.Gateway != "" || n.Service != "" ||
+			n.Protocol != r.Protocol || n.DestinationPort != r.DestinationPort+end+1-start ||
+			n.Schedule != nil || n.AccessGroup != "" {
+			break
+		}
+		n.DestinationPort = r.DestinationPort
+		if strings.Join(ruleMatch(c, n, n.Protocol), " ") != key {
+			break
+		}
+		end++
+	}
+	return end
 }
 
 func appTuple(r Rule) string {

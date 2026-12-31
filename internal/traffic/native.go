@@ -49,8 +49,7 @@ func (r *nativeStrings) counter(i int) proto.Nullable[uint64] {
 }
 
 func nativeInput(b Bulk) (proto.Input, error) {
-	var event, device, boot, ns, flow, src, dst, rs, rd, rule proto.ColStr
-	kind, action, direction := new(proto.ColStr).LowCardinality(), new(proto.ColStr).LowCardinality(), new(proto.ColStr).LowCardinality()
+	var event, device, boot, ns, flow, src, dst, rs, rd, rule nativeText
 	var at, rev proto.ColInt64
 	var zone, sp, dp, rsp, rdp proto.ColUInt16
 	var protocol proto.ColUInt8
@@ -64,24 +63,24 @@ func nativeInput(b Bulk) (proto.Input, error) {
 	// Reserve bounded column storage once per part, without retaining
 	// addresses or other customer data in a process-wide pool.
 	n := b.Count
-	for _, col := range []*proto.ColStr{&event, &device, &boot, &ns, &flow, &src, &dst, &rs, &rd, &rule} {
-		col.Pos = make([]proto.Position, 0, n)
+	kind, action, direction := newNativeDict(n), newNativeDict(n), newNativeDict(n)
+	// Sizes are estimates only. Do not retain or trust wire lengths.
+	for col, size := range map[*nativeText]int{
+		&event: 48, &device: 32, &boot: 37, &ns: 16, &flow: 96, &src: 16, &dst: 16, &rs: 1, &rd: 1, &rule: 16,
+	} {
+		col.data = make([]byte, 0, n*size)
 	}
-	// Estimate the common case only. Untrusted string lengths never
-	// determine a capacity before validation.
-	event.Buf = make([]byte, 0, n*48)
-	device.Buf = make([]byte, 0, n*32)
-	boot.Buf = make([]byte, 0, n*36)
-	ns.Buf = make([]byte, 0, n*16)
-	flow.Buf = make([]byte, 0, n*64)
-	src.Buf = make([]byte, 0, n*16)
-	dst.Buf = make([]byte, 0, n*16)
 	for _, col := range []*proto.ColUInt16{&zone, &sp, &dp, &rsp, &rdp} {
 		*col = make(proto.ColUInt16, 0, n)
 	}
 	at, rev = make(proto.ColInt64, 0, n), make(proto.ColInt64, 0, n)
 	in, out = make(proto.ColUInt32, 0, n), make(proto.ColUInt32, 0, n)
 	protocol, nat = make(proto.ColUInt8, 0, n), make(proto.ColBool, 0, n)
+	for _, col := range []*proto.ColNullable[uint64]{bytes, packets, rb, rp} {
+		values := make(proto.ColUInt64, 0, n)
+		col.Nulls = make(proto.ColUInt8, 0, n)
+		col.Values = &values
+	}
 	for range b.Count {
 		var raw nativeStrings
 		e, next, err := decodeRow(b.Body, true, false, &raw)
@@ -89,20 +88,20 @@ func nativeInput(b Bulk) (proto.Input, error) {
 			return nil, err
 		}
 		b.Body = next
-		event.AppendBytes(raw.id)
-		device.AppendBytes(raw.device)
-		boot.AppendBytes(raw.boot)
-		ns.AppendBytes(raw.ns)
+		event.append(raw.id)
+		device.append(raw.device)
+		boot.append(raw.boot)
+		ns.append(raw.ns)
 		at.Append(e.At)
-		kind.Append(e.Kind)
-		flow.AppendBytes(raw.flow)
+		kind.append(e.Kind)
+		flow.append(raw.flow)
 		zone.Append(e.Zone)
-		src.AppendBytes(raw.src)
-		dst.AppendBytes(raw.dst)
+		src.append(raw.src)
+		dst.append(raw.dst)
 		sp.Append(e.SourcePort)
 		dp.Append(e.DestinationPort)
-		rs.AppendBytes(raw.rs)
-		rd.AppendBytes(raw.rd)
+		rs.append(raw.rs)
+		rd.append(raw.rd)
 		rsp.Append(e.ReplySourcePort)
 		rdp.Append(e.ReplyDestinationPort)
 		protocol.Append(e.Protocol)
@@ -111,10 +110,10 @@ func nativeInput(b Bulk) (proto.Input, error) {
 		packets.Append(raw.counter(1))
 		rb.Append(raw.counter(2))
 		rp.Append(raw.counter(3))
-		rule.AppendBytes(raw.rule)
+		rule.append(raw.rule)
 		rev.Append(e.Revision)
-		action.Append(e.Action)
-		direction.Append(e.Direction)
+		action.append(e.Action)
+		direction.append(e.Direction)
 		in.Append(e.In)
 		out.Append(e.Out)
 	}
@@ -127,7 +126,7 @@ func nativeInput(b Bulk) (proto.Input, error) {
 		{Name: "boot", Data: &boot},
 		{Name: "namespace", Data: &ns},
 		{Name: "at_ms", Data: &at},
-		{Name: "kind", Data: kind},
+		{Name: "kind", Data: &kind.col},
 		{Name: "flow_id", Data: &flow},
 		{Name: "zone", Data: &zone},
 		{Name: "src", Data: &src},
@@ -146,8 +145,8 @@ func nativeInput(b Bulk) (proto.Input, error) {
 		{Name: "reply_packets", Data: rp},
 		{Name: "rule", Data: &rule},
 		{Name: "revision", Data: &rev},
-		{Name: "action", Data: action},
-		{Name: "direction", Data: direction},
+		{Name: "action", Data: &action.col},
+		{Name: "direction", Data: &direction.col},
 		{Name: "in_ifindex", Data: &in},
 		{Name: "out_ifindex", Data: &out},
 	}, nil

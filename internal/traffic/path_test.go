@@ -81,3 +81,53 @@ func TestPathPartitions(t *testing.T) {
 		}
 	}
 }
+
+func TestPathLegacyQueueSkew(t *testing.T) {
+	for _, skew := range []int{0, -2000, -4008, 4008} {
+		for _, missing := range []bool{false, true} {
+			c := Connect(Destination{URL: "http://127.0.0.1:8123", Database: "default"})
+			run := strings.Repeat("a", 30) + "04"
+			w := AuditWindow{First: 100, Last: 100, MinMS: 10000, MaxMS: 10000}
+			var counts, bounds, joins int
+			c.client.Transport = pathTransport(func(r *http.Request) (*http.Response, error) {
+				q := r.URL.Query()
+				if q.Get("param_low") != "100" || q.Get("param_high") != "100" {
+					t.Fatal("serial range changed")
+				}
+				raw := ""
+				switch {
+				case strings.Contains(q.Get("query"), "min(kernel_ms)"):
+					bounds++
+					if q.Get("param_prefix") != run+"-p-" || q.Get("param_start") != "10000" || q.Get("param_end") != "10000" {
+						t.Fatal("wrong legacy range", q)
+					}
+					stamp := strconv.Itoa(10000 + skew)
+					raw = `{"first_ms":` + stamp + `,"last_ms":` + stamp + `}`
+				case strings.Contains(q.Get("query"), "count() AS observations"):
+					counts++
+					raw = `{"observations":1}`
+				default:
+					joins++
+					if joins > 1 && (q.Get("param_start") != strconv.Itoa(8000+min(0, skew)) || q.Get("param_end") != strconv.Itoa(12000+max(0, skew))) {
+						t.Fatal("window not expanded to measured bounds")
+					}
+					if joins == 1 || missing {
+						raw = `{"packets":1,"missing_rule":1,"rule_deficit":1}`
+					} else {
+						raw = `{"packets":1,"rules":1,"ticket_pairs":1}`
+					}
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(raw))}, nil
+			})
+			p, err := c.CheckLanePath(t.Context(), run, w)
+			c.Close()
+			attempts := 1
+			if skew < -2000 || skew > 2000 {
+				attempts++
+			}
+			if err != nil || bounds != 1 || joins != attempts || counts != attempts || p.Packets != 1 || (p.MissingRule == 1) != (missing || attempts == 1) || p.TicketPairs+p.MissingRule != 1 {
+				t.Fatal(skew, missing, counts, bounds, joins, p, err)
+			}
+		}
+	}
+}

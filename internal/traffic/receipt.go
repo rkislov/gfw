@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -116,12 +117,15 @@ func collectSpans(b Bulk, decisions *decisionSet) ([]span, error) {
 	// A single contiguous, canonical packet sequence is unique by
 	// construction. Mixed flights and restarts still require an exact set.
 	if b.Protected && (len(spans) != 1 || spans[0].Last-spans[0].First+1 != uint64(b.Count)) {
-		seen := make(map[string]struct{}, len(ids))
-		for _, id := range ids {
+		seen := make(map[string]int, len(ids))
+		for i, id := range ids {
 			if _, ok := seen[id]; ok {
 				return nil, errRow
 			}
-			seen[id] = struct{}{}
+			seen[id] = i
+		}
+		if decisions.vpp == b.Count {
+			decisions.vppRows = seen
 		}
 	}
 	return spans, nil
@@ -130,11 +134,26 @@ func collectSpans(b Bulk, decisions *decisionSet) ([]span, error) {
 // A successful HTTP INSERT alone is not sufficient to release the FIFO.
 // A retry uses the same frozen blocks, even when only the SELECT timed out.
 func (c *ClickHouse) InsertParallel(ctx context.Context, b Bulk) error {
+	return c.insertParallel(ctx, b, nil)
+}
+
+// InsertJournal returns the digest of the exact WAL flight confirmed by
+// ClickHouse. The caller cannot supply a digest or reuse one after a split.
+func (c *ClickHouse) InsertJournal(ctx context.Context, b Bulk) ([32]byte, error) {
+	var digest [32]byte
+	if !b.Protected {
+		return digest, errRow
+	}
+	err := c.insertParallel(ctx, b, &digest)
+	return digest, err
+}
+
+func (c *ClickHouse) insertParallel(ctx context.Context, b Bulk, journal *[32]byte) error {
 	if b.Replay && !b.Protected {
 		return errRow
 	}
 	start := time.Now()
-	var decisions decisionSet
+	decisions := decisionSet{economy: b.Mode == Economy}
 	spans, err := collectSpans(b, &decisions)
 	if err != nil {
 		return err
@@ -151,27 +170,59 @@ func (c *ClickHouse) InsertParallel(ctx context.Context, b Bulk) error {
 
 	if w.pending == nil || *w.pending != key {
 		send := b
-		w.pendingReplay = b.Replay || b.Protected && w.uncertain != nil && *w.uncertain == key
-		w.pendingParts, w.pendingResent = 0, 0
-		if w.pendingReplay {
+		retry := b.Protected && w.uncertain != nil && *w.uncertain == key
+		replay := b.Replay || retry
+		// An INSERT with a lost response may still be running when the
+		// recovery SELECT returns. Keep its exact block layout, even if the
+		// delivery mode changed while we were waiting for that SELECT.
+		var previousParts int
+		if retry && (!w.pendingReplay || w.pendingResent == b.Count) {
+			previousParts = w.pendingParts
+		}
+		if replay {
 			send, err = c.missingRows(ctx, b)
 			if err != nil {
 				return err
 			}
+			if send.Count == b.Count && !bytes.Equal(send.Body, b.Body) {
+				return errRow
+			}
 			w.confirmed = nil
+		}
+		// Do not discard the prior layout on a failed recovery SELECT.
+		w.pendingReplay, w.pendingParts, w.pendingResent = replay, 0, 0
+		if replay {
 			w.pendingResent = send.Count
 		}
 		if send.Count > 0 {
+			full := send.Count == b.Count
+			send.Mode = b.Mode
 			w.pendingParts = c.insertWidth(send)
+			// Economy sends parts sequentially. A single Native block for
+			// a complete, size-bounded VPP flight avoids extra parts, merges
+			// and a second pass over every byte for per-part retry tokens.
+			// Recovery still reads the actual missing set before resending.
+			if b.Protected && full && c.native != nil && decisions.vpp == b.Count &&
+				(previousParts == 1 || previousParts == 0 && b.Mode == Economy) {
+				w.pendingParts = 1
+			}
 			// Even a lost first INSERT response requires a read before retry.
 			if b.Protected {
 				w.uncertain = &key
 			}
 			var offsets []int
-			if !w.pendingReplay {
+			if full {
 				offsets = decisions.offsets
 			}
-			if err = c.insertIndexed(ctx, send, offsets); err != nil {
+			// A single complete flight has the same deduplication token
+			// as the eventual ACK. Each split or partial replay must hash
+			// its own actual INSERT body.
+			if b.Protected && full && w.pendingParts == 1 {
+				err = c.insertHashedBulk(ctx, send, key)
+			} else {
+				err = c.insertIndexed(ctx, send, offsets)
+			}
+			if err != nil {
 				return err
 			}
 		}
@@ -206,6 +257,12 @@ func (c *ClickHouse) InsertParallel(ctx context.Context, b Bulk) error {
 			if err != nil {
 				return err
 			}
+		} else if b.Protected && c.native != nil && decisions.vpp == b.Count && b.Count >= 512 {
+			receipt.Checks++
+			matched, err = c.vppReceipt(ctx, &decisions)
+			if err != nil {
+				return err
+			}
 		}
 		if !matched {
 			var checks int
@@ -223,8 +280,11 @@ func (c *ClickHouse) InsertParallel(ctx context.Context, b Bulk) error {
 	receipt.At = time.Now().UnixMilli()
 	receipt.DurationMS = time.Since(start).Milliseconds()
 	w.pending = nil
-	if len(spans) > 0 {
+	if len(spans) > 0 || decisions.vpp > 0 {
 		c.receipt.Store(&receipt)
+	}
+	if journal != nil {
+		*journal = key
 	}
 	return nil
 }

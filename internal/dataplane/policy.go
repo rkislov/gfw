@@ -14,11 +14,11 @@ const deny = "deny src " + any4 + " dst " + any4
 // Compile is all-or-nothing. The separate transit policy has exactly two
 // ports, default drop and no implicit Linux INPUT/OUTPUT policy.
 func Compile(c Config) (Plan, error) {
-	if c.Engine == "dpdk-inline" {
+	if c.Engine == "dpdk-inline" || c.Engine == afInline {
 		return c.fabricPlan()
 	}
 	if c.Inline != nil {
-		return Plan{}, fmt.Errorf("выходные ACL требуют dpdk-inline")
+		return Plan{}, fmt.Errorf("выходные ACL требуют dpdk-inline или af-packet-inline")
 	}
 	p, e := c.ports()
 	if e != nil {

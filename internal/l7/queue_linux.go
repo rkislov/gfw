@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -61,10 +63,16 @@ func configurePending(fd int, queue uint16, pending *[][]byte) error {
 	}
 	// Ask the kernel for ingress timestamps while strict auditing is
 	// active. Some drivers do not supply one. Never synthesize a join key.
-	if queue == AuditQueue {
+	audit := queue >= AuditQueue && queue < AuditQueue+traffic.MaxPacketLanes
+	if audit {
 		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_TIMESTAMPNS, 1)
 	}
-	if queue != AuditQueue || unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, 32<<20) != nil {
+	depth := uint32(4096)
+	if audit {
+		depth = auditQueueDepth()
+	}
+	rcv := max(32<<20, int(depth)*2048)
+	if !audit || unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, rcv) != nil {
 		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, 4<<20)
 	}
 	timeout := unix.NsecToTimeval(int64(2 * time.Second))
@@ -73,7 +81,7 @@ func configurePending(fd int, queue uint16, pending *[][]byte) error {
 	}
 	b := attr(message(configMsg), 1, []byte{1, 0, 0, 0}) // BIND
 	b = attr(b, 2, []byte{0, 0, 255, 255, 2})            // COPY_PACKET
-	b = attr(b, 3, network.AppendUint32(nil, 4096))
+	b = attr(b, 3, network.AppendUint32(nil, depth))
 	b = attr(b, 4, network.AppendUint32(nil, 2)) // mask, flags: NFQA_CFG_F_CONNTRACK
 	b = attr(b, 5, network.AppendUint32(nil, 2))
 	network.PutUint16(b[18:], queue)
@@ -117,23 +125,49 @@ func verdict(fd int, id uint32, pass bool, marks ...uint32) error {
 	return verdictQueue(fd, Queue, id, pass, marks...)
 }
 func verdictQueue(fd int, queue uint16, id uint32, pass bool, marks ...uint32) error {
-	var body [8]byte
-	if pass {
-		body[3] = 1
-	}
-	network.PutUint32(body[4:], id)
 	var buf [40]byte
-	msg := buf[:20]
+	var mark uint32
+	if len(marks) > 0 {
+		mark = marks[0]
+	}
+	return sendVerdicts(fd, appendVerdict(buf[:0], queue, id, pass, mark))
+}
+
+// Every message carries its own ID, action and optional routing mark.
+// A batch verdict would apply decisions to unrelated, still-pending flows.
+func appendVerdict(out []byte, queue uint16, id uint32, pass bool, mark uint32) []byte {
+	size := 32
+	if pass && mark != 0 {
+		size += 8
+	}
+	msg := out[len(out) : len(out)+size]
+	clear(msg)
+	native.PutUint32(msg, uint32(size))
 	native.PutUint16(msg[4:], verdictMsg)
 	native.PutUint16(msg[6:], unix.NLM_F_REQUEST)
+	native.PutUint32(msg[8:], id)
 	network.PutUint16(msg[18:], queue)
-	msg = attr(msg, 2, body[:])
-	if pass && len(marks) > 0 && marks[0] != 0 {
-		var mark [4]byte
-		network.PutUint32(mark[:], marks[0])
-		msg = attr(msg, 3, mark[:])
+	native.PutUint16(msg[20:], 12)
+	native.PutUint16(msg[22:], 2)
+	if pass {
+		network.PutUint32(msg[24:], 1)
 	}
-	return send(fd, msg)
+	network.PutUint32(msg[28:], id)
+	if size > 32 {
+		native.PutUint16(msg[32:], 8)
+		native.PutUint16(msg[34:], 3)
+		network.PutUint32(msg[36:], mark)
+	}
+	return out[:len(out)+size]
+}
+
+func sendVerdicts(fd int, messages []byte) error {
+	for {
+		err := unix.Sendto(fd, messages, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK})
+		if err != unix.EINTR {
+			return err
+		}
+	}
 }
 
 func attributes(data []byte) (a [24][]byte) {
@@ -156,6 +190,7 @@ func attributes(data []byte) (a [24][]byte) {
 type frame struct {
 	reply  bool
 	marked bool
+	hasID  bool
 	id     uint32
 	label  uint64
 	buf    *[2048]byte
@@ -164,13 +199,18 @@ type frame struct {
 }
 
 func decode(c *traffic.Collector, b []byte) (f frame, ok bool) {
-	if len(b) < 20 || native.Uint16(b[4:]) != packetMsg {
+	if len(b) < 20 || native.Uint16(b[4:]) != packetMsg || network.Uint16(b[18:]) != Queue {
 		return
 	}
-	a := attributes(b[20:])
-	if len(a[1]) < 4 {
+	n := native.Uint32(b)
+	if n < 20 || n > uint32(len(b)) {
 		return
 	}
+	a := attributes(b[20:n])
+	if len(a[1]) < 7 { // NFQA_PACKET_HDR: id, hardware protocol, hook
+		return
+	}
+	f.hasID = true // zero is a valid packet ID after rollover
 	f.id = network.Uint32(a[1])
 	f.packet = a[10]
 	f.marked = len(a[3]) == 4 && network.Uint32(a[3]) != 0
@@ -192,4 +232,12 @@ func decode(c *traffic.Collector, b []byte) (f frame, ok bool) {
 		f.event.Out = network.Uint32(a[6])
 	}
 	return
+}
+
+func auditQueueDepth() uint32 {
+	n, err := strconv.ParseUint(os.Getenv("GFW_AUDIT_QUEUE_DEPTH"), 10, 32)
+	if err != nil || n < 4096 || n > 131072 {
+		return 4096
+	}
+	return uint32(n)
 }

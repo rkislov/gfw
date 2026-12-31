@@ -103,3 +103,16 @@ func TestInspectionTransaction(t *testing.T) {
 		t.Fatal("listener leak", sensor.profiles)
 	}
 }
+
+func TestIPSWorkerSnapshot(t *testing.T) {
+	t.Setenv("GFW_IPS_WORKERS", "4")
+	c := ids.Config{Enabled: true, Mode: "ips", Interfaces: []string{"eth0"}, FailurePolicy: "closed"}
+	rules := ipsSnapshot(c).Rules
+	if !strings.Contains(rules, "counter queue to symhash mod 4 offset 44016") || strings.Count(rules, "queue to symhash mod 4 offset 44000") != 2 || strings.Contains(rules, "bypass") {
+		t.Fatal(rules)
+	}
+	c.FailurePolicy = "open"
+	if !strings.Contains(ipsSnapshot(c).Rules, "queue num 44016-44019 bypass") {
+		t.Fatal("missing explicit fail-open policy")
+	}
+}

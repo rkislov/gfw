@@ -67,7 +67,7 @@ func splitAuditTable(table string) (auditLayout, bool) {
 		outline.WriteByte('\n')
 	}
 	a.skeleton = outline.String()
-	return a, name == "" && len(a.bodies["packet_audit"]) == 1 && a.bodies["packet_audit"][0] == "counter queue to 43150"
+	return a, name == "" && len(a.bodies["packet_audit"]) == 1 && queueWidth(a.bodies["packet_audit"][0]) > 0
 }
 
 func auditRuleUpdate(from, to string) (string, bool) {
@@ -136,6 +136,9 @@ func (m *Manager) updateAuditRules(to Snapshot, check bool) (bool, error) {
 }
 
 func (m *Manager) checkFirewall(s Snapshot) error {
+	if err := m.checkAuditWidth(s); err != nil {
+		return err
+	}
 	if handled, err := m.updateAuditRules(s, true); handled {
 		return err
 	}

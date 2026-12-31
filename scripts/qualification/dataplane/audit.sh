@@ -108,7 +108,7 @@ dump_failure(){
  nft list chain inet gfw sdwan_learn || true
  nft list table inet gfw |grep -A6 "set sdwan_" || true
  grep "sdwan" /tmp/lab.nft || true
- nft list table inet lab_ips || true
+ nft list table inet gfw_ips || true
  ip -n wan -s link show eth0 || true
  ip -n lan -s link show eth0 || true
  grep -Ei 'drop|reject|blocked' /tmp/ips/stats.log|tail -10 || true
@@ -131,12 +131,18 @@ test -S /tmp/audit.sock || { tail /tmp/vpp.log;exit 1; }
 while read -r -a command; do
  result=$(ctl "${command[@]}")
  if [ -n "$result" ]; then echo "$result";fi
- if [ "${command[0]}" = gfw ];then
+ if [ "${command[*]}" = "gfw packet-buffers" ];then
+   test "$(echo "$result"|tr -d '\r')" = "GFW AF_PACKET buffers ready"
+ elif [ "${command[*]}" = "gfw packet-idle on" ];then
+   test "$(echo "$result"|tr -d '\r')" = "GFW AF_PACKET idle on"
+   touch /tmp/packet-idle-enabled
+ elif [ "${command[0]}" = gfw ];then
    test "$(echo "$result"|tr -d '\r')" = "GFW audit enabled"
    touch /tmp/attached
  fi
 done </tmp/vpp.cli
 test -f /tmp/attached
+if [ "${GFW_LAB_AF_IDLE:-0}" = 1 ];then test -f /tmp/packet-idle-enabled;fi
 if [ "${GFW_PRIVATE_TICKETS:-0}" = 1 ];then
  ctl gfw test-tickets fixed-veth | tr -d '\r' | grep -Fx "GFW private tickets"
 fi
@@ -161,7 +167,13 @@ echo 'VPP startup counters'
 ctl show errors
 
 fi
-read -r queue filequeue </tmp/ready
+read -r queue filequeue workers </tmp/ready
+ips_args=()
+ioc_args=()
+for ((i=0;i<workers;i++)); do
+ ips_args+=(-q "$((queue+i))")
+ ioc_args+=(-q "$((filequeue+i))")
+done
 echo 'drop udp any any -> any 9002 (msg:"GFW audit marker"; content:"audit-deny"; sid:1002001; rev:1;)' >/tmp/test.rules
 mkdir /tmp/ips /tmp/ioc
 opts=()
@@ -173,23 +185,40 @@ if [ -f /lab/all.rules.gz ];then
  for name in test local;do cat /tmp/et.rules >>"/tmp/$name.rules"; done
  opts=(--set threading.detect-thread-ratio=0.25)
 fi
+if ((workers>1)) || [[ -n "${GFW_IPS_CPUS:-}" ]];then opts+=(--runmode workers --set max-pending-packets=4096);fi
+if [[ -n "${GFW_IPS_CPUS:-}" ]];then
+ ips_args+=(--include /tmp/ips-cpu.yaml)
+ ioc_args+=(--include /tmp/ioc-cpu.yaml)
+fi
 cd /tmp
-suricata "${opts[@]}" -c /etc/suricata/suricata.yaml -q "$filequeue" -S /tmp/local.rules -l /tmp/ioc >/tmp/ioc.log 2>&1 & ioc=$!
+suricata "${opts[@]}" -c /etc/suricata/suricata.yaml "${ioc_args[@]}" -S /tmp/local.rules -l /tmp/ioc >/tmp/ioc.log 2>&1 & ioc=$!
 for i in {1..1800};do grep -qw "$filequeue" /proc/net/netfilter/nfnetlink_queue && break;kill -0 "$ioc";sleep .05;done
 grep -qw "$filequeue" /proc/net/netfilter/nfnetlink_queue
-suricata "${opts[@]}" -c /etc/suricata/suricata.yaml -q "$queue" -S /tmp/test.rules -l /tmp/ips >/tmp/ips.log 2>&1 & ips=$!
+suricata "${opts[@]}" -c /etc/suricata/suricata.yaml "${ips_args[@]}" -S /tmp/test.rules -l /tmp/ips >/tmp/ips.log 2>&1 & ips=$!
 for i in {1..1800};do grep -qw "$queue" /proc/net/netfilter/nfnetlink_queue && break;kill -0 "$ips";sleep .05;done
 grep -qw "$queue" /proc/net/netfilter/nfnetlink_queue
 if [ -f /lab/all.rules.gz ];then
  for log in /tmp/ips/suricata.log /tmp/ioc/suricata.log;do
-  for n in {1..1200};do grep -q 'Engine started' "$log" && break; sleep .1;done
-  grep -q 'Engine started' "$log"
-  grep -F " $((total+1)) rules successfully loaded, 0 rules failed, 0 rules skipped" "$log"
+  for n in {1..1200};do grep -qi 'engine started' "$log" "${log%/suricata.log}.log" && break; sleep .1;done
+  grep -qi 'engine started' "$log" "${log%/suricata.log}.log"
+  grep -E " $((total+1)) rules successfully loaded, 0 rules failed, 0( rules skipped)?$" "$log"
  done
+fi
+for ((i=0;i<workers;i++));do
+ for base in "$queue" "$filequeue";do
+  awk -v q="$((base+i))" '$1==q{seen=1} END{exit !seen}' /proc/net/netfilter/nfnetlink_queue
+ done
+done
+if [[ -n "${GFW_IPS_CPUS:-}" ]];then
+ for pid in "$ips" "$ioc"; do
+  awk '/^Name:/{name=$2} /^Cpus_allowed_list:/ && name ~ /^W-NFQ/{print "worker",name,"cpu",$2}' /proc/"$pid"/task/*/status
+ done
+ GFW_LAB_IPS_PID="$ips" GFW_LAB_IOC_PID="$ioc" /lab/audit.test -test.run '^TestWorkerAffinity$' -test.v
 fi
 ip route add 198.51.100.0/24 dev wan0 table 125
 ip rule add pref 125 fwmark "$(cat /tmp/sdwan.mark)" table 125
 nft -f /tmp/lab.nft
+if [[ "${GFW_LAB_SOURCE_BUFFER:-0}" == 1 ]]; then source /lab/ingress-buffer.sh;fi
 if [ -n "${GFW_ACL_SIZE:-}" ];then
  # A set at the receiver observes exactly which ports actually arrived,
  # without ICMP responses or userspace capture buffer loss.
@@ -204,13 +233,22 @@ SINK
  if [ "$1" != linux ];then
   if [ "$GFW_MODULE_ACL" = 1 ];then
    mkdir -p /run/gfw-fast
+   extra=0
+   if [ "${GFW_LAB_VPP_L7:-0}" = 1 ];then extra=1;fi
    for side in wan lan;do
     cp /tmp/policy-$side /run/gfw-fast/
     total=4; if [ "$side" = wan ]; then total=$((GFW_ACL_SIZE+3));fi
+    total=$((total+extra))
     ctl gfw policy "$side" | tr -d '\r' | grep -Fx "GFW policy $side $total"
    done
    ctl show gfw audit images | tr -d '\r' | grep -Fx "GFW images wan $(sha256sum /tmp/policy-wan | cut -d' ' -f1) lan $(sha256sum /tmp/policy-lan | cut -d' ' -f1)"
-   ctl show gfw audit | tr -d '\r' | grep -Fx "GFW audit wan $((GFW_ACL_SIZE+3)) lan 4"
+   ctl show gfw audit | tr -d '\r' | grep -Fx "GFW audit wan $((GFW_ACL_SIZE+3+extra)) lan $((4+extra))"
+   if [ "$extra" = 1 ];then
+    cp /tmp/policy-l7 /run/gfw-fast/
+    signature="GFW L7 $(sha256sum /tmp/policy-l7 | cut -d' ' -f1)"
+    ctl gfw l7-load | tr -d '\r' | grep -Fx "$signature"
+    ctl show gfw l7 | tr -d '\r' | grep -Fx "$signature"
+   fi
   else
   index=0
   for side in wan lan;do
@@ -270,12 +308,16 @@ ip netns exec wan python3 -I -u /lab/audit.py server & server=$!
 for i in {1..50};do [ ! -f /tmp/listening ] || break;sleep .05;done
 ip netns exec lan python3 -I -u /lab/audit.py client
 wait "$server"
+if [ "${GFW_LAB_VPP_L7:-0}" = 1 ];then
+ python3 -I -u /lab/audit.py native
+ ctl show gfw l7 waits | tr -d '\r' | grep -Ex 'GFW L7 waits [0-9]+ timeouts 0'
+fi
 if [ "$1" != linux ];then
  kill -0 "$vpp"
  echo 'VPP workload counters'
  ctl show errors |tee /tmp/vpp.errors
- if grep -Eq '^[[:space:]]*[1-9][0-9]*[[:space:]].*(no free tx slots|GFW audit unavailable)' /tmp/vpp.errors;then
-  echo 'VPP lost packets before delivery or audit' >&2
+ if grep -Eq '^[[:space:]]*[1-9][0-9]*[[:space:]].*(no free tx slots|tx sendto|tx ring overrun|tx frame not ready|GFW audit unavailable|GFW L7 failure)' /tmp/vpp.errors;then
+  echo 'VPP delivery or audit error' >&2
   exit 1
  fi
  ctl show interface |tee /tmp/vpp.work
@@ -302,7 +344,33 @@ fi
 # response can otherwise keep retransmitting after the measurement window.
 ip -n lan link set eth0 down
 ip -n wan link set eth0 down
+if [ "${GFW_LAB_AF_IDLE:-0}" = 1 ];then
+ # Compare idle CPU after a real burst, when cumulative counters are nonzero.
+ # CPU quotas and guest scheduling differ. Report measurements, never treat
+ # them as a replacement for the independent traffic checks below.
+ for mode in on off off on;do
+  ctl gfw packet-idle "$mode" | tr -d '\r' | grep -Fx "GFW AF_PACKET idle $mode"
+  python3 -I - "$vpp" "$mode" <<'PYTHON'
+import os, sys, time
+from pathlib import Path
+def ticks():
+    fields = Path("/proc", sys.argv[1], "stat").read_text().rsplit(")", 1)[1].split()
+    return int(fields[11]) + int(fields[12])
+time.sleep(.4)
+start, before = time.monotonic(), ticks()
+time.sleep(3)
+cores = (ticks() - before) / os.sysconf("SC_CLK_TCK") / (time.monotonic() - start)
+print("VPP idle", sys.argv[2], "CPU", round(cores, 3))
+PYTHON
+ done
+fi
 kill -0 "$ips"
+if [[ "${GFW_LAB_SOURCE_BUFFER:-0}" == 1 ]];then
+ for side in lan wan;do
+  ip netns exec "$side" tc -s qdisc show dev eth0 | tee "/tmp/$side.stats"
+  grep -q '(dropped 0,' "/tmp/$side.stats"
+ done
+fi
 
 
 grep -q '1002001' /tmp/ips/fast.log

@@ -344,7 +344,8 @@ func (s *Server) serviceChecks(ctx context.Context, c monitor.Config, siem store
 		snapshot.lastWrite = m.lastWrite
 		snapshot.ackFailures = m.ackFailures
 		snapshot.clickhouse = m.config.URL != ""
-		ok := m.lastError == "" && m.initialized
+		issue := m.deliveryIssueLocked()
+		ok := issue == "" && m.initialized
 		msg := "Экспорт работает"
 		if strings.HasPrefix(m.lastError, ackError) {
 			msg = m.lastError

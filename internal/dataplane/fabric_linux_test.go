@@ -238,3 +238,53 @@ func TestReturnGuardWithTranslation(t *testing.T) {
 		}
 	}
 }
+
+func TestAFPacketRX(t *testing.T) {
+	raw := "Thread 1 (vpp_wk_0):\n node af-packet-input:\n host-lanf queue 0 (interrupt)\n host-wanp queue 0 (interrupt)\nThread 2 (vpp_wk_1):\n host-lanp queue 0 (interrupt)\n host-wanf queue 0 (interrupt)\n"
+	check := func(s string) error { return verifyRX(s, 2, 2, false, true, false) }
+	poll := strings.ReplaceAll(raw, "interrupt", "polling")
+	if verifyRX(poll, 2, 2, false, true, true) != nil || verifyRX(raw, 2, 2, false, true, true) == nil || check(poll) == nil {
+		t.Fatal("idle mode needs a poll on every wake")
+	}
+	if err := check(raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{raw + "host-lanp queue 0 (interrupt)\n", strings.Replace(raw, "wanf", "wanp", 1), strings.Replace(raw, "interrupt", "polling", 1), strings.Replace(raw, "queue 0", "queue 1", 1), strings.Replace(raw, "Thread 2", "Thread 3", 1)} {
+		if check(bad) == nil {
+			t.Fatal(bad)
+		}
+	}
+	if !validEdge("", "driver: virtio_net\nversion: 1") || !validEdge("macvlan", "driver: macvlan\n") || validEdge("veth", "driver: veth\n") || validEdge("", "driver: ixgbe\n") {
+		t.Fatal("edge detection")
+	}
+}
+
+func TestStrictHookLanes(t *testing.T) {
+	raw := `{"nftables":[{"chain":{"name":"packet_audit","type":"filter","hook":"forward","prio":-5,"policy":"drop"}},{"rule":{"chain":"packet_audit","expr":[{"counter":{}},{"queue":{"num":{"symhash":{"mod":4,"offset":43150}}}}]}}]}`
+	if !strictHookCount([]byte(raw), 4) {
+		t.Fatal(raw)
+	}
+	for _, n := range []int{0, 1, 2, 3, 5} {
+		if strictHookCount([]byte(raw), n) {
+			t.Fatal(n)
+		}
+	}
+	for _, bad := range []string{strings.Replace(raw, "43150", "43151", 1), strings.Replace(raw, "symhash", "jhash", 1), strings.Replace(raw, `"num":`, `"flags":["bypass"],"num":`, 1), strings.Replace(raw, "drop", "accept", 1)} {
+		if strictHookCount([]byte(bad), 4) {
+			t.Fatal(bad)
+		}
+	}
+}
+
+func TestStrictDoubleQueues(t *testing.T) {
+	raw := []byte(`{"nftables":[{"chain":{"name":"packet_audit","type":"filter","hook":"forward","prio":-5,"policy":"drop"}},{"rule":{"chain":"packet_audit","expr":[{"counter":{}},{"queue":{"num":{"symhash":{"mod":8,"offset":43150}}}}]}}]}`)
+	t.Setenv("GFW_AUDIT_CPUS", "4,5,6,7")
+	t.Setenv("GFW_AUDIT_QUEUES_PER_CPU", "1")
+	if strictHook(raw) {
+		t.Fatal("accepted queues without listeners")
+	}
+	t.Setenv("GFW_AUDIT_QUEUES_PER_CPU", "2")
+	if !strictHook(raw) {
+		t.Fatal("rejected matching queue topology")
+	}
+}

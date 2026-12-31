@@ -151,7 +151,7 @@ func (s *downloadService) scan(ctx context.Context, r *Runtime, c Config, d Down
 }
 
 func (r *Runtime) startDownload(ctx context.Context, c Config) (*downloadWorker, error) {
-	dir, err := r.stageOutput(c, true)
+	dir, err := r.stageOutput(c, true, nil)
 	if err != nil {
 		return nil, err
 	}

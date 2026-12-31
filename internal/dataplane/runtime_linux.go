@@ -54,12 +54,19 @@ func checkLinks(ctx context.Context, c Config) error {
 		if e := checkReturnMode(ctx, c.Inline.ReturnOnly); e != nil {
 			return e
 		}
+		if c.Inline.RequireIPS {
+			if err := checkIPSReady(ctx); err != nil {
+				return err
+			}
+		}
 		if e := fabricGuard(ctx); e != nil {
 			return e
 		}
 	}
 	var names []string
-	if c.Inline != nil || c.Engine == "af-xdp" || c.Engine == "af-packet" {
+	if c.Engine == afInline {
+		names = append(names, afNames[:]...)
+	} else if c.Inline != nil || c.Engine == "af-xdp" || c.Engine == "af-packet" {
 		names = append(names, "fast0", "fast1")
 	}
 	if c.Mirror {
@@ -68,11 +75,13 @@ func checkLinks(ctx context.Context, c Config) error {
 	for _, name := range names {
 		b, e := exec.CommandContext(ctx, "/usr/sbin/ip", "-n", Namespace, "-j", "-d", "address", "show", "dev", name).Output()
 		var links []struct {
-			Index int `json:"ifindex"`
-			Peer  int `json:"link_index"`
-			Link  string
-			NetNS *int `json:"link_netnsid"`
-			Info  struct {
+			MTU     int `json:"mtu"`
+			Index   int `json:"ifindex"`
+			Peer    int `json:"link_index"`
+			Address string
+			Link    string
+			NetNS   *int `json:"link_netnsid"`
+			Info    struct {
 				Kind string `json:"info_kind"`
 			} `json:"linkinfo"`
 			Flags     []string
@@ -86,11 +95,28 @@ func checkLinks(ctx context.Context, c Config) error {
 		if c.Inline != nil {
 			peer := map[string]string{"fast0": "lan0", "fast1": "wan0"}[name]
 			l := links[0]
+			if c.Engine == afInline {
+				if l.MTU != 1500 {
+					return fmt.Errorf("для %s нужен MTU 1500", name)
+				}
+				peer = map[string]string{"lanf": "lan0", "wanf": "wan0"}[name]
+				if peer == "" {
+					mac, err := os.ReadFile("/sys/class/net/" + strings.TrimSuffix(name, "p") + "0/address")
+					if err != nil || l.Address == "" || !strings.EqualFold(l.Address, strings.TrimSpace(string(mac))) {
+						return fmt.Errorf("MAC %s должен совпадать с MAC соответствующего интерфейса Linux", name)
+					}
+					// Only explicitly prepared, unnumbered edge devices in gfw-fast.
+					data, err := exec.CommandContext(ctx, "/usr/sbin/ip", "netns", "exec", Namespace, "ethtool", "-i", name).Output()
+					if err != nil || !validEdge(l.Info.Kind, string(data)) {
+						return fmt.Errorf("нужен выделенный virtio_net или macvlan %s", name)
+					}
+				}
+			}
 			read := func(field string) string {
 				b, _ := os.ReadFile("/sys/class/net/" + peer + "/" + field)
 				return strings.TrimSpace(string(b))
 			}
-			if l.Info.Kind != "veth" || l.NetNS == nil || l.Peer <= 0 || l.Index <= 0 || fmt.Sprint(l.Peer) != read("ifindex") || fmt.Sprint(l.Index) != read("iflink") || read("mtu") != "1500" {
+			if peer != "" && (l.Info.Kind != "veth" || l.NetNS == nil || l.Peer <= 0 || l.Index <= 0 || fmt.Sprint(l.Peer) != read("ifindex") || fmt.Sprint(l.Index) != read("iflink") || read("mtu") != "1500") {
 				return fmt.Errorf("нужна отдельная пара veth %s ↔ %s с MTU 1500", peer, name)
 			}
 		}
@@ -191,12 +217,28 @@ func run(ctx context.Context, c Config, p Plan, monitor func(context.Context) er
 			return e
 		}
 		if c.Inline != nil && i < len(p.Interfaces) {
-			if out != fmt.Sprintf("host-fast%d", i) {
-				return fmt.Errorf("не подтверждён интерфейс host-fast%d: %.120s", i, out)
+			want := fmt.Sprintf("host-fast%d", i)
+			if c.Engine == afInline {
+				want = "host-" + afNames[i]
+			}
+			if out != want {
+				return fmt.Errorf("не подтверждён интерфейс %s: %.120s", want, out)
 			}
 			continue
 		}
-		if c.Inline != nil && line == "gfw audit gfw1 gfw0" {
+		if c.Engine == afInline && line == "gfw packet-idle on" {
+			if out != "GFW AF_PACKET idle on" {
+				return fmt.Errorf("VPP не подтвердил режим простоя AF_PACKET: %.160s", out)
+			}
+			continue
+		}
+		if c.Engine == afInline && line == "gfw packet-buffers" {
+			if out != "GFW AF_PACKET buffers ready" {
+				return fmt.Errorf("не подтверждены буферы отправки AF_PACKET: %.160s", out)
+			}
+			continue
+		}
+		if c.Inline != nil && line == "gfw audit "+p.Ports[1]+" "+p.Ports[0] {
 			if out != "GFW audit enabled" {
 				return fmt.Errorf("не подтверждён выходной аудит VPP")
 			}
@@ -227,4 +269,9 @@ func run(ctx context.Context, c Config, p Plan, monitor func(context.Context) er
 		}
 	}
 	return monitor(ctx)
+}
+
+func validEdge(kind, info string) bool {
+	driver, _, _ := strings.Cut(info, "\n")
+	return kind == "" && driver == "driver: virtio_net" || kind == "macvlan" && driver == "driver: macvlan"
 }

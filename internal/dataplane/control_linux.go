@@ -98,6 +98,7 @@ func Serve(ctx context.Context, c Config, lease func() bool, ttl time.Duration) 
 		start := time.Now().UnixMilli()
 		defer os.Remove(sampleFile)
 		expected := expectedModule(p)
+		var ips ipsReadiness
 		for {
 			select {
 			case <-ctx.Done():
@@ -118,6 +119,11 @@ func Serve(ctx context.Context, c Config, lease func() bool, ttl time.Duration) 
 					if err := checkPlacement(ctx, c); err != nil {
 						return err
 					}
+					if p.RequireIPS {
+						if err := ips.check(ctx); err != nil {
+							return err
+						}
+					}
 					if err := fabricGuard(ctx); err != nil {
 						return err
 					}
@@ -130,13 +136,15 @@ func Serve(ctx context.Context, c Config, lease func() bool, ttl time.Duration) 
 					if e := checkModule(ctx, expected); e != nil {
 						return e
 					}
-					bindings, e := ctl(ctx, "show acl-plugin interface")
-					if e != nil {
-						return e
-					}
-					for _, step := range p.Bindings {
-						if !bound(line, bindings, step) {
-							return fmt.Errorf("потеряна привязка выходной ACL %s", step.Side)
+					if c.Engine != afInline {
+						bindings, e := ctl(ctx, "show acl-plugin interface")
+						if e != nil {
+							return e
+						}
+						for _, step := range p.Bindings {
+							if !bound(line, bindings, step) {
+								return fmt.Errorf("потеряна привязка выходной ACL %s", step.Side)
+							}
 						}
 					}
 				}

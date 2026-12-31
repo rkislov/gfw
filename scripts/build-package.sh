@@ -2,7 +2,7 @@
 set -eu
 cd "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 gfw_arch=${GFW_PACKAGE_ARCH:-$(go env GOARCH)}
-gfw_version=${GFW_PACKAGE_VERSION:-0.22.7-dev.202}
+gfw_version=${GFW_PACKAGE_VERSION:-0.22.7-dev.203}
 gfw_build=${GFW_PACKAGE_RELEASE:-1}
 case "$gfw_build" in ''|0*|*[!0-9]*) echo 'Invalid package release' >&2; exit 1;; esac
 gfw_target=${1:-altp10}
@@ -92,6 +92,10 @@ for integration in dpdk vpp qemu-guest-agent open-vm-tools nut ndpi frr sd-wan; 
         # Ship source, never silently load a node built for a different VPP ABI.
         printf '  - src: ./deploy/vpp/gfw_audit.c\n    dst: /usr/share/gfw/integrations/vpp/gfw_audit.c\n' >> "$gfw_stage/$integration.yaml"
         printf '  - src: ./deploy/vpp/gfw_policy.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_policy.h\n' >> "$gfw_stage/$integration.yaml"
+        printf '  - src: ./deploy/vpp/gfw_l7.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_l7.h\n' >> "$gfw_stage/$integration.yaml"
+        printf '  - src: ./deploy/vpp/gfw_async.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_async.h\n' >> "$gfw_stage/$integration.yaml"
+        printf '  - src: ./deploy/vpp/gfw_memif.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_memif.h\n' >> "$gfw_stage/$integration.yaml"
+        printf '  - src: ./deploy/vpp/gfw_ndpi.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_ndpi.h\n' >> "$gfw_stage/$integration.yaml"
     fi
     if [ "$integration" = sd-wan ]; then
         printf '  - src: ./deploy/integrations/sd-wan.json\n    dst: /usr/share/gfw/integrations/sd-wan/profiles.json\n' >> "$gfw_stage/$integration.yaml"

@@ -27,6 +27,8 @@ type Event struct {
 	Application          string  `json:"application,omitempty"`
 	Category             string  `json:"category,omitempty"`
 	Group                string  `json:"group,omitempty"`
+	L7Action             string  `json:"l7_action,omitempty"`
+	L7Ordinal            *uint8  `json:"l7_ordinal,omitempty"`
 	FlowID               string  `json:"flow_id"`
 	Zone                 uint16  `json:"zone"`
 	SourceCountry        string  `json:"src_country,omitempty"`
@@ -63,6 +65,12 @@ type WorkerDepth struct {
 	Bytes int64 `json:"bytes"`
 }
 type Status struct {
+	Async               *AsyncStats         `json:"async,omitempty"`
+	Journals            []JournalStatus     `json:"journals,omitempty"`
+	QueueMode           string              `json:"queue_mode"`
+	FlightRows          int                 `json:"flight_rows"`
+	DrainSeconds        *int64              `json:"drain_seconds,omitempty"`
+	L7Received          uint64              `json:"l7_received"`
 	WorkerQueues        map[int]WorkerDepth `json:"worker_queues,omitempty"`
 	OutageRows          int64               `json:"outage_rows,omitempty"`
 	OutageBytes         int64               `json:"outage_bytes,omitempty"`

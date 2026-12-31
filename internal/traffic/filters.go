@@ -24,6 +24,7 @@ var trafficFields = map[string][]string{
 	"user":        {"splitByChar('|',flow_id)[6]"},
 	"application": {"splitByChar('|',flow_id)[3]"}, "category": {"splitByChar('|',flow_id)[4]"},
 	"group": {"splitByChar('|',flow_id)[5]"}, "master": {"splitByChar('|',flow_id)[2]"},
+	"l7_action": {"splitByChar('|',flow_id)[11]"}, "l7_ordinal": {"splitByChar('|',flow_id)[12]"},
 }
 
 // Conntrack's reply tuple runs in reverse. Both sides can change in one flow.
@@ -59,7 +60,14 @@ func searchCondition(field, op, value, key string, params url.Values) (string, e
 		// nor a wall clock alone identifies a retransmission. Require a unique
 		// packet with the same kernel timestamp. No FINAL in the uniqueness test.
 		const signature = "(device,boot,namespace,proto,splitByChar('|',flow_id)[7],splitByChar('|',flow_id)[8])"
-		scope := "at_ms >= {since:Int64} AND startsWith(event_id,substring(" + param + ",1,33))"
+		// Striped packet runs end in 00..08. Their NFLOG and VPP rows
+		// live under the parent run, sharing its first 120 bits. Include
+		// sibling packets in the uniqueness checks, just like CheckLanePath.
+		prefix := "33"
+		if lane, err := strconv.ParseUint(value[30:32], 16, 8); err == nil && lane <= MaxPacketLanes {
+			prefix = "30"
+		}
+		scope := "at_ms >= {since:Int64} AND startsWith(event_id,substring(" + param + ",1," + prefix + "))"
 		// A forwarding decision must also match both endpoints and the
 		// conntrack direction. NAT can rewrite the tuple at another hook.
 		// VPP lacks a Linux timestamp. Expose a candidate only for a unique
@@ -162,7 +170,7 @@ func searchFilters(input, params url.Values) ([]string, error) {
 		return nil, errors.New("Неизвестный способ объединения условий")
 	}
 	// Preserve links from the rule editor and existing API clients.
-	for _, field := range []string{"kind", "user", "application", "category", "group", "ip", "port", "proto", "action", "event_id", "packet_id", "kernel_us", "flow_id", "trace", "device", "nat"} {
+	for _, field := range []string{"kind", "user", "application", "category", "group", "l7_action", "l7_ordinal", "ip", "port", "proto", "action", "event_id", "packet_id", "kernel_us", "flow_id", "trace", "device", "nat"} {
 		if value := input.Get(field); value != "" {
 			if field == "kind" && value != "vpp" && value != "packet" && value != "l7" && value != "flow" && value != "rule" {
 				return nil, errors.New("Неизвестный вид события")

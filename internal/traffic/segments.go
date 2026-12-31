@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"errors"
 	"strconv"
 	"strings"
@@ -31,7 +30,7 @@ type AuditSegment struct {
 
 // Only extend a continuous range. In particular a failed durable write
 // leaves its serial unclaimed, even if the next batch succeeds.
-func saveRange(ctx context.Context, tx *sql.Tx, run string, events []Event) error {
+func saveRange(ctx context.Context, tx walCommit, run string, events []Event) error {
 	if len(events) == 0 || events[0].Kind != "packet" || !runPattern.MatchString(run) {
 		return nil
 	}
@@ -56,8 +55,7 @@ func saveRange(ctx context.Context, tx *sql.Tx, run string, events []Event) erro
 				return errRow
 			}
 		}
-		res, err := tx.ExecContext(ctx, `UPDATE packet_ranges SET hi=?,orig=orig+?,reply=reply+?,earliest=min(earliest,?),latest=max(latest,?),reply_sum=reply_sum+?
- WHERE id=(SELECT max(id) FROM packet_ranges) AND id IN (SELECT id FROM packet_directions WHERE id=packet_ranges.id) AND run=? AND hi=? AND lo>?`, w.Last, w.Original, w.Reply, w.MinMS, w.MaxMS, w.ReplySum, run, first-1, int64(w.Last)-auditSpan)
+		res, err := tx.exec(ctx, walExtend, w.Last, w.Original, w.Reply, w.MinMS, w.MaxMS, w.ReplySum, run, first-1, int64(w.Last)-auditSpan)
 		if err != nil {
 			return err
 		}
@@ -75,7 +73,7 @@ func saveRange(ctx context.Context, tx *sql.Tx, run string, events []Event) erro
 		}
 		var id, lo uint64
 		var bits []byte
-		if err = tx.QueryRowContext(ctx, "SELECT r.id,r.lo,d.bits FROM packet_ranges r LEFT JOIN packet_directions d USING(id) ORDER BY r.id DESC LIMIT 1").Scan(&id, &lo, &bits); err != nil {
+		if err = tx.row(ctx, walReadBits).Scan(&id, &lo, &bits); err != nil {
 			return err
 		}
 		if lo > first || first-lo > auditSpan || uint64(len(bits)) != (first-lo+7)/8 {
@@ -84,7 +82,7 @@ func saveRange(ctx context.Context, tx *sql.Tx, run string, events []Event) erro
 		for i, e := range events[:n] {
 			bits = markDirection(bits, first-lo+uint64(i), e.Direction == "reply")
 		}
-		if _, err = tx.ExecContext(ctx, "INSERT OR REPLACE INTO packet_directions VALUES(?,?)", id, bits); err != nil {
+		if _, err = tx.exec(ctx, walWriteBits, id, bits); err != nil {
 			return err
 		}
 		events = events[n:]
@@ -123,14 +121,30 @@ func (c *Collector) ExportBulk(ctx context.Context) (Bulk, error) {
 	defer c.exportMu.Unlock()
 	var begin, end int64
 	var digest []byte
-	err := c.reader.QueryRowContext(ctx, "SELECT begin_seq,end_seq,(SELECT digest FROM export_digest WHERE id=1) FROM export_flight WHERE id=1").Scan(&begin, &end, &digest)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	var mode string
+	// A buffered signal can be stale. Consume it before the snapshot, never
+	// after it, so that a concurrent commit can always wake the next wait.
+	select {
+	case <-c.dataReady:
+	default:
+	}
+	var pending bool
+	err := c.reader.QueryRowContext(ctx, `SELECT mode,COALESCE(begin_seq,0),COALESCE(end_seq,0),digest,EXISTS(SELECT 1 FROM spool)
+ FROM queue_delivery LEFT JOIN export_flight USING(id) LEFT JOIN export_digest USING(id) WHERE queue_delivery.id=1`).Scan(&mode, &begin, &end, &digest, &pending)
+	if err != nil {
 		return Bulk{}, err
+	}
+	if c.deliverySet != nil {
+		mode = c.deliverySet.mode.Load().(string)
+	}
+	if !pending && end == 0 {
+		return Bulk{Mode: mode}, nil
 	}
 	b, err := c.peekBulk(ctx, BulkSize, end)
 	if err != nil {
 		return Bulk{}, err
 	}
+	b.Mode = mode
 	start := b.Cursor - int64(b.Count) + 1
 	if end != 0 {
 		b.Protected = true

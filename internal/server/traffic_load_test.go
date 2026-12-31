@@ -27,6 +27,16 @@ func TestTrafficLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
+	if mode := os.Getenv("GFW_LAB_QUEUE_MODE"); mode != "" {
+		st, err := c.Status(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = c.SetQueueConfig(t.Context(), traffic.QueueConfig{Limit: st.Capacity, Mode: mode}); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("collector queue mode %s", mode)
+	}
 	m := &agent.Manager{}
 	m.SetTraffic(c)
 	s := etServer(t)

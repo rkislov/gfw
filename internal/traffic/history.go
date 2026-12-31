@@ -25,6 +25,10 @@ type queueHistory struct {
 	points []QueuePoint
 }
 
+// ConfirmedRows counts retired rows across all journals since this collector
+// started. It advances only after the export acknowledgement has committed.
+func (c *Collector) ConfirmedRows() uint64 { return c.confirmed.Load() }
+
 func (c *Collector) History() []QueuePoint {
 	c.history.mu.Lock()
 	defer c.history.mu.Unlock()
@@ -54,10 +58,12 @@ func (c *Collector) recordHistory(ctx context.Context) {
 			continue
 		}
 		now := time.Now()
-		incoming := s.ConntrackReceived + s.NFLOGReceived + s.Audit.Committed + s.Audit.VPPEgress + s.Audit.VPPDenied
+		incoming := s.ConntrackReceived + s.NFLOGReceived + s.L7Received + s.Audit.Committed + s.Audit.VPPEgress + s.Audit.VPPDenied
 		confirmed := c.confirmed.Load()
 		lost := s.Lost + s.Evicted
-		if baseline {
+		// A lane change replaces the set of counters. Comparing cumulative
+		// values from two different sets could turn a restart into a spike.
+		if baseline && s.Audit.Queues == audit.Queues && incoming >= received && confirmed >= acked && lost >= losses {
 			rate := func(n uint64) int64 { return int64(float64(n)/now.Sub(prev).Seconds() + 0.5) }
 			p := QueuePoint{At: now.UnixMilli(), Input: rate(incoming - received), Delivered: rate(confirmed - acked), Depth: int64(s.Queued) + s.Buffered, Losses: int64(lost - losses)}
 			p.Original = rate(s.Audit.Original - audit.Original)

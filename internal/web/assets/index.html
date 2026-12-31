@@ -346,7 +346,7 @@
             <details class="mt-4"><summary>Подготовить профиль</summary>
               <p class="text-sm my-3">Для автономного режима загрузите отдельную политику транзита GFW в формате JSON. Разрешены только поддерживаемые правила IPv4. Пример разрешает ICMP из fast0 в fast1. Проверьте команды и сохраните файл на шлюзе от имени root в /etc/gfw/dataplane.json. Подготовьте порты в пространстве gfw-fast.</p>
               <div class="grid md:grid-cols-3 gap-3">
-                <label>Движок<select id="dp-mode"><option value="af-xdp">AF_XDP</option><option value="af-packet">AF_PACKET</option><option value="dpdk-inline">DPDK · Linux и строгий аудит</option><option value="dpdk">DPDK · VFIO</option><option value="dpdk-null">DPDK · тест без трафика</option></select></label>
+                <label>Движок<select id="dp-mode"><option value="af-xdp">AF_XDP</option><option value="af-packet">AF_PACKET</option><option value="af-packet-inline">VPP · AF_PACKET для virtio со строгим аудитом</option><option value="dpdk-inline">DPDK · Linux и строгий аудит</option><option value="dpdk">DPDK · VFIO</option><option value="dpdk-null">DPDK · тест без трафика</option></select></label>
                 <label>CPU VPP<input id="dp-cpu" type="number" min="0" max="4095" value="0"></label>
                 <label id="dp-pci-box" hidden>Два PCI BDF через пробел<input id="dp-pci" placeholder="0000:01:00.0 0000:02:00.0"></label>
                 <label>Внутренний порт fast0<input id="dp-in" value="192.0.2.1/24"></label>
@@ -366,10 +366,27 @@
               <fieldset hidden id="dp-inline" class="my-3 space-y-2">
                 <legend>Строгий аудит обоих направлений</legend>
                 <p class="text-sm">Основные правила, маршруты и NAT остаются в Linux. Здесь задаются дополнительные выходные ACL после NAT. Пример пропускает только ICMP между двумя тестовыми сетями. Остальной IP-трафик будет заблокирован.</p>
-                <p class="text-sm">До начала пробы нужны два выделенных порта VFIO, пары fast0 ↔ lan0 и fast1 ↔ wan0, резерв CPU панели, обработчик VPP и строгий аудит в МСЭ. Проверка JSON не проверяет оборудование.</p>
+                <p id="dp-af-note" hidden class="text-sm">В gfw-fast нужны выделенные порты lanp и wanp без IP и пары lanf ↔ lan0, wanf ↔ wan0 с MTU 1500. MAC каждого внешнего порта должен совпадать с MAC соответствующего lan0 или wan0. Нужны строгий аудит Linux, обновлённый модуль gfw_audit, net.core.wmem_max от 4194304 и от 1 до 4 рабочих CPU. Сохраните отдельный CPU и интерфейс для управления.</p>
+                <details id="dp-l7-help" hidden class="text-sm">
+                  <summary>Как добавить проверку L7 в VPP</summary>
+                  <p>В выходном правиле TCP или UDP с действием accept добавьте поле <code>l7</code>. Пример записывает DNS в журнал. Замените log на drop в нужной группе для блокировки.</p>
+                  <pre class="overflow-x-auto">"l7": {
+  "unknown": "log",
+  "groups": [{"name": "DNS", "apps": ["DNS"], "action": "log"}]
+}</pre>
+                  <p>Порядок групп важен. Укажите настройки для каждого направления. При NAT адреса проверяются после преобразования. Для запуска требуется nDPI 4.2.</p>
+                </details>
+                <p id="dp-vfio-note" class="text-sm">До начала пробы нужны два выделенных порта VFIO, пары fast0 ↔ lan0 и fast1 ↔ wan0, резерв CPU панели, обработчик VPP и строгий аудит в МСЭ. Проверка JSON не проверяет оборудование.</p>
                 <div class="grid md:grid-cols-3 gap-3">
                   <div><button type="button" class="control" id="dp-auto">Подобрать CPU, очереди и RSS</button><small class="block" id="dp-auto-info">Для двух выделенных портов VFIO на одном узле NUMA.</small></div>
                   <label>Рабочие CPU VPP через пробел<input id="dp-workers" value="2 3"></label>
+                  <label hidden>Кадров RX на внешний порт<select id="dp-af-rx"><option>8192</option><option>16384</option><option>32768</option><option>65536</option></select></label>
+                  <label hidden><input id="dp-af-idle" type="checkbox" aria-describedby="dp-af-idle-help"> Снижать загрузку CPU в простое
+                    <small id="dp-af-idle-help" class="block">После простоя первый пакет может пройти с задержкой.</small>
+                  </label>
+                  <label hidden><input id="dp-require-ips" type="checkbox" aria-describedby="dp-require-ips-help"> Требовать готовность IPS
+                    <small id="dp-require-ips-help" class="block">Без цепочки IPS и слушателей активных очередей транзит VPP остановится. Проверка готовности не подтверждает обработку каждого пакета.</small>
+                  </label>
                   <label>Очереди RX на порт<input id="dp-queues" type="number" min="1" max="64" placeholder="По числу потоков"></label>
                   <label>Очереди TX на порт<input id="dp-tx-queues" type="number" min="1" max="64" placeholder="По числу потоков"></label>
                   <label><input id="dp-rotate" type="checkbox"> Смещать очереди WAN на один рабочий поток относительно LAN</label>
@@ -1647,33 +1664,63 @@
       <button id="traffic-refresh" class="rounded-lg border px-3 py-2 text-sm">Обновить состояние</button>
     </div>
     <div class="delivery-grid">
-      <div><small>Доставка</small><strong id="delivery-state">—</strong><small id="delivery-write"></small></div>
-      <div><small>Очередь записи в ClickHouse</small><strong id="delivery-size">—</strong><progress id="delivery-load" aria-label="Заполнение очереди"></progress></div>
-      <div><small>Диск очереди</small><strong id="queue-disk">—</strong><progress id="queue-disk-load" aria-label="Заполнение диска очереди"></progress><small id="queue-allocated"></small></div>
-      <div><small>Запись в очередь · за 30 с</small><strong id="queue-rate">—</strong><small id="queue-ack"></small></div>
-      <div><small>До заполнения очереди</small><strong id="queue-eta">—</strong><small id="queue-factor"></small></div>
+      <div><small>Доставка в ClickHouse</small><strong id="log-delivery-state">—</strong><small id="delivery-write"></small><small id="delivery-batch"></small></div>
+      <div><small>События в очереди</small><strong id="delivery-size">—</strong><progress id="delivery-load" aria-label="Заполнение очереди"></progress><small id="queue-buffer"></small></div>
+      <div><small>Диск очереди</small><strong id="queue-disk">—</strong><progress id="queue-disk-load" aria-label="Заполнение диска очереди"></progress><small id="queue-space"></small></div>
+      <div><small>Запись на диск · за 30 с</small><strong id="queue-rate">—</strong><small id="queue-ack"></small></div>
+      <div><small id="queue-forecast">До заполнения очереди</small><strong id="queue-eta">—</strong><small id="queue-factor"></small></div>
       <div><small>Диск ClickHouse · default</small><strong id="delivery-space">—</strong><small id="delivery-volume"></small></div>
     </div>
-    <div id="queue-history" aria-label="Динамика очереди за две минуты"></div>
     <p id="delivery-warning" role="alert" class="text-sm text-red-700"></p>
-    <p id="traffic-status" role="status" class="mt-3 text-sm text-slate-600"></p>
+    <p id="traffic-health-error" role="alert" class="mt-2 text-sm text-red-700"></p>
+    <details class="mt-3">
+      <summary>Управление очередью <span id="queue-profile" class="text-sm text-slate-600"></span></summary>
+      <form class="delivery-form" id="queue-form">
+        <label id="queue-mode-label" hidden>Режим записи
+          <select name="queue_mode" aria-describedby="queue-mode-help" disabled>
+            <option value="balanced">Сбалансированный</option>
+            <option value="economy">Экономный</option>
+            <option value="latency">Малая задержка</option>
+          </select>
+        </label>
+        <label>Лимит очереди, событий<input name="limit" type="number" min="10000" max="10000000" aria-describedby="queue-preview" required></label>
+        <label>Диск очереди, МиБ<input name="disk_mib" type="number" min="64" max="32768" aria-describedby="queue-preview" required></label>
+        <button class="control primary" type="submit" disabled>Сохранить</button>
+        <button class="control" id="queue-cancel" type="button" disabled>Отменить</button>
+      </form>
+      <p class="text-sm text-slate-600" id="queue-mode-help"></p>
+      <p class="mt-2 text-sm" role="status" id="queue-preview"></p>
+      <p class="mt-2 text-xs text-slate-500">Допустимо от 10 000 до 10 000 000 событий и от 64 до 32 768 МиБ. Действует первый достигнутый лимит. При переполнении строгий аудит останавливает транзит. Защищённые пакеты сохраняются до подтверждения. Остальные события могут вытесняться. Для WAL нужен дополнительный запас на диске.</p>
+      <p id="queue-note" role="status"></p>
+    </details>
     <div class="mt-4 flex flex-wrap items-center justify-between gap-2">
-      <h3 class="font-semibold">Полнота аудита транзита</h3>
-      <label class="text-sm">Расчёт резерва очереди на
+      <h3 class="font-semibold">Резерв при сбое ClickHouse</h3>
+      <label class="text-sm">Время недоступности
         <select class="control" id="audit-outage">
           <option value="5">5 минут</option><option value="15">15 минут</option><option value="60">1 час</option>
         </select>
       </label>
     </div>
+    <p id="queue-allocated" class="mt-2 text-sm text-slate-600"></p>
+    <div id="queue-history" aria-label="Динамика очереди за две минуты"></div>
+    <details class="mt-3">
+      <summary>Состояние коллектора и счётчики потерь</summary>
+      <p id="traffic-status" class="mt-3 text-sm text-slate-600"></p>
+    </details>
+    <h3 class="mt-4 font-semibold">Полнота аудита транзита</h3>
     <div id="audit-summary" class="delivery-grid"></div>
     <p id="audit-receipt" class="mt-2 text-sm text-slate-600"></p>
     <p class="mt-2 text-sm" role="status" id="audit-path"></p>
     <p id="audit-workers" class="mt-2 text-sm text-slate-600"></p>
     <div class="mt-3 flex flex-wrap items-center gap-3">
+      <label id="audit-writer-label" class="text-sm" hidden>Очередь для сверки
+        <select id="audit-writer" class="control max-w-full"></select>
+      </label>
       <button type="button" class="control" id="traffic-check-audit">Сверить пакеты с ClickHouse</button>
       <label class="text-sm"><input type="checkbox" id="audit-auto"> Сверять каждую минуту, пока открыт раздел</label>
       <span class="text-xs text-slate-600">До 262 144 последних записей транзита. Выход VPP учитывается отдельно.</span>
     </div>
+    <p id="audit-background" class="mt-2 text-xs text-slate-600" hidden></p>
     <details class="mt-3">
       <summary>Сохранённые диапазоны пакетов</summary>
       <p class="mt-2 text-xs text-slate-600">До 8 192 диапазонов, включая предыдущие запуски агента. После удаления строк по сроку хранения сверка покажет расхождение. Результаты сохраняются в журнале действий.</p>
@@ -1689,16 +1736,8 @@
       <summary>Последние 10 сверок в этой сессии</summary>
       <ol id="audit-history" class="text-sm"></ol>
     </details>
-    <p id="traffic-health-error" role="alert" class="mt-2 text-sm text-red-700"></p>
     <details class="mt-4 border-t border-slate-200 pt-4">
-      <summary>Очередь и хранение</summary>
-      <form class="delivery-form" id="queue-form">
-        <label>Лимит очереди, событий<input name="limit" type="number" min="10000" max="10000000" required></label>
-        <label>Диск очереди, МиБ<input name="disk_mib" type="number" min="64" max="32768" required></label>
-        <button class="control" disabled>Сохранить лимиты</button>
-      </form>
-      <p class="text-xs text-slate-500">От 10 000 до 10 000 000 событий и от 64 до 32 768 МиБ. Действует первый достигнутый лимит. При переполнении строгий аудит останавливает транзит. Защищённые пакеты сохраняются до подтверждения. Остальные события могут вытесняться. База повторно использует свободные страницы. Для временного журнала SQLite нужно дополнительное место.</p>
-      <p id="queue-note" role="status"></p>
+      <summary>Срок хранения в ClickHouse</summary>
       <form class="delivery-form" id="retention-form">
         <label>Соединения, дней<input name="flow_days" type="number" min="1" max="365" required></label>
         <label>Срабатывания правил, дней<input name="rule_days" type="number" min="1" max="365" required></label>
@@ -1915,7 +1954,12 @@
         </select>
         <button type="submit" class="control primary">Найти</button>
         <button id="traffic-clear" type="button" class="control">Сбросить</button>
-        <label class="live-toggle"><input id="traffic-live" type="checkbox" checked> Обновлять каждые 5 с</label>
+        <div class="live-toggle">
+          <label><input id="traffic-live" type="checkbox" checked> Автообновление</label>
+          <select id="traffic-interval" aria-label="Интервал автообновления">
+            <option value="5">5 с</option><option value="15">15 с</option><option value="30">30 с</option><option value="60">1 мин</option>
+          </select>
+        </div>
       </div>
       <div class="live-tools">
         <select id="traffic-field" aria-label="Поле фильтра"></select>

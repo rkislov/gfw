@@ -13,16 +13,19 @@ import (
 // Traffic enters Linux on lan0/wan0. No command connects the PCI ports to
 // each other. Linux remains the only owner of the primary firewall policy.
 type InlineHardware struct {
-	RotateWAN   bool        `json:"rotate_wan,omitempty"`
-	ReturnOnly  string      `json:"return_only,omitempty"`
-	Descriptors int         `json:"descriptors,omitempty"`
-	RSS         string      `json:"rss,omitempty"`
-	TXQueues    int         `json:"tx_queues,omitempty"`
-	RXQueues    int         `json:"rx_queues,omitempty"`
-	Buffers     int         `json:"buffers_per_numa,omitempty"`
-	Workers     []int       `json:"workers"`
-	LAN         EgressRules `json:"lan"`
-	WAN         EgressRules `json:"wan"`
+	RotateWAN    bool        `json:"rotate_wan,omitempty"`
+	ReturnOnly   string      `json:"return_only,omitempty"`
+	AFPacketRX   int         `json:"af_packet_rx,omitempty"`
+	AFPacketIdle bool        `json:"af_packet_idle,omitempty"`
+	RequireIPS   bool        `json:"require_ips,omitempty"`
+	Descriptors  int         `json:"descriptors,omitempty"`
+	RSS          string      `json:"rss,omitempty"`
+	TXQueues     int         `json:"tx_queues,omitempty"`
+	RXQueues     int         `json:"rx_queues,omitempty"`
+	Buffers      int         `json:"buffers_per_numa,omitempty"`
+	Workers      []int       `json:"workers"`
+	LAN          EgressRules `json:"lan"`
+	WAN          EgressRules `json:"wan"`
 }
 
 func (h *InlineHardware) txQueues() int {
@@ -111,7 +114,7 @@ func (h *InlineHardware) minPages() int { return 256 + (h.buffers()-32768)/512 }
 func (c Config) fabricPlan() (Plan, error) {
 	h := c.Inline
 	if h == nil || len(h.Workers) < 1 || len(h.Workers) > 32 || c.Mirror || len(c.Routes) != 0 || c.Inside != "" || c.Outside != "" {
-		return Plan{}, fmt.Errorf("dpdk-inline требует рабочие CPU и обе выходные ACL. Адреса и маршруты остаются в Linux")
+		return Plan{}, fmt.Errorf("Для транзита нужны рабочие CPU и обе выходные ACL. Адреса и маршруты остаются в Linux")
 	}
 	if err := h.validateResources(); err != nil {
 		return Plan{}, err
@@ -127,7 +130,7 @@ func (c Config) fabricPlan() (Plan, error) {
 	if err := policy.Validate(c.Policy); err != nil {
 		return Plan{}, err
 	}
-	if len(c.PCI) != 2 || !bdf.MatchString(c.PCI[0]) || !bdf.MatchString(c.PCI[1]) || c.PCI[0] == c.PCI[1] {
+	if c.Engine != afInline && (len(c.PCI) != 2 || !bdf.MatchString(c.PCI[0]) || !bdf.MatchString(c.PCI[1]) || c.PCI[0] == c.PCI[1]) {
 		return Plan{}, fmt.Errorf("нужны два выделенных PCI BDF")
 	}
 	seen := map[int]bool{}
@@ -136,6 +139,15 @@ func (c Config) fabricPlan() (Plan, error) {
 			return Plan{}, fmt.Errorf("неверный список CPU для VPP")
 		}
 		seen[id] = true
+	}
+	if c.Engine == afInline {
+		return c.packetPlan()
+	}
+	if h.RequireIPS {
+		return Plan{}, fmt.Errorf("обязательная проверка готовности IPS доступна только в режиме AF_PACKET inline")
+	}
+	if h.AFPacketRX != 0 || h.AFPacketIdle {
+		return Plan{}, fmt.Errorf("настройки приёма и простоя AF_PACKET недоступны для DPDK")
 	}
 	var p Plan
 	p.ReturnOnly = h.ReturnOnly
@@ -219,13 +231,22 @@ func containsCPU(list string, cpu int) bool {
 }
 
 func (a Inventory) checkFabric(c Config) error {
-	if err := a.CheckPCI(c.PCI); err != nil {
-		return err
-	}
+
 	if !a.CPU.Active || len(a.CPU.Panel) == 0 || c.Inline == nil {
 		return fmt.Errorf("резерв CPU панели не подтверждён")
 	}
 	if err := c.Inline.validateResources(); err != nil {
+		return err
+	}
+	if c.Engine == afInline {
+		for _, id := range append([]int{c.CPU}, c.Inline.Workers...) {
+			if err := a.CheckCPU(id); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := a.CheckPCI(c.PCI); err != nil {
 		return err
 	}
 	numa := ""

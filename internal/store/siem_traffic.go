@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"time"
 
@@ -37,28 +38,34 @@ func (s *Store) EnqueueSIEMTraffic(ctx context.Context, events []traffic.Event) 
 	return s.EnqueueSIEMBatch(ctx, events, nil)
 }
 
+func siemTrafficFilter(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) (traffic.ExportFilter, error) {
+	var filter traffic.ExportFilter
+	var enabled bool
+	var rawFilter string
+	if err := q.QueryRowContext(ctx, `SELECT s.enabled,t.filter FROM siem AS s
+		JOIN siem_traffic AS t ON s.id=t.id WHERE s.id=1`).Scan(&enabled, &rawFilter); err != nil || !enabled {
+		return filter, err
+	}
+	err := json.Unmarshal([]byte(rawFilter), &filter)
+	return filter, err
+}
+
 // Only decode RowBinary when a SIEM subscription actually needs the events.
 func (s *Store) EnqueueSIEMBatch(ctx context.Context, events []traffic.Event, bulk *traffic.Bulk) error {
+	// No transaction for an inactive subscription. Re-read inside the write
+	// transaction so a concurrent configuration change cannot leave stale rows.
+	if filter, err := siemTrafficFilter(ctx, s.db); err != nil || !filter.Enabled() {
+		return err
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	var enabled bool
-	var rawFilter string
-	if err := tx.QueryRowContext(ctx, `SELECT s.enabled,t.filter FROM siem AS s
-		JOIN siem_traffic AS t ON s.id=t.id WHERE s.id=1`).Scan(&enabled, &rawFilter); err != nil || !enabled {
-		return err
-	}
-	var filter traffic.ExportFilter
-	if err := json.Unmarshal([]byte(rawFilter), &filter); err != nil {
-		return err
-	}
-	if !filter.Enabled() {
-		return nil
-	}
-	match, err := filter.Compile()
-	if err != nil {
+	filter, err := siemTrafficFilter(ctx, tx)
+	if err != nil || !filter.Enabled() {
 		return err
 	}
 	stmt, err := tx.PrepareContext(ctx, "INSERT OR IGNORE INTO siem_traffic_queue(event_id,body) VALUES(?,?)")
@@ -66,17 +73,8 @@ func (s *Store) EnqueueSIEMBatch(ctx context.Context, events []traffic.Event, bu
 		return err
 	}
 	defer stmt.Close()
-	if bulk != nil {
-		events, err = bulk.Decode()
-		if err != nil {
-			return err
-		}
-	}
 	queued := false
-	for _, event := range events {
-		if event.EventID == "" || !match(event) {
-			continue
-		}
+	enqueue := func(event traffic.Event) error {
 		raw, err := json.Marshal(event)
 		if err != nil {
 			return err
@@ -85,6 +83,24 @@ func (s *Store) EnqueueSIEMBatch(ctx context.Context, events []traffic.Event, bu
 			return err
 		}
 		queued = true
+		return nil
+	}
+	if bulk != nil {
+		if err := bulk.WalkExport(ctx, filter, enqueue); err != nil {
+			return err
+		}
+	} else {
+		match, err := filter.Compile()
+		if err != nil {
+			return err
+		}
+		for _, event := range events {
+			if event.EventID != "" && match(event) {
+				if err := enqueue(event); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	if !queued {
 		return nil

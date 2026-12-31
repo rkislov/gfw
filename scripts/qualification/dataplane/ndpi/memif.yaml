@@ -1,0 +1,68 @@
+%YAML 1.1
+---
+# Isolated lab only. Include after the stock Suricata 7 configuration.
+# Start both VPP memif masters before starting Suricata with --dpdk.
+dpdk:
+  eal-params:
+    proc-type: primary
+    huge-dir: /dev/hugepages
+    huge-unlink: always
+    iova-mode: va
+    no-pci:
+    file-prefix: gfw-ips
+    m: 256
+    vdev:
+      - "net_memif0,role=client,id=0,socket=/run/gfw-fast/ips0.sock,socket-abstract=no,rsize=13,bsize=2048"
+      - "net_memif1,role=client,id=1,socket=/run/gfw-fast/ips1.sock,socket-abstract=no,rsize=13,bsize=2048"
+  interfaces:
+    - interface: net_memif0
+      threads: 2
+      promisc: true
+      multicast: false
+      checksum-checks: true
+      checksum-checks-offload: false
+      mtu: 1500
+      mempool-size: 16383
+      mempool-cache-size: 128
+      rx-descriptors: 1024
+      tx-descriptors: 1024
+      copy-mode: ips
+      copy-iface: net_memif1
+    - interface: net_memif1
+      threads: 2
+      promisc: true
+      multicast: false
+      checksum-checks: true
+      checksum-checks-offload: false
+      mtu: 1500
+      mempool-size: 16383
+      mempool-cache-size: 128
+      rx-descriptors: 1024
+      tx-descriptors: 1024
+      copy-mode: ips
+      copy-iface: net_memif0
+
+# Track both directions of a connection in the same flow.
+livedev:
+  use-for-tracking: false
+# Keep expensive shared application/stream matchers. Split UDP packet
+# matchers by signature group, so unrelated ports do not pay for every
+# UDP pattern. This never prunes rules or bypasses protocol decoding.
+detect:
+  profile: low
+  sgh-mpm-context: single
+  mpm:
+    udp-packet:
+      shared: false
+  inspection-recursion-limit: 3000
+  prefilter:
+    default: auto
+threading:
+  set-cpu-affinity: yes
+  cpu-affinity:
+    - management-cpu-set:
+        cpu: [ 1 ]
+        mode: exclusive
+    - worker-cpu-set:
+        cpu: [ 4, 5, 6, 7 ]
+        mode: exclusive

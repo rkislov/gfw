@@ -1,0 +1,367 @@
+"""One bounded external DNS round trip test between the two GFW lab peers.
+
+Run as an ordinary user on the source VM. 'preflight' never sends UDP.
+For a run pass Mbps and seconds as arguments and one lowercase 8-hex tag
+on stdin. The remote lab and its readiness are managed independently.
+"""
+import ctypes
+import math
+import mmap
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import socket
+import struct
+import sys
+import time
+
+LOCAL = ("10.2.0.4", 41204)
+LAB = ("10.2.0.36", 41236)
+PROFILES = {
+    (10, 1), (100, 5), (250, 4), (500, 2), (1000, 1),
+    (100, 30), (250, 60), (350, 30), (400, 30), (500, 30),
+    (750, 15), (1000, 5), (1000, 15), (1000, 30),
+}
+SIZE, FLOWS, BITS, NS = 1400, 64, 1428 * 8, 1_000_000_000
+WINDOW = 5 * NS
+# Include all drain windows and the watchdog margin on the longest run.
+WINDOWS = (max(seconds for _, seconds in PROFILES) + 68 + 4) // 5
+PROM = Path("/run/gfw-metrics/gfw.prom")
+NIC = Path("/sys/class/net/eth1/statistics")
+LOSSES = ("audit_kernel_drops_total", "audit_nfqueue_sequence_breaks_total",
+          "traffic_lost_total", "traffic_nflog_loss_signals_total")
+clock = time.monotonic_ns
+pack_id = struct.Struct("!H").pack_into
+
+
+class GuardError(Exception):
+    pass
+
+
+def require(ok, reason):
+    if not ok:
+        raise GuardError(reason)
+
+
+def metrics():
+    with PROM.open() as f:
+        st = os.fstat(f.fileno())
+        require(0 < st.st_size <= 4 << 20 and -1 <= time.time() - st.st_mtime <= 15,
+                "stale_metrics")
+        result = {}
+        for line in f:
+            if line.startswith("gfw_") and "{" not in line:
+                key, value = line.split()
+                result[key[4:]] = float(value)
+    for name in LOSSES:
+        require(result.get(name) == 0, name)
+    require(result.get("monitor_up") == result.get("agent_metrics_up") == 1, "monitor")
+    queued = result.get("traffic_queue_events", math.inf)
+    require(0 <= queued <= 50000, "queue")
+    return int(queued)
+
+
+def listening():
+    ports = set()
+    for filename in ("/proc/net/tcp", "/proc/net/tcp6"):
+        if not os.path.exists(filename):
+            continue
+        with open(filename) as f:
+            next(f)
+            for line in f:
+                fields = line.split()
+                address, port = fields[1].split(":")
+                if fields[3] == "0A" and address in ("00000000", "0400020A", "0" * 32):
+                    ports.add(int(port, 16))
+                    if 22 in ports and 8443 in ports:
+                        return
+    raise GuardError("ssh_or_panel_listener")
+
+
+def guard(previous=None, access=False):
+    counters = tuple(int((NIC / field).read_text()) for field in
+                     ("tx_dropped", "tx_errors", "rx_dropped", "rx_errors"))
+    require(previous is None or counters == previous, "eth1_drops_or_errors")
+    queued = metrics()
+    disk = os.statvfs("/")
+    free = disk.f_bavail * disk.f_frsize
+    require(free >= 5 << 30, "disk")
+    mem = int(Path("/proc/meminfo").read_text().split("MemAvailable:")[1].split()[0])
+    require(mem >= 1 << 20, "memory")
+    load = os.getloadavg()[0]
+    require(load <= 3.6, "load")
+    listening()
+    if access:
+        # Only the local panel, never a UDP or SSH probe to the other VM.
+        with socket.create_connection((LOCAL[0], 8443), 0.25):
+            pass
+        print(f"guard=ok queue={queued} mem_mib={mem//1024} free_gib={free/(1<<30):.2f}"
+              f" load1={load:.2f} txdrop={counters[0]} rxdrop={counters[2]}", flush=True)
+    return counters
+
+
+def dns(tag, reply):
+    packet = bytearray(struct.pack("!6H", 0, 0x8180 if reply else 0x0100, 1, int(reply), 0, 1))
+    packet += b"\x0800000000\x08" + tag + b"\x05audit\x07example\x00\x00\x01\x00\x01"
+    if reply:
+        packet += struct.pack("!HHHIH4s", 0xc00c, 1, 1, 60, 4, socket.inet_aton("192.0.2.42"))
+    pad = SIZE - len(packet) - 15
+    packet += b"\x00" + struct.pack("!7H", 41, SIZE, 0, 0, pad + 4, 12, pad) + bytes(pad)
+    require(len(packet) == SIZE, "payload")
+    return packet
+
+
+def stamp(packet, seq):
+    pack_id(packet, 0, (seq // FLOWS) & 65535)
+    packet[13:21] = b"%08x" % seq
+
+
+# One writer per field, except for stop which is a one-way latch. No packet
+# content, tags or credentials cross this anonymous shared mapping.
+class State(ctypes.Structure):
+    _fields_ = [(k, ctypes.c_uint64) for k in (
+        "stop", "armed", "checked", "start", "finish", "sent", "received", "last",
+        "live", "duplicates", "invalid", "unexpected", "done")] + [
+        ("windows", ctypes.c_uint64 * WINDOWS)]
+
+
+def watch(state, baseline, parent):
+    os.sched_setaffinity(0, {3})
+    while not state.done and os.getppid() == parent:
+        guard(baseline)
+        state.checked = clock()
+        time.sleep(0.20)
+
+
+def receive(state, sock, tag, count, parent):
+    os.sched_setaffinity(0, {2})
+    expected = dns(tag, True)
+    # One extra byte detects oversize datagrams. Compare the entire reusable
+    # buffer, including the zero sentinel, without copying 1400 bytes per ID.
+    expected.append(0)
+    packet = bytearray(SIZE + 1)
+    read = sock.recv_into
+    seen = bytearray(count)
+    windows = [0] * WINDOWS
+    hits = highest = last = live = 0
+    quiet = 0
+    state.armed = 1
+    while os.getppid() == parent:
+        now = clock()
+        end = state.finish
+        if end:
+            if hits >= state.sent and not quiet:
+                quiet = now + NS // 10
+            if (quiet and now >= quiet) or now >= end + (2 if state.stop else 60) * NS:
+                break
+        elif state.start and now - (state.last or state.start) > NS:
+            state.stop = 1
+        for i in range(64):
+            try:
+                size = read(packet)
+            except BlockingIOError:
+                if not i:
+                    select.select([sock], [], [], 0.01)
+                break
+            at = clock()
+            if size != SIZE or not state.start or at <= state.start:
+                packet[-1] = 0
+                state.invalid += 1
+                state.stop = 1
+                continue
+            try:
+                seq = int(packet[13:21], 16)
+            except ValueError:
+                seq = -1
+            if 0 <= seq < count:
+                stamp(expected, seq)
+            if seq < 0 or seq >= count or packet != expected:
+                state.invalid += 1
+                state.stop = 1
+            elif seen[seq]:
+                state.duplicates += 1
+                state.stop = 1
+            else:
+                seen[seq] = 1
+                hits += 1
+                if seq >= highest:
+                    highest = seq + 1
+                last = at
+                # Attribute to the userspace receive time. A batch that
+                # straddles the sender's stop or a 5 s boundary is split.
+                finish = state.finish
+                if not finish or at <= finish:
+                    live += 1
+                windows[(at - state.start - 1) // WINDOW] += 1
+        if hits > state.received:
+            state.last = last
+            state.received = hits
+            state.live = live
+    # Successful sends always form a contiguous prefix. A forged future
+    # sequence can never fill the hole left by a missing earlier reply.
+    if highest > state.sent:
+        state.unexpected = sum(seen[state.sent:])
+    state.windows[:] = windows
+    state.done = clock()
+
+
+def transmit(state, sock, tag, rate, seconds, count):
+    payload = dns(tag, False)
+    send = sock.send
+    start = state.start = clock()
+    # Allow one scheduling stall at the very end. Keep the packet limit
+    # fixed and include the actual overrun in the reported sending rate.
+    deadline = start + seconds * NS + NS // 100
+    sent = waits = 0
+    try:
+        while sent < count and not state.stop:
+            now = clock()
+            if now >= deadline or now - state.checked > NS // 2 or now - (state.last or start) > NS:
+                state.stop = 1
+                break
+            due = min(count, sent + 8, 1 + (now - start) * rate // (BITS * 1000))
+            if due <= sent:
+                delay = start + sent * BITS * 1000 // rate - now
+                if delay > 90_000:
+                    time.sleep((delay - 40_000) / NS)
+                elif delay > 7_000:
+                    # Give shared VM CPUs time back between short bursts.
+                    # Recompute the absolute schedule on each wake-up.
+                    time.sleep(delay / (2 * NS))
+                continue
+            while sent < due and not state.stop:
+                stamp(payload, sent)
+                try:
+                    accepted = send(payload)
+                except BlockingIOError:
+                    # The kernel has accepted no bytes. Re-check the guard
+                    # and the hard deadline before offering this ID again.
+                    waits += 1
+                    select.select([], [sock], [], 0.001)
+                    break
+                require(accepted == SIZE, "short_send")
+                sent += 1
+    finally:
+        state.sent = sent
+        state.finish = clock()
+        print(f"socket_waits={waits} sndbuf={sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)}",
+              flush=True)
+
+
+def report_windows(state, duration_ns):
+    # Defer output until the receiver has stopped. A slow SSH client must
+    # never block the hot receive loop. Include empty and partial windows.
+    for index, start_ns in enumerate(range(0, duration_ns, WINDOW)):
+        width = min(WINDOW, duration_ns - start_ns)
+        unique = state.windows[index]
+        print(f"rx_window={index+1} from_ms={start_ns/1e6:.3f} window_ms={width/1e6:.3f}"
+              f" unique={unique} window_mbps={unique * BITS * 1000 / width:.3f}", flush=True)
+
+
+def run(sock, baseline, tag, rate, seconds):
+    count = rate * seconds * 1_000_000 // BITS
+    require((rate, seconds) in PROFILES and count <= FLOWS * 65536, "unsupported_profile")
+    state = State.from_buffer(mmap.mmap(-1, ctypes.sizeof(State)))
+    parent = os.getpid()
+    children = []
+
+    def stop(*_):
+        state.stop = 1
+
+    for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, stop)
+    signal.alarm(seconds + 68)
+    try:
+        for target, args in ((watch, (baseline,)), (receive, (sock, tag, count))):
+            pid = os.fork()
+            if not pid:
+                try:
+                    signal.alarm(seconds + 66)
+                    target(state, *args, parent)
+                except BaseException as e:
+                    stop()
+                    if target is receive:
+                        state.done = 1
+                    print("guard=stop", type(e).__name__, str(e) if isinstance(e, GuardError) else "",
+                          file=sys.stderr, flush=True)
+                    os._exit(1)
+                os._exit(0)
+            children.append(pid)
+        os.sched_setaffinity(0, {1})
+        limit = clock() + NS
+        while not (state.armed and state.checked):
+            require(not state.stop and clock() < limit, "startup")
+            time.sleep(0.001)
+        try:
+            transmit(state, sock, tag, rate, seconds, count)
+        except (OSError, GuardError) as error:
+            stop()
+            print("guard=stop transmit", error, file=sys.stderr, flush=True)
+        success = True
+        while children:
+            _, status = os.waitpid(children.pop(), 0)
+            if status != 0:
+                state.done = 1
+                stop()
+            success &= status == 0
+        elapsed = max(1, state.finish - state.start)
+        received = state.received - state.unexpected
+        missing = state.sent - received
+        # Neither the post-run guard nor the duplicate grace period is
+        # delivery time. Missing responses include the actual drain timeout.
+        duration = max(elapsed, state.last - state.start)
+        if missing:
+            duration = max(duration, state.done - state.start)
+        txrate = state.sent * BITS * 1000 / elapsed
+        rxrate = received * BITS * 1000 / duration
+        report_windows(state, duration)
+        print(f"target={rate} seconds={seconds} planned={count} sent={state.sent} received={received}"
+              f" missing={missing} dup={state.duplicates} invalid={state.invalid} extra={state.unexpected}"
+              f" send_ms={elapsed/1e6:.3f} total_ms={duration/1e6:.3f} ip_mbps={txrate:.3f}"
+              f" tx_mbps={txrate:.3f}"
+              f" live_replies={state.live} live_mbps={state.live * BITS * 1000 / elapsed:.3f}"
+              f" rx_mbps={rxrate:.3f} stopped={state.stop}", flush=True)
+        guard(baseline, access=True)
+        require(success and state.done and not state.stop and state.sent == received == count
+                and sum(state.windows) == received
+                and not (state.duplicates or state.invalid or state.unexpected), "incomplete_delivery")
+    finally:
+        state.stop = state.done = 1
+        signal.alarm(0)
+        for pid in children:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+
+
+def main(args):
+    require(sys.platform == "linux" and os.geteuid() != 0, "linux_non_root_required")
+    require({1, 2, 3} <= os.sched_getaffinity(0), "need_cpus_1_2_3")
+    os.sched_setaffinity(0, {1, 2, 3})
+    preflight = args == ["preflight"]
+    if not preflight:
+        require(len(args) == 2 and all(s.isascii() and s.isdecimal() for s in args), "usage_mbps_seconds")
+        rate, seconds = map(int, args)
+        require((rate, seconds) in PROFILES, "unsupported_profile")
+        tag = sys.stdin.buffer.readline(10).removesuffix(b"\n")
+        require(re.fullmatch(rb"[0-9a-f]{8}", tag), "expected_8_lowercase_hex_chars")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(LOCAL)
+        baseline = guard(access=True)
+        if preflight:
+            return
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)
+        sock.setsockopt(socket.IPPROTO_IP, getattr(socket, "IP_MTU_DISCOVER", 10), 2)
+        sock.connect(LAB)
+        sock.setblocking(False)
+        run(sock, baseline, tag, rate, seconds)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (GuardError, OSError, ValueError) as exc:
+        print("guard=stop", str(exc) if isinstance(exc, GuardError) else type(exc).__name__, file=sys.stderr)
+        sys.exit(1)

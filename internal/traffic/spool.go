@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -29,7 +30,7 @@ const spoolSchema = `PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA bu
  CREATE TABLE IF NOT EXISTS writer_checkpoint(id INTEGER PRIMARY KEY CHECK(id=1), last_event TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS totals(id INTEGER PRIMARY KEY CHECK(id=1), evicted INTEGER NOT NULL);
 	INSERT OR IGNORE INTO totals VALUES(1,0);
-` + queueSchema + segmentSchema + fileSchema
+` + queueSchema + deliverySchema + segmentSchema + fileSchema
 
 const (
 	// Reserve pointers only. Event payloads live until the writer consumes them.
@@ -43,11 +44,24 @@ const (
 var errAwaitExport = errors.New("waiting for traffic ACK")
 
 type Collector struct {
-	handoff   *socketHandoff
-	owner     *os.File
-	walDir    string
-	segmented bool
-	workerWAL bool
+	async        *asyncWriter
+	scratch      atomic.Pointer[walScratch]
+	statements   walStatements
+	journals     sync.RWMutex // lifecycle and status of child WALs
+	publish      sync.Mutex   // this WAL only, from transaction to quota settlement
+	inactiveDisk int64        // SQLite allocations left by drained writers
+	usage        journalUsage // protected by the shared journal budget
+	times        auditTimings
+	dataReady    chan struct{}
+	deliverySet  *PacketLanes
+	lanes        atomic.Pointer[PacketLanes]
+	openingLanes atomic.Bool
+	inlineLane   bool
+	handoff      *socketHandoff
+	owner        *os.File
+	walDir       string
+	segmented    bool
+	workerWAL    bool
 
 	conntrackLoss, nflogLoss                     atomic.Uint64
 	exportMu                                     sync.Mutex
@@ -193,7 +207,11 @@ func (c *Collector) startWriter() {
 	ctx, cancel := context.WithCancel(context.Background())
 	c.cancelWriter = cancel
 	c.spaceChanged = make(chan struct{}, 1)
+	c.dataReady = make(chan struct{}, 1)
 	c.draining = make(chan struct{})
+	if os.Getenv("GFW_AUDIT_ASYNC") == "1" {
+		c.startAsync(newAsyncBudget())
+	}
 	c.rates.started = time.Now()
 	c.writer.Add(2)
 	go c.recordHistory(ctx)
@@ -228,7 +246,14 @@ func (c *Collector) Close() error {
 	if c.owner != nil {
 		defer c.owner.Close()
 	}
-	return errors.Join(c.writerErr, c.reader.Close(), c.db.Close())
+	// Keep the shared quota and decision protection in force until the
+	// last buffered NFLOG event is durable, even after NFQUEUE is stopped.
+	var lanesErr error
+	asyncErr := stopAsyncWriters(c.JournalWriters()...)
+	if set := c.lanes.Load(); set != nil {
+		lanesErr = set.Close()
+	}
+	return errors.Join(c.writerErr, asyncErr, lanesErr, c.reader.Close(), c.db.Close())
 }
 
 const (
@@ -284,6 +309,9 @@ func (c *Collector) enqueue(e Event) {
 // The writer owns this batch until commit. A transient lock or slow fsync
 // must not discard it or allow a later batch to overtake it.
 func (c *Collector) persist(ctx context.Context, batch []Event) error {
+	if c.async != nil {
+		return c.appendBatch(ctx, batch, true)
+	}
 	pause := 50 * time.Millisecond
 	for {
 		// Never wait inside a transaction. The exporter needs the same
@@ -379,6 +407,13 @@ func (c *Collector) write(ctx context.Context) {
 }
 
 func (c *Collector) appendBatch(ctx context.Context, batch []Event, protect bool) error {
+	if c.async != nil && len(batch) != 0 {
+		return c.async.enqueue(batch, 0)
+	}
+	return c.appendWAL(ctx, batch, protect)
+}
+
+func (c *Collector) appendWAL(ctx context.Context, batch []Event, protect bool) error {
 	if len(batch) == 0 {
 		return nil
 	}
@@ -418,12 +453,21 @@ type walBlock struct {
 	at     int64
 }
 
+// Keep at most eight bounded byte buffers per writer. Encoders and segment
+// writers own them through the FULL commit or rollback. A concurrent caller
+// takes a fresh scratch instead of waiting for a different packet source.
+type walScratch [burstBatch / 512][]byte
+
 // Encode protected rows and seal their checksums before acquiring SQLite's
 // single writer. Limit each block so readers can ACK a bounded prefix.
 func encodeBlocks(batch []Event) []walBlock {
 	return encodeLanes(batch, false)
 }
 func encodeLanes(batch []Event, lanes bool) []walBlock {
+	return encodeWAL(batch, lanes, nil)
+}
+
+func encodeWAL(batch []Event, lanes bool, scratch [][]byte) []walBlock {
 	blocks := make([]walBlock, 0, (len(batch)+511)/512)
 	for len(batch) > 0 {
 		n := min(len(batch), 512)
@@ -435,7 +479,15 @@ func encodeLanes(batch []Event, lanes bool) []walBlock {
 				}
 			}
 		}
-		data := make([]byte, blockHeader, blockHeader+n*320)
+		var data []byte
+		if len(scratch) > 0 {
+			data = scratch[0]
+		}
+		if cap(data) < blockHeader+n*320 {
+			data = make([]byte, blockHeader, blockHeader+n*320)
+		} else {
+			data = data[:blockHeader]
+		}
 		for i := range n {
 			if i == n-1 {
 				binary.LittleEndian.PutUint32(data[5:], uint32(len(data)-blockHeader))
@@ -443,6 +495,12 @@ func encodeLanes(batch []Event, lanes bool) []walBlock {
 			data = appendRow(data, &batch[i])
 		}
 		sealBlock(data)
+		if len(scratch) > 0 {
+			if cap(data) <= 256<<10 {
+				scratch[0] = data[:0]
+			}
+			scratch = scratch[1:]
+		}
 		blocks = append(blocks, walBlock{batch[0].worker, data, n, batch[0].At})
 		batch = batch[n:]
 	}
@@ -451,9 +509,19 @@ func encodeLanes(batch []Event, lanes bool) []walBlock {
 
 func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, trim int) (result error) {
 	written := len(batch)
+	start := time.Now()
 	audit := batch[0].Kind == "packet" || batch[0].Kind == "vpp"
 	var blocks []walBlock
-	if audit {
+	if !audit {
+		// Serialize NFLOG outside the single writer transaction too. A trim
+		// cutting into this batch is rare and must re-encode its suffix.
+		blocks = encodeBlocks(batch)
+	} else {
+		scratch := c.scratch.Swap(nil)
+		if scratch == nil {
+			scratch = new(walScratch)
+		}
+		defer c.scratch.CompareAndSwap(nil, scratch)
 		if len(batch) >= 2048 && batch[0].Kind == "packet" {
 			// Compress the CPU-critical section, not the durability fence.
 			// Each encoder owns whole blocks. Publish in serial order.
@@ -465,14 +533,16 @@ func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, 
 				if lo >= len(batch) {
 					break
 				}
-				wg.Go(func() { encoded[i] = encodeLanes(batch[lo:min(lo+stride, len(batch))], false) })
+				hi := min(lo+stride, len(batch))
+				slots := scratch[min(lo/512, len(scratch)):min((hi+511)/512, len(scratch))]
+				wg.Go(func() { encoded[i] = encodeWAL(batch[lo:hi], false, slots) })
 			}
 			wg.Wait()
 			for _, part := range encoded {
 				blocks = append(blocks, part...)
 			}
 		} else {
-			blocks = encodeLanes(batch, c.workerWAL && batch[0].Kind == "vpp")
+			blocks = encodeWAL(batch, c.workerWAL && batch[0].Kind == "vpp", scratch[:])
 		}
 	}
 	// Leave room for SQLite checkpoints and ACKs when the host disk is
@@ -503,14 +573,17 @@ func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, 
 		defer os.Remove(path)
 	}
 	var payloadBytes int64
+	c.publish.Lock()
+	defer c.publish.Unlock()
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	write := walCommit{tx, c.statements}
 	// A commit can be reported as failed even if its data is visible. The
 	// checkpoint survives ACKs and is atomic with both insertion and eviction.
-	if id := batch[len(batch)-1].EventID; id != "" && !audit {
+	if id := batch[len(batch)-1].EventID; id != "" && (!audit || c.async != nil) {
 		res, err := tx.ExecContext(ctx, "INSERT INTO writer_checkpoint(id,last_event) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET last_event=excluded.last_event WHERE last_event<>excluded.last_event", id)
 		if err != nil {
 			return err
@@ -523,12 +596,16 @@ func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, 
 	// span using indexed endpoints, after the checkpoint took the write lock.
 	var last int64
 	var depth, capacity int
-	if err := tx.QueryRowContext(ctx, "SELECT "+queueSize+",capacity,COALESCE((SELECT seq FROM sqlite_sequence WHERE name='spool'),0) FROM queue_config WHERE id=1").Scan(&depth, &capacity, &last); err != nil {
+	if err := write.row(ctx, walDepth).Scan(&depth, &capacity, &last); err != nil {
 		return err
 	}
 	// Retain the accompanying decisions too, even if the administrator
 	// disables strict mode before the ClickHouse exporter catches up.
-	durable := audit || c.AuditReady()
+	set := c.journalSet()
+	if set != nil {
+		capacity = set.budget.limit.rows
+	}
+	durable := audit || c.async != nil || c.AuditReady() || set != nil || c.handoff != nil
 	if durable && trim != 0 || (protect || durable) && depth+written > capacity {
 		return errAwaitExport
 	}
@@ -554,17 +631,15 @@ func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, 
 		}
 		if cut > depth {
 			batch = batch[cut-depth:]
+			blocks = encodeBlocks(batch)
 			last += int64(cut - depth)
 		}
-	}
-	if !audit {
-		blocks = encodeBlocks(batch)
 	}
 	for _, block := range blocks {
 		payloadBytes += int64(len(block.data))
 	}
 	if c.workerWAL && batch[0].Kind == "vpp" {
-		// One frame per worker can be waiting for its durability fence.
+		// One ring window per worker can be waiting for its durability fence.
 		// Persist independently but publish the whole group with one FIFO commit.
 		defer func() {
 			if result != nil {
@@ -579,7 +654,9 @@ func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, 
 		if err = c.publishWorkers(ctx, tx, blocks, last, staged); err != nil {
 			return err
 		}
-	} else if c.segmented && (audit || durable && c.workerWAL) && written >= 512 {
+	} else if c.segmented && (audit || durable && c.workerWAL) && written >= 512 && !(c.inlineLane && !c.workerWAL && payloadBytes <= 1<<20) {
+		// Small, independently locked lanes can publish both data and cursor
+		// in the same FULL SQLite commit. Keep external files for large bursts.
 		tail := last + int64(written)
 		defer func() {
 			if result != nil {
@@ -593,29 +670,44 @@ func (c *Collector) tryAppend(ctx context.Context, batch []Event, protect bool, 
 	}
 	for _, block := range blocks {
 		last += int64(block.count)
-		if _, err = tx.ExecContext(ctx, "INSERT INTO spool(seq,at,body,n) VALUES(?,?,?,?)", last, block.at, block.data, block.count); err != nil {
+		if _, err = write.exec(ctx, walInsert, last, block.at, block.data, block.count); err != nil {
 			return err
 		}
 	}
 	if audit {
-		if err = saveRange(ctx, tx, c.run, batch); err != nil {
+		if err = saveRange(ctx, write, c.run, batch); err != nil {
 			return err
 		}
 	}
 	if durable {
-		if _, err = tx.ExecContext(ctx, "INSERT OR REPLACE INTO audit_checkpoint VALUES(1,?)", last); err != nil {
+		if _, err = write.exec(ctx, walFence, last); err != nil {
 			return err
 		}
 	}
-	var over bool
-	if err := tx.QueryRowContext(ctx, "SELECT page_count*page_size+"+fileBytes+" > limit_mib*1048576 FROM pragma_page_count,pragma_page_size,queue_disk WHERE id=1").Scan(&over); err != nil {
+	var allocated, diskLimit int64
+	if err := write.row(ctx, walAllocation).Scan(&allocated, &diskLimit); err != nil {
 		return err
 	}
-	if over {
+	if set != nil {
+		if !set.budget.reserve(c, journalUsage{depth + written, allocated}) {
+			return errAwaitExport
+		}
+	} else if allocated+c.inactiveDisk > diskLimit {
 		return errDiskLimit
 	}
+	beforeSync := time.Now()
 	if err = tx.Commit(); err == nil {
-		c.rates.add(time.Now(), int64(written), 0, payloadBytes)
+		if audit {
+			c.times.sync.record(beforeSync, written)
+			c.times.append.record(start, written)
+		}
+		c.recordJournalRate(int64(written), 0, payloadBytes)
+		select {
+		case c.dataReady <- struct{}{}:
+		default:
+		}
+	} else if set != nil {
+		set.budget.recover(c)
 	}
 	return err
 }
@@ -766,14 +858,15 @@ func (c *Collector) peekBulk(ctx context.Context, limit int, end int64) (Bulk, e
 			n = limit - b.Count
 		}
 		last = len(b.Body) + off
-		if b.Count == 0 && n >= 256 {
+		if b.Count == 0 && n > 0 {
 			// The indexed tail comes from this same read snapshot. Estimate from
 			// the first complete block and cap speculative allocation at BulkBytes.
-			count := min(int64(limit), int64(BulkSize), max(int64(n), tailSeq-seq+int64(n)))
+			count := min(int64(limit), int64(BulkSize), max(int64(n), min(tailSeq, end)-seq+int64(n)))
 			b.Body = make([]byte, 0, min(BulkBytes, int(count)*((len(body)+n-1)/n)))
 		}
 		b.Body = append(b.Body, body...)
 		b.Cursor = seq
+		b.Remaining = tailSeq - seq
 		b.Count += n
 		if b.Count == limit {
 			break
@@ -790,6 +883,23 @@ func (c *Collector) peekBulk(ctx context.Context, limit int, end int64) (Bulk, e
 }
 
 func (c *Collector) Ack(ctx context.Context, seq int64) error {
+	return c.ack(ctx, seq, nil)
+}
+
+// An IPC ACK must match the immutable part in this WAL, even if another
+// worker or a previous collector instance used the same sequence number.
+func (c *Collector) AckJournal(ctx context.Context, seq int64, digest []byte) error {
+	if !c.inlineLane || len(digest) != 32 || seq < 1 {
+		return errors.New("invalid journal acknowledgement")
+	}
+	return c.ack(ctx, seq, digest)
+}
+
+func (c *Collector) JournalRun() string { return c.run }
+
+func (c *Collector) ack(ctx context.Context, seq int64, digest []byte) error {
+	c.publish.Lock()
+	defer c.publish.Unlock()
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -801,6 +911,12 @@ func (c *Collector) Ack(ctx context.Context, seq int64) error {
 	}
 	if until != 0 && seq != until {
 		return errors.New("unexpected protected export ACK")
+	}
+	if digest != nil {
+		var saved []byte
+		if until != seq || tx.QueryRowContext(ctx, "SELECT digest FROM export_digest WHERE id=1").Scan(&saved) != nil || !bytes.Equal(saved, digest) {
+			return errors.New("journal flight mismatch")
+		}
 	}
 	if protected != 0 && seq > protected {
 		var tail int64
@@ -824,7 +940,17 @@ func (c *Collector) Ack(ctx context.Context, seq int64) error {
 	if err != nil {
 		return err
 	}
+	set := c.journalSet()
+	var remaining journalUsage
+	if set != nil {
+		if err = tx.QueryRowContext(ctx, journalSizeSQL).Scan(&remaining.rows, &remaining.bytes); err != nil {
+			return err
+		}
+	}
 	if err = tx.Commit(); err != nil {
+		if set != nil {
+			set.budget.recover(c)
+		}
 		return err
 	}
 	for _, tail := range retired {
@@ -832,10 +958,16 @@ func (c *Collector) Ack(ctx context.Context, seq int64) error {
 			c.AuditError()
 		}
 	}
+	if set != nil {
+		set.budget.update(c, remaining)
+	}
 	if n > 0 {
-		c.confirmed.Add(uint64(n))
-		c.rates.add(time.Now(), 0, n, 0)
-		c.notifySpace()
+		c.recordJournalRate(0, n, 0)
+		if set != nil {
+			set.notifySpace()
+		} else {
+			c.notifySpace()
+		}
 	}
 	return nil
 }
@@ -848,8 +980,10 @@ func (c *Collector) notifySpace() {
 }
 
 func (c *Collector) Status(ctx context.Context) (Status, error) {
+	c.journals.RLock()
+	defer c.journals.RUnlock()
 	c.mu.Lock()
-	ct, nf := c.conntrackReceived, c.nflogReceived
+	ct, nf, l7 := c.conntrackReceived, c.nflogReceived, c.l7Received
 	peak, overflow, buffered := c.peak, c.overflow, c.buffered.Load()
 	var active []string
 	for _, issue := range c.issues {
@@ -861,8 +995,9 @@ func (c *Collector) Status(ctx context.Context) (Status, error) {
 	c.mu.Unlock()
 	acct, _ := os.ReadFile("/proc/sys/net/netfilter/nf_conntrack_acct")
 	s := Status{
+		Async:         c.AsyncAuditStats(),
 		ConntrackLoss: c.conntrackLoss.Load(), NFLOGLoss: c.nflogLoss.Load(), Audit: c.PacketAuditStats(), AuditWindow: c.audit.ledger.snapshot(),
-		Run: c.run, ConntrackReceived: ct, NFLOGReceived: nf,
+		Run: c.run, ConntrackReceived: ct, NFLOGReceived: nf, L7Received: l7,
 		Buffered: buffered, BufferPeak: peak, BufferOverflow: overflow,
 		BufferLimit: cap(c.queue) + burstBatch + 2*natWindowLimit + 2*closeWindowLimit, WriteRetries: c.retries.Load(),
 		NFLOGInvalid: c.nflogInvalid.Load(), Conntrack: c.conntrack.Load(), NFLOG: c.nflog.Load(),
@@ -872,10 +1007,27 @@ func (c *Collector) Status(ctx context.Context) (Status, error) {
 	if free, err := diskAvailable(c.walDir); err == nil {
 		s.DiskFree = &free
 	}
+	if err := c.journalStatus(ctx, &s); err != nil {
+		return s, err
+	}
+	s.DiskAllocatedBytes += c.inactiveDisk
+	s.DiskUsedBytes += c.inactiveDisk
+	if set := c.lanes.Load(); set != nil {
+		for i, child := range set.Writers() {
+			if err := child.addJournalStatus(ctx, &s, i+1); err != nil {
+				return s, err
+			}
+		}
+	}
+	c.rates.report(time.Now(), &s)
+	return s, nil
+}
+
+func (c *Collector) journalStatus(ctx context.Context, s *Status) error {
 	if c.workerWAL {
 		rows, e := c.reader.QueryContext(ctx, "SELECT worker,rows,bytes FROM worker_depth WHERE rows>0")
 		if e != nil {
-			return s, e
+			return e
 		}
 		s.WorkerQueues = make(map[int]WorkerDepth)
 		for rows.Next() {
@@ -883,23 +1035,26 @@ func (c *Collector) Status(ctx context.Context) (Status, error) {
 			var d WorkerDepth
 			if e = rows.Scan(&id, &d.Rows, &d.Bytes); e != nil {
 				rows.Close()
-				return s, e
+				return e
 			}
 			s.WorkerQueues[id] = d
 		}
 		rows.Close()
 		if e = rows.Err(); e != nil {
-			return s, e
+			return e
 		}
 	}
 	err := c.reader.QueryRowContext(ctx, "SELECT "+queueSize+`,
  COALESCE((SELECT at FROM spool ORDER BY seq LIMIT 1),0),evicted,capacity,limit_mib,
+ (SELECT mode FROM queue_delivery WHERE id=1),COALESCE((SELECT end_seq-begin_seq+1 FROM export_flight WHERE id=1),0),
  (page_count-freelist_count)*page_size+`+fileBytes+`,page_count*page_size+`+fileBytes+`
- FROM totals,queue_config,queue_disk,pragma_page_count,pragma_freelist_count,pragma_page_size`).Scan(&s.Queued, &s.Oldest, &s.Evicted, &s.Capacity, &s.DiskMiB, &s.DiskUsedBytes, &s.DiskAllocatedBytes)
-	if err == nil {
-		c.rates.report(time.Now(), &s)
+ FROM totals,queue_config,queue_disk,pragma_page_count,pragma_freelist_count,pragma_page_size`).Scan(&s.Queued, &s.Oldest, &s.Evicted, &s.Capacity, &s.DiskMiB, &s.QueueMode, &s.FlightRows, &s.DiskUsedBytes, &s.DiskAllocatedBytes)
+	if err == nil && c.deliverySet != nil {
+		s.QueueMode = c.deliverySet.mode.Load().(string)
+		limit := c.deliverySet.budget.limits()
+		s.Capacity, s.DiskMiB = limit.rows, int(limit.bytes>>20)
 	}
-	return s, err
+	return err
 }
 
 // LogApplication uses a tagged flow id so an existing RowBinary v1 collector

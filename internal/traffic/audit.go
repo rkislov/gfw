@@ -3,6 +3,7 @@ package traffic
 import (
 	"context"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -19,6 +20,7 @@ type HookCounts struct {
 }
 
 type AuditStats struct {
+	Queues      int         `json:"queues,omitempty"`
 	Hooks       *HookCounts `json:"hooks,omitempty"`
 	QueueSeen   uint64      `json:"queue_seen"`
 	QueueBreaks uint64      `json:"queue_breaks"`
@@ -78,7 +80,20 @@ func (c *Collector) ObserveQueueID(id uint32, gso bool) uint64 {
 }
 
 func (c *Collector) SetAuditReady(ready bool) { c.audit.ready.Store(ready) }
-func (c *Collector) AuditReady() bool         { return c != nil && c.audit.ready.Load() }
+func (c *Collector) AuditReady() bool {
+	if c == nil {
+		return false
+	}
+	if set := c.lanes.Load(); set != nil {
+		for _, q := range set.Queues {
+			if !q.audit.ready.Load() {
+				return false
+			}
+		}
+		return true
+	}
+	return c.audit.ready.Load()
+}
 func (c *Collector) AuditRebound() {
 	c.audit.lastKernel, c.audit.lastUser = 0, 0
 	c.audit.queueLast.Store(0)
@@ -106,7 +121,26 @@ func (c *Collector) PacketAuditStats() AuditStats {
 			details[i] = WorkerStats{LAN: lan, WAN: n - lan, Denied: min(n, a.denied[i].Load())}
 		}
 	}
-	return AuditStats{QueueSeen: a.queueSeen.Load(), QueueBreaks: a.queueBreaks.Load(), QueueLast: a.queueLast.Load(), GSO: a.gso.Load(), Reloadable: c.handoff != nil, Reloads: a.reloads.Load(), RingFrames: a.ringFrames.Load(), RingRows: a.ringRows.Load(), Rebinds: a.rebinds.Load(), WorkerDetails: details, Workers: workers, VPPDenied: a.vppDenied.Load(), VPPEgress: a.vppCommitted.Load(), VPPErrors: a.vppErrors.Load(), Ready: a.ready.Load(), Committed: a.committed.Load(), Rejected: a.rejected.Load(), Errors: a.errors.Load(), KernelDrops: a.drops.Load(), Original: a.original.Load(), Reply: a.reply.Load(), Batches: a.batches.Load()}
+	s := AuditStats{QueueSeen: a.queueSeen.Load(), QueueBreaks: a.queueBreaks.Load(), QueueLast: a.queueLast.Load(), GSO: a.gso.Load(), Reloadable: c.handoff != nil, Reloads: a.reloads.Load(), RingFrames: a.ringFrames.Load(), RingRows: a.ringRows.Load(), Rebinds: a.rebinds.Load(), WorkerDetails: details, Workers: workers, VPPDenied: a.vppDenied.Load(), VPPEgress: a.vppCommitted.Load(), VPPErrors: a.vppErrors.Load(), Ready: c.AuditReady(), Committed: a.committed.Load(), Rejected: a.rejected.Load(), Errors: a.errors.Load(), KernelDrops: a.drops.Load(), Original: a.original.Load(), Reply: a.reply.Load(), Batches: a.batches.Load()}
+	if set := c.lanes.Load(); set != nil {
+		s.Queues = len(set.Queues)
+		s.Reloadable = false
+		for _, q := range set.Queues {
+			v := q.PacketAuditStats()
+			s.QueueSeen += v.QueueSeen
+			s.QueueBreaks += v.QueueBreaks
+			s.GSO += v.GSO
+			s.Committed += v.Committed
+			s.Original += v.Original
+			s.Reply += v.Reply
+			s.Rejected += v.Rejected
+			s.Errors += v.Errors
+			s.KernelDrops += v.KernelDrops
+			s.Batches += v.Batches
+			s.Rebinds += v.Rebinds
+		}
+	}
+	return s
 }
 func (c *Collector) CommitPackets(ctx context.Context, batch []Event) error {
 	if len(batch) == 0 {
@@ -116,8 +150,17 @@ func (c *Collector) CommitPackets(ctx context.Context, batch []Event) error {
 	defer c.audit.commitMu.Unlock()
 	var original, reply uint64
 	last := c.audit.serial.Add(uint64(len(batch)))
+	var ids strings.Builder
+	var digits [20]byte
+	ids.Grow(len(batch) * (len(c.run) + len("-p-") + len(strconv.AppendUint(digits[:0], last, 10))))
 	for i := range batch {
 		e := &batch[i]
+		// NFLOG dates the verdict by the packet's kernel timeval. A full
+		// queue can delay the userspace observation by several seconds.
+		// Align the WAL, ledger and exported row before computing bounds.
+		if e.KernelUS >= 1000 && e.KernelUS < (1<<33)*1_000_000 {
+			e.At = e.KernelUS / 1000
+		}
 		switch e.Direction {
 		case "reply":
 			reply++
@@ -126,16 +169,27 @@ func (c *Collector) CommitPackets(ctx context.Context, batch []Event) error {
 		}
 		e.Kind, e.Action = "packet", "observed"
 		e.Device, e.Boot, e.Namespace = c.device, c.boot, c.namespace
-		e.EventID = c.run + "-p-" + strconv.FormatUint(last-uint64(len(batch)-1-i), 10)
+		offset := ids.Len()
+		ids.WriteString(c.run)
+		ids.WriteString("-p-")
+		ids.Write(strconv.AppendUint(digits[:0], last-uint64(len(batch)-1-i), 10))
+		e.EventID = ids.String()[offset:]
+	}
+	if c.async != nil {
+		return c.async.enqueue(batch, last)
 	}
 	if err := c.appendBatch(ctx, batch, true); err != nil {
 		c.audit.rejected.Add(uint64(len(batch)))
 		return err
 	}
+	c.recordPackets(last, batch, original, reply)
+	return nil
+}
+
+func (c *Collector) recordPackets(last uint64, batch []Event, original, reply uint64) {
 	c.audit.ledger.record(last, batch)
 	c.audit.original.Add(original)
 	c.audit.reply.Add(reply)
 	c.audit.batches.Add(1)
 	c.audit.committed.Add(uint64(len(batch)))
-	return nil
 }

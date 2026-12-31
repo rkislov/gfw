@@ -21,7 +21,14 @@ func appendRow(b []byte, e *Event) []byte {
 	str(e.Namespace)
 	b = le.AppendUint64(b, uint64(e.At))
 	str(e.Kind)
-	str(e.wireFlow())
+	if e.Trace == "" && e.QueueIDPlusOne == 0 && e.L7Ordinal == nil {
+		str(e.FlowID)
+	} else {
+		var scratch [192]byte
+		flow := e.appendWireFlow(scratch[:0])
+		b = binary.AppendUvarint(b, uint64(len(flow)))
+		b = append(b, flow...)
+	}
 	b = le.AppendUint16(b, e.Zone)
 	str(e.Source)
 	str(e.Destination)
@@ -66,6 +73,41 @@ type nativeStrings struct {
 	id, device, boot, ns, flow, src, dst, rs, rd, rule []byte
 }
 
+// Reuse fixed low-cardinality values without retaining references to
+// the mutable RowBinary input. Unknown values still round-trip verbatim.
+func auditValue(raw []byte) string {
+	switch string(raw) {
+	case "packet":
+		return "packet"
+	case "rule":
+		return "rule"
+	case "vpp":
+		return "vpp"
+	case "l7":
+		return "l7"
+	case "original":
+		return "original"
+	case "reply":
+		return "reply"
+	case "observed":
+		return "observed"
+	case "egress":
+		return "egress"
+	case "accept":
+		return "accept"
+	case "drop":
+		return "drop"
+	case "lan":
+		return "lan"
+	case "wan":
+		return "wan"
+	case "forward":
+		return "forward"
+	default:
+		return string(raw)
+	}
+}
+
 func decodeRow(b []byte, decode, audit bool, columns *nativeStrings) (Event, []byte, error) {
 	var e Event
 	str := func(s *string) bool {
@@ -97,9 +139,11 @@ func decodeRow(b []byte, decode, audit bool, columns *nativeStrings) (Event, []b
 			case &e.Rule:
 				columns.rule = raw
 			default:
-				*s = string(raw)
+				*s = auditValue(raw)
 			}
-		} else if decode || audit && (s == &e.EventID || s == &e.Kind || s == &e.Direction) {
+		} else if audit && (s == &e.Kind || s == &e.Direction) {
+			*s = auditValue(b[k : k+int(n)])
+		} else if decode || audit && s == &e.EventID {
 			*s = string(b[k : k+int(n)])
 		}
 		b = b[k+int(n):]
@@ -166,6 +210,8 @@ const BulkSize = 32768
 const BulkBytes = 16 << 20
 
 type Bulk struct {
+	Remaining int64
+	Mode      string
 	Protected bool
 	Replay    bool
 	Cursor    int64
@@ -194,7 +240,7 @@ func (b Bulk) Decode() ([]Event, error) {
 func (b *Bulk) SkipThrough(id string) error {
 	p := b.Body
 	for i := range b.Count {
-		e, rest, err := readRow(p)
+		e, rest, err := scanRow(p, false, true)
 		if err != nil {
 			return err
 		}
@@ -212,7 +258,10 @@ func (c *ClickHouse) InsertBulk(ctx context.Context, b Bulk) error {
 	// Same immutable RowBinary content gets the same retry token even
 	// after collector restart. The server window is finite. Keep event_id
 	// for re-batched or late retries and ReplacingMergeTree reconciliation.
-	sum := sha256.Sum256(b.Body)
+	return c.insertHashedBulk(ctx, b, sha256.Sum256(b.Body))
+}
+
+func (c *ClickHouse) insertHashedBulk(ctx context.Context, b Bulk, sum [32]byte) error {
 	if c.destination.NativePort != "" {
 		return c.insertNative(ctx, b, hex.EncodeToString(sum[:]))
 	}

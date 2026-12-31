@@ -50,17 +50,18 @@ func (c *ClickHouse) ReportGeo(ctx context.Context, args url.Values, slot string
 	limit, e := strconv.Atoi(args.Get("limit"))
 	mode, order := args.Get("mode"), args.Get("sort")
 	if mode == "l7" {
+		decision := "if(kind='vpp'," + trafficFields["l7_action"][0] + ",toString(action))"
 		switch field {
 		case "client_app":
 			expr = "concat(src,' · '," + trafficFields["application"][0] + ")"
 		case "user_app":
 			expr = "concat(if(empty(splitByChar('|',flow_id)[6]),'Без авторизации',splitByChar('|',flow_id)[6]),' · '," + trafficFields["application"][0] + ")"
 		case "decision":
-			expr = "concat(toString(revision),' · ',rule,' · '," + trafficFields["group"][0] + ",' · ',toString(action))"
+			expr = "concat(toString(revision),' · ',rule,' · '," + trafficFields["group"][0] + ",' · '," + decision + ")"
 		case "application", "category", "group", "master":
 			expr = trafficFields[field][0]
 		case "verdict":
-			expr = "toString(action)"
+			expr = decision
 		case "app":
 			expr = ""
 		}
@@ -75,7 +76,7 @@ func (c *ClickHouse) ReportGeo(ctx context.Context, args url.Values, slot string
 	volume := "ifNull(bytes,0)+ifNull(reply_bytes,0)"
 	missing := "isNull(bytes) OR isNull(reply_bytes)"
 	if mode == "l7" {
-		filter = "kind='l7'"
+		filter = "(kind='l7' OR (kind='vpp' AND notEmpty(" + trafficFields["l7_action"][0] + ")))"
 		volume = "toUInt64(0)"
 		missing = "toUInt8(0)"
 	}

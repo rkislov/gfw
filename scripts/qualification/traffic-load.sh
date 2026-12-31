@@ -12,7 +12,7 @@ for n in {1..30}; do
  sleep 1
 done
 ok=0
-docker exec -e "GFW_TEST_LONG=${GFW_TEST_LONG:-0}" -e "GFW_TEST_OUTAGE=${GFW_TEST_OUTAGE:-0}" "$id" /load.test -test.run '^TestTrafficLoad$' -test.v || ok=1
+docker exec -e "GFW_LAB_QUEUE_MODE=${GFW_LAB_QUEUE_MODE:-}" -e "GFW_TEST_LONG=${GFW_TEST_LONG:-0}" -e "GFW_TEST_OUTAGE=${GFW_TEST_OUTAGE:-0}" "$id" /load.test -test.run '^TestTrafficLoad$' -test.v || ok=1
 result=$(docker exec "$id" clickhouse-client -q "SELECT count(), uniqExact(event_id), countIf(kind='rule' AND rule='lanToInet' AND dport=443 AND bytes=1440), countIf(kind='new'), countIf(kind='update'), countIf(kind='destroy') FROM gfw_traffic_v1")
 echo "$result"
 if [ "${GFW_TEST_LONG:-0}" = 1 ];then

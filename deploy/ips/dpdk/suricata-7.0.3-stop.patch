@@ -1,0 +1,29 @@
+--- a/src/source-dpdk.c
++++ b/src/source-dpdk.c
+@@ -382,9 +382,5 @@
+             SCLogDebug("Stopping Suricata!");
+-            if (ptv->queue_id == 0) {
+-                rte_eth_dev_stop(ptv->port_id);
+-                if (ptv->copy_mode == DPDK_COPY_MODE_TAP || ptv->copy_mode == DPDK_COPY_MODE_IPS) {
+-                    rte_eth_dev_stop(ptv->out_port_id);
+-                }
+-            }
++            /* Both directions share these ports. Stop each once from
++             * DPDKCloseDevice after all RX and TX workers have exited. */
+             DPDKDumpCounters(ptv);
+             break;
+--- a/src/util-dpdk.c
++++ b/src/util-dpdk.c
+@@ -52,3 +52,11 @@
+         SCLogPerf("%s: closing device", ldev->dev);
+-        rte_eth_dev_close(port_id);
++        /* LiveDeviceListClean runs on the main thread, before the pools
++         * and EAL are released. No worker may still be using this PMD. */
++        retval = rte_eth_dev_stop(port_id);
++        if (retval < 0)
++            FatalError("%s: DPDK port stop failed: %s", ldev->dev, rte_strerror(-retval));
++        retval = rte_eth_dev_close(port_id);
++        if (retval < 0)
++            FatalError("%s: DPDK port close failed: %s", ldev->dev, rte_strerror(-retval));
++        SCLogNotice("%s: DPDK port %u stopped and closed", ldev->dev, (unsigned)port_id);
+     }

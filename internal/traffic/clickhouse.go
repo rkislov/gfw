@@ -3,7 +3,6 @@ package traffic
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -167,63 +166,4 @@ func (c *ClickHouse) Insert(ctx context.Context, batch Batch) error {
 		body = appendRow(body, &batch.Events[i])
 	}
 	return c.InsertParallel(ctx, Bulk{Body: body, Count: len(batch.Events)})
-}
-
-func (c *ClickHouse) Search(ctx context.Context, input url.Values) ([]Event, error) {
-	page := 1
-	if raw := input.Get("page"); raw != "" {
-		parsed, err := strconv.Atoi(raw)
-		if err != nil {
-			return nil, errors.New("Номер страницы должен быть от 1 до 10000")
-		}
-		page = parsed
-	}
-	if page < 1 || page > 10000 {
-		return nil, errors.New("Номер страницы должен быть от 1 до 10000")
-	}
-	hours, err := strconv.Atoi(input.Get("hours"))
-	if err != nil || hours < 1 || hours > 2160 {
-		return nil, errors.New("Диапазон поиска должен быть от 1 до 2160 часов")
-	}
-	cutoff := time.Now().Add(-time.Duration(hours) * time.Hour).UnixMilli()
-	conditions := []string{"at_ms >= {since:Int64}"}
-	params := url.Values{"param_since": {strconv.FormatInt(cutoff, 10)}, "max_execution_time": {"5"}}
-	filters, err := searchFilters(input, params)
-	if err != nil {
-		return nil, err
-	}
-	conditions = append(conditions, filters...)
-	query := "SELECT * FROM " + table + " FINAL WHERE " + strings.Join(conditions, " AND ") + " ORDER BY at_ms DESC,event_id DESC LIMIT 101 OFFSET " + strconv.Itoa((page-1)*100) + " FORMAT JSONEachRow"
-	raw, err := c.request(ctx, query, nil, params)
-	if err != nil {
-		return nil, err
-	}
-	out := []Event{}
-	packetID := params.Get("param_packet_id")
-	if packetID == "" && len(input["filter"]) == 1 {
-		if strings.HasPrefix(input.Get("filter"), "packet_id:eq:") {
-			packetID = params.Get("param_f0")
-		}
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	for {
-		var e Event
-		err = dec.Decode(&e)
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return nil, errors.New("ClickHouse вернул некорректные события")
-		}
-		e.unpackFlow()
-		if e.Kind == "packet" {
-			e.PacketID = e.EventID
-		} else if e.Kind == "vpp" {
-			e.PacketCandidate = packetID
-		} else {
-			e.PacketID = packetID
-		}
-		out = append(out, e)
-	}
-	return out, nil
 }

@@ -32,6 +32,7 @@ type Runtime struct {
 	tlsLog    *tlsHistory
 	workers   map[inspection.Profile]*Runtime
 	profile   inspection.Profile
+	cpuSlot   int
 	passive   *Runtime
 	mu        sync.Mutex
 	path      string
@@ -46,15 +47,17 @@ type Runtime struct {
 }
 
 type sensor struct {
-	files     fileCounters
-	cmd       *exec.Cmd
-	done      chan struct{}
-	stopIO    func()
-	dir       string
-	config    Config
-	links     []int
-	queuePeer uint64
-	log       *sensorLog
+	files      fileCounters
+	ruleHash   string
+	cmd        *exec.Cmd
+	done       chan struct{}
+	stopIO     func()
+	dir        string
+	config     Config
+	links      []int
+	queuePeers []uint64
+	cpus       []int
+	log        *sensorLog
 }
 
 type sensorLog struct {
@@ -172,11 +175,7 @@ func interfaces(c Config) ([]int, error) {
 	return indices, nil
 }
 
-func (r *Runtime) stage(c Config) (string, error) {
-	return r.stageOutput(c, false)
-}
-
-func (r *Runtime) stageOutput(c Config, download bool) (string, error) {
+func (r *Runtime) stageOutput(c Config, download bool, cpus []int) (string, error) {
 	dir, err := os.MkdirTemp(r.work, "ids-")
 	if err != nil {
 		return "", err
@@ -210,7 +209,7 @@ func (r *Runtime) stageOutput(c Config, download bool) (string, error) {
 	} else if err = os.Chown(output, int(r.uid), int(r.gid)); err != nil {
 		return "", err
 	}
-	files := map[string]string{"suricata.yaml": render(c, dir), "local.rules": c.Rules + "\n"}
+	files := map[string]string{"suricata.yaml": render(c, dir) + affinityYAML(cpus), "local.rules": c.Rules + "\n"}
 	et, err := c.ET.render(c.Inline(), c.Rules)
 	if err != nil {
 		return "", err
@@ -356,36 +355,41 @@ func yesNo(v bool) string {
 	return "no"
 }
 
-func readQueue(number int) (*QueueStatus, error) {
-	raw, err := os.ReadFile("/proc/net/netfilter/nfnetlink_queue")
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	for _, line := range strings.Split(string(raw), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 8 || fields[0] != strconv.Itoa(number) {
-			continue
+func queueGroup(number int) (*QueueStatus, []uint64, error) {
+	return new(queueSnapshot).group(number)
+}
+
+// Keep one coherent /proc view for a status request, never across calls
+// or sensor restarts. Startup and ownership checks still read fresh data.
+type queueSnapshot struct {
+	loaded bool
+	raw    string
+	err    error
+}
+
+func (s *queueSnapshot) group(number int) (*QueueStatus, []uint64, error) {
+	if !s.loaded {
+		s.loaded = true
+		raw, err := os.ReadFile("/proc/net/netfilter/nfnetlink_queue")
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			s.err = err
+		} else if err == nil {
+			s.raw = string(raw)
 		}
-		var q QueueStatus
-		for i, value := range map[int]*uint64{1: &q.PortID, 2: &q.Waiting, 5: &q.KernelDropped, 6: &q.UserDropped} {
-			n, err := strconv.ParseUint(fields[i], 10, 64)
-			if err != nil {
-				return nil, errors.New("Не удалось прочитать состояние NFQUEUE")
-			}
-			*value = n
-		}
-		return &q, nil
 	}
-	return nil, nil
+	if s.err != nil || s.raw == "" {
+		return nil, nil, s.err
+	}
+	return parseQueueGroup(s.raw, IPSQueues(number))
 }
 
 func (r *Runtime) command(ctx context.Context, dir string, c Config, capture bool) *exec.Cmd {
 	args := []string{"-c", filepath.Join(dir, "suricata.yaml"), "--init-errors-fatal"}
 	if capture && c.Inline() {
-		args = append(args, "-q", strconv.Itoa(r.queueNumber()))
+		plan := IPSQueues(r.queueNumber())
+		for i := range plan.Count {
+			args = append(args, "-q", strconv.Itoa(plan.First+i))
+		}
 	} else if capture {
 		args = append(args, "--af-packet")
 	} else {
@@ -444,7 +448,11 @@ func (r *Runtime) prepare(c Config) (Plan, error) {
 	if _, err := interfaces(c); err != nil {
 		return p, err
 	}
-	dir, err := r.stage(c)
+	cpus, err := r.workerCPUs(c)
+	if err != nil {
+		return p, err
+	}
+	dir, err := r.stageOutput(c, false, cpus)
 	if err != nil {
 		return p, err
 	}
@@ -596,6 +604,9 @@ func (r *Runtime) Activate(c Config) error {
 		return err
 	}
 	main, passive := c.split()
+	if _, err := r.workerCPUs(main); err != nil {
+		return err
+	}
 	err := r.stopSensors()
 	if err == nil {
 		err = r.configureOffloads(c)
@@ -629,15 +640,19 @@ func (r *Runtime) start(c Config) error {
 		return err
 	}
 	if c.Inline() {
-		q, err := readQueue(r.queueNumber())
+		q, peers, err := queueGroup(r.queueNumber())
 		if err != nil {
 			return err
 		}
-		if q != nil {
-			return fmt.Errorf("Очередь NFQUEUE %d уже занята", r.queueNumber())
+		if q != nil || len(peers) > 0 {
+			return fmt.Errorf("Очередь NFQUEUE %s уже занята", IPSQueues(r.queueNumber()))
 		}
 	}
-	dir, err := r.stage(c)
+	cpus, err := r.workerCPUs(c)
+	if err != nil {
+		return err
+	}
+	dir, err := r.stageOutput(c, false, cpus)
 	if err != nil {
 		return err
 	}
@@ -646,11 +661,12 @@ func (r *Runtime) start(c Config) error {
 		_ = os.RemoveAll(dir)
 		return err
 	}
-	s := &sensor{dir: dir, config: c, links: links, done: make(chan struct{}), log: newSensorLog()}
+	s := &sensor{dir: dir, config: c, links: links, cpus: cpus, done: make(chan struct{}), log: newSensorLog()}
 	s.files.config = c.FileIOC
 	s.files.hashes = c.FileIOC.Count()
 	s.files.started = time.Now().Unix()
-	s.stopIO = r.collect(sock, profileHash(c, r.profile), &s.files)
+	s.ruleHash = profileHash(c, r.profile)
+	s.stopIO = r.collect(sock, s.ruleHash, &s.files)
 	s.cmd = r.command(context.Background(), dir, c, true)
 	s.cmd.Stdout, s.cmd.Stderr = s.log, s.log
 	if err = s.cmd.Start(); err != nil {
@@ -673,10 +689,9 @@ func (r *Runtime) start(c Config) error {
 			}
 		}
 		if c.Inline() {
-			var q *QueueStatus
-			q, err = readQueue(r.queueNumber())
-			if err == nil && q != nil {
-				s.queuePeer = q.PortID
+			_, s.queuePeers, err = queueGroup(r.queueNumber())
+			if err != nil {
+				return errors.Join(err, r.stop())
 			}
 		}
 		if err = r.verify(c); err == nil {
@@ -691,29 +706,41 @@ func (r *Runtime) start(c Config) error {
 }
 
 func (r *Runtime) verify(c Config) error {
+	_, err := r.verifyQueue(c, new(queueSnapshot))
+	return err
+}
+
+func (r *Runtime) verifyQueue(c Config, snapshot *queueSnapshot) (*QueueStatus, error) {
 	if !c.Enabled && r.current == nil {
-		return nil
+		return nil, nil
 	}
 	s := r.current
 	if s == nil || !reflect.DeepEqual(s.config, c) {
-		return errors.New("Suricata не запущен с нужной конфигурацией")
+		return nil, errors.New("Suricata не запущен с нужной конфигурацией")
 	}
 	select {
 	case <-s.done:
-		return errors.New("Процесс Suricata остановлен")
+		return nil, errors.New("Процесс Suricata остановлен")
 	default:
 	}
+	var stats *QueueStatus
 	if c.Inline() {
-		q, err := readQueue(r.queueNumber())
-		if err != nil || q == nil || s.queuePeer == 0 || q.PortID != s.queuePeer {
-			return errors.New("Suricata не владеет очередью NFQUEUE")
+		q, peers, err := snapshot.group(r.queueNumber())
+		if err != nil || q == nil || !reflect.DeepEqual(peers, s.queuePeers) {
+			return nil, errors.New("Suricata не владеет очередью NFQUEUE")
+		}
+		stats = q
+		if len(s.cpus) != 0 {
+			if err := verifyTasks(fmt.Sprintf("/proc/%d/task", s.cmd.Process.Pid), s.cpus, IPSQueues(r.queueNumber())); err != nil {
+				return stats, err
+			}
 		}
 	}
 	links, err := interfaces(c)
 	if err != nil || !reflect.DeepEqual(s.links, links) {
-		return errors.New("Интерфейс Suricata недоступен или был пересоздан")
+		return stats, errors.New("Интерфейс Suricata недоступен или был пересоздан")
 	}
-	return nil
+	return stats, nil
 }
 
 func (r *Runtime) Verify(c Config) error {
@@ -726,17 +753,15 @@ func (r *Runtime) Verify(c Config) error {
 func (r *Runtime) Status() Status {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	var snapshot queueSnapshot
 	s := Status{Interfaces: []string{}, Dropped: r.dropped.Load(), Error: r.error}
 	if r.current != nil {
 		c := r.current.config
 		s.Mode = "ids"
 		if c.Inline() {
 			s.Mode = "ips"
-			if q, _ := readQueue(r.queueNumber()); q != nil && q.PortID == r.current.queuePeer {
-				s.Queue = q
-			}
 		}
-		s.Interfaces, s.RuleSHA256 = c.Interfaces, RuleHash(c)
+		s.Interfaces, s.RuleSHA256 = c.Interfaces, r.current.ruleHash
 		if c.ET != nil {
 			s.ETCount = c.ET.Count
 		}
@@ -745,7 +770,9 @@ func (r *Runtime) Status() Status {
 			s.FileActivity = &FileActivity{Hashes: r.current.files.hashes, Started: r.current.files.started}
 			r.current.files.addTo(s.FileActivity)
 		}
-		if err := r.verify(c); err != nil {
+		q, err := r.verifyQueue(c, &snapshot)
+		s.Queue = q
+		if err != nil {
 			s.Error = err.Error()
 		} else {
 			s.Running = true
@@ -762,7 +789,7 @@ func (r *Runtime) Status() Status {
 			s.Error = err.Error()
 		}
 	}
-	r.profileStatus(&s)
+	r.profileStatus(&s, &snapshot)
 	return s
 }
 

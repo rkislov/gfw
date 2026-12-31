@@ -16,7 +16,9 @@ import (
 // VPP workers can publish out of order. Rule and L7 events also share
 // their sequence with conntrack. Never infer one decision from a range.
 type decisionSet struct {
-	offsets        []int // validated RowBinary boundaries shared by INSERT and receipt
+	economy        bool
+	offsets        []int          // validated RowBinary boundaries shared by INSERT and receipt
+	vppRows        map[string]int // sparse worker IDs, checked for uniqueness by collectSpans
 	data           []byte
 	rules, vpp, l7 int
 	count          int
@@ -64,7 +66,7 @@ func (c *ClickHouse) verifyDecisions(ctx context.Context, d *decisionSet) error 
 	// remains immutable until every parallel verification has returned.
 	payload := io.MultiReader(bytes.NewReader(body.Bytes()[:split]), bytes.NewReader(d.data), bytes.NewReader(body.Bytes()[split:]))
 	params := url.Values{"expected_format": {"RowBinary"}, "expected_structure": {expectedSchema},
-		"param_start": {strconv.FormatInt(d.first, 10)}, "param_end": {strconv.FormatInt(d.last, 10)}, "max_threads": {"2"}, "max_execution_time": {"6"}}
+		"param_start": {strconv.FormatInt(d.first, 10)}, "param_end": {strconv.FormatInt(d.last, 10)}, "max_threads": {receiptThreads(d.economy)}, "max_execution_time": {"6"}}
 	raw, err := c.post(ctx, `SELECT count() AS rows, uniqExact(event_id) AS ids,
  countIf((event_id,`+receiptFields+`) IN (SELECT id,`+receiptFields+` FROM expected)) AS verified
  FROM gfw_traffic_v1 WHERE at_ms BETWEEN {start:Int64} AND {end:Int64}
@@ -108,12 +110,16 @@ func (c *ClickHouse) verifyFlight(ctx context.Context, d *decisionSet, protected
 	}
 	for i := range parts {
 		lo, hi := d.count*i/n, d.count*(i+1)/n
-		parts[i] = decisionSet{data: d.data[d.offsets[lo]:d.offsets[hi]], count: hi - lo, first: d.first, last: d.last}
+		parts[i] = decisionSet{economy: d.economy, data: d.data[d.offsets[lo]:d.offsets[hi]], count: hi - lo, first: d.first, last: d.last}
 	}
 	var wg sync.WaitGroup
 	issues := make([]error, n)
 	for i := range parts {
-		wg.Go(func() { issues[i] = c.verifyDecisions(ctx, &parts[i]) })
+		if d.economy {
+			issues[i] = c.verifyDecisions(ctx, &parts[i])
+		} else {
+			wg.Go(func() { issues[i] = c.verifyDecisions(ctx, &parts[i]) })
+		}
 	}
 	wg.Wait()
 	return n, errors.Join(issues...)

@@ -1,0 +1,76 @@
+--- a/src/source-nfq.c
++++ b/src/source-nfq.c
+@@ -120,4 +120,5 @@
+
+     char *data; /** Per function and thread data */
++    uint64_t gfw_verdicts, gfw_verdict_errors;
+     int datalen; /** Length of per function and thread data */
+ } NFQThreadVars;
+@@ -163,4 +164,5 @@
+     uint32_t flags;
+     uint8_t batchcount;
++    bool gfw_shared;
+ } NFQCnf;
+
+@@ -208,5 +210,5 @@
+     intmax_t value = 0;
+     const char *nfq_mode = NULL;
+-    int boolval;
++    int boolval = 0;
+
+     SCLogDebug("Initializing NFQ");
+@@ -269,4 +271,12 @@
+         SCLogWarning("nfq.%s set but NFQ library has no support for it.", "batchcount");
+ #endif
++    }
++
++    const char *shared = getenv("GFW_IPS_SHARED");
++    if (shared && *shared && strcmp(shared, "0")) {
++        if (strcmp(shared, "1") || nfq_config.mode != NFQ_ACCEPT_MODE ||
++                nfq_config.batchcount || nfq_config.bypass_mask || boolval)
++            FatalError("GFW_IPS_SHARED requires 1, mode accept, no fail-open, bypass or batchcount");
++        nfq_config.gfw_shared = true;
+     }
+
+@@ -661,4 +671,4 @@
+ #ifdef NETLINK_NO_ENOBUFS
+-    if (setsockopt(q->fd, SOL_NETLINK,
++    if (!nfq_config.gfw_shared && setsockopt(q->fd, SOL_NETLINK,
+                    NETLINK_NO_ENOBUFS, &opt, sizeof(int)) == -1) {
+         SCLogWarning("can't set netlink enobufs: %s", strerror(errno));
+@@ -715,4 +725,8 @@
+      * as we will need it in our callback function */
+     ntv->tv = tv;
++    ntv->gfw_verdicts = ntv->gfw_verdict_errors = 0;
++    if (nfq_config.gfw_shared &&
++            (!RunmodeGetActive() || strcmp(RunmodeGetActive(), "workers")))
++        FatalError("GFW_IPS_SHARED requires --runmode workers");
+
+     int r = NFQInitThread(ntv, (max_pending_packets * NFQ_BURST_FACTOR));
+@@ -994,4 +1008,6 @@
+ }
+
++#include "gfw-nfq-worker.h"
++
+ /**
+  *  \brief Main NFQ reading Loop function
+@@ -1004,4 +1020,9 @@
+
+     ntv->slot = ((TmSlot *) slot)->slot_next;
++    if (nfq_config.gfw_shared) {
++        TmEcode rc = GFWNFQLoop(tv, ntv, nq);
++        NFQDestroyQueue(nq);
++        SCReturnInt(rc);
++    }
+
+     // Indicate that the thread is actually running its application level code (i.e., it can poll
+@@ -1175,4 +1196,9 @@
+     NFQMutexUnlock(t);
+
++    if (nfq_config.gfw_shared) {
++        NFQThreadVars *owner = &g_nfq_t[p->nfq_v.nfq_index];
++        if (ret < 0) owner->gfw_verdict_errors++;
++        else owner->gfw_verdicts++;
++    }
+     if (ret < 0) {
+         SCLogWarning("nfq_set_verdict of %p failed %" PRId32 ": %s", p, ret, strerror(errno));

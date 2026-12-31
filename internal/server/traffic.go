@@ -29,17 +29,26 @@ type trafficManager struct {
 	geoStart   chan struct{}
 	// Serialize destination changes with ACKs. Never hold mu over disk or
 	// agent I/O: both the dashboard and the service monitor read it.
-	ackMu       sync.Mutex
-	pendingID   string
-	ackFailures uint64
-	mu          sync.Mutex
-	vault       *vpncred.Vault
-	config      traffic.Destination
-	client      *traffic.ClickHouse
-	initialized bool
-	lastError   string
-	lastWrite   time.Time
-	nextPoll    time.Duration
+	ackMu          sync.RWMutex
+	layout         journalLayout
+	journalErrors  [traffic.MaxPacketLanes + 3]string
+	journalPending [traffic.MaxPacketLanes + 3]bool
+	journalDigest  [traffic.MaxPacketLanes + 3][32]byte
+	journalReceipt *traffic.Receipt
+	journalHTTP    *http.Client
+	pendingID      string
+	ackFailures    uint64
+	mu             sync.Mutex
+	vault          *vpncred.Vault
+	config         traffic.Destination
+	client         *traffic.ClickHouse
+	initialized    bool
+	lastError      string
+	lastWrite      time.Time
+	nextPoll       time.Duration
+	waitWrites     bool
+	lastBatch      int
+	lastDelivery   time.Duration
 }
 
 func (s *Server) EnableTraffic(dir string) error {
@@ -92,10 +101,17 @@ func (s *Server) trafficStatus(w http.ResponseWriter, r *http.Request) {
 	if m.client != nil {
 		receipt = m.client.LastReceipt()
 	}
+	if a := m.journalReceipt; a != nil && (receipt == nil || a.At > receipt.At) {
+		receipt = a
+	}
 	sample := m.sample
 	integrity := append([]auditPoint(nil), m.integrity...)
+	rows, ms, poll := m.lastBatch, m.lastDelivery.Milliseconds(), m.nextPoll.Milliseconds()
 	pending, failures := m.pendingID != "", m.ackFailures
-	conf, reason, last, ready := m.config, m.lastError, m.lastWrite, m.initialized
+	conf, reason, last, ready := m.config, m.deliveryIssueLocked(), m.lastWrite, m.initialized
+	for _, waiting := range m.journalPending {
+		pending = pending || waiting
+	}
 	m.mu.Unlock()
 	conf.Password = ""
 	var agent traffic.Status
@@ -109,7 +125,7 @@ func (s *Server) trafficStatus(w http.ResponseWriter, r *http.Request) {
 	} else {
 		agentError = "Linux-агент не подключён"
 	}
-	respond(w, 200, map[string]any{"sample": sample, "integrity": integrity, "receipt": receipt, "config": conf, "error": reason, "last_write": last, "ready": ready, "ack_pending": pending, "ack_failures": failures, "agent": agent, "agent_error": agentError})
+	respond(w, 200, map[string]any{"last_batch_rows": rows, "last_delivery_ms": ms, "next_poll_ms": poll, "sample": sample, "integrity": integrity, "receipt": receipt, "config": conf, "error": reason, "last_write": last, "ready": ready, "ack_pending": pending, "ack_failures": failures, "agent": agent, "agent_error": agentError})
 }
 
 func (s *Server) trafficConfig(w http.ResponseWriter, r *http.Request) {
@@ -164,6 +180,11 @@ func (s *Server) trafficConfig(w http.ResponseWriter, r *http.Request) {
 	defer m.mu.Unlock()
 	m.pendingID = ""
 	m.ackFailures = 0
+	m.layout = journalLayout{}
+	clear(m.journalErrors[:])
+	clear(m.journalPending[:])
+	m.journalReceipt = nil
+	m.lastBatch, m.lastDelivery, m.nextPoll, m.waitWrites = 0, 0, 0, false
 	m.config = conf
 	m.sample = nil
 	m.integrity = nil
@@ -255,7 +276,11 @@ func (s *Server) trafficQueue(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "Укажите лимит очереди")
 		return
 	}
-	if err := s.Store.LogAuditActor(r.Context(), requestIdentity(r).Name, fmt.Sprintf("traffic.queue.request:%d:disk_mib=%d", in.Limit, in.DiskMiB), 0); err != nil {
+	if in.Mode != "" && !traffic.ValidQueueMode(in.Mode) {
+		fail(w, 422, "Неизвестный режим записи журнала")
+		return
+	}
+	if err := s.Store.LogAuditActor(r.Context(), requestIdentity(r).Name, fmt.Sprintf("traffic.queue.request:%d:disk_mib=%d:mode=%q", in.Limit, in.DiskMiB, in.Mode), 0); err != nil {
 		s.internal(w, err)
 		return
 	}
@@ -272,11 +297,13 @@ func (s *Server) trafficEvents(w http.ResponseWriter, r *http.Request) {
 	if client == nil {
 		return
 	}
-	events, err := client.Search(r.Context(), r.URL.Query())
+	input := r.URL.Query()
+	page, err := client.SearchPage(r.Context(), input)
 	if err != nil {
 		fail(w, 422, err.Error())
 		return
 	}
+	events := page.Events
 	// One bounded lookup for the visible page. Never delay the log for an installation.
 	if len(events) > 0 && s.traffic.geoMu.TryLock() {
 		slot := s.traffic.geo.Slot
@@ -292,6 +319,10 @@ func (s *Server) trafficEvents(w http.ResponseWriter, r *http.Request) {
 			slog.Warn("NAT names unavailable", "error", err)
 		}
 	}
+	if input.Get("pagination") == "cursor" {
+		respond(w, 200, page)
+		return
+	}
 	respond(w, 200, events)
 }
 
@@ -302,8 +333,11 @@ func (s *Server) RunTraffic(ctx context.Context) {
 	defer func() {
 		m := s.traffic
 		m.mu.Lock()
-		c := m.client
+		c, client := m.client, m.journalHTTP
 		m.mu.Unlock()
+		if client != nil {
+			client.CloseIdleConnections()
+		}
 		c.Close()
 	}()
 	watchCtx, stop := context.WithCancel(ctx)
@@ -311,6 +345,8 @@ func (s *Server) RunTraffic(ctx context.Context) {
 	go func() { defer close(done); s.watchTraffic(watchCtx) }()
 	defer func() { stop(); <-done }()
 	// Drain large backlogs immediately. Coalesce smaller inserts between polls.
+	var journals *journalGroup
+	defer func() { journals.stop() }()
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
@@ -318,12 +354,17 @@ func (s *Server) RunTraffic(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			for ctx.Err() == nil && s.deliverTraffic(ctx) {
+			for ctx.Err() == nil {
+				more := s.deliverTraffic(ctx)
+				journals = s.syncJournals(ctx, journals)
+				if !more {
+					break
+				}
 			}
 			m := s.traffic
 			m.mu.Lock()
 			delay := m.nextPoll
-			idle := m.lastError != "" || m.client == nil || time.Since(m.lastWrite) > time.Second
+			idle := m.lastError != "" || m.client == nil || (!m.waitWrites && time.Since(m.lastWrite) > time.Second)
 			m.mu.Unlock()
 			if idle {
 				timer.Reset(time.Second)
@@ -335,7 +376,28 @@ func (s *Server) RunTraffic(ctx context.Context) {
 }
 
 func (s *Server) readTraffic(ctx context.Context, batch *traffic.Batch) (*traffic.Bulk, error) {
-	res, err := agentclient.Open(ctx, s.AgentSocket, "GET", "/v1/traffic/batch?format=rowbinary-v1", nil)
+	wait := false
+	if s.traffic != nil {
+		s.traffic.mu.Lock()
+		wait = s.traffic.waitWrites
+		s.traffic.mu.Unlock()
+	}
+	return s.readWriter(ctx, batch, 0, "", wait)
+}
+
+func (s *Server) readWriter(ctx context.Context, batch *traffic.Batch, writer int, run string, wait bool) (*traffic.Bulk, error) {
+	path := "/v1/traffic/batch?format=rowbinary-v1"
+	if writer > 0 {
+		path += "&writer=" + strconv.Itoa(writer) + "&run=" + run
+	}
+	if wait {
+		path += "&wait=1"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://agent"+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := s.journalClient().Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -343,7 +405,22 @@ func (s *Server) readTraffic(ctx context.Context, batch *traffic.Batch) (*traffi
 	if res.StatusCode != 200 {
 		return nil, fmt.Errorf("Коллектор трафика вернул HTTP %d", res.StatusCode)
 	}
+	layout, err := parseJournalLayout(res.Header, writer)
+	if err != nil {
+		return nil, err
+	}
+	if writer != 0 && layout.run != run {
+		return nil, errors.New("сменился сборщик журнала")
+	}
+	if writer == 0 && s.traffic != nil {
+		s.traffic.mu.Lock()
+		s.traffic.layout = layout
+		s.traffic.mu.Unlock()
+	}
 	if res.Header.Get("Content-Type") != "application/octet-stream" {
+		if writer != 0 {
+			return nil, errors.New("неизвестный формат WAL")
+		}
 		return nil, json.NewDecoder(io.LimitReader(res.Body, 8<<20)).Decode(batch)
 	}
 	count, err1 := strconv.Atoi(res.Header.Get("X-GFW-Count"))
@@ -357,8 +434,19 @@ func (s *Server) readTraffic(ctx context.Context, batch *traffic.Batch) (*traffi
 	if _, err = io.ReadFull(res.Body, data); err != nil {
 		return nil, err
 	}
+	mode := res.Header.Get("X-GFW-Mode")
+	var remaining int64
+	if v := res.Header.Get("X-GFW-Remaining"); v != "" {
+		remaining, err = strconv.ParseInt(v, 10, 64)
+		if err != nil || remaining < 0 || remaining > 10000000 {
+			return nil, errors.New("Некорректный остаток очереди трафика")
+		}
+	}
+	if mode != "" && !traffic.ValidQueueMode(mode) {
+		return nil, errors.New("Неизвестный режим очереди трафика")
+	}
 	batch.Cursor = cursor
-	return &traffic.Bulk{Replay: res.Header.Get("X-GFW-Replay") == "true", Protected: res.Header.Get("X-GFW-Protected") == "true", Count: count, Cursor: cursor, LastID: last, Body: data}, nil
+	return &traffic.Bulk{Remaining: remaining, Mode: mode, Replay: res.Header.Get("X-GFW-Replay") == "true", Protected: res.Header.Get("X-GFW-Protected") == "true", Count: count, Cursor: cursor, LastID: last, Body: data}, nil
 }
 
 func (s *Server) deliverTraffic(ctx context.Context) bool {
@@ -393,6 +481,7 @@ func (s *Server) deliverTraffic(ctx context.Context) bool {
 	defer cancel()
 	var batch traffic.Batch
 	bulk, err := s.readTraffic(op, &batch)
+	started := time.Now()
 	// Only the single RunTraffic worker consumes this FIFO. An ACK may
 	// time out after the agent committed it. Read the queue again instead
 	// of blindly reusing a cursor or re-sending a confirmed prefix.
@@ -401,7 +490,7 @@ func (s *Server) deliverTraffic(ctx context.Context) bool {
 	var inserted bool
 	if err == nil && bulk != nil {
 		count = bulk.Count
-		more = count >= 8192
+		more = count >= 8192 || bulk.Remaining > 0
 		if pending != "" {
 			err = bulk.SkipThrough(pending)
 		}
@@ -430,23 +519,10 @@ func (s *Server) deliverTraffic(ctx context.Context) bool {
 		}
 	}
 	if inserted {
-		// Forwarding has its own durable queue and never gates the ClickHouse ACK.
-		queueCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		queueErr := s.Store.EnqueueSIEMBatch(queueCtx, batch.Events, bulk)
-		cancel()
-		s.siemMu.Lock()
-		if queueErr != nil {
-			if s.siemTrafficQueueError == "" {
-				slog.Warn("SIEM traffic queue write failed", "error", queueErr)
-			}
-			s.siemTrafficQueueError = "Не удалось сохранить пакет событий в очереди SIEM"
-		} else {
-			s.siemTrafficQueueError = ""
-		}
-		s.siemMu.Unlock()
+		s.enqueueSIEMTraffic(ctx, batch.Events, bulk)
 	}
-	m.ackMu.Lock()
-	defer m.ackMu.Unlock()
+	m.ackMu.RLock()
+	defer m.ackMu.RUnlock()
 	m.mu.Lock()
 	if m.client != client {
 		m.mu.Unlock()
@@ -457,7 +533,11 @@ func (s *Server) deliverTraffic(ctx context.Context) bool {
 		m.mu.Unlock()
 		return false
 	}
+	m.waitWrites = count == 0 && bulk != nil && bulk.Mode != ""
 	if count == 0 {
+		if m.waitWrites {
+			m.nextPoll = 0
+		}
 		// The agent already removed the batch whose response was lost.
 		if pending != "" {
 			m.lastWrite = time.Now().UTC()
@@ -473,13 +553,10 @@ func (s *Server) deliverTraffic(ctx context.Context) bool {
 	// ACK its own bounded budget while status readers continue to run.
 	ackCtx, stop := context.WithTimeout(ctx, 8*time.Second)
 	defer stop()
-	var result struct {
-		OK bool `json:"ok"`
-	}
-	err = agentclient.Call(ackCtx, s.AgentSocket, "POST", "/v1/traffic/ack", map[string]int64{"cursor": batch.Cursor}, &result)
+	err = s.journalACK(ackCtx, "/v1/traffic/ack", map[string]int64{"cursor": batch.Cursor})
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err != nil || !result.OK {
+	if err != nil {
 		m.ackFailures++
 		m.lastError = ackError
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -490,7 +567,12 @@ func (s *Server) deliverTraffic(ctx context.Context) bool {
 	m.pendingID, m.lastError = "", ""
 	m.lastWrite = time.Now().UTC()
 	// Adjust only between ACKs. Never change the bytes of a frozen retry.
-	m.nextPoll = deliveryDelay(count)
+	m.lastDelivery, m.lastBatch = time.Since(started), count
+	plan := traffic.Bulk{Count: count}
+	if bulk != nil {
+		plan.Mode, plan.Remaining = bulk.Mode, bulk.Remaining
+	}
+	m.nextPoll = plan.DeliveryDelay()
 	return more
 }
 
@@ -528,6 +610,44 @@ func (s *Server) trafficAuditCheck(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	var seg *traffic.AuditSegment
 	q := r.URL.Query()
+	var st traffic.Status
+	if s.AgentSocket == "" || agentclient.Call(ctx, s.AgentSocket, "GET", "/v1/traffic/status", nil, &st) != nil {
+		fail(w, 503, "Коллектор агента недоступен")
+		return
+	}
+	writer := 0
+	suffix := ""
+	if q.Has("writer") {
+		id, err := strconv.Atoi(q.Get("writer"))
+		if err != nil || id < 0 || id > st.Audit.Queues {
+			fail(w, 400, "Некорректный номер очереди аудита")
+			return
+		}
+		writer = id
+	} else if st.Audit.Queues > 0 {
+		writer = 1
+		for _, j := range st.Journals {
+			if j.Writer > 0 && j.Writer <= st.Audit.Queues && j.AuditWindow.First > 0 {
+				writer = j.Writer
+				break
+			}
+		}
+	}
+	if writer > 0 {
+		found := false
+		for _, j := range st.Journals {
+			if j.Writer == writer {
+				st.Run, st.AuditWindow = j.Run, j.AuditWindow
+				found = true
+				break
+			}
+		}
+		if !found {
+			fail(w, 409, "Очередь аудита недоступна")
+			return
+		}
+		suffix = "&writer=" + strconv.Itoa(writer)
+	}
 	if q.Has("before") || q.Has("segment") {
 		key := "before"
 		if q.Has("segment") {
@@ -543,12 +663,12 @@ func (s *Server) trafficAuditCheck(w http.ResponseWriter, r *http.Request) {
 			before++
 		}
 		var list []traffic.AuditSegment
-		if s.AgentSocket == "" || agentclient.Call(ctx, s.AgentSocket, "GET", "/v1/traffic/segments?before="+strconv.FormatInt(before, 10), nil, &list) != nil {
+		if s.AgentSocket == "" || agentclient.Call(ctx, s.AgentSocket, "GET", "/v1/traffic/segments?before="+strconv.FormatInt(before, 10)+suffix, nil, &list) != nil {
 			fail(w, 503, "Не удалось получить историю пакетов")
 			return
 		}
 		if key == "before" {
-			respond(w, 200, map[string]any{"segments": list})
+			respond(w, 200, map[string]any{"segments": list, "writer": writer})
 			return
 		}
 		if len(list) == 0 || list[0].ID != id {
@@ -556,11 +676,6 @@ func (s *Server) trafficAuditCheck(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		seg = &list[0]
-	}
-	var st traffic.Status
-	if s.AgentSocket == "" || agentclient.Call(ctx, s.AgentSocket, "GET", "/v1/traffic/status", nil, &st) != nil {
-		fail(w, 503, "Коллектор агента недоступен")
-		return
 	}
 	if seg != nil {
 		st.Run, st.AuditWindow = seg.Run, seg.Window
@@ -581,9 +696,13 @@ func (s *Server) trafficAuditCheck(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	response := map[string]any{"result": check, "audit": st.Audit, "queued": st.Queued, "buffered": st.Buffered, "run": st.Run}
+	response := map[string]any{"writer": writer, "result": check, "audit": st.Audit, "queued": st.Queued, "buffered": st.Buffered, "run": st.Run}
 	if q.Get("path") == "1" {
-		p, err := c.CheckPath(ctx, st.Run, st.AuditWindow)
+		path := c.CheckPath
+		if writer > 0 {
+			path = c.CheckLanePath
+		}
+		p, err := path(ctx, st.Run, st.AuditWindow)
 		if err != nil || p.Packets != check.Rows {
 			response["path_error"] = "Не удалось сопоставить этапы обработки. Повторите после выгрузки очереди."
 		} else {
@@ -593,8 +712,19 @@ func (s *Server) trafficAuditCheck(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, response)
 }
 
-// Target around 4096 rows per small insert. If a batch is already large,
-// the worker drains immediately. Bound latency at low event rates.
-func deliveryDelay(rows int) time.Duration {
-	return time.Duration(max(10, min(150, 4096*10/max(1, rows)))) * time.Millisecond
+func (s *Server) enqueueSIEMTraffic(ctx context.Context, events []traffic.Event, bulk *traffic.Bulk) {
+	// Forwarding has its own durable queue and never gates the ClickHouse ACK.
+	queueCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	queueErr := s.Store.EnqueueSIEMBatch(queueCtx, events, bulk)
+	cancel()
+	s.siemMu.Lock()
+	if queueErr != nil {
+		if s.siemTrafficQueueError == "" {
+			slog.Warn("SIEM traffic queue write failed", "error", queueErr)
+		}
+		s.siemTrafficQueueError = "Не удалось сохранить пакет событий в очереди SIEM"
+	} else {
+		s.siemTrafficQueueError = ""
+	}
+	s.siemMu.Unlock()
 }

@@ -19,7 +19,7 @@ func (r *Runtime) worker(p inspection.Profile) *Runtime {
 	return &Runtime{tlsLog: r.tlsLog, path: r.path, work: r.work, db: r.db, uid: r.uid, gid: r.gid, profile: p}
 }
 
-// Each unique combination owns one NFQUEUE, independently of the rule count.
+// Each unique combination owns a dedicated NFQUEUE range, independently of the rule count.
 // Keep prior listeners until the new table has been confirmed or rolled back.
 func (r *Runtime) SyncProfiles(c Config, profiles []inspection.Profile) error {
 	r.mu.Lock()
@@ -50,10 +50,11 @@ func (r *Runtime) syncProfiles(main Config, profiles []inspection.Profile) error
 			}
 		} else {
 			child = r.worker(p)
+			child.cpuSlot = r.nextSlot()
 			r.workers[p] = child
 		}
 		if err := child.start(cfg); err != nil {
-			return fmt.Errorf("Suricata NFQUEUE %d: %w", p.Queue(), err)
+			return fmt.Errorf("Suricata NFQUEUE %s: %w", IPSQueues(p.Queue()), err)
 		}
 	}
 	for p, child := range r.workers {
@@ -70,7 +71,7 @@ func (r *Runtime) syncProfiles(main Config, profiles []inspection.Profile) error
 func (r *Runtime) verifyProfiles(main Config) error {
 	for p, child := range r.workers {
 		if err := child.verify(profileConfig(main, p)); err != nil {
-			return fmt.Errorf("Suricata NFQUEUE %d: %w", p.Queue(), err)
+			return fmt.Errorf("Suricata NFQUEUE %s: %w", IPSQueues(p.Queue()), err)
 		}
 	}
 	return nil
@@ -88,17 +89,21 @@ func (r *Runtime) stopProfiles() error {
 	return err
 }
 
-func (r *Runtime) profileStatus(s *Status) {
+func (r *Runtime) profileStatus(s *Status, snapshot *queueSnapshot) {
 	for _, p := range inspection.All() {
 		child := r.workers[p]
 		if child == nil {
 			continue
 		}
 		s.Dropped += child.dropped.Load()
-		status := InspectionStatus{Profile: p, Queue: p.Queue()}
-		if worker := child.current; worker != nil && child.verify(worker.config) == nil {
-			status.Running = true
-			status.Stats, _ = readQueue(p.Queue())
+		status := InspectionStatus{Profile: p, Queue: IPSQueues(p.Queue()).First}
+		worker := child.current
+		if worker != nil {
+			var err error
+			status.Stats, err = child.verifyQueue(worker.config, snapshot)
+			status.Running = err == nil
+		}
+		if status.Running {
 			if worker.config.FileIOC != nil {
 				status.Files = &FileActivity{Hashes: worker.files.hashes, Started: worker.files.started}
 				worker.files.addTo(status.Files)
@@ -108,7 +113,7 @@ func (r *Runtime) profileStatus(s *Status) {
 			}
 		} else {
 			s.Running = false
-			s.Error = fmt.Sprintf("Недоступен профиль Suricata NFQUEUE %d", p.Queue())
+			s.Error = fmt.Sprintf("Недоступен профиль Suricata NFQUEUE %s", IPSQueues(p.Queue()))
 		}
 		s.Inspections = append(s.Inspections, status)
 	}

@@ -260,6 +260,9 @@ func registerQuarantine(mux *http.ServeMux, m *Manager) {
 // Reapply live deadlines in the same nft batch that replaces the policy.
 // Never serialize relative timeouts in the rollback snapshot.
 func (m *Manager) replaceFirewall(s Snapshot, c *policy.Config) error {
+	if err := m.checkAuditWidth(s); err != nil {
+		return err
+	}
 	m.banSync = false
 	if handled, err := m.updateAuditRules(s, false); handled {
 		return err

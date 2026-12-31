@@ -1,15 +1,45 @@
-// GFW inline fabric. The Linux FORWARD record includes denied packets.
-// This second, independent record proves arrival at the VPP output arc.
+// GFW policy and audit at a VPP output arc. In the direct IPS path this
+// records a decision before memif transmission, not an IPS verdict or TX receipt.
 #include <errno.h>
+#include <dirent.h>
+#include <limits.h>
+#include <net/if.h>
+#include <linux/if_packet.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <time.h>
+static int l7_rule_exists (unsigned, const uint8_t *);
+#define GFW_L7_CHECK_RULE l7_rule_exists
+#include "gfw_l7.h"
+#include <vppinfra/callback.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <vlib/vlib.h>
 #include <vnet/vnet.h>
 #include <vnet/feature/feature.h>
 #include <vnet/plugin/plugin.h>
 #include <vpp/app/version.h>
+#include <vnet/hash/hash.h>
+#include "gfw_memif.h"
+
+static void
+gfw_memif_tx (void **frames, u32 *hashes, u32 count)
+{
+  for (u32 i = 0; i < count; i++)
+    hashes[i] = gfw_memif_hash (frames[i]);
+}
+
+// This hash is selected explicitly for the two private memif ports only.
+VNET_REGISTER_HASH_FUNCTION (gfw_memif_tx, static) = {
+  .name = "gfw-ips-sym",
+  .description = "GFW direct IPv4 bidirectional IPS queues",
+  .priority = 0,
+  .function[VNET_HASH_FN_TYPE_ETHERNET] = gfw_memif_tx,
+};
 
 VLIB_PLUGIN_REGISTER () = {
   .version = VPP_BUILD_VER,
@@ -20,13 +50,62 @@ VLIB_PLUGIN_REGISTER () = {
 // fixed size records. No packet payload is passed to the collector.
 static u32 wan = ~0, lan = ~0;
 #include "gfw_policy.h"
+// Validate the installed image as well as the compiler input. Never
+// silently skip an unknown or non-transport L7 binding. A single rule
+// can expand to several prefixes, ports and IP families under the same ID.
+static int
+l7_rule_exists (unsigned side, const u8 *id)
+{
+  if (side > 1) return 0;
+  const gfw_acl_t *a = &egress[side];
+  int found = 0;
+  for (u32 i = 0; i < a->count; i++) {
+    const u8 *r = a->rules + a->width*i;
+    if (memcmp(r+40,id,64)) continue;
+    if (!r[4] || (r[1]!=6 && r[1]!=17)) return 0;
+    found = 1;
+  }
+  return found;
+}
+
+static char l7_digest[65];
+static clib_error_t *
+show_l7 (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  if (unformat(input,"waits")) {
+    vlib_cli_output(vm, "GFW L7 waits %llu timeouts %llu",
+        (unsigned long long)__atomic_load_n(&gfw_l7_waits,__ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&gfw_l7_timeouts,__ATOMIC_RELAXED));
+    return 0;
+  }
+  vlib_cli_output (vm, "GFW L7 %s", l7_digest[0] ? l7_digest : "-");
+  return 0;
+}
+VLIB_CLI_COMMAND(gfw_show_l7,static) = {
+  .path="show gfw l7", .short_help="show gfw l7", .function=show_l7,
+};
+
 static __thread int fd = -1;
-#define GFW_SLOT (256*128)
+static int l7_enabled;
+static __thread size_t mapped_length;
+#define GFW_WIDTH (l7_enabled ? 256 : 128)
+#define GFW_SLOT (256*GFW_WIDTH)
 #define GFW_RING (4*GFW_SLOT)
 static __thread u8 *ring;
 static __thread u32 serial;
+
+static void
+close_ring (void)
+{
+  if (ring) munmap(ring,mapped_length);
+  if (fd >= 0) close(fd);
+  ring=0;
+  fd=-1;
+  serial=0;
+}
+
 // State contention must not stall an entire VPP worker indefinitely.
-static u64 state_contention;
+static uint64_t state_contention, state_waits;
 
 static int
 retry_receive (u8 worker, unsigned attempt, unsigned limit)
@@ -35,13 +114,17 @@ retry_receive (u8 worker, unsigned attempt, unsigned limit)
   if (attempt>=limit-1) return 0;
   // Let the dispatch loop honour a management barrier. A failed
   // exchange always discards its channel and rejects its entire frame.
-  return !worker || !*vlib_worker_threads->wait_at_barrier;
+  // A barrier may arrive during a durable WAL sync. Allow at most
+  // two more 100 ms receive windows, still below the 1 s barrier
+  // deadline. Never send the descriptor twice or infer success.
+  return !worker || !*vlib_worker_threads->wait_at_barrier || attempt < 2;
 }
 
 static int
 open_ring (u8 worker)
 {
   u8 hello[8] = {'G','F','W','r','i','n','g',worker}, result = 0;
+  if (l7_enabled) clib_memcpy(hello,"GFWdpi1",7);
   struct iovec vec = { .iov_base = &result, .iov_len = 1 };
   union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control;
   struct msghdr msg = { .msg_iov = &vec, .msg_iovlen = 1,
@@ -66,33 +149,36 @@ open_ring (u8 worker)
   close(mapped);
   if (addr==MAP_FAILED) return 0;
   ring=addr;
+  mapped_length=GFW_RING;
   serial=0;
   return 1;
 }
 static int
+connect_ring (u8 worker)
+{
+  struct sockaddr_un sa = { .sun_family = AF_UNIX,
+                            .sun_path = "/run/gfw-agent/vpp-audit/vpp.sock" };
+  // Wait through transient fsync stalls, without retrying an ambiguous
+  // transaction. Discard its socket on timeout to fence any late ACK.
+  struct timeval tv = { .tv_usec = 100000 };
+  fd = socket (AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  if (fd < 0)
+    return 0;
+  if (!setsockopt (fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) &&
+      !setsockopt (fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) &&
+      !connect (fd, (void *) &sa, sizeof sa) && open_ring(worker))
+    return 1;
+  close_ring();
+  return 0;
+}
+
+static int
 commit_frame (u8 *rows, int bytes)
 {
-  if (fd < 0)
-    {
-      struct sockaddr_un sa = { .sun_family = AF_UNIX,
-                                .sun_path = "/run/gfw-agent/vpp-audit/vpp.sock" };
-      // Wait through transient fsync stalls, without retrying an ambiguous
-      // transaction. Discard its socket on timeout to fence any late ACK.
-      // VPP's release-build barrier deadline is one second. A worker
-      // blocked in the kernel cannot participate. Never enter a barrier
-      // in the middle of a frame, or release a frame without an ACK.
-      struct timeval tv = { .tv_usec = 100000 };
-      fd = socket (AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-      if (fd < 0)
-        return 0;
-      if (setsockopt (fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) ||
-          setsockopt (fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) ||
-          connect (fd, (void *) &sa, sizeof sa) || !open_ring(rows[7]))
-        goto fail;
-    }
-  if (++serial==0 || bytes<=0 || bytes>GFW_SLOT) goto fail;
+  if (!ring || serial==UINT32_MAX || bytes<=0 || bytes>GFW_SLOT ||
+      rows != ring + (serial%4)*GFW_SLOT) goto fail;
+  ++serial;
   u32 desc[2] = { clib_host_to_net_u32(serial), clib_host_to_net_u32(bytes) }, ack[2];
-  clib_memcpy(ring + ((serial-1)%4)*GFW_SLOT,rows,bytes);
   // Retry only the read, never an ambiguous transaction.
   ssize_t rc;
   rc=send(fd,desc,sizeof desc,MSG_NOSIGNAL);
@@ -105,13 +191,54 @@ commit_frame (u8 *rows, int bytes)
   if (rc==sizeof ack && ack[0]==desc[0] && ack[1]==desc[1])
     return 1;
 fail:
-  if (ring) { munmap(ring,GFW_RING); ring=0; }
-  close (fd);
-  fd = -1;
+  close_ring();
   return 0;
 }
 
 // Optional additional restriction for routed, untranslated TCP/UDP.
+#include "gfw_async.h"
+
+static clib_error_t *
+wal_async (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  u32 backlog=GFW_BACKLOG;
+  if (unformat_check_input(input)!=UNFORMAT_END_OF_INPUT &&
+      (!unformat(input,"backlog %u",&backlog) ||
+       unformat_check_input(input)!=UNFORMAT_END_OF_INPUT))
+    return clib_error_return(0,"expected optional backlog size");
+  if (!egress[0].head || !egress[1].head || !async_start(vlib_num_workers(),backlog))
+    return clib_error_return(0,"enable async once after both policies and L7");
+  vlib_cli_output(vm,"GFW WAL async");
+  return 0;
+}
+VLIB_CLI_COMMAND(gfw_wal_command,static) = {
+  .path="gfw wal-async", .short_help="gfw wal-async [backlog <32768..524288, power of two>]", .function=wal_async,
+};
+static clib_error_t *
+show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  if (!async_enabled || !unformat(input,"stats")) {
+    vlib_cli_output(vm,"GFW WAL %s", async_enabled?"async":"strict");
+    return 0;
+  }
+  unsigned long long acked=0, pending=0, lost=0, uncertain=0, errors=0, peak=0, high=0;
+  for (unsigned i=0;i<=vlib_num_workers();i++) {
+    gfw_async_lane *q=async_lanes[i];
+    u64 a=GFW_READ(q->acked), u=GFW_READ(q->uncertain);
+    pending+=GFW_READ(q->head)-a-u;
+    acked+=a; uncertain+=u;
+    lost+=GFW_READ(q->lost); errors+=GFW_READ(q->errors);
+    peak=clib_max(peak,GFW_READ(q->peak));
+    high=clib_max(high,GFW_READ(q->high_water));
+  }
+  vlib_cli_output(vm,"GFW WAL async acked %llu pending %llu lost %llu uncertain %llu errors %llu peak %llu capacity %u high-water %llu",
+                  acked,pending,lost,uncertain,errors,peak,async_lanes[1]->capacity,high);
+  return 0;
+}
+VLIB_CLI_COMMAND(gfw_wal_show,static) = {
+  .path="show gfw wal", .short_help="show gfw wal [stats]", .function=show_wal,
+};
+
 // Only a durably audited, ACL-permitted initiator can open a return path.
 // The reverse ACL still runs for every packet. Linux owns full conntrack.
 #ifdef GFW_TEST_TICKETS
@@ -145,24 +272,35 @@ state_match (const u8 *r, int commit)
     clib_memcpy(key+2+i*16,r+8+(i^reverse)*16,16);
     clib_memcpy(key+34+i*2,r+40+(i^reverse)*2,2);
   }
-  u32 hash=2166136261u;
-  for (int i=0;i<sizeof key;i++) hash=(hash^key[i])*16777619u;
-  gfw_bucket *b=&states[hash%ARRAY_LEN(states)];
-  struct timespec ts;
-  if (clock_gettime(CLOCK_MONOTONIC,&ts)) return 0;
-  u64 now=ts.tv_sec;
+  // Only reuse the bucket address for an identical tuple on this worker.
+  // Never reuse a verdict, a state entry or its lifetime: even consecutive
+  // packets must see expiry, RST and replacement under the bucket lock.
+  typedef struct { u8 tuple[38]; gfw_bucket *bucket; } bucket_hint;
+  static __thread bucket_hint hints[128];
+  bucket_hint *hint=&hints[key[35] & 127];
+  if (!hint->bucket || memcmp(hint->tuple,key,sizeof key)) {
+    u32 hash=2166136261u;
+    for (int i=0;i<sizeof key;i++) hash=(hash^key[i])*16777619u;
+    hint->bucket=&states[hash%ARRAY_LEN(states)];
+    clib_memcpy(hint->tuple,key,sizeof key);
+  }
+  gfw_bucket *b=hint->bucket;
   u8 flags=r[119];
   int tcp=r[3]==6;
   // Only an initial SYN creates TCP state. A reverse bare SYN is never a reply.
   if (tcp && reverse && !(flags & (16|4))) return 0;
-  for (unsigned spins=0; __atomic_test_and_set(&b->lock,__ATOMIC_ACQUIRE); spins++) {
-    if (spins == 4095) {
-      __atomic_fetch_add(&state_contention,1,__ATOMIC_RELAXED);
-      // A lookup fails closed, an update cannot create unaudited state.
-      return 0;
-    }
-    CLIB_PAUSE();
+  // A preempted VCPU can hold this bucket longer than a fixed spin budget.
+  // Never treat a timeout as a hit. Check expiry after acquiring the lock.
+  if (!gfw_flow_lock(&b->lock,&state_waits)) {
+    __atomic_fetch_add(&state_contention,1,__ATOMIC_RELAXED);
+    return 0;
   }
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC,&ts)) {
+    __atomic_clear(&b->lock,__ATOMIC_RELEASE);
+    return 0;
+  }
+  u64 now=ts.tv_sec;
   gfw_state *slot=b->ways;
   int hit=0;
   for (int i=0;i<4;i++) {
@@ -172,10 +310,10 @@ state_match (const u8 *r, int commit)
     }
     if (s->until<slot->until) slot=s;
   }
-  // Do not open or extend state until the whole audit frame is durable.
+  // Update after the ACL/L7 verdict and, in strict mode, the durable ACK.
   // An accepted reverse packet may refresh a live entry, never create it.
   if (commit && (hit || (!reverse && (!tcp || (flags & (2|16|4|1))==2)))) {
-    clib_memcpy(slot->tuple,key,sizeof key);
+    if (!hit) clib_memcpy(slot->tuple,key,sizeof key);
     slot->until=tcp && (flags&4) ? 0 : now+(tcp ? 300 : 60);
   }
   __atomic_clear(&b->lock,__ATOMIC_RELEASE);
@@ -199,14 +337,168 @@ VLIB_CLI_COMMAND(gfw_guard_command,static) = {
   .path="gfw return-only", .short_help="gfw return-only <wan|lan>", .function=set_return_side,
 };
 
-static char *errors[] = { "GFW audit unavailable", "GFW unsupported frame", "GFW policy deny" };
+static clib_error_t *
+load_l7 (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  if (async_enabled || l7_enabled || !egress[0].head || !egress[1].head)
+    return clib_error_return(0,"load L7 once after both ACLs");
+  int f=open("/run/gfw-fast/policy-l7",O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+  struct stat st;
+  const char *why="invalid L7 policy file";
+  u8 *buf=0;
+  if (f<0 || fstat(f,&st) || !S_ISREG(st.st_mode) || st.st_uid!=0 ||
+      (st.st_mode&077) || st.st_size<10 || st.st_size>(4<<20)) goto done;
+  vec_validate(buf,st.st_size-1);
+  for (int off=0;off<st.st_size;) {
+    ssize_t got=read(f,buf+off,st.st_size-off);
+    if (got<0 && errno==EINTR) continue;
+    if (got<=0) goto done;
+    off+=got;
+  }
+  u8 digest[32];
+  clib_sha256(buf,st.st_size,digest);
+  unsigned workers=vlib_num_workers();
+  why=gfw_l7_load(buf,st.st_size,workers ? clib_min(workers,4u) : 1);
+  if (why) goto done;
+  const char *hex="0123456789abcdef";
+  for (unsigned i=0;i<32;i++) {
+    l7_digest[i*2]=hex[digest[i]>>4];
+    l7_digest[i*2+1]=hex[digest[i]&15];
+  }
+  // CLI runs with the workers at a barrier. No live policy replacement.
+  l7_enabled=1;
+done:
+  if (f>=0) close(f);
+  vec_free(buf);
+  if (why) return clib_error_return(0,"%s",why);
+  return show_l7(vm,input,cmd);
+}
+VLIB_CLI_COMMAND(gfw_load_l7,static) = {
+  .path="gfw l7-load", .short_help="gfw l7-load", .function=load_l7,
+};
+
+// Only the direct topology has one AF_PACKET input per worker. Worker 0
+// feeds net_memif0 and worker 1 feeds net_memif1. The memif inputs on
+// those same workers must keep draining even if both IPS ports are full.
+static const u64 *ips_page;
+static u32 ips_queues, ips_input;
+static gfw_ips_gate ips_gate[2];
+static struct __attribute__((aligned(64))) { u64 packets; } ips_returned[2];
+static u32 ips_wrong_worker;
+
+static void
+ips_input_loop (vlib_main_t *vm, u64 now)
+{
+  unsigned side = vm->thread_index - 1;
+  gfw_ips_gate *gate = &ips_gate[side];
+  // The opposite leg returns via this worker's memif. Publish only our
+  // own RX counter, avoiding cross-thread reads of VPP's counter vector.
+  vnet_interface_main_t *im = &vnet_get_main ()->interface_main;
+  vlib_combined_counter_main_t *rx = im->combined_sw_if_counters + VNET_INTERFACE_COUNTER_RX;
+  u64 packets = rx->counters[vm->thread_index][side ? lan : wan].packets;
+  u64 *peer = &ips_returned[1-side].packets;
+  if (packets != __atomic_load_n (peer, __ATOMIC_RELAXED))
+    __atomic_store_n (peer, packets, __ATOMIC_RELEASE);
+  if (gate->issued == gate->completed && !gate->fault) return;
+  const u64 *base = ips_page + side * GFW_IPS_STRIDE;
+  u64 received = __atomic_load_n (&ips_returned[side].packets, __ATOMIC_ACQUIRE);
+  if (gfw_ips_poll (gate, base, ips_queues, received)) {
+    // Skip exactly one dispatch. Re-evaluate on the next loop. No sleep,
+    // no retained VPP buffers and no permanent change to node state.
+    vlib_node_runtime_t *input = vlib_node_get_runtime (vm, ips_input);
+    if (!input->input_main_loops_per_call) input->input_main_loops_per_call = 1;
+  }
+}
+
+static clib_error_t *
+ips_start (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  u32 count;
+  vlib_node_t *node = vlib_get_node_by_name (vm, (u8 *)"af-packet-input");
+  if (!node || ips_page || wan == ~0u || lan == ~0u ||
+      vlib_num_workers () != 2 || !unformat (input, "queues %u", &count) ||
+      !count || count > 8 || (count & (count - 1)))
+    return clib_error_return (0, "expected fresh direct topology and 1/2/4/8 queues");
+  struct stat st;
+  int page = open ("/run/gfw-fast/ips.credits", O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+  if (page < 0) return clib_error_return (0, "missing IPS credit page");
+  const u64 *ptr = MAP_FAILED;
+  if (!fstat (page, &st) && S_ISREG (st.st_mode) && st.st_size == GFW_IPS_BYTES &&
+      st.st_uid == geteuid () && (st.st_mode & 07777) == 0600 && st.st_nlink == 1)
+    ptr = mmap (NULL, GFW_IPS_BYTES, PROT_READ, MAP_SHARED, page, 0);
+  close (page);
+  if (ptr == MAP_FAILED) return clib_error_return (0, "invalid IPS credit page");
+  if (__atomic_load_n (&ptr[GFW_IPS_VERSION], __ATOMIC_ACQUIRE) != 2) {
+    munmap ((void *)ptr, GFW_IPS_BYTES);
+    return clib_error_return (0, "expected DPDK credit page v2");
+  }
+  for (unsigned i = 0; i < 2 * GFW_IPS_STRIDE; i++) {
+    if (__atomic_load_n (&ptr[GFW_IPS_READY + i], __ATOMIC_ACQUIRE) !=
+          (i % GFW_IPS_STRIDE < count) ||
+        __atomic_load_n (&ptr[i], __ATOMIC_ACQUIRE) ||
+        ptr[GFW_IPS_RETRY + i] || ptr[GFW_IPS_FAILED + i] || ptr[GFW_IPS_BLOCKED + i]) {
+      munmap ((void *)ptr, GFW_IPS_BYTES);
+      return clib_error_return (0, "missing or stale IPS worker %u", i);
+    }
+  }
+  ips_input = node->index;
+  ips_queues = count;
+  ips_page = ptr;
+  for (u32 i = 1; i <= 2; i++) {
+    vlib_main_t *w = vlib_get_main_by_index (i);
+    clib_callback_enable_disable (w->worker_thread_main_loop_callbacks,
+        w->worker_thread_main_loop_callback_tmp, w->worker_thread_main_loop_callback_lock,
+        ips_input_loop, 1);
+  }
+  vlib_cli_output (vm, "GFW IPS credits queues %u high %u low %u", count,
+                   GFW_IPS_HIGH, GFW_IPS_LOW);
+  return 0;
+}
+
+VLIB_CLI_COMMAND (gfw_ips_start, static) = {
+  .path = "gfw ips-credit", .short_help = "gfw ips-credit queues <n>", .function = ips_start,
+};
+
+static clib_error_t *
+ips_status (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  if (!ips_page) return clib_error_return (0, "IPS credits inactive");
+  for (unsigned s = 0; s < 2; s++) {
+    gfw_ips_gate *g = &ips_gate[s];
+    vlib_cli_output (vm, "GFW IPS port %u issued %llu consumed %llu completed %llu peak %llu pauses %llu paused %u fault %u",
+      s, (unsigned long long)g->issued, (unsigned long long)g->consumed,
+      (unsigned long long)g->completed,
+      (unsigned long long)g->peak, (unsigned long long)g->pauses, g->paused,
+      (unsigned)(g->fault || __atomic_load_n (&ips_wrong_worker, __ATOMIC_RELAXED)));
+  }
+  return 0;
+}
+
+VLIB_CLI_COMMAND (gfw_ips_show, static) = {
+  .path = "show gfw ips-credit", .short_help = "show gfw ips-credit", .function = ips_status,
+};
+
+static char *errors[] = { "GFW audit unavailable", "GFW unsupported frame", "GFW policy deny",
+                          "GFW L7 deny", "GFW L7 failure" };
 VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
                                vlib_frame_t *frame)
 {
   u32 *ids = vlib_frame_vector_args (frame);
   u16 next[VLIB_FRAME_SIZE], slots[VLIB_FRAME_SIZE];
-  u8 rows[VLIB_FRAME_SIZE*128];
-  const int width = 128;
+  // Strict mode owns a synchronous ring. Forwarding-first mode uses
+  // a separate sender and never keeps a VPP buffer while waiting on I/O.
+  gfw_async_lane *lane=async_enabled ? async_lanes[vm->thread_index] : NULL;
+  u8 initial[256];
+  // The preceding frame has consumed its ACK and finished using its
+  // rows for return state. Renew before selecting a slot, so the first
+  // record on the next channel uses the normal handshake and serial 1.
+  if (serial==UINT32_MAX || (ring && mapped_length!=GFW_RING)) close_ring();
+  u8 *rows = ring ? ring + (serial%4)*GFW_SLOT : 0;
+  if (lane) rows=async_reserve(lane,frame->n_vectors);
+  const int width = GFW_WIDTH;
+  struct timespec ts;
+  int timed = l7_enabled && !clock_gettime(CLOCK_MONOTONIC,&ts);
+  u64 now_ms = timed ? (u64)ts.tv_sec*1000 + ts.tv_nsec/1000000 : 0;
   int n = 0;
   for (int i = 0; i < frame->n_vectors; i++)
     {
@@ -236,9 +528,9 @@ VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
       if (off < 20 || len < off || len > 65535 ||
           len + 14 > vlib_buffer_length_in_chain (vm, b))
         goto invalid;
-      u8 *r = rows+n*width;
+      u8 *r = rows ? rows+n*width : initial;
       clib_memset (r, 0, width);
-      r[0] = 3; // wire version
+      r[0] = l7_enabled ? 5 : 3;
       r[1] = tx == lan;
       r[2] = v4 ? 4 : 6;
       r[3] = v4 ? ip[9] : ip[6];
@@ -310,10 +602,20 @@ VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
               b->error = node->errors[2];
               next[i] = 0;
             }
+          else if (l7_enabled && r[6]==1)
+            {
+              // Never dereference past the first contiguous segment.
+              // Preserve the ACL verdict and journal the L7 verdict separately.
+              gfw_l7_apply(ip, timed && len+14<=b->current_length ? len : 0, now_ms, r);
+              if (r[128]==3 || r[128]==5) {
+                b->error=node->errors[r[128]==3 ? 3 : 4];
+                next[i]=0;
+              }
+            }
         }
 #ifdef GFW_TEST_TICKETS
       if (private_veth) {
-        r[0]=4;
+        r[0]=l7_enabled ? 6 : 4;
         if (eth[6]==2 && eth[7]==0xfe && (eth[8]>>4)==10) {
           // The original trace prefix is family, protocol and IP length
           // (IPv6 payload length). All are already in the row header.
@@ -323,13 +625,22 @@ VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
         }
       }
 #endif
+      // Stage only the first validated record before the handshake. The
+      // rest go straight into the private slot, published by send() below.
+      // On handshake failure keep running every ACL using the scratch row,
+      // then reject the whole frame without trying another socket.
+      if (!rows && !n && connect_ring(r[7])) {
+        rows=ring;
+        clib_memcpy(rows,r,width);
+      }
       slots[n++] = i;
       continue;
 invalid:
       b->error = node->errors[1];
       next[i] = 0;
     }
-  if (n && !commit_frame (rows, n*width))
+  if (lane && n) async_publish(lane,rows,n);
+  if (!lane && n && (!rows || !commit_frame (rows, n*width)))
     for (int j = 0; j < n; j++)
       {
         int i = slots[j];
@@ -340,9 +651,23 @@ invalid:
     for (int j=0;j<n;j++)
       {
         u8 *r=rows+j*width;
-        if (r[6]!=2 && r[112] && (r[3]==6 || r[3]==17))
+        if (r[6]!=2 && (!l7_enabled || (r[128]!=3 && r[128]!=5)) &&
+            r[112] && (r[3]==6 || r[3]==17))
           state_match(r,1);
       }
+  if (ips_page) {
+    unsigned side = vm->thread_index - 1, passed = 0;
+    for (int i = 0; i < frame->n_vectors; i++) {
+      if (!next[i]) continue;
+      u32 tx = vnet_buffer (vlib_get_buffer (vm, ids[i]))->sw_if_index[VLIB_TX];
+      if (side > 1 || side != (tx == lan)) {
+        __atomic_store_n (&ips_wrong_worker, 1, __ATOMIC_RELAXED);
+        vlib_get_buffer (vm, ids[i])->error = node->errors[1];
+        next[i] = 0;
+      } else passed++;
+    }
+    if (passed) ips_gate[side].issued += passed;
+  }
   vlib_buffer_enqueue_to_next (vm, node, ids, next, frame->n_vectors);
   return frame->n_vectors;
 }
@@ -358,6 +683,110 @@ VLIB_REGISTER_NODE (gfw_audit_node) = {
 VNET_FEATURE_INIT (gfw_audit_feature, static) = {
   .arc_name = "interface-output", .node_name = "gfw-audit",
   .runs_before = VNET_FEATURES ("interface-output-arc-end"),
+};
+
+// A TX_RING kick is nonblocking. If the socket runs out of send memory
+// at the end of a burst there may be no further packet to kick it again.
+// Tune only the four bound sockets in this VPP instance before link-up.
+static clib_error_t *
+packet_buffers (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  const char *names[] = {"lanp", "wanp", "lanf", "wanf"};
+  unsigned indices[4], seen = 0;
+  for (int i = 0; i < 4; i++)
+    if (!(indices[i] = if_nametoindex (names[i])))
+      return clib_error_return (0, "missing AF_PACKET link %s", names[i]);
+  DIR *d = opendir ("/proc/self/fd");
+  if (!d) return clib_error_return (0, "cannot inspect AF_PACKET sockets");
+  struct dirent *entry;
+  while ((entry = readdir (d))) {
+    char *end;
+    long s = strtol (entry->d_name, &end, 10);
+    if (*end || s < 0 || s > INT_MAX) continue;
+    struct sockaddr_ll addr = {0};
+    socklen_t len = sizeof addr;
+    if (getsockname (s, (struct sockaddr *)&addr, &len) ||
+        addr.sll_family != AF_PACKET) continue;
+    for (int i = 0; i < 4; i++) {
+      if (addr.sll_ifindex != indices[i]) continue;
+      int request = 4 << 20, actual = 0;
+      len = sizeof actual;
+      // Linux doubles SO_SNDBUF and can silently clamp the request.
+      if (setsockopt (s, SOL_SOCKET, SO_SNDBUF, &request, sizeof request) ||
+          getsockopt (s, SOL_SOCKET, SO_SNDBUF, &actual, &len) ||
+          actual < 2 * request) {
+        closedir (d);
+        return clib_error_return (0, "%s requires net.core.wmem_max >= 4194304", names[i]);
+      }
+      seen |= 1u << i;
+    }
+  }
+  closedir (d);
+  if (seen != 15) return clib_error_return (0, "missing bound AF_PACKET sockets");
+  vlib_cli_output (vm, "GFW AF_PACKET buffers ready");
+  return 0;
+}
+VLIB_CLI_COMMAND (gfw_packet_buffers_command, static) = {
+  .path = "gfw packet-buffers", .short_help = "gfw packet-buffers", .function = packet_buffers,
+};
+
+// The AF_PACKET idle profile polls all RX rings once per loop. Yield only
+// between complete graphs after sustained inactivity on this worker.
+// Never sleep in the ACL or ACK paths.
+static void
+packet_idle_loop (vlib_main_t *vm, u64 now)
+{
+  static __thread u64 previous;
+  static __thread u32 previous_input, empty;
+  // Both counts can stay nonzero after a burst. Only a change signals
+  // new work, including a reset or wrap of the shorter counter.
+  if (vm->internal_node_vectors != previous ||
+      vm->main_loop_vectors_processed != previous_input)
+    {
+      previous = vm->internal_node_vectors;
+      previous_input = vm->main_loop_vectors_processed;
+      empty = 0;
+      return;
+    }
+  if (empty < 4096)
+    {
+      empty++;
+      return;
+    }
+  if (!*vlib_worker_threads->wait_at_barrier)
+    {
+      const struct timespec pause = { .tv_nsec = 50000 };
+      nanosleep (&pause, 0);
+    }
+}
+
+static clib_error_t *
+packet_idle (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  static int active;
+  int on;
+  if (unformat (input, "on")) on = 1;
+  else if (unformat (input, "off")) on = 0;
+  else return clib_error_return (0, "expected on or off");
+  if (wan == ~0 || lan == ~0 || !vlib_num_workers ())
+    return clib_error_return (0, "GFW audit and workers required");
+  // The CLI is barrier-synchronised. Only install on worker VMs, never
+  // on the main thread which owns CLI and control-plane timers.
+  if (on != active)
+    for (u32 i = 1; i <= vlib_num_workers (); ++i)
+      {
+        vlib_main_t *w = vlib_get_main_by_index (i);
+        clib_callback_enable_disable (w->worker_thread_main_loop_callbacks,
+          w->worker_thread_main_loop_callback_tmp,
+          w->worker_thread_main_loop_callback_lock, packet_idle_loop, on);
+      }
+  active = on;
+  vlib_cli_output (vm, "GFW AF_PACKET idle %s", on ? "on" : "off");
+  return 0;
+}
+
+VLIB_CLI_COMMAND (gfw_packet_idle_command, static) = {
+  .path = "gfw packet-idle", .short_help = "gfw packet-idle on|off", .function = packet_idle,
 };
 
 static clib_error_t *
@@ -394,8 +823,9 @@ show_audit (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
       vnet_feature_is_enabled ("interface-output", "gfw-audit", lan) != 1)
     return clib_error_return (0, "missing GFW output feature");
   if (unformat(input,"contention"))
-    vlib_cli_output(vm,"GFW state contention %llu",
-        (unsigned long long)__atomic_load_n(&state_contention,__ATOMIC_RELAXED));
+    vlib_cli_output(vm,"GFW state contention %llu waits %llu",
+        (unsigned long long)__atomic_load_n(&state_contention,__ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&state_waits,__ATOMIC_RELAXED));
   else if (unformat(input,"return-only"))
     vlib_cli_output(vm,"GFW return %s",return_side==-1?"off":return_side?"lan":"wan");
   else if (unformat(input, "images"))

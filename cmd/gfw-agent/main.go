@@ -391,6 +391,9 @@ func run() error {
 			if e != nil {
 				slog.Error("traffic collection unavailable", "error", e)
 			} else {
+				if err := collector.CheckSingleWAL(); err != nil {
+					return errors.Join(err, collector.Close())
+				}
 				manager.SetTraffic(collector)
 				defer func() {
 					// Also stop NFQUEUE on startup failures before closing its event sink.

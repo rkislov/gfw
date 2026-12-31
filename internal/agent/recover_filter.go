@@ -26,6 +26,9 @@ func (m *Manager) recoverFilter() error {
 	if target == nil {
 		return nil
 	}
+	if err := m.checkAuditWidth(*target); err != nil {
+		return err
+	}
 	canReuse := m.j.Pending == nil && target.Exists && !strings.Contains(target.Rules, "portal_") &&
 		!strings.Contains(target.Rules, "gfw_tmp") && len(m.bans.Active) == 0
 	if canReuse {
