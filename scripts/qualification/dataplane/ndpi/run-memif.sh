@@ -19,6 +19,7 @@ if [[ ${GFW_LAB_REMOTE:-0} == 0 ]];then
   ((window <= 4800))
   if ((window > 300)); then timeout_seconds=$((window + 2100)); fi
 fi
+[[ ${GFW_LAB_IDENTITY:-0} == 0 || ( ${GFW_LAB_IDENTITY:-0} == 1 && ${GFW_LAB_SHADOW:-0} == 1 && ${GFW_LAB_REMOTE:-0} == 0 ) ]]
 [[ ${GFW_LAB_SHADOW:-0} == 0 || ${GFW_LAB_SHADOW:-0} == 1 ]]
 if [[ ${GFW_LAB_SHADOW:-0} == 1 ]]; then
   test -x "$stage/linux-compiler"
@@ -53,11 +54,17 @@ trap 'exit 130' INT TERM HUP
 hp_prepare
 db_cpu=1
 if [[ ${GFW_LAB_TX_CPU:-2} == 1 ]];then db_cpu=2;fi
-if [[ ${GFW_LAB_SHARE:-0} == 1 ]];then
+[[ ${GFW_LAB_SHARE:-0} =~ ^(0|1|local)$ ]]
+if [[ ${GFW_LAB_SHARE:-0} == local ]];then
+ [[ ${GFW_LAB_REMOTE:-0} == 0 && ${GFW_LAB_TX_CPU:-2} == 1 ]]
+ # Keep the database off the two VPP workers. No change to vCPU 0.
+ db_cpu=4,5
+elif [[ ${GFW_LAB_SHARE:-0} == 1 ]];then
  [[ ${GFW_LAB_REMOTE:-0} == 1 && ${GFW_LAB_TX_CPU:-2} == 2 ]]
  # Leave the external relay and WAL senders on CPU 1.
  db_cpu=4,5
 fi
+echo "ClickHouse cores=$db_cpu"
 db=$(podman run --cidfile "$run_dir/database" --pull=never --network none --cpuset-cpus="$db_cpu" --memory=4g -d --rm docker.io/clickhouse/clickhouse-server:25.8)
 sql(){ podman exec "$db" clickhouse-client -q "$1"; }
 for i in {1..100}; do if sql "SELECT 1" >/dev/null 2>&1;then break; fi; sleep .3;done
@@ -80,7 +87,7 @@ timeout "$timeout_seconds" podman run --rm --pull=never "${lab_name[@]}" --cidfi
  -e GFW_LAB_SHARE="${GFW_LAB_SHARE:-0}" \
  -e GFW_IPS_QUEUES=2 -e GFW_RATE_MAPS=1 -v "$stage/suricata:/usr/bin/suricata:ro" \
  -e GFW_LAB_BURST="${GFW_LAB_BURST:-0}" -e GFW_LAB_TX_CPU="${GFW_LAB_TX_CPU:-2}" \
- -e GFW_LAB_REMOTE="${GFW_LAB_REMOTE:-0}" -e GFW_LAB_SHADOW="${GFW_LAB_SHADOW:-0}" \
+ -e GFW_LAB_IDENTITY="${GFW_LAB_IDENTITY:-0}" -e GFW_LAB_REMOTE="${GFW_LAB_REMOTE:-0}" -e GFW_LAB_SHADOW="${GFW_LAB_SHADOW:-0}" \
  -e ET_OPEN=1 -e RATES="$rates" -v "$stage:/lab:ro" --entrypoint /bin/bash \
  localhost/gfw-vpp:202nft /lab/vpp-memif.sh || rc=$?
 if [[ $(sql 'EXISTS TABLE gfw_traffic_v1') == 1 ]]; then

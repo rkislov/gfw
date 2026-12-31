@@ -41,20 +41,23 @@ func TestShadowTraceFixture(t *testing.T) {
         copy(raw[4:], ip[2:4])
         copy(raw[8:], ip[12:16])
         copy(raw[24:], ip[16:20])
-        udp := ip[4*int(ip[0]&15):]
-        copy(raw[40:], udp[:4])
+        l4 := ip[4*int(ip[0]&15):]
+        copy(raw[40:], l4[:4])
         copy(raw[48:], "allow")
         tag := raw[112:128]
-        tag[0], tag[1] = 4, 17
+        tag[0], tag[1] = 4, ip[9]
         copy(tag[2:], ip[2:6])
-        if len(udp) >= 20 && (binary.BigEndian.Uint16(udp)==53 || binary.BigEndian.Uint16(udp[2:])==53) {
-            copy(tag[8:], udp[8:10])
-            tag[10] = udp[10] & 128
+        if ip[9] == 6 {
+            tag[7] = l4[13]
+            copy(tag[8:], l4[4:12])
+        } else if len(l4) >= 20 && (binary.BigEndian.Uint16(l4)==53 || binary.BigEndian.Uint16(l4[2:])==53) {
+            copy(tag[8:], l4[8:10])
+            tag[10] = l4[10] & 128
         }
         if version == 4 || version == 6 { binary.BigEndian.PutUint32(tag, TicketBase + 1) }
         if version >= 5 {
             raw[128], raw[129] = 2, 1
-            copy(raw[132:], "UDP")
+            if ip[9] == 6 { copy(raw[132:], "TCP") } else { copy(raw[132:], "UDP") }
             copy(raw[196:], "test")
         }
         events, err := decodeVPP(raw, 1)
@@ -64,7 +67,7 @@ func TestShadowTraceFixture(t *testing.T) {
         e, tail, err := readRow(appendRow(nil, &events[0]))
         if err != nil || len(tail) != 0 { t.Fatal("RowBinary", err) }
         rows = append(rows, map[string]any{
-            "event_id":e.EventID, "flow_id":e.FlowID, "size":*e.Bytes,
+            "event_id":e.EventID, "flow_id":e.FlowID, "size":*e.Bytes, "proto":e.Protocol,
             "src":e.Source, "dst":e.Destination, "sport":e.SourcePort, "dport":e.DestinationPort,
             "direction":e.Direction, "rule":e.Rule, "action":e.Action,
         })
@@ -112,7 +115,10 @@ class TraceTest(unittest.TestCase):
             header = ip[:2] + struct.pack("!HH", len(ip) + 4, 65535) + ip[6:10] + bytes(2) + ip[12:20] + bytes(4)
             header = b"\x46" + header[1:]
             cls.packets[-1] = header[:10] + struct.pack("!H", pcap["checksum"](header)) + header[12:] + ip[20:]
-            cls.rows = go_rows(base, cls.packets)
+            tcp = runpy.run_path(str(HERE / "tcp-pcap.py"))
+            cls.segments = [f[14:14+int.from_bytes(f[16:18], "big")] for _, f, _ in tcp["cases"]()]
+            rows = go_rows(base, cls.packets + cls.segments)
+            cls.rows, cls.tcp_rows = rows[:len(cls.packets)], rows[len(cls.packets):]
 
     def test_join(self):
         rows = self.rows[::-1]
@@ -132,6 +138,25 @@ class TraceTest(unittest.TestCase):
             identify(self.rows[1:], self.packets)
         with self.assertRaises(ValueError):
             identify(self.rows + [first], self.packets)
+
+    def test_tcp(self):
+        mapped = identify(self.tcp_rows[::-1], self.segments)
+        self.assertEqual([r["id"] for r in mapped], list(range(len(self.segments), 0, -1)))
+        # Retransmission: same flow, flags and SEQ/ACK, distinct IPv4 IDs.
+        self.assertEqual(self.segments[3][20:], self.segments[4][20:])
+        self.assertNotEqual(self.tcp_rows[3]["flow_id"].split("|")[6],
+                            self.tcp_rows[4]["flow_id"].split("|")[6])
+        ip, row = self.segments[0], self.tcp_rows[0]
+        for offset in (24, 28, 33):
+            with self.subTest(offset=offset), self.assertRaises(ValueError):
+                identify([row], [ip[:offset]+bytes([ip[offset] ^ 1])+ip[offset+1:]])
+        for offset in (0x40, 0x60):
+            with self.subTest(offset=offset), self.assertRaisesRegex(ValueError, "TCP header"):
+                identify([row], [ip[:32]+bytes([offset])+ip[33:]])
+        with self.assertRaisesRegex(ValueError, "TCP header"):
+            identify([row], [ip[:2]+struct.pack("!H", 34)+ip[4:34]])
+        with self.assertRaisesRegex(ValueError, "protocol mismatch"):
+            identify([dict(row, proto=17)], [ip])
 
     def test_bad_packets(self):
         ip = self.packets[0]

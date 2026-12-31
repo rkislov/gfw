@@ -1,8 +1,10 @@
 """Passive one-second samples for the isolated vpp-memif shadow lab.
 
 CPU is percent of a single logical CPU. RSS is Linux /proc/stat RSS, excluding
-HugeTLB. IPS sides are destinations. These independent snapshots are not the
-end-of-run reconciliation. Only complete direct rows/drained lines are used.
+HugeTLB. Worker wait_ms is runnable time waiting for a CPU, not time sleeping
+or waiting for I/O. IPS sides are destinations. These independent snapshots
+are not the end-of-run reconciliation. Only complete direct rows/drained lines
+are used.
 """
 import json
 import os
@@ -39,6 +41,82 @@ class Process:
                 cpu = round(100 * (ticks - previous) / (self.ticks * (now - t)), 2)
         self.last = now, ticks
         return {"cpu_pct": cpu, "rss_kib": rss * self.page_kib}
+
+
+class VPPWorkers:
+    """Optional Linux per-thread schedstat deltas; missing data is not zero."""
+    names = ("vpp_wk_0", "vpp_wk_1")
+
+    def __init__(self, process):
+        self.process = process
+        self.last = {}
+
+    @staticmethod
+    def identity(task):
+        # /proc/PID/task/TID/stat fields 1, 2, 3 and 22. Start ticks
+        # distinguish a reused TID even if the worker has the same name.
+        header, _, tail = (task / "stat").read_bytes().rpartition(b") ")
+        tid, _, name = header.partition(b" (")
+        f = tail.split()
+        if (tid != task.name.encode() or f[0] in (b"X", b"Z", b"x")
+                or not f[19].isdigit() or int(f[19]) >= 1 << 64):
+            return None
+        return name.decode("ascii"), int(tid), int(f[19])
+
+    def counters(self, task):
+        try:
+            identity = self.identity(task)
+            if not identity or identity[0] not in self.names:
+                return None
+            values = (task / "schedstat").read_bytes().split()
+            if len(values) != 3 or not all(v.isdigit() and len(v) <= 20 for v in values):
+                return None
+            counts = tuple(map(int, values))  # run ns, runqueue wait ns, slices
+            # Kernels with scheduler statistics disabled can emit three zeros.
+            if not any(counts) or max(counts) >= 1 << 64 or identity != self.identity(task):
+                return None
+            return identity, counts
+        except (OSError, ValueError, IndexError):
+            return None
+
+    def sample(self, now, alive=True):
+        result = dict.fromkeys(self.names)
+        previous, self.last = self.last, {}
+        if not alive:
+            return result
+        try:
+            tasks = list((self.process / "task").iterdir())
+        except OSError:
+            return result
+        seen = set()
+        for task in tasks:
+            if not task.name.isdecimal() or task.name == self.process.name:
+                continue
+            data = self.counters(task)
+            if not data:
+                continue
+            identity, counts = data
+            name, tid, _ = identity
+            if name in seen:  # ambiguous during a worker replacement
+                result[name] = None
+                self.last.pop(name, None)
+                continue
+            seen.add(name)
+            self.last[name] = now, identity, counts
+            if name not in previous:
+                continue
+            then, old_identity, old_counts = previous[name]
+            elapsed = now - then
+            if identity != old_identity or not 0 < elapsed <= 3:
+                continue
+            cpu, wait, slices = (n - old for n, old in zip(counts, old_counts))
+            # Reject counter resets and implausible jumps near unsigned wrap.
+            if min(cpu, wait, slices) < 0 or max(cpu, wait, slices) >= 1 << 63:
+                continue
+            result[name] = dict(tid=tid, interval_ms=round(elapsed * 1000, 3),
+                                cpu_ms=round(cpu / 1e6, 3), cpu_pct=round(cpu / (elapsed * 1e7), 2),
+                                wait_ms=round(wait / 1e6, 3))
+        return result
 
 
 def credits(path):
@@ -141,6 +219,7 @@ def main(pids):
         raise SystemExit("use vpp-memif.sh in the isolated shadow lab")
     procs = {k: Process(Path("/proc") / pid / "stat")
              for k, pid in zip(("vpp", "ips", "collector"), pids)}
+    workers = VPPWorkers(procs["vpp"].path.parent)
     audit = Audit(Path("/tmp/audit"))
     page = Path("/run/gfw-fast/ips.credits")
     stop = Path("/tmp/gfw-load.stop")
@@ -149,6 +228,7 @@ def main(pids):
         now = time.monotonic()
         row = dict(monotonic_s=round(now, 6), elapsed_s=round(now - start, 3))
         row.update({name: proc.sample(now) for name, proc in procs.items()})
+        row["vpp_workers"] = workers.sample(now, row["vpp"] is not None)
         row.update(credits=credits(page), audit=audit.sample(now))
         print(json.dumps(row, separators=(",", ":")), flush=True)
         if audit.drained or stop.exists() or row["collector"] is None:

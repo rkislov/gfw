@@ -334,10 +334,11 @@ type directDNSPlan struct {
 	tx, received [2]uint64 // WAN queries and LAN replies, respectively
 	sent         [2][]uint64
 	// Indexed by DNS ID * flows + flow. rate.c stamps seq/flows into a
-	// 16-bit field. Wraps and repeated runs increase multiplicity. Neither
-	// the full sequence nor the run tag from the QNAME reaches ClickHouse.
-	ids     [2][]uint32
-	partial [2]bool
+	// 16-bit field. Wraps and repeated runs increase multiplicity. The
+	// opt-in identity ledger independently checks the full QNAME counters.
+	ids      [2][]uint32
+	partial  [2]bool
+	identity *directIdentity
 }
 
 // rate.c appends one request and one reply bitmap per run. Count the bits
@@ -365,10 +366,20 @@ func readDirectMap(maps io.Reader, attempts, planned, flows int, ids []uint32) (
 }
 
 func readDirectRates(log, maps io.Reader, rates []string, flows int) (*directDNSPlan, error) {
+	return readDirectRatePlan(log, maps, rates, flows, false)
+}
+
+func readDirectRatePlan(log, maps io.Reader, rates []string, flows int, identity bool) (*directDNSPlan, error) {
 	if flows < 1 || flows > 256 {
 		return nil, fmt.Errorf("invalid flow count %d", flows)
 	}
 	p := &directDNSPlan{flows: flows}
+	if identity {
+		if maps == nil || len(rates) == 0 {
+			return nil, fmt.Errorf("direct identity requires rates and GFW_RATE_MAPS=1")
+		}
+		p.identity = new(directIdentity)
+	}
 	for side := range p.sent {
 		p.sent[side] = make([]uint64, flows)
 	}
@@ -401,6 +412,14 @@ func readDirectRates(log, maps io.Reader, rates []string, flows int) (*directDNS
 			return nil, fmt.Errorf("inconsistent rate result for %q", rate)
 		}
 		attempts := int(planned - values["unsent"])
+		var trial *directTrial
+		if identity {
+			var err error
+			trial, err = p.identity.addTrial(fields["tag"], values)
+			if err != nil {
+				return nil, fmt.Errorf("identity for %q: %w", rate, err)
+			}
+		}
 		for side, prefix := range []string{"q", "r"} {
 			period := flows << 16
 			if need := min(attempts, period) - len(p.ids[side]); need > 0 {
@@ -409,7 +428,14 @@ func readDirectRates(log, maps io.Reader, rates []string, flows int) (*directDNS
 			var mapped []uint64
 			if maps != nil {
 				var err error
-				mapped, err = readDirectMap(maps, attempts, int(planned), flows, p.ids[side])
+				source := maps
+				if trial != nil {
+					source, err = trial.readSent(maps, side, values[prefix+"_tx"])
+					if err != nil {
+						return nil, fmt.Errorf("%s identity map for %q: %w", prefix, rate, err)
+					}
+				}
+				mapped, err = readDirectMap(source, attempts, int(planned), flows, p.ids[side])
 				if err != nil {
 					return nil, fmt.Errorf("%s send map for %q: %w", prefix, rate, err)
 				}
@@ -467,13 +493,18 @@ func directDNSTrace(side, size, id int) string {
 	return traffic.HeaderTrace(ip[:])
 }
 
-func (p *directDNSPlan) checkDNS(data io.Reader) (string, error) {
+func directDNSControls() map[string]uint16 {
 	controls := map[string]uint16{}
 	for side, ports := range [][]uint16{{8044, 8045, 8053}, {8044, 8053}} {
 		for _, port := range ports {
 			controls[directDNSTrace(side, 59+16*side, int(port))] = port
 		}
 	}
+	return controls
+}
+
+func (p *directDNSPlan) checkDNS(data io.Reader) (string, error) {
+	controls := directDNSControls()
 	traceIDs := [2]map[string]int{}
 	var got [2][]uint64
 	for side := range p.ids {
@@ -528,6 +559,10 @@ func (p *directDNSPlan) checkDNS(data io.Reader) (string, error) {
 	if err := rows.Err(); err != nil {
 		return "", err
 	}
+	return p.dnsReport(got, observed, unknown, excess, len(controls))
+}
+
+func (p *directDNSPlan) dnsReport(got [2][]uint64, observed, unknown, excess [2]uint64, missingControls int) (string, error) {
 	badFlows := 0
 	for side, counts := range got {
 		for i, n := range counts {
@@ -538,8 +573,8 @@ func (p *directDNSPlan) checkDNS(data io.Reader) (string, error) {
 	}
 	unexpected := unknown[0] + unknown[1] + excess[0] + excess[1]
 	detail := fmt.Sprintf("flows=%d wan_tx=%d wan_logged=%d wan_received=%d lan_tx=%d lan_logged=%d lan_received=%d wrong_flow_counts=%d missing_controls=%d unexpected_traces=%d partial_id_sets=%v",
-		p.flows, p.tx[0], observed[0], p.received[0], p.tx[1], observed[1], p.received[1], badFlows, len(controls), unexpected, p.partial)
-	if badFlows != 0 || len(controls) != 0 || unexpected != 0 {
+		p.flows, p.tx[0], observed[0], p.received[0], p.tx[1], observed[1], p.received[1], badFlows, missingControls, unexpected, p.partial)
+	if badFlows != 0 || missingControls != 0 || unexpected != 0 {
 		detail += fmt.Sprintf("\ndirect DNS unknown_wan=%d unknown_lan=%d excess_wan=%d excess_lan=%d", unknown[0], unknown[1], excess[0], excess[1])
 		return detail, fmt.Errorf("VPP observations disagree with UDP sends")
 	}
@@ -571,9 +606,20 @@ func verifyDirectDNS(t *testing.T, ctx context.Context, d traffic.Destination, r
 			maps = sent
 		}
 	}
-	p, err := readDirectRates(input, maps, rates, flows)
+	p, err := readDirectRatePlan(input, maps, rates, flows, os.Getenv("GFW_LAB_IDENTITY") == "1")
 	if err != nil {
 		t.Fatalf("direct rate: %v", err)
+	}
+	if p.identity != nil {
+		body := directQuery(t, ctx, d, directIdentityQuery(run))
+		defer body.Close()
+		detail, identity, err := p.checkIdentities(body)
+		t.Logf("direct DNS %s", detail)
+		t.Logf("direct identity %s", identity)
+		if err != nil {
+			t.Errorf("direct identity: %v", err)
+		}
+		return
 	}
 	// Preserve every occurrence while grouping repeated digests. The trace
 	// never substitutes for the unique event ID checked by verifyDirectRows.

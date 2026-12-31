@@ -13,7 +13,7 @@ int main (int argc, char **argv)
   uint8_t bytes[GFW_SHADOW_BYTES+1];
   size_t size = fread (bytes, 1, sizeof bytes, f);
   int valid = !ferror (f) && gfw_shadow_decode (&policy, bytes, size);
-  if (fclose (f) || !valid) return 2;
+  if (fclose (f) || !valid || policy.tcp) return 2;
   gfw_shadow_stats stats = {0};
   static char line[2*65535+2];
   static uint8_t ip[65535];

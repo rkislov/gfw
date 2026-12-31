@@ -99,6 +99,48 @@ class TestReceipts(unittest.TestCase):
         with self.assertRaises(ValueError):
             reconcile(*self.args)
 
+    def test_tcp_stream_alerts(self):
+        tcp = runpy.run_path(str(Path(__file__).with_name("tcp-pcap.py")))
+        original, packets, rows, observed, alerts, egress = [], [], [], [], [], []
+        for pid, (side, wire, hits) in enumerate(tcp["cases"](), 1):
+            size = int.from_bytes(wire[16:18], "big")
+            ip = wire[14:14+size]
+            original.append(ip)
+            src, dst = (WAN, LAN) if side else (LAN, WAN)
+            sport, dport = struct.unpack_from("!HH", ip, 20)
+            p = dict(id=pid, src=src, dst=dst, sport=sport, dport=dport, size=size,
+                     direction="lan" if side else "wan", rule="allow", action="egress")
+            drops = [sid for sid in hits if sid in tcp["DROP_SIDS"]]
+            packets.append(dict(p, hits=list(hits), drop_sids=drops))
+            rows.append(dict(p, event_id=f"vpp-tcp-{pid}"))
+            observed.append(dict(id=pid, direction=p["direction"], hits=list(hits), would_drop=bool(drops)))
+            if not drops:
+                egress.append(pid)
+            for sid in hits:
+                alerts.append(dict(event_type="alert", src_ip=src, dest_ip=dst, src_port=sport,
+                                   dest_port=dport, proto="TCP", packet=base64.b64encode(wire).decode(),
+                                   alert=dict(signature_id=sid, action="blocked" if drops else "allowed")))
+        args = (packets, rows[::-1], observed, alerts, egress, "ab"*32)
+        records = reconcile(*args, original_ips=original[::-1])
+        self.assertEqual([r["packet_id"] for r in records if r["reason"] == "ips_alert"], [7, 8, 13, 16])
+        self.assertEqual([r["packet_id"] for r in records if not r["forwarded"]], [21, 27, 32, 39])
+        for invalid in (None, original[:-1], original + [original[0]]):
+            with self.assertRaises(ValueError):
+                reconcile(*args, original_ips=invalid)
+        first = alerts[0]
+        for proto in ("UDP", "tcp", None):
+            alerts[0] = dict(first, proto=proto)
+            with self.assertRaisesRegex(ValueError, "EVE proto"):
+                reconcile(*args, original_ips=original)
+        # A matching tuple, length and SID do not authenticate the TCP data.
+        raw = base64.b64decode(first["packet"])
+        for offset in (38, 42, 46, 47, 54):
+            altered = bytearray(raw)
+            altered[offset] ^= 0x80 if offset == 46 else 1
+            alerts[0] = dict(first, packet=base64.b64encode(altered).decode())
+            with self.subTest(offset=offset), self.assertRaisesRegex(ValueError, "TCP header|IPv4 bytes"):
+                reconcile(*args, original_ips=original)
+
     def test_duplicate_missing_or_extra(self):
         for i in range(5):
             self.reject([i], self.args[i] + [self.args[i][0]])

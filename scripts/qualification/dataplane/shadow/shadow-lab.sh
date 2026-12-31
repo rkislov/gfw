@@ -9,13 +9,20 @@ mode=${2:-plain}
 ips=${3:-image}
 [[ $ips == image || $ips == host8 ]]
 rules=${4:-3}
-[[ $rules == 3 || $rules == 64 ]]
+
 profile=${5:-markers}
-[[ $profile == markers || ( $profile == full && $rules == 64 && $mode != plain ) ]]
+case $profile in
+  markers) [[ $rules == 3 || $rules == 64 ]];;
+  full) [[ $rules == 64 && $mode != plain ]];;
+  mixed) [[ $rules == 48 && $mode != plain ]];;
+  tcp) [[ $rules == 4 && $mode != plain ]];;
+  *) exit 1;;
+esac
 disk=${6:-normal}
 [[ $# -le 6 && ( $disk == normal || ( $disk == slow && $mode != plain ) ) ]]
 test "$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)" -gt 5300000
 files=(collector gfw_audit_plugin.so linux-compiler shadow-live.sh shadow-live.py shadow-pcap.py)
+if [[ $profile == tcp || $profile == mixed ]]; then files+=(tcp-pcap.py); fi
 if [[ $mode != plain ]]; then files+=(shadow-inline.py trace.py receipts.py); fi
 for f in "${files[@]}"; do
   test -s "$f"
@@ -35,7 +42,7 @@ sha256sum "$stage/collector"
 # It still runs inside the isolated container with no host devices or config.
 bind=()
 mem=1900m
-if [[ $profile == full ]]; then
+if [[ $profile == full || $profile == mixed ]]; then
   test "$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)" -gt 9600000
   [[ -f all.rules.gz && ! -L all.rules.gz ]]
   bind+=(-v "$PWD/all.rules.gz:/opt/all.rules.gz:ro")

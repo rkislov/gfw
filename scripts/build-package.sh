@@ -98,6 +98,7 @@ for integration in dpdk vpp qemu-guest-agent open-vm-tools nut ndpi frr sd-wan; 
         printf '  - src: ./deploy/vpp/gfw_shadow.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_shadow.h\n' >> "$gfw_stage/$integration.yaml"
         printf '  - src: ./deploy/vpp/gfw_shadow_hs.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_shadow_hs.h\n' >> "$gfw_stage/$integration.yaml"
         printf '  - src: ./deploy/vpp/gfw_shadow_dns.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_shadow_dns.h\n' >> "$gfw_stage/$integration.yaml"
+        printf '  - src: ./deploy/vpp/gfw_shadow_tcp.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_shadow_tcp.h\n' >> "$gfw_stage/$integration.yaml"
         printf '  - src: ./deploy/vpp/gfw_ndpi.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_ndpi.h\n' >> "$gfw_stage/$integration.yaml"
     fi
     if [ "$integration" = sd-wan ]; then

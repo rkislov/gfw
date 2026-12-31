@@ -1,8 +1,9 @@
-// Command shadowcompile reads restricted UDP signatures on stdin and
-// emits one complete binary GFS1 image on stdout.
+// Command shadowcompile reads restricted UDP and TCP signatures on stdin and
+// emits one complete binary GFS1 or GFS2 image on stdout.
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,8 +13,15 @@ import (
 )
 
 func run(args []string, src io.Reader, dst io.Writer) error {
+	if len(args) == 1 && args[0] == "--coverage" {
+		report, err := shadowips.Inventory(src)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(dst).Encode(report)
+	}
 	if len(args) != 0 {
-		return errors.New("usage: shadowcompile < rules > image.gfs")
+		return errors.New("usage: shadowcompile < rules > image.gfs or shadowcompile --coverage < rules")
 	}
 	image, err := shadowips.Compile(src)
 	if err != nil {

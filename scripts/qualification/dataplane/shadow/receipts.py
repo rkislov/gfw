@@ -1,4 +1,4 @@
-"""Reconcile one isolated UDP run. No rows are returned on a discrepancy.
+"""Reconcile one isolated TCP/UDP run. No rows are returned on a discrepancy.
 
 An IPv4 identification value must be unique across both directions of the
 run. The caller has already checked each output against the original bytes.
@@ -59,28 +59,45 @@ def _frame(event):
     ihl = (ip[0] & 15) * 4
     size, pid, flags = struct.unpack_from("!HHH", ip, 2)
     _require(ip[0] >> 4 == 4 and ihl >= 20 and ihl + 8 <= size <= len(ip) <= max(size, 46)
-             and not (flags & 0xbfff) and ip[9] == 17, f"invalid IPv4 UDP packet {pid}")
-    sport, dport, udp_size = struct.unpack_from("!HHH", ip, ihl)
-    _require(udp_size == size - ihl, f"invalid UDP length for {pid}")
+             and not (flags & 0xbfff) and ip[9] in (6, 17), f"invalid IPv4 TCP/UDP packet {pid}")
+    sport, dport = struct.unpack_from("!HH", ip, ihl)
+    if ip[9] == 6:
+        _require(size - ihl >= 20 and 20 <= (ip[ihl+12] >> 4)*4 <= size - ihl,
+                 f"invalid TCP header length for {pid}")
+    else:
+        _require(struct.unpack_from("!H", ip, ihl+4)[0] == size - ihl, f"invalid UDP length for {pid}")
     src, dst = str(IPv4Address(ip[12:16])), str(IPv4Address(ip[16:20]))
-    meta = dict(src_ip=src, dest_ip=dst, src_port=sport, dest_port=dport, proto="UDP")
+    meta = dict(src_ip=src, dest_ip=dst, src_port=sport, dest_port=dport, proto="TCP" if ip[9] == 6 else "UDP")
     for key, value in meta.items():
-        if key in event:
-            _require(type(event[key]) is type(value) and event[key] == value,
+        if ip[9] == 6 or key in event:
+            _require(type(event.get(key)) is type(value) and event[key] == value,
                      f"EVE {key} mismatch for {pid}")
     return pid, (src, dst, sport, dport, size), ip[:size]
 
 
-def reconcile(packets, rows, observed, alerts, egress, policy):
+def reconcile(packets, rows, observed, alerts, egress, policy, *, original_ips=None):
     """Return one ClickHouse JSONEachRow object per input packet in input order.
 
     Optional packet.drop_sids lists the blocking subset of packet.hits. Omit
     it for all-drop rules, set it to [] for notification-only signatures.
+    Pass all original IPv4 bytes without Ethernet or padding in original_ips.
+    TCP alerts require the exact input segment including its sequence and
+    payload, even when the signature spans multiple segments.
     """
     _require(isinstance(policy, str) and re.fullmatch(r"[0-9a-fA-F]{64}", policy),
-             "expected SHA256 of GFS1")
+             "expected SHA256 of GFS1 or GFS2")
     source = _index(packets, "input")
     _require(source, "empty run")
+    originals = {}
+    if original_ips is not None:
+        for ip in original_ips:
+            _require(isinstance(ip, bytes) and len(ip) >= 28 and ip[0] >> 4 == 4,
+                     "expected original IPv4 bytes")
+            size, pid = struct.unpack_from("!HH", ip, 2)
+            _require(pid in source and pid not in originals and len(ip) == size == source[pid].get("size"),
+                     f"invalid original IPv4 packet {pid}")
+            originals[pid] = ip
+        _require(originals.keys() == source.keys(), "incomplete original IPv4 packet set")
     acl = _index(rows, "ClickHouse")
     shadow = _index(observed, "shadow")
     _require(acl.keys() == source.keys(), "ClickHouse packet IDs differ from input")
@@ -103,6 +120,8 @@ def reconcile(packets, rows, observed, alerts, egress, policy):
             continue
         pid, five, raw = _frame(event)
         _require(pid in inspected, f"unexpected IPS alert for {pid}")
+        if original_ips is not None or raw[9] == 6:
+            _require(originals.get(pid) == raw, f"EVE IPv4 bytes differ from input for {pid}")
         _require(five == tuple(source[pid].get(k) for k in fields), f"IPS tuple mismatch for {pid}")
         _require(fingerprints.setdefault(pid, raw) == raw, f"conflicting IPS packets for {pid}")
         alert = event.get("alert")

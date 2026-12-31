@@ -38,15 +38,17 @@ CASES = pc["CASES"] + (
 )
 SYNC = Path("/sync")
 ENGINE = os.environ.get("GFW_SHADOW_ENGINE", "hs")
-FULL = os.environ.get("GFW_SHADOW_PROFILE") == "full"
+PROFILE = os.environ.get("GFW_SHADOW_PROFILE", "markers")
+FULL = PROFILE in ("full", "mixed")
+TCP = PROFILE in ("tcp", "mixed")
 
 
 def expand():
     # Positive in both directions plus a close miss. Use distinct UDP flows
     # for the extra rules so another flow's drop cannot mask an observation.
     rules, ids, cases = RULES, list(SIDS), list(CASES)
-    if os.environ.get("GFW_SHADOW_RULES") == "64":
-        for i in range(61):
+    if PROFILE == "mixed" or os.environ.get("GFW_SHADOW_RULES") == "64":
+        for i in range(41 if PROFILE == "mixed" else 61):
             sid = 1002100 + i
             action = "alert" if i % 2 else "drop"
             port = 12000 + i
@@ -72,6 +74,20 @@ def expand():
 
 RULES, SIDS, CASES = expand()
 DROP_SIDS = {pc["REQUEST"], pc["RETURN"]} | {s for s in SIDS[3:] if s % 2 == 0}
+
+
+TCP_COUNT = 0
+if TCP:
+    stream = runpy.run_path(str(here / "tcp-pcap.py"))
+    tcp_cases = [(bool(side), *struct.unpack_from("!HH", wire, 34), b"", hits)
+                 for side, wire, hits in stream["cases"]()]
+    TCP_COUNT = len(tcp_cases)
+    if PROFILE == "tcp":
+        RULES, SIDS, DROP_SIDS, CASES = b"", [], set(), []
+    RULES += stream["RULES"]
+    SIDS.extend(stream["SIDS"])
+    DROP_SIDS.update(stream["DROP_SIDS"])
+    CASES = tcp_cases + CASES
 
 
 def query(body):
@@ -207,7 +223,7 @@ def transact(originals):
         peers.append(s)
     sent, output, delays = [], [], []
 
-    def receive(until):
+    def receive(until, target=None):
         while time.monotonic() < until:
             rx = select.select(peers, [], [], max(0, until-time.monotonic()))[0]
             for s in rx:
@@ -221,11 +237,16 @@ def transact(originals):
                 require(s is peers[not reverse], True)
                 output.append(pid)
                 delays.append((now-sent[pid-1])/1000)
+                if pid == target:
+                    return
 
     for i, (reverse, frame, _) in enumerate(originals):
         sent.append(time.monotonic_ns())
         require(peers[reverse].send(frame), len(frame))
-        if i % 64 == 63:
+        if i < TCP_COUNT and not originals[i][2]["drop_sids"]:
+            # Allow the peer to respond only after actually seeing the frame.
+            receive(time.monotonic() + 1, i + 1)
+        elif i % 64 == 63:
             receive(time.monotonic() + .005)
     # Continue after the expected output count to detect duplicate frames.
     receive(time.monotonic() + 1.5)
@@ -315,13 +336,22 @@ def collect(originals, policy):
             stats[fields[0]] = int(fields[2])
     obs = observations(policy)
     print("IPS", {k: v for k, v in stats.items() if k.startswith("ips.")}, "outputs", len(output))
+    if TCP:
+        report = ctl("show", "gfw", "shadow-tcp")
+        print(report)
+        require(report.count("failed 0 "), 4)
+        for key, expected in (("checked", TCP_COUNT), ("created", 8), ("unsupported", 0), ("replays", 1)):
+            require(sum(map(int, re.findall(rf"\b{key} ([0-9]+)", report))), expected)
     summary = live["snapshot"]()
     print(*[s for s in summary if " sid " not in s], sep="\n")
     expected = [f"GFW shadow observation only rules {len(SIDS)} sha256 {policy}"]
     for side in ("wan", "lan"):
         group = [o for o in obs if o["direction"] == side]
         hits = Counter(sid for o in group for sid in o["hits"])
-        require(set(hits), set(SIDS))
+        if TCP:
+            require(hits, Counter(sid for _, _, p in originals if p["direction"] == side for sid in p["hits"]))
+        else:
+            require(set(hits), set(SIDS))
         expected.append(f"GFW shadow {side} checked {len(group)} skipped 0 "
                         f"would-drop {sum(o['would_drop'] for o in group)}")
         for sid in SIDS:
@@ -347,15 +377,15 @@ def collect(originals, policy):
 def verify(packets, originals, evidence):
     for _ in range(100):
         rows = query("SELECT event_id, flow_id, direction, src, dst, sport, dport, "
-                     "toUInt32(bytes) AS size, action, rule FROM gfw_traffic_v1 "
-                     "WHERE kind='vpp' AND packets=1 AND proto=17 ORDER BY event_id DESC FORMAT JSONEachRow")
+                     "toUInt32(bytes) AS size, proto, action, rule FROM gfw_traffic_v1 "
+                     "WHERE kind='vpp' AND packets=1 AND proto IN (6,17) ORDER BY event_id DESC FORMAT JSONEachRow")
         if len(rows) >= len(CASES):
             break
         time.sleep(0.2)
     require(query("SELECT toUInt32(count()) AS n FROM gfw_traffic_v1 FORMAT JSONEachRow"),
             [{"n": len(CASES)}])
     mapped = identify(rows, packets)
-    records = reconcile([x[2] for x in originals], mapped, **evidence)
+    records = reconcile([x[2] for x in originals], mapped, original_ips=packets, **evidence)
     shadow = {o["id"]: o for o in evidence["observed"]}
     events = {r["id"]: r for r in mapped}
     for r in records:
@@ -399,12 +429,21 @@ def verify(packets, originals, evidence):
           "reasons", dict(Counter(r["reason"] for r in stored)))
 
 
+def corpus(directory):
+    # Reserve the first IPv4 IDs for TCP. Assign the rest without
+    # renumbering TCP frames or rewriting any of their checksums.
+    packets = pc["capture"](directory / "udp.pcap", CASES[TCP_COUNT:], first_id=TCP_COUNT+1)
+    if TCP:
+        packets[:0] = [frame[14:14+int.from_bytes(frame[16:18], "big")] for _, frame, _ in stream["cases"]()]
+    return packets
+
+
 def main():
     require(os.environ.get("GFW_AUDIT_LAB"), "isolated")
     require(os.environ.get("GFW_SHADOW_TEST"), "private-container")
     require(ENGINE in ("hs", "scalar"), True)
     os.umask(0o077)
-    packets = pc["capture"](base / "inline.pcap", CASES)
+    packets = corpus(base)
     originals = list(frames(packets))
     file = SYNC / "expected"
     blob = pc["execute"](["/stage/linux-compiler"], RULES)

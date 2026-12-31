@@ -70,7 +70,10 @@ func decodeVPPFrame(reuse []Event, counters [][2]uint64, b []byte, at int64, cou
 		width = 112
 	case 3, 4:
 		width = 128
-	case 5, 6:
+	case 5, 6, 7:
+		if version == 7 && !vppIdentityEnabled {
+			return nil, errRow
+		}
 		width = 256
 	default:
 		return nil, errRow
@@ -131,6 +134,9 @@ func decodeVPPFrame(reuse []Event, counters [][2]uint64, b []byte, at int64, cou
 		}
 		counters[i] = [2]uint64{length, 1}
 		events[i] = Event{worker: worker, At: at, Kind: "vpp", Action: "egress", Direction: [2]string{"wan", "lan"}[direction], Protocol: r[3], Source: srcText, Destination: dstText, SourcePort: be.Uint16(r[40:]), DestinationPort: be.Uint16(r[42:]), Out: be.Uint32(r[44:]), Bytes: &counters[i][0], Packets: &counters[i][1]}
+		if vppIdentityEnabled && version == 7 && size == 4 && !events[i].decodeVPPIdentity([12]byte(r[12:24])) {
+			return nil, errRow
+		}
 		if version >= 3 && r[112] != 0 {
 			tag := [16]byte(r[112:128])
 			if (version == 4 || version == 6) && tag[0]>>4 == 10 {
@@ -293,7 +299,7 @@ func ringFrame(mem, desc []byte, seq uint32) ([]byte, error) {
 		return nil, errRow
 	}
 	off := ((seq - 1) % ringSlots) * slot
-	if mem[off] != first && mem[off] != first+1 {
+	if mem[off] != first && mem[off] != first+1 && !(vppIdentityEnabled && first == 5 && mem[off] == 7) {
 		return nil, errRow
 	}
 	return mem[off : off+size], nil

@@ -63,15 +63,21 @@ def setup(inline_rules=None, hs=False, full=False):
                     "rx-per-block", "8192", "qdisc-bypass-disable"), "host-" + dev)
         host = "host-" + dev
         require(ctl("set", "interface", "rx-placement", host, "queue", "0", "worker", worker), "")
+    tcp_only = os.environ.get("GFW_SHADOW_PROFILE") == "tcp"
+    mixed = os.environ.get("GFW_SHADOW_PROFILE") == "mixed"
     for port in ("lan", "wan"):
         rules = [(0, 9999, b"deny")]
         if full:
             rules.extend((0, port_id, f"{port}deny{port_id}".encode()) for port_id in range(30000, 34998))
         rules.append((1, 0, b"allow"))
+        if mixed:
+            # One logical permit, two transports with the same L7 binding.
+            rules.append((1, 0, b"allow"))
         acl = bytearray(b"GFW1" + struct.pack("!I", len(rules)))
-        for permit, dport, name in rules:
+        for j, (permit, dport, name) in enumerate(rules):
             row = bytearray(104)
-            struct.pack_into("!6BH", row, 0, 4, 17, 0, 0, permit, 0, dport)
+            proto = 6 if tcp_only or (mixed and j == len(rules)-1) else 17
+            struct.pack_into("!6BH", row, 0, 4, proto, 0, 0, permit, 0, dport)
             row[40:40+len(name)] = name
             acl.extend(row)
         (base / ("policy-" + port)).write_bytes(acl)

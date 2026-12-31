@@ -94,7 +94,11 @@ func (e *Event) appendVPPFlow(dst []byte) []byte {
 	}
 	dst = append(dst, "||"...)
 	dst = append(dst, e.L7Action...)
-	return strconv.AppendUint(append(dst, '|'), uint64(*e.L7Ordinal), 10)
+	dst = append(dst, '|')
+	if !vppIdentityEnabled || e.L7Ordinal != nil {
+		dst = strconv.AppendUint(dst, uint64(*e.L7Ordinal), 10)
+	}
+	return e.identity.append(dst)
 }
 
 func (e *Event) unpackVPPFlow(v []string) {

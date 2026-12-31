@@ -4,16 +4,49 @@
  *     /lab/rate <IPv4 Mbit/s per direction> <seconds>
  */
 #define _GNU_SOURCE
-#include <arpa/inet.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <inttypes.h>
-#include <poll.h>
-#include <pthread.h>
-#include <sched.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+
+#define SECOND UINT64_C(1000000000)
+
+/* Local identity runs only. The pacer writes Q_TX, the responder writes
+ * Q_RX and R_TX, and the sole response reader (or pacer) writes R_RX.
+ * The four arrays have disjoint cache lines. Publish only the time origin
+ * to the already-running receivers, and read the bins after both joins.
+ * 4 * 3600 * 8 bytes, no per-packet allocations or periodic timers. */
+enum { Q_TX, Q_RX, R_TX, R_RX, WINDOW_COUNTERS, MAX_SECONDS = 3600 };
+static unsigned window_seconds;
+static _Atomic uint64_t window_start = UINT64_MAX;
+static _Alignas(64) uint64_t windows[WINDOW_COUNTERS][MAX_SECONDS];
+
+static inline void window_add(unsigned counter, uint64_t at, uint64_t count) {
+    uint64_t start = atomic_load_explicit(&window_start, memory_order_acquire);
+    if (at < start) return;
+    uint64_t index = (at - start) / SECOND;
+    if (index < window_seconds) windows[counter][index] += count;
+}
+
+/* Keep stdout strictly one rate.log record per trial. Late deliveries
+ * remain in the final totals only, never in the last one-second interval. */
+static void window_report(FILE *out, uint32_t tag) {
+    uint64_t sum[WINDOW_COUNTERS] = {0};
+    for (unsigned i = 0; i < window_seconds; ++i) {
+        for (unsigned k = 0; k < WINDOW_COUNTERS; ++k) sum[k] += windows[k][i];
+        fprintf(out, "window tag=%08" PRIx32 " sec=%u q_tx=%" PRIu64 " q_rx=%" PRIu64
+                " r_tx=%" PRIu64 " r_rx=%" PRIu64 "\n",
+                tag, i+1, sum[Q_TX], sum[Q_RX], sum[R_TX], sum[R_RX]);
+    }
+}
+
+#ifndef GFW_RATE_WINDOW_TEST
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
@@ -24,7 +57,6 @@
 #include <unistd.h>
 
 enum { SIZE = 1400, BITS = (SIZE + 28) * 8, BURST = 8, RX_BATCH = 16, MAX_FLOWS = 256 };
-#define SECOND UINT64_C(1000000000)
 #define LAN "192.0.2.2"
 #define WAN "198.51.100.2"
 #define NAT "198.51.100.10"
@@ -343,10 +375,12 @@ static void send_request(uint32_t seq, const struct sockaddr_in *dst, const uint
     /* Keep both sockets unconnected. A connected UDP socket can allocate
      * sequential IPv4 IDs even for DF datagrams, changing the audit trace. */
     int fd = clients[seq % flows];
-    if (sent_at) rtt_send(seq, now()); /* a reply can beat sendto's return */
+    uint64_t at = sent_at || window_seconds ? now() : 0;
+    if (sent_at) rtt_send(seq, at); /* a reply can beat sendto's return */
     ssize_t n = sendto(fd, payload, SIZE, MSG_DONTWAIT,
                        (const struct sockaddr *)dst, sizeof *dst);
     if (n != SIZE) { ++query.txerr; return; }
+    if (window_seconds) window_add(Q_TX, at, 1);
     mark(query.sent, seq);
     ++query.tx;
 }
@@ -481,14 +515,19 @@ static void received(struct counts *c, uint64_t before, int sending) {
 
 static void send_answers(int fd, struct messages *out, const uint32_t *seq, int count) {
     for (int i = 0; i < count; ) {
+        /* A receive can complete before sendmmsg returns. Timestamp each
+         * attempt, attribute only its successful prefix to this interval. */
+        uint64_t at = window_seconds ? now() : 0;
         int n = sendmmsg(fd, out->msg+i, count-i, MSG_DONTWAIT);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) { ++reply.txerr; ++i; continue; }
+        uint64_t before = reply.tx;
         for (int j = 0; j < n; ++j, ++i) {
             if (out->msg[i].msg_len != SIZE) { ++reply.txerr; continue; }
             mark(reply.sent, seq[i]);
             ++reply.tx;
         }
+        if (window_seconds) window_add(R_TX, at, reply.tx - before);
     }
 }
 
@@ -532,6 +571,7 @@ static void *responder(void *unused) {
             wait_rx(fd, 10);
             continue;
         }
+        uint64_t at = window_seconds ? now() : 0;
         int sending = atomic_load(&end) == UINT64_MAX;
         uint64_t before = query.unique;
         int count = 0;
@@ -544,6 +584,7 @@ static void *responder(void *unused) {
             ++count;
         }
         received(&query, before, sending);
+        if (window_seconds) window_add(Q_RX, at, query.unique - before);
         send_answers(fd, &out, seq, count);
     }
     /* No further sends after this point. Let the client finish its last
@@ -565,7 +606,7 @@ static void responses(int ep, const struct sockaddr_in *peer, struct messages *i
          * Never issue another syscall just to discover an empty socket. */
         int count = receive_many(clients[flow], in, RX_BATCH / n, &reply);
         if (count <= 0) continue;
-        uint64_t at = sent_at ? now() : 0; /* once per completed recvmmsg */
+        uint64_t at = sent_at || window_seconds ? now() : 0; /* once per completed recvmmsg */
         int sending = atomic_load(&end) == UINT64_MAX;
         uint64_t before = reply.unique;
         for (int j = 0; j < count; ++j) {
@@ -579,6 +620,7 @@ static void responses(int ep, const struct sockaddr_in *peer, struct messages *i
             }
         }
         received(&reply, before, sending);
+        if (window_seconds) window_add(R_RX, at, reply.unique - before);
     }
 }
 
@@ -647,7 +689,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage (isolated lab, root): %s Mbps seconds\n", argv[0]);
         return 2;
     }
-    unsigned rate = number(argv[1], 10000), seconds = number(argv[2], 3600);
+    unsigned rate = number(argv[1], 10000), seconds = number(argv[2], MAX_SECONDS);
     parse_cpus(getenv("GFW_RATE_CPUS"));
     const char *count = getenv("GFW_RATE_FLOWS");
     flows = count ? number(count, MAX_FLOWS) : 1;
@@ -675,6 +717,9 @@ int main(int argc, char **argv) {
     reply.seen = maps + 3*bytes;
     uint32_t tag = (uint32_t)now() ^ (uint32_t)getpid();
     if (external) verify_relay(&tag, external, rate, seconds);
+    const char *identity = getenv("GFW_LAB_IDENTITY");
+    int tagged = identity && !strcmp(identity, "1");
+    if (tagged && !external) window_seconds = seconds;
     const char *shadow = getenv("GFW_LAB_SHADOW");
     if (!external && shadow && !strcmp(shadow, "1")) rtt_init(total);
     dns(question, 0, tag);
@@ -710,6 +755,7 @@ int main(int argc, char **argv) {
     const unsigned step = BITS * 1000 / rate, remainder = BITS * 1000 % rate;
     const unsigned slack = step > 75000 ? 0 : (step > 15000 ? 75000 : step * 5);
     uint64_t start = now(), deadline = start + (uint64_t)seconds * SECOND;
+    if (window_seconds) atomic_store_explicit(&window_start, start, memory_order_release);
     uint64_t next = start;
     unsigned fraction = 0;
     uint32_t sent = 0;
@@ -779,6 +825,7 @@ int main(int argc, char **argv) {
     alarm(0);
     if (sent_at) rtt_report(rate, seconds);
     save_maps(bytes);
+    if (window_seconds) window_report(stderr, tag);
     double elapsed = (finished > deadline ? finished-start : deadline-start)/1e9;
     printf("mbps=%u seconds=%u planned=%u unsent=%u send_ms=%.2f q_mbps=%.3f r_mbps=%.3f",
            rate, seconds, total, total-sent, (finished-start)/1e6,
@@ -808,6 +855,7 @@ int main(int argc, char **argv) {
         failed |= remote_errors || remote_replies != total || pending(relay);
         close(relay);
     }
+    if (tagged) printf(" tag=%08" PRIx32, tag);
     printf(" flows=%u nat_flows=%u nat_errors=%" PRIu64
            " client_cpu=%d server_cpu=%d client_udp_drops=%" PRId64
            " server_udp_drops=%" PRId64 "\n", flows, mapped, query.peer,
@@ -817,3 +865,4 @@ int main(int argc, char **argv) {
            mapped != flows || sent < total || query.tx != total || reply.tx != total ||
            client_drops > 0 || server_drops > 0;
 }
+#endif

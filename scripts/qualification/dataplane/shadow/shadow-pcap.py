@@ -52,11 +52,11 @@ def checksum(data):
     return total ^ 65535
 
 
-def capture(path, cases=CASES):
+def capture(path, cases=CASES, *, first_id=1):
     packets = []
     with path.open("wb") as out:
         out.write(struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1))
-        for i, (reverse, sport, dport, body, _) in enumerate(cases, 1):
+        for i, (reverse, sport, dport, body, _) in enumerate(cases, first_id):
             src, dst = (WAN, LAN) if reverse else (LAN, WAN)
             macs = LAN_MAC + WAN_MAC if reverse else WAN_MAC + LAN_MAC
             length = 8 + len(body)

@@ -26,6 +26,7 @@ static int l7_rule_exists (unsigned, const uint8_t *);
 #include <vnet/hash/hash.h>
 #include "gfw_memif.h"
 #include "gfw_shadow.h"
+#include "gfw_shadow_tcp.h"
 #include "gfw_shadow_hs.h"
 
 static void
@@ -591,6 +592,98 @@ static gfw_shadow_prefilter shadow_filter;
 static int shadow_capture;
 static gfw_shadow_log shadow_logs[ARRAY_LEN (async_lanes)];
 
+#ifdef GFW_TEST_IDENTITY
+// Compiled only for isolated rate.c trials. No payload in production rows.
+// Reuse IPv4 padding after the decision. State is committed on IPS return,
+// from a fresh header. IPv6 and the original packet are never rewritten.
+static int trial_dns;
+static clib_error_t *
+trial_identity (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  if (async_enabled || !l7_enabled || !shadow_policy.count || return_side != 1 ||
+      !unformat (input, "dns") || unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+    return clib_error_return (0, "test DNS identity requires lab L7 and shadow before WAL");
+  trial_dns = 1;
+  vlib_cli_output (vm, "GFW test DNS identity enabled");
+  return 0;
+}
+VLIB_CLI_COMMAND (gfw_trial_command, static) = {
+  .path = "gfw test-identity", .short_help = "gfw test-identity dns", .function = trial_identity,
+};
+
+static inline void
+trial_stamp (u8 *r, const u8 *ip, int contiguous)
+{
+  r[0] = 7;
+  if (r[2] != 4 || r[3] != 17 || ip[0] != 0x45 || contiguous < 1428 ||
+      gfw_shadow_u16 (ip+2) != 1428 || gfw_shadow_u16 (ip+24) != 1408 ||
+      (gfw_shadow_u16 (ip+20) != 53 && gfw_shadow_u16 (ip+22) != 53)) return;
+  const u8 *dns = ip + 28;
+  if (dns[12] != 8 || dns[21] != 8 || memcmp (dns+30, "\005audit\007example", 15)) return;
+  u8 id[8] = {0};
+  for (int i = 0; i < 16; i++) {
+    unsigned c = dns[(i < 8 ? 22 : 13) + i%8];
+    if (c >= '0' && c <= '9') c -= '0';
+    else if (c >= 'a' && c <= 'f') c -= 'a'-10;
+    else return;
+    id[i/2] = (id[i/2]<<4) | c;
+  }
+  clib_memcpy (r+12, id, sizeof id);
+  clib_memcpy (r+20, "GID1", 4);
+}
+#endif
+
+enum { SHADOW_SHARDS = 4 };
+static gfw_shadow_tcp_table *tcp_tables;
+static struct __attribute__((aligned(64))) { u8 lock, failed; } tcp_locks[SHADOW_SHARDS];
+static uint64_t tcp_waits;
+
+static inline void
+shadow_tcp_packet (const u8 *ip, unsigned n, unsigned w, unsigned side, u64 now_ms)
+{
+  unsigned k = gfw_shadow_tcp_shard (ip, n, SHADOW_SHARDS);
+  gfw_shadow_stats *stats = &shadow_stats[w][side];
+  uint64_t hits = 0;
+  // A missed segment invalidates the shard until the observer is restarted.
+  // Never claim a comparison based on incomplete state.
+  if (__atomic_load_n (&tcp_locks[k].failed, __ATOMIC_RELAXED) || !now_ms ||
+      !gfw_flow_lock (&tcp_locks[k].lock, &tcp_waits)) {
+    __atomic_store_n (&tcp_locks[k].failed, 1, __ATOMIC_RELAXED);
+    stats->skipped++;
+    return;
+  }
+  int result = !__atomic_load_n (&tcp_locks[k].failed, __ATOMIC_RELAXED) ?
+    gfw_shadow_tcp_scan (&tcp_tables[k], &shadow_policy, ip, n, side, now_ms, w,
+                         shadow_filter, &shadow_hs, &hits) : 0;
+  __atomic_clear (&tcp_locks[k].lock, __ATOMIC_RELEASE);
+  if (!result) { stats->skipped++; return; }
+  stats->checked++;
+  if (result < 0) stats->fallbacks++;
+  for (uint64_t m = hits; m; m &= m - 1) stats->hits[__builtin_ctzll (m)]++;
+  if (hits & shadow_policy.drops) stats->would_drop++;
+  if (shadow_capture) gfw_shadow_record (&shadow_logs[w], ip, hits, side, 0);
+}
+
+static clib_error_t *
+shadow_tcp_show (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  if (!tcp_tables) return clib_error_return (0, "TCP observer inactive");
+  for (unsigned k = 0; k < SHADOW_SHARDS; k++) {
+    const gfw_shadow_tcp_stats *s = &tcp_tables[k].stats;
+    vlib_cli_output (vm, "shard %u failed %u checked %llu unsupported %llu created %llu "
+                     "replays %llu expired %llu full %llu gaps %llu overlaps %llu "
+                     "missing %llu bad_ack %llu wrong_side %llu invalid %llu ambiguous %llu",
+                     k, (unsigned) tcp_locks[k].failed, s->checked, s->unsupported, s->created,
+                     s->replays, s->expired, s->full, s->gaps, s->overlaps,
+                     s->missing, s->bad_ack, s->wrong_side, s->invalid, s->ambiguous);
+  }
+  vlib_cli_output (vm, "lock waits %llu", tcp_waits);
+  return 0;
+}
+VLIB_CLI_COMMAND (gfw_shadow_tcp_command, static) = {
+  .path = "show gfw shadow-tcp", .short_help = "show gfw shadow-tcp", .function = shadow_tcp_show,
+};
+
 static int
 shadow_candidates (void *db, unsigned worker, const uint8_t *data, size_t len, uint64_t *bits)
 {
@@ -687,8 +780,15 @@ shadow_load (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
   if (size != (size_t) st.st_size || !gfw_shadow_decode (&candidate, image, size))
     goto fail;
   close (fd);
-  if (hs && !gfw_shadow_hs_init (&shadow_hs, &candidate, vlib_num_workers () + 1))
+  if (candidate.tcp) {
+    tcp_tables = calloc (SHADOW_SHARDS, sizeof (*tcp_tables));
+    if (!tcp_tables) return clib_error_return (0, "cannot allocate shadow TCP flow tables");
+  }
+  if (hs && !gfw_shadow_hs_init (&shadow_hs, &candidate, vlib_num_workers () + 1)) {
+    free (tcp_tables);
+    tcp_tables = NULL;
     return clib_error_return (0, "Hyperscan unavailable or compilation failed, shadow inactive");
+  }
   shadow_policy = candidate;
   shadow_filter = hs ? shadow_candidates : NULL;
   shadow_capture = capture;
@@ -701,7 +801,7 @@ shadow_load (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
   return shadow_show (vm, input, cmd);
 fail:
   if (fd >= 0) close (fd);
-  return clib_error_return (0, "invalid GFS1 shadow policy (regular root-owned 0600 file required)");
+  return clib_error_return (0, "invalid GFS1/GFS2 shadow policy (regular root-owned 0600 file required)");
 }
 VLIB_CLI_COMMAND (gfw_shadow_load_command, static) = {
   .path = "gfw shadow-load", .short_help = "gfw shadow-load [hs] [capture]", .function = shadow_load,
@@ -729,7 +829,7 @@ VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
   if (lane) rows=async_reserve(lane,frame->n_vectors);
   const int width = GFW_WIDTH;
   struct timespec ts;
-  int timed = l7_enabled && !clock_gettime(CLOCK_MONOTONIC,&ts);
+  int timed = (l7_enabled || shadow_policy.tcp) && !clock_gettime(CLOCK_MONOTONIC,&ts);
   u64 now_ms = timed ? (u64)ts.tv_sec*1000 + ts.tv_nsec/1000000 : 0;
   int n = 0;
   for (int i = 0; i < frame->n_vectors; i++)
@@ -857,6 +957,9 @@ VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
         }
       }
 #endif
+#ifdef GFW_TEST_IDENTITY
+      if (trial_dns && ips_page) trial_stamp (r, ip, b->current_length-14);
+#endif
       // Stage only the first validated record before the handshake. The
       // rest go straight into the private slot, published by send() below.
       // On handshake failure keep running every ACL using the scratch row,
@@ -914,6 +1017,10 @@ invalid:
         continue;
       }
       unsigned w = vm->thread_index;
+      if (shadow_policy.tcp && b->current_length >= 34 && eth[23] == 6) {
+        shadow_tcp_packet (eth+14, b->current_length-14, w, side, now_ms);
+        continue;
+      }
       gfw_shadow_scan (&shadow_policy, &shadow_stats[w][side], eth+14, b->current_length-14,
                        w, side, shadow_filter, &shadow_hs, shadow_capture ? &shadow_logs[w] : NULL);
     }

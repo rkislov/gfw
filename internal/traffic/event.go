@@ -12,6 +12,7 @@ type Event struct {
 	PacketID             string `json:"packet_id,omitempty"` // query-only, never an ACK key
 	PacketCandidate      string `json:"packet_candidate,omitempty"`
 	sessionStart         bool
+	identity             vppIdentity
 	worker               uint8   // VPP producer, local WAL routing only
 	Ticket               uint32  `json:"audit_ticket,omitempty"`
 	KernelUS             int64   `json:"kernel_us,omitempty"`

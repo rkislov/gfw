@@ -45,14 +45,20 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 /lab/audit.test -test.run '^TestDirectPolicy$' -test.v
-# Dedicated IPS cores by default. Share idle RX time only in external tests.
+# Dedicated IPS cores by default. Share idle RX time only by explicit opt-in.
 case ${GFW_LAB_TX_CPU:-2} in
  2) tx=2;rx=1;collector=1,2 ;;
  1) tx=1;rx=2;collector=2,3 ;;
  *) exit 2 ;;
 esac
 procs=2
-if [[ ${GFW_LAB_SHARE:-0} == 1 ]];then
+if [[ ${GFW_LAB_SHARE:-0} == local ]];then
+ [[ ${GFW_LAB_REMOTE:-0} == 0 && $tx == 1 ]]
+ # 4,5 also serve ClickHouse. Let the collector run on the reply
+ # workers during TX, then lend it the sender when TX finishes.
+ collector=6,7
+ export GFW_IPS_SHARED_CPUS=4,5,6,7
+elif [[ ${GFW_LAB_SHARE:-0} == 1 ]];then
  [[ ${GFW_LAB_REMOTE:-0} == 1 && $tx == 2 ]]
  collector=1,6,7
  procs=3
@@ -102,6 +108,9 @@ while read -r -a args;do
  if [[ ${GFW_LAB_SHADOW:-0} == 1 && ${args[0]} == gfw && ${args[1]} == wal-async ]];then
    (umask 077; set -C; /lab/linux-compiler </tmp/inline.rules >policy-shadow)
    ctl gfw shadow-load hs
+   if [[ ${GFW_LAB_IDENTITY:-0} == 1 ]];then
+     ctl gfw test-identity dns | grep -Fx 'GFW test DNS identity enabled'
+   fi
    ctl show gfw shadow-log |grep -Fx "GFW shadow hs capture 0 overflow 0 fallbacks 0 sha256 $(sha256sum policy-shadow | cut -d' ' -f1)"
  fi
  ctl "${args[@]}"
@@ -131,6 +140,11 @@ for i in {1..600};do grep -qi 'engine started' /tmp/suri && break; kill -0 "$ips
 grep -i 'engine started' /tmp/suri
 grep -F " $expected rules successfully loaded, 0 rules failed" /tmp/ips/suricata.log
 grep -F 'GFW IPS port' /tmp/suri || :
+if [[ ${GFW_LAB_SHARE:-0} == local ]];then
+ for cpu in 4 5 6 7;do
+   [[ $(grep -c "GFW IPS port .* CPU $cpu shared lcore " /tmp/suri) == 1 ]]
+ done
+fi
 if grep -iE 'failed to compile hyperscan database|compile error:|failed to allocate scratch|failed to query database size' /tmp/suri /tmp/ips/suricata.log; then
  echo 'Incomplete Hyperscan database' >&2
  exit 1
@@ -282,8 +296,11 @@ fi
 awk '/direct rows=/ {for (i=1;i<=NF;i++) if ($i ~ /^wal=/) {
     split($i,f,"="); if(f[2]+0>peak) peak=f[2]+0
 }} END{printf "Collector sampled_peak_wal_rows=%d\n",peak}' /tmp/audit
-grep -E 'direct committed|direct reconciled|direct DNS|direct rate|direct shadow|direct unexpected|direct missing|mismatch' /tmp/audit | cut -c1-360 || result=1
+grep -E 'direct committed|direct reconciled|direct identity|direct DNS|direct rate|direct shadow|direct unexpected|direct missing|mismatch' /tmp/audit | cut -c1-360 || result=1
 if [[ ${GFW_LAB_SHADOW:-0} == 1 ]];then
+ if [[ ${GFW_LAB_IDENTITY:-0} == 1 ]];then
+   [[ $(grep -c 'direct identity .*duplicates=0 missing=0 unexpected=0' /tmp/audit) == 1 ]] || result=1
+ fi
  [[ $(grep -c 'direct shadow matched' /tmp/audit) == 2 ]] || result=1
 fi
 # Reject a run with missing IPS packets even if the VPP audit is complete.

@@ -1,4 +1,4 @@
-// Package shadowips compiles a restricted set of UDP signatures for the
+// Package shadowips compiles a restricted set of UDP and TCP signatures for the
 // qualification lab. The image is for observation only. It does not replace
 // Suricata or express arbitrary IPS policy.
 package shadowips
@@ -24,18 +24,19 @@ const (
 
 // A literal port is valid on at most one side. No address variables,
 // directions other than ->, port lists, ranges, or header modifiers.
-var header = regexp.MustCompile(`^(alert|drop)[ \t]+udp[ \t]+any[ \t]+(any|[1-9][0-9]*)[ \t]+->[ \t]+any[ \t]+(any|[1-9][0-9]*)[ \t]*\((.*)\)$`)
+var header = regexp.MustCompile(`^(alert|drop)[ \t]+(udp|tcp)[ \t]+any[ \t]+(any|[1-9][0-9]*)[ \t]+->[ \t]+any[ \t]+(any|[1-9][0-9]*)[ \t]*\((.*)\)$`)
 
 type rule struct {
 	sid      uint32
 	src, dst uint16
 	action   byte
+	tcp      bool
 	content  string
 }
 
 // Compile accepts one rule per line. Blank lines and lines beginning with
 // # are ignored. Each rule requires exactly one msg, content, sid and rev,
-// in any order. Only the SID, ports, action and matching bytes enter GFS1.
+// in any order. TCP requires flow:only_stream and selects the GFS2 image.
 // The returned image is nil on any error, including a late reader error.
 func Compile(r io.Reader) ([]byte, error) {
 	if r == nil {
@@ -69,7 +70,10 @@ func Compile(r io.Reader) ([]byte, error) {
 		binary.BigEndian.PutUint16(record[4:6], v.src)
 		binary.BigEndian.PutUint16(record[6:8], v.dst)
 		record[8], record[9] = v.action, byte(len(v.content))
-		// 10..15 are reserved. The unused tail must also remain zero.
+		if v.tcp {
+			copy(image, "GFS2")
+			record[10] = 6
+		}
 		copy(record[16:], v.content)
 		image = append(image, record[:]...)
 	}
@@ -77,7 +81,7 @@ func Compile(r io.Reader) ([]byte, error) {
 		return nil, fmt.Errorf("input near line %d: %w", line+1, err)
 	}
 	if len(seen) == 0 {
-		return nil, errors.New("no active UDP rules")
+		return nil, errors.New("no active rules")
 	}
 	binary.BigEndian.PutUint32(image[4:8], uint32(len(seen)))
 	return image, nil
@@ -87,20 +91,21 @@ func parseRule(text string) (rule, error) {
 	var v rule
 	h := header.FindStringSubmatch(text)
 	if h == nil {
-		return v, errors.New("expected alert/drop udp any PORT -> any PORT (options)")
+		return v, errors.New("expected alert/drop udp|tcp any PORT -> any PORT (options)")
 	}
-	if h[2] != "any" && h[3] != "any" {
+	if h[3] != "any" && h[4] != "any" {
 		return v, errors.New("one or both ports must be any")
 	}
+	v.tcp = h[2] == "tcp"
 	v.action = 1
 	if h[1] == "drop" {
 		v.action = 2
 	}
 	for i, port := range []*uint16{&v.src, &v.dst} {
-		if h[2+i] == "any" {
+		if h[3+i] == "any" {
 			continue
 		}
-		n, err := strconv.ParseUint(h[2+i], 10, 16)
+		n, err := strconv.ParseUint(h[3+i], 10, 16)
 		if err != nil {
 			return v, errors.New("port outside 1..65535")
 		}
@@ -108,7 +113,7 @@ func parseRule(text string) (rule, error) {
 	}
 	// Semicolons and escapes in quoted values are deliberately unsupported.
 	// Every separator must terminate one complete, supported option.
-	rest := strings.Trim(h[4], " \t")
+	rest := strings.Trim(h[5], " \t")
 	seen := make(map[string]bool, 4)
 	for rest != "" {
 		option, tail, terminated := strings.Cut(rest, ";")
@@ -122,6 +127,10 @@ func parseRule(text string) (rule, error) {
 			return v, fmt.Errorf("multiple %s options", key)
 		}
 		switch key {
+		case "flow":
+			if !v.tcp || value != "only_stream" {
+				return v, errors.New("only flow:only_stream on TCP is supported")
+			}
 		case "sid", "rev":
 			n, err := strconv.ParseUint(value, 10, 32)
 			if err != nil || n == 0 || value[0] == '0' {
@@ -153,6 +162,9 @@ func parseRule(text string) (rule, error) {
 		if !seen[key] {
 			return v, fmt.Errorf("missing %s", key)
 		}
+	}
+	if v.tcp && !seen["flow"] {
+		return v, errors.New("TCP requires flow:only_stream")
 	}
 	return v, nil
 }

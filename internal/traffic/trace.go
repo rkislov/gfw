@@ -127,7 +127,7 @@ func (e *Event) wireFlow() string {
 // three numeric suffixes. Avoid building a new string for every field.
 func (e *Event) appendWireFlow(dst []byte) []byte {
 	dst = append(dst, e.FlowID...)
-	if e.Kind == "vpp" && e.L7Ordinal != nil {
+	if e.Kind == "vpp" && (e.L7Ordinal != nil || e.identity.present()) {
 		return e.appendVPPFlow(dst)
 	}
 	if e.Trace == "" && e.QueueIDPlusOne == 0 {
@@ -160,6 +160,17 @@ func (e *Event) unpackFlow() {
 	}
 	v := strings.SplitN(e.FlowID, "|", 12)
 	if len(v) == 12 && e.Kind == "vpp" {
+		if vppIdentityEnabled {
+			if ordinal, token, ok := strings.Cut(v[11], "|"); ok {
+				if !e.identity.parse(token) {
+					return
+				}
+				v[11] = ordinal
+				if ordinal == "" && v[10] == "" {
+					e.FlowID = v[0] // no L7 decision, e.g. an ACL denial
+				}
+			}
+		}
 		e.unpackVPPFlow(v)
 	}
 	if len(v) == 10 && e.Kind == "packet" {

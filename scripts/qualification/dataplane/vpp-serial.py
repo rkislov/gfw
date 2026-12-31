@@ -40,6 +40,7 @@ static gfw_shadow_stats shadow_stats[3][2];
 static gfw_shadow_log shadow_logs[3];
 static gfw_shadow_prefilter shadow_filter;
 static int shadow_hs, shadow_capture;
+#define shadow_tcp_packet(...) assert(0)
 #ifndef MSG_CMSG_CLOEXEC
 #define MSG_CMSG_CLOEXEC 0
 #endif

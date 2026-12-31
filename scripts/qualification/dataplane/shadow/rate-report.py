@@ -13,7 +13,7 @@ BITS = 1428 * 8  # rate.c counts IPv4 and UDP headers, not Ethernet.
 
 
 def fields(line):
-    pairs = re.findall(r"\b(\w+)=([^\s]+)", line)
+    pairs = re.findall(r"\b(\w+)=(\S*)", line)
     if len(dict(pairs)) != len(pairs):
         raise ValueError("повтор поля")
     return dict(pairs)
@@ -68,6 +68,15 @@ def telemetry(text, trials, returned, confirmed):
         port = samples[-1]["credits"][side]
         if port["blocked"] != 1 or port["rx"] != int(seen)+1:
             raise ValueError(f"{side} не совпали счётчики memif и IPS")
+    for worker in ("vpp_wk_0", "vpp_wk_1"):
+        intervals = [r["vpp_workers"][worker] for r in samples if r.get("vpp_workers", {}).get(worker)]
+        if intervals:
+            elapsed = sum(t["interval_ms"] for t in intervals)
+            if elapsed <= 0 or any(min(t["cpu_ms"], t["wait_ms"]) < 0 for t in intervals):
+                raise ValueError(f"{worker} некорректное время планировщика")
+            cpu = sum(t["cpu_ms"] for t in intervals) * 100 / elapsed
+            wait = sum(t["wait_ms"] for t in intervals) * 100 / elapsed
+            print(f"{worker} за {len(intervals)} интервалов CPU {cpu:.1f}%, ожидание запуска {wait:.1f}%")
     print(f"Замеров {len(samples)}, пик WAL по выборке {peak} строк. CPU в процентах одного ядра.")
     for name, stats in usage.items():
         if not stats:
@@ -76,7 +85,50 @@ def telemetry(text, trials, returned, confirmed):
               f"пик RSS {max(r for _,r in stats)/1024:.1f} МиБ")
 
 
-def report(text, hour=False, measurements=False):
+def windows(text, stages, required):
+    """Report the cumulative in-flight count on each exact second boundary.
+
+    The sender samples before a successful syscall, the receiver after it.
+    The live counter has a different cut-off (sender completion).
+    """
+    lines = re.findall(r"^window\b.*$", text, re.M)
+    if not lines and not required:
+        return
+    if not stages or len(lines) != sum(p["seconds"] for p in stages.values()):
+        raise ValueError("нет полного набора секундных измерений генератора")
+    rows = iter(lines)
+    for tag, p in stages.items():
+        prev = (0, 0, 0, 0)
+        peak = 0
+        speeds = []
+        queries = []
+        for second in range(1, p["seconds"]+1):
+            m = re.fullmatch(r"window tag=([0-9a-f]{8}) sec=([0-9]+) q_tx=([0-9]+) "
+                             r"q_rx=([0-9]+) r_tx=([0-9]+) r_rx=([0-9]+)", next(rows))
+            if not m or m[1] != tag or int(m[2]) != second:
+                raise ValueError(f"{tag} нарушена последовательность секундных измерений")
+            counts = tuple(map(int, m.groups()[2:]))
+            # Integer remainder pacing cannot send earlier than slot k.
+            ceiling = (second*p["mbps"]*1000000+BITS-1)//BITS
+            if (counts[0] > ceiling or not p["planned"] >= counts[0] >= counts[1] >= counts[2] >= counts[3]
+                    or any(x < y for x, y in zip(counts, prev))):
+                raise ValueError(f"{tag} нарушен порядок счётчиков на секунде {second}")
+            peak = max(peak, counts[0] - counts[3])
+            queries.append((counts[1]-prev[1])*BITS/1e6)
+            speeds.append((counts[3]-prev[3])*BITS/1e6)
+            prev = counts
+        # send_ms is rounded to .01 ms. If the sender finished strictly
+        # inside the window, all successful sends must be present.
+        if p["send_ms"] < p["seconds"]*1000 - .005 and prev[0] != p["q_tx"]:
+            raise ValueError(f"{tag} неполная отправка на последней границе")
+        if not prev[0]:
+            raise ValueError(f"{tag} нет отправки в окне")
+        print(f"{tag} на границах секунд максимум без ответа {peak}, "
+              f"к концу {prev[0]-prev[3]}, не отправлено к границе {p['planned']-prev[0]}, "
+              f"минимум за секунду {min(queries):.3f} Мбит/с запросов и {min(speeds):.3f} Мбит/с ответов")
+
+
+def report(text, hour=False, measurements=False, require_windows=False):
     errors = []
 
     def check(ok, detail):
@@ -96,9 +148,19 @@ def report(text, hour=False, measurements=False):
         totals = dict(q=[0, 0], r=[0, 0])
         trials = []
         flows = set()
+        tags = {}
         for line in lines:
-            p = {k: number(v) for k, v in fields(line).items() if not k.endswith("_by_flow")}
+            raw = fields(line)
+            # Match directIdentity.addTrial. A wire tag is eight literal
+            # lower-case hex characters. Preserve leading zeroes.
+            tag = raw.pop("tag", None)
+            if tag is not None:
+                if not re.fullmatch(r"[0-9a-f]{8}", tag) or tag in tags:
+                    raise ValueError(f"неверная или повторная метка прогона {tag!r}")
+            p = {k: number(v) for k, v in raw.items() if not k.endswith("_by_flow")}
             rate, sec, plan = p["mbps"], p["seconds"], p["planned"]
+            if tag is not None:
+                tags[tag] = p
             title = f"{rate}:{sec}"
             trials.append((title, plan))
             flows.add(p["flows"])
@@ -148,6 +210,17 @@ def report(text, hour=False, measurements=False):
             check([tx, rx] == totals[d] and tx == logged == rx, "расхождение DNS " + side)
         check(all(f[k] == "0" for k in ("wrong_flow_counts","missing_controls","unexpected_traces"))
               and "partial_id_sets=[false false]" in dns, "неполная сверка DNS")
+        # A single summary reconciles all trial send maps with ClickHouse.
+        # Reject even repeated identical summaries and orphaned evidence.
+        windows(text, tags, require_windows)
+        identities = re.findall(r"\bdirect identity\b.*$", text, re.M)
+        if tags or identities:
+            check(len(tags) == len(lines), "метки есть не у всех прогонов")
+            q, r = totals["q"][0], totals["r"][0]
+            expected = (f"direct identity tags={len(tags)} flows={f['flows']} "
+                        f"wan_tx={q} wan_verified={q} lan_tx={r} lan_verified={r} "
+                        "duplicates=0 missing=0 unexpected=0")
+            check(identities == [expected], "отсутствует или не совпадает сверка меток DNS")
         vpp, ch, lan, wan = map(int, one(r"direct committed VPP=(\d+) ClickHouse=(\d+) lan=(\d+) wan=(\d+) unique serials verified"))
         print(f"Весь аудит VPP={vpp} ClickHouse={ch} разница={vpp-ch}")
         check(vpp == ch == lan+wan and lan >= int(f["lan_logged"]) and wan >= int(f["wan_logged"]),
@@ -167,14 +240,18 @@ def report(text, hour=False, measurements=False):
         errors.append(f"неполный или неверный лог, {e}")
     check(not re.search(r"^--- FAIL|^FAIL\b|\b(?:lost|failures|vpp_errors)=[1-9]|\b(?:overflow|fault|lost|uncertain|errors) [1-9]", text, re.M),
           "в логе есть сбой или переполнение")
-    print("Сверка DNS суммарная. Разница отправки и журнала сама по себе не локализует потерю. "
+    print("Разница отправки и журнала сама по себе не локализует потерю. "
           "Покрытие ACL, сигнатур и nDPI проверяется отдельно.")
-    if hour:
-        print("Агрегаты не подтверждают равномерность и отсутствие накопления очередей за час. "
-              "При повторении 16-битных DNS ID нужна независимая сверка пакетов.")
     if errors:
         print("НЕ ПРОЙДЕНО · " + " · ".join(dict.fromkeys(errors)))
         return 1
+    if tags:
+        print(f"Метки DNS и номера пакетов сверены с ClickHouse. Прогонов {len(tags)}, "
+              f"запросов {q}, ответов {r}.")
+    else:
+        print("Сверка DNS суммарная. Без меток не подтверждена идентичность каждого пакета.")
+    if hour:
+        print("Агрегаты не подтверждают равномерность и отсутствие накопления очередей за час.")
     print("Часовой допуск не доказан" if hour else
           "Кратковременная сверка пройдена с учётом ожидания. Устойчивая скорость не подтверждена.")
     return 2 if hour else 0
@@ -185,8 +262,9 @@ if __name__ == "__main__":
     parser.add_argument("log", type=Path)
     parser.add_argument("--hour", action="store_true", help="проверить минимум для часового теста")
     parser.add_argument("--telemetry", action="store_true", help="проверить возврат IPS, RTT и секундные замеры")
+    parser.add_argument("--windows", action="store_true", help="требовать секундные счётчики генератора")
     args = parser.parse_args()
     try:
-        sys.exit(report(args.log.read_text(), args.hour, args.telemetry))
+        sys.exit(report(args.log.read_text(), args.hour, args.telemetry, args.windows))
     except (OSError, UnicodeError) as exc:
         sys.exit(str(exc))

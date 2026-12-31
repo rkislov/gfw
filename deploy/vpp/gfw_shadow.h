@@ -21,7 +21,7 @@ typedef struct {
 
 typedef struct {
   unsigned count;
-  uint64_t drops;
+  uint64_t drops, tcp;
   gfw_shadow_rule rules[GFW_SHADOW_MAX];
 } gfw_shadow_policy;
 
@@ -76,7 +76,8 @@ gfw_shadow_literal (const uint8_t *p, unsigned n)
 static inline int
 gfw_shadow_decode (gfw_shadow_policy *out, const uint8_t *p, size_t n)
 {
-  if (!out || !p || n < 8 || memcmp (p, "GFS1", 4)) return 0;
+  if (!out || !p || n < 8 || (memcmp (p, "GFS1", 4) && memcmp (p, "GFS2", 4))) return 0;
+  int v2 = p[3] == '2';
   uint32_t count = gfw_shadow_u32 (p+4);
   if (!count || count > GFW_SHADOW_MAX || n != 8 + count*80) return 0;
   gfw_shadow_policy next = { .count = count };
@@ -92,11 +93,14 @@ gfw_shadow_decode (gfw_shadow_policy *out, const uint8_t *p, size_t n)
         (r->action != GFW_SHADOW_ALERT && r->action != GFW_SHADOW_DROP) ||
         !gfw_shadow_literal (p+16, r->size)) return 0;
     for (unsigned j = 0; j < i; j++) if (next.rules[j].sid == r->sid) return 0;
-    for (unsigned j = 10; j < 16; j++) if (p[j]) return 0;
+    if (v2 && p[10] == 6) next.tcp |= UINT64_C(1) << i;
+    else if (p[10]) return 0;
+    for (unsigned j = 11; j < 16; j++) if (p[j]) return 0;
     for (unsigned j = 16 + r->size; j < 80; j++) if (p[j]) return 0;
     memcpy (r->content, p+16, r->size);
     if (r->action == GFW_SHADOW_DROP) next.drops |= UINT64_C(1) << i;
   }
+  if (v2 && !next.tcp) return 0;
   *out = next;
   return 1;
 }
@@ -113,6 +117,19 @@ gfw_shadow_contains (const uint8_t *data, size_t n, const gfw_shadow_rule *r)
     data++;
   }
   return 0;
+}
+
+static inline void
+gfw_shadow_record (gfw_shadow_log *log, const uint8_t *ip, uint64_t hits, unsigned side, uint8_t dns)
+{
+  if (log) {
+    if (log->used < GFW_SHADOW_SAMPLES) {
+      log->events[log->used].id = gfw_shadow_u16 (ip+4);
+      log->events[log->used].mask = hits;
+      log->events[log->used].dns = dns;
+      log->events[log->used++].side = (uint8_t) side;
+    } else log->overflow++;
+  }
 }
 
 // n is the contiguous extent from the IP header. Count an unsupported or
@@ -137,6 +154,7 @@ gfw_shadow_scan (const gfw_shadow_policy *policy, gfw_shadow_stats *stats,
     stats->fallbacks++;
   }
   if (policy->count < 64) candidates &= (UINT64_C(1) << policy->count) - 1;
+  candidates &= ~policy->tcp;
   while (candidates) {
     unsigned i = (unsigned) __builtin_ctzll (candidates);
     candidates &= candidates - 1;
@@ -148,14 +166,7 @@ gfw_shadow_scan (const gfw_shadow_policy *policy, gfw_shadow_stats *stats,
     }
   }
   if (hits & policy->drops) stats->would_drop++;
-  if (log) {
-    if (log->used < GFW_SHADOW_SAMPLES) {
-      log->events[log->used].id = gfw_shadow_u16 (ip+4);
-      log->events[log->used].mask = hits;
-      log->events[log->used].dns = (uint8_t) gfw_shadow_dns (udp+8, len-off-8, src, dst);
-      log->events[log->used++].side = (uint8_t) side;
-    } else log->overflow++;
-  }
+  if (log) gfw_shadow_record (log, ip, hits, side, (uint8_t) gfw_shadow_dns (udp+8, len-off-8, src, dst));
   return hits;
 skip:
   stats->skipped++;

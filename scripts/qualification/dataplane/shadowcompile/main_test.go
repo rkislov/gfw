@@ -29,3 +29,10 @@ func TestRun(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestReportOnly(t *testing.T) {
+	var dst bytes.Buffer
+	if err := run([]string{"--coverage"}, strings.NewReader("alert unknown sensitive-pattern\n"), &dst); err != nil || !strings.Contains(dst.String(), `"entire_input_compilable":false`) || strings.Contains(dst.String(), "sensitive-pattern") {
+		t.Fatal(err, dst.String())
+	}
+}

@@ -175,9 +175,9 @@ func TestVPPDPIRing(t *testing.T) {
 			}
 		}
 		binary.BigEndian.PutUint32(desc[4:], 256)
-		for _, v := range []byte{1, 2, 3, 4, 7} {
+		for _, v := range []byte{1, 2, 3, 4, 7, 8} {
 			mem[off] = v
-			if _, err := ringFrame(mem, desc, seq); err == nil {
+			if _, err := ringFrame(mem, desc, seq); (err == nil) != (v == 7 && vppIdentityEnabled) {
 				t.Fatal("version mismatch", v)
 			}
 		}

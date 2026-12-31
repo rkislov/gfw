@@ -17,7 +17,7 @@ func TestVPPShadowEngines(t *testing.T) {
 	if err != nil {
 		t.Skip("requires a C11 compiler")
 	}
-	for _, name := range []string{"dns-test", "hs-test"} {
+	for _, name := range []string{"dns-test", "hs-test", "tcp-test"} {
 		t.Run(name, func(t *testing.T) {
 			bin := filepath.Join(t.TempDir(), name)
 			src := filepath.Join("../../scripts/qualification/dataplane/shadow", name+".c")
@@ -235,7 +235,7 @@ int main(void)
     uint8_t storage[IMAGE+1], *image=storage+1;
     assert(fread(image,1,IMAGE,stdin)==IMAGE && getchar()==EOF);
     assert(gfw_shadow_decode(&policy,image,IMAGE));
-    assert(policy.count==64 && policy.drops==(HIGH|2));
+    assert(policy.count==64 && !policy.tcp && policy.drops==(HIGH|2));
     assert(policy.rules[0].sid==0x01020304 && policy.rules[63].sid==UINT32_MAX);
     assert(policy.rules[0].dst==9002 && policy.rules[1].src==9003);
     assert(policy.rules[0].size==sizeof literal && !memcmp(policy.rules[0].content,literal,sizeof literal));
@@ -265,6 +265,19 @@ int main(void)
         assert(log.events[i].id==i && log.events[i].side==1);
         assert(log.events[i].mask==UINT64_MAX && log.events[i].dns==0);
     }
+    // The highest SID is TCP-only in GFS2. It cannot match a UDP datagram.
+    image[LAST+10]=6;
+    reject(image,IMAGE);
+    image[3]='2';
+    assert(gfw_shadow_decode(&policy,image,IMAGE) && policy.tcp==HIGH);
+    assert(gfw_shadow_observe(&policy,&stats,ip,n)==(HIGH-1));
+    image[LAST+11]=1;
+    reject(image,IMAGE);
+    image[LAST+11]=0;
+    image[LAST+10]=17;
+    reject(image,IMAGE);
+    image[LAST+10]=0;
+    reject(image,IMAGE);
     return 0;
 }
 `

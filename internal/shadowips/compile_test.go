@@ -106,3 +106,44 @@ func TestCompileAllOrNothing(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamImage(t *testing.T) {
+	stream := `alert tcp any 9101 -> any any (msg:"server"; flow:only_stream; content:"abc"; sid:42; rev:1;)`
+	image, err := Compile(strings.NewReader(sample + "\n" + stream))
+	if err != nil || len(image) != 168 || string(image[:4]) != "GFS2" || image[18] != 0 || image[98] != 6 {
+		t.Fatalf("mixed image %x %v", image, err)
+	}
+	for _, bad := range []string{
+		strings.Replace(stream, "only_stream", "established", 1),
+		strings.Replace(stream, "only_stream", "only_stream; flow:only_stream", 1),
+		strings.Replace(stream, "tcp", "udp", 1),
+		strings.Replace(stream, "flow:only_stream;", "", 1),
+	} {
+		if b, err := Compile(strings.NewReader(sample + "\n" + bad)); err == nil || b != nil {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
+}
+
+func TestInventory(t *testing.T) {
+	const tcp = `alert tcp any 9101 -> any any (msg:"server"; flow:only_stream; content:"abc"; sid:42; rev:1;)`
+	pair := sample + "\n" + tcp
+	got, err := Inventory(strings.NewReader("# off\n" + pair + "\n" + tcp + "\nalert http $HOME_NET any -> any any (sid:99;)\n"))
+	if err != nil || got.Active != 4 || got.TCP != 2 || got.UDP != 1 || got.ByProtocol["http"] != 1 || got.Unsupported != 1 || got.DuplicateIDs != 1 || got.Fits {
+		t.Fatal(got, err)
+	}
+	var large strings.Builder
+	for i := 1; i <= 65; i++ {
+		fmt.Fprintln(&large, strings.Replace(tcp, "sid:42", fmt.Sprintf("sid:%d", i), 1))
+	}
+	for _, test := range []string{"", sample, pair, pair + "\n" + tcp, large.String(), "alert tcp"} {
+		_, err := Compile(strings.NewReader(test))
+		r, e := Inventory(strings.NewReader(test))
+		if e != nil || r.Fits != (err == nil) {
+			t.Fatal(e, err, r)
+		}
+	}
+	if _, err := Inventory(strings.NewReader(pair + "\n" + strings.Repeat("x", 70000))); err == nil {
+		t.Fatal("truncated inventory accepted")
+	}
+}

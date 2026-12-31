@@ -21,7 +21,7 @@ func appendRow(b []byte, e *Event) []byte {
 	str(e.Namespace)
 	b = le.AppendUint64(b, uint64(e.At))
 	str(e.Kind)
-	if e.Trace == "" && e.QueueIDPlusOne == 0 && e.L7Ordinal == nil {
+	if e.Trace == "" && e.QueueIDPlusOne == 0 && e.L7Ordinal == nil && !e.identity.present() {
 		str(e.FlowID)
 	} else {
 		var scratch [192]byte
