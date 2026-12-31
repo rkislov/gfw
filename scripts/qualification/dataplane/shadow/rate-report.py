@@ -4,6 +4,7 @@ failure or incomplete evidence, 2 if hourly aggregates pass but do not
 establish a steady rate. No network or database access.
 """
 import argparse
+import json
 import re
 import sys
 from pathlib import Path
@@ -24,7 +25,58 @@ def number(value):
     return float(value) if "." in value else int(value)
 
 
-def report(text, hour=False):
+def telemetry(text, trials, returned, confirmed):
+    """Validate measurements from a local shadow run. Never infer TX from an ACK."""
+    timing = re.findall(r"^RTT local_dns .*$", text, re.M)
+    if len(timing) != len(trials):
+        raise ValueError("нет измерений RTT по каждому этапу")
+    for (stage, count), line in zip(trials, timing):
+        f = fields(line)
+        if (f["rate"] != stage or number(f["measured"]) != count or number(f["missed"]) != 0):
+            raise ValueError(f"{stage} неполная выборка RTT")
+        latency = [number(f[k+"_us"])/1000 for k in ("p50", "p95", "p99", "max")]
+        if latency != sorted(latency):
+            raise ValueError(f"{stage} нарушен порядок квантилей RTT")
+        print(f"{stage} RTT в мс " + " ".join(
+            f"{k}={v:.3f}" for k, v in zip(("p50", "p95", "p99", "max"), latency)))
+    state = re.findall(r"^GFW IPS return (wan|lan) seen (\d+) invalid 0$", text, re.M)
+    if [s for s, _ in state] != ["wan", "lan"] or sum(int(n) for _, n in state) != returned:
+        raise ValueError("не совпали счётчики возврата из IPS")
+    samples = [json.loads(row) for row in re.findall(r"^GFW load (.*)$", text, re.M)]
+    if len(samples) < 2:
+        raise ValueError("нет секундных измерений")
+    prev, last, peak = None, None, 0
+    usage = {k: [] for k in ("vpp", "ips", "collector")}
+    for row in samples:
+        stamp = row["monotonic_s"]
+        if prev is not None and not 0 < stamp-prev <= 3:
+            raise ValueError("разрыв измерений более трёх секунд или неверное время")
+        prev = stamp
+        a = row["audit"]
+        if a:
+            if a["stale"] or any(a.get(k, 0) for k in ("lost", "failures", "vpp_errors")):
+                raise ValueError("остановка опроса или ошибки коллектора")
+            peak = max(peak, a["wal"])
+            last = a
+        for name, stats in usage.items():
+            proc = row[name]
+            if proc and proc["cpu_pct"] is not None:
+                stats.append((proc["cpu_pct"], proc["rss_kib"]))
+    if not last or not last["drained"] or last["confirmed"] != confirmed:
+        raise ValueError("отсутствует финальное подтверждение очереди")
+    for side, seen in state:
+        port = samples[-1]["credits"][side]
+        if port["blocked"] != 1 or port["rx"] != int(seen)+1:
+            raise ValueError(f"{side} не совпали счётчики memif и IPS")
+    print(f"Замеров {len(samples)}, пик WAL по выборке {peak} строк. CPU в процентах одного ядра.")
+    for name, stats in usage.items():
+        if not stats:
+            raise ValueError("нет измерений процесса " + name)
+        print(f"{name} средний CPU {sum(p for p,_ in stats)/len(stats):.1f}% "
+              f"пик RSS {max(r for _,r in stats)/1024:.1f} МиБ")
+
+
+def report(text, hour=False, measurements=False):
     errors = []
 
     def check(ok, detail):
@@ -42,11 +94,13 @@ def report(text, hour=False):
         if not lines:
             raise ValueError("генератор не выдал итогов")
         totals = dict(q=[0, 0], r=[0, 0])
+        trials = []
         flows = set()
         for line in lines:
             p = {k: number(v) for k, v in fields(line).items() if not k.endswith("_by_flow")}
             rate, sec, plan = p["mbps"], p["seconds"], p["planned"]
             title = f"{rate}:{sec}"
+            trials.append((title, plan))
             flows.add(p["flows"])
             check(0 < p["send_ms"] and p.get("relay_errors", 0) == 0 and p.get("relay_tx", plan) == plan,
                   title + " неверное время или ошибка ретрансляции")
@@ -107,7 +161,9 @@ def report(text, hour=False):
             print(f"Нагрузка и проверка ClickHouse заняли {t} с")
         wal = re.findall(r"^GFW WAL .*acked (\d+) pending 0 lost 0 uncertain 0 errors 0 ", text, re.M)
         check(wal and int(wal[-1]) == n, "нет чистого завершения WAL")
-    except (KeyError, ValueError, OverflowError) as e:
+        if measurements:
+            telemetry(text, trials, passed-2, n)
+    except (KeyError, TypeError, ValueError, OverflowError) as e:
         errors.append(f"неполный или неверный лог, {e}")
     check(not re.search(r"^--- FAIL|^FAIL\b|\b(?:lost|failures|vpp_errors)=[1-9]|\b(?:overflow|fault|lost|uncertain|errors) [1-9]", text, re.M),
           "в логе есть сбой или переполнение")
@@ -128,8 +184,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
     parser.add_argument("--hour", action="store_true", help="проверить минимум для часового теста")
+    parser.add_argument("--telemetry", action="store_true", help="проверить возврат IPS, RTT и секундные замеры")
     args = parser.parse_args()
     try:
-        sys.exit(report(args.log.read_text(), args.hour))
+        sys.exit(report(args.log.read_text(), args.hour, args.telemetry))
     except (OSError, UnicodeError) as exc:
         sys.exit(str(exc))

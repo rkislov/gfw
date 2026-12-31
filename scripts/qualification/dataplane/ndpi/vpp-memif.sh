@@ -29,6 +29,12 @@ ctl() {
 cleanup() {
  rc=$?
  set +e
+ if [[ ${GFW_LAB_SHADOW:-0} == 1 && -n ${load_pid:-} ]];then
+   : >/tmp/gfw-load.stop
+   wait "$load_pid" || { echo 'GFW load sampler failed' >&2;rc=1; }
+   if [[ -s /tmp/gfw-load.err ]];then tail -5 /tmp/gfw-load.err >&2;fi
+   sed 's/^/GFW load /' /tmp/gfw-load.jsonl
+ fi
  if ((rc)); then
    for f in /tmp/vpp /tmp/suri /tmp/audit; do [[ ! -e $f ]] || tail -9 "$f" |cut -c1-245;done
    if [[ -S cli.sock ]]; then ctl show interface; ctl show errors |tail -18;ctl show gfw wal stats;ctl show gfw ips-credit;fi
@@ -176,6 +182,10 @@ awk '/Thread [0-9]+/ {worker=$3}
 while read -r -a args;do ctl "${args[@]}";done <policy-activate
 grep -iE 'mpm-algo|Hyperscan' /tmp/ips/suricata.log|head -3 || :
 result=0
+if [[ ${GFW_LAB_SHADOW:-0} == 1 ]];then
+ python3 -I /lab/load.py "$vpp" "$ips" "$agent" </dev/null >/tmp/gfw-load.jsonl 2>/tmp/gfw-load.err &
+ load_pid=$!
+fi
 python3 -I /lab/direct.py || result=1
 rate_trial() {
  local rc=0 helper
@@ -246,6 +256,7 @@ if [[ ${GFW_LAB_SHADOW:-0} == 1 ]];then
  ctl show gfw shadow |tee shadow-stats
 fi
 ctl show gfw ips-credit | tee credit-stats
+ctl show gfw ips-state | tee state-stats
 cp ips.credits credit-snapshot
 ctl show errors|tail -26
 for i in {1..300};do ctl show gfw wal stats >stats;grep -q 'pending 0 ' stats && break;sleep .1;done
@@ -298,11 +309,15 @@ words = struct.unpack('=512Q', Path('credit-snapshot').read_bytes())
 require(words[224] == 2, 'missing IPS credit protocol v2')
 ports = Path('credit-stats').read_text().splitlines()
 require(len(ports) == 2, 'missing IPS credit monitor')
+state = Path('state-stats').read_text().splitlines()
+require(len(state) == 2, 'missing per-side IPS return state')
 for side, name in enumerate(('WAN','LAN')):
     sent = rings(side, 'master-to-slave','packets sent')
     returned = rings(1-side, 'slave-to-master','packets received')
     misses = rings(side, 'master-to-slave','no tx slot')
     print(f'IPS to {name} sent={sent} returned={returned} no_slot={misses}')
+    require(state[side] == f'GFW IPS return {name.lower()} seen {sum(returned)} invalid 0',
+            f'unverified post-IPS state to {name}')
     if os.getenv("GFW_LAB_SHADOW") == "1":
         lines = Path('shadow-stats').read_text().splitlines()
         observed = re.fullmatch(rf'GFW shadow {name.lower()} checked (\d+) skipped (\d+) would-drop 1',

@@ -241,8 +241,9 @@ VLIB_CLI_COMMAND(gfw_wal_show,static) = {
   .path="show gfw wal", .short_help="show gfw wal [stats]", .function=show_wal,
 };
 
-// Only a durably audited, ACL-permitted initiator can open a return path.
-// The reverse ACL still runs for every packet. Linux owns full conntrack.
+// The reverse ACL still runs for every packet. The direct topology commits
+// state only on the private IPS return leg, before SNAT. Linux owns full
+// conntrack on other paths. Async audit does not wait for disk durability.
 #ifdef GFW_TEST_TICKETS
 // Only enabled by the isolated, fixed-MAC qualification fabric.
 // This is transport metadata, never a permission or an ACK.
@@ -387,6 +388,90 @@ static u32 ips_queues, ips_input;
 static gfw_ips_gate ips_gate[2];
 static struct __attribute__((aligned(64))) { u64 packets; } ips_returned[2];
 static u32 ips_wrong_worker;
+static struct __attribute__((aligned(64))) { u64 seen, invalid; } ips_checked[2];
+
+// Each private memif RX carries the opposite TX leg after inspection.
+// Keep the inside tuple: after SNAT the public IP/port may both differ.
+// Never use a credit delta as permission to create or refresh a flow.
+static inline int
+ips_state_row (u8 *r, const u8 *eth, u32 n, unsigned side)
+{
+  if (n < 34 || eth[12] != 8 || eth[13] != 0) return 0;
+  const u8 *ip = eth+14;
+  unsigned off = (ip[0]&15)*4, len = ip[2]*256u + ip[3];
+  if (ip[0] >> 4 != 4 || off < 20 || len < off + 8 || len > n-14 ||
+      (ip[6]&0xbf) || ip[7]) return 0;
+  const u8 *l4 = ip+off;
+  if (ip[9] == 6) {
+    if (len < off+20 || (l4[12]>>4) < 5 || (l4[12]>>4)*4u > len-off) return 0;
+  } else if (ip[9] != 17 || l4[4]*256u+l4[5] != len-off) return 0;
+  clib_memset (r, 0, 44);
+  r[1] = side;
+  r[2] = 4;
+  r[3] = ip[9];
+  clib_memcpy (r+8, ip+12, 4);
+  clib_memcpy (r+24, ip+16, 4);
+  clib_memcpy (r+40, l4, 4);
+  r[119] = ip[9] == 6 ? l4[13] : 0;
+  return 1;
+}
+
+VLIB_NODE_FN (gfw_ips_return_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
+                                    vlib_frame_t *frame)
+{
+  u32 *ids = vlib_frame_vector_args (frame);
+  u16 next[VLIB_FRAME_SIZE];
+  for (int i = 0; i < frame->n_vectors; i++) {
+    vlib_buffer_t *b = vlib_get_buffer (vm, ids[i]);
+    u32 rx = vnet_buffer (b)->sw_if_index[VLIB_RX];
+    unsigned side = rx == wan;
+    const u8 *eth = vlib_buffer_get_current (b);
+    vnet_feature_next_u16 (&next[i], b);
+    if (!ips_page || (rx != wan && rx != lan) || vm->thread_index != 2-side) {
+      __atomic_store_n (&ips_wrong_worker, 1, __ATOMIC_RELAXED);
+      goto invalid;
+    }
+    if (b->current_length >= 14 && eth[12] == 8 && eth[13] == 6) continue;
+    u8 r[120];
+    if (!ips_state_row (r, eth, b->current_length, side)) {
+      ips_checked[side].invalid++;
+      goto invalid;
+    }
+    ips_checked[side].seen++;
+    state_match (r, 1);
+    continue;
+invalid:
+    b->error = node->errors[0];
+    next[i] = 0;
+  }
+  vlib_buffer_enqueue_to_next (vm, node, ids, next, frame->n_vectors);
+  return frame->n_vectors;
+}
+
+static char *ips_return_errors[] = { "GFW invalid IPS return" };
+VLIB_REGISTER_NODE (gfw_ips_return_node) = {
+  .name = "gfw-ips-return", .vector_size = sizeof (u32), .type = VLIB_NODE_TYPE_INTERNAL,
+  .n_errors = ARRAY_LEN (ips_return_errors), .error_strings = ips_return_errors,
+  .n_next_nodes = 1, .next_nodes = { [0] = "error-drop" },
+};
+VNET_FEATURE_INIT (gfw_ips_return_feature, static) = {
+  .arc_name = "device-input", .node_name = "gfw-ips-return",
+  .runs_before = VNET_FEATURES ("ethernet-input"),
+};
+
+static clib_error_t *
+ips_state_status (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  if (!ips_page || return_side == -1) return clib_error_return (0, "IPS return inactive");
+  for (unsigned s = 0; s < 2; s++)
+    vlib_cli_output (vm, "GFW IPS return %s seen %llu invalid %llu",
+                     s ? "lan" : "wan", ips_checked[s].seen, ips_checked[s].invalid);
+  return 0;
+}
+
+VLIB_CLI_COMMAND (gfw_ips_state_show, static) = {
+  .path = "show gfw ips-state", .short_help = "show gfw ips-state", .function = ips_state_status,
+};
 
 static void
 ips_input_loop (vlib_main_t *vm, u64 now)
@@ -445,6 +530,19 @@ ips_start (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
       munmap ((void *)ptr, GFW_IPS_BYTES);
       return clib_error_return (0, "missing or stale IPS worker %u", i);
     }
+  }
+  if (return_side != -1) {
+    int rc = vnet_feature_enable_disable ("device-input","gfw-ips-return",wan,1,0,0);
+    if (!rc) {
+      rc = vnet_feature_enable_disable ("device-input","gfw-ips-return",lan,1,0,0);
+      if (rc) vnet_feature_enable_disable ("device-input","gfw-ips-return",wan,0,0,0);
+    }
+    if (rc) {
+      munmap ((void *)ptr, GFW_IPS_BYTES);
+      return clib_error_return (0, "cannot attach IPS return state on both memifs");
+    }
+    // At activation both peers are fresh and the external ports are down.
+    clib_memset (states, 0, sizeof (states));
   }
   ips_input = node->index;
   ips_queues = count;
@@ -781,7 +879,7 @@ invalid:
         vlib_get_buffer (vm, ids[i])->error = node->errors[0];
         next[i] = 0;
       }
-  else if (return_side!=-1)
+  else if (return_side!=-1 && !ips_page)
     for (int j=0;j<n;j++)
       {
         u8 *r=rows+j*width;

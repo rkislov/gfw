@@ -7,6 +7,7 @@ import tempfile
 
 
 source = (Path(__file__).resolve().parents[3] / "deploy/vpp/gfw_audit.c").read_text()
+l7 = (Path(__file__).resolve().parents[3] / "deploy/vpp/gfw_l7.h").read_text()
 
 
 def section(start, end):
@@ -120,21 +121,24 @@ static u32 wan=1,lan=2;
 static int ips_page;
 static u32 ips_wrong_worker;
 static struct { u64 issued; } ips_gate[2];
-static int return_side=1;
+""" + l7[l7.index("static inline int gfw_flow_lock"):l7.index("static inline uint8_t gfw_l7_lower")] + section("static int return_side", "static clib_error_t *\nset_return_side") + r"""
 typedef struct { u8 scratch[65536]; } gfw_async_lane;
 static int async_enabled;
 static gfw_async_lane *async_lanes[33];
 static int published;
 static u8 *async_reserve(gfw_async_lane *q,unsigned n){assert(n<=256);return q->scratch;}
-static void async_publish(gfw_async_lane *q,const u8 *rows,int n){assert(rows==q->scratch && n==2);published+=n;}
+static void async_publish(gfw_async_lane *q,const u8 *rows,int n){assert(rows==q->scratch && n==(ips_page && !l7_enabled ? 1 : 2));published+=n;}
 static struct {int head;} egress[2];
 static int decide(u8 *r){ decisions++;return 1; }
 static void gfw_l7_apply(u8 *ip, size_t length, u64 now, u8 *row) {
   assert(length==48 && ip[0]==0x45);
   row[128]=row[8]==10?2:3;
 }
-static int state_match(u8 *r,int commit){
-  if (!commit && ips_page) {assert(r[1]==1 && r[7]==2); return 1;}
+static int tracked_match(u8 *r,int commit){
+  if (ips_page) {
+    assert(!commit); // never create, refresh or reset state on IPS TX
+    return state_match(r, 0);
+  }
   assert(commit && r[7]==2 && r[8]==10+(l7_enabled?0:updates%2));
   updates++;
   return 1;
@@ -142,6 +146,7 @@ static int state_match(u8 *r,int commit){
 #define VLIB_FRAME_SIZE 256
 #define VLIB_NODE_FN(name) int name
 #define VLIB_TX 0
+#define VLIB_RX 0
 #define vlib_frame_vector_args(f) ((f)->ids)
 #define vlib_get_buffer(vm,i) (&bufs[i])
 #define vlib_prefetch_buffer_header(b,f) ((void)0)
@@ -150,18 +155,22 @@ static int state_match(u8 *r,int commit){
 #define vnet_feature_next_u16(n,b) (*(n)=1)
 #define vlib_buffer_length_in_chain(vm,b) ((b)->current_length)
 #define vlib_buffer_enqueue_to_next(vm,node,ids,next,n) memcpy(out,next,(n)*sizeof(u16))
+#define state_match tracked_match
 """ + section("VLIB_NODE_FN (gfw_audit_node)", "VLIB_REGISTER_NODE (gfw_audit_node)") + r"""
+#undef state_match
+""" + section("static struct __attribute__((aligned(64))) { u64 seen, invalid;", "static char *ips_return_errors") + r"""
 static void frame(int success) {
   vlib_main_t vm={2};
   vlib_node_runtime_t node={{1,2,3}};
   vlib_frame_t f={2,{0,1}};
   int before=updates,checked=decisions;
   assert(gfw_audit_node(&vm,&node,&f)==2);
-  assert(decisions==checked+2 && updates==before+(l7_enabled?1:2)*success);
+  assert(decisions==checked+2 && updates==before+(ips_page ? 0 : (l7_enabled?1:2)*success));
   assert(out[0]==success && out[1]==(success && !l7_enabled));
 }
 
 int main(void) {
+  return_side=1;
   int barrier=0;
   worker_info.wait_at_barrier=&barrier;
   for(int i=0;i<2;i++){
@@ -199,6 +208,7 @@ int main(void) {
   assert(serial==1 && channels==7);
   close_ring(); close(peer);
   gfw_async_lane async;
+  async_lanes[1]=&async;
   async_lanes[2]=&async;
   async_enabled=refused=1;
   frame(1);
@@ -216,8 +226,48 @@ int main(void) {
     bufs[i].data[39]=28;
     bufs[i].data[61]='x';
   }
+  // The ACL admits an initiator. No memif RX means the IPS discarded it:
+  // there must be no reverse state until an actual return is observed.
+  vlib_main_t vm={1};
+  vlib_node_runtime_t node={{1,2,3}};
+  vlib_frame_t one={1,{0}};
+  u8 *eth=bufs[0].data;
+  eth[26]=11; eth[30]=10; eth[35]=53; eth[37]=42;
+  bufs[0].sw_if_index[0]=wan;
+  l7_enabled=0;
+  assert(gfw_audit_node(&vm,&node,&one)==1 && out[0]==1);
+  u8 reverse[120]={0};
+  reverse[1]=1; reverse[2]=4; reverse[3]=17; reverse[8]=10; reverse[24]=11;
+  reverse[41]=42; reverse[43]=53;
+  assert(!state_match(reverse,0));
+  vm.thread_index=2;
+  bufs[0].sw_if_index[0]=lan;
+  // A fragment, truncation and a mismatched UDP length must not open state.
+  eth[20]=32;
+  assert(gfw_ips_return_node(&vm,&node,&one)==1 && !out[0]);
+  eth[20]=0; bufs[0].current_length--;
+  assert(gfw_ips_return_node(&vm,&node,&one)==1 && !out[0]);
+  bufs[0].current_length++; eth[39]--;
+  assert(gfw_ips_return_node(&vm,&node,&one)==1 && !out[0]);
+  assert(!state_match(reverse,0) && ips_checked[0].invalid==3);
+  eth[39]++;
+  assert(gfw_ips_return_node(&vm,&node,&one)==1 && out[0]);
+  assert(ips_checked[0].seen==1 && state_match(reverse,0));
+  // TCP requires SYN. A later RST may remove state only on IPS return.
+  eth[23]=reverse[3]=6; eth[46]=0x50; eth[47]=16; reverse[119]=16;
+  assert(gfw_ips_return_node(&vm,&node,&one)==1 && out[0] && !state_match(reverse,0));
+  eth[47]=2;
+  assert(gfw_ips_return_node(&vm,&node,&one)==1 && out[0] && state_match(reverse,0));
+  eth[47]=4; vm.thread_index=1;bufs[0].sw_if_index[0]=wan;
+  assert(gfw_audit_node(&vm,&node,&one)==1 && out[0] && state_match(reverse,0));
+  vm.thread_index=2;bufs[0].sw_if_index[0]=lan;
+  assert(gfw_ips_return_node(&vm,&node,&one)==1 && out[0] && !state_match(reverse,0));
+  // Restore reverse UDP and verify pre-IPS observations for permitted traffic.
+  eth[23]=17;eth[26]=10;eth[30]=11;eth[35]=42;eth[37]=53;
+  l7_enabled=1;
+  assert(shadow_stats[1][0].checked==1 && shadow_stats[1][0].skipped==1);
   frame(1);
-  assert(ips_gate[1].issued==1 && !ips_gate[0].issued && !ips_wrong_worker);
+  assert(ips_gate[1].issued==1 && ips_gate[0].issued==2 && !ips_wrong_worker);
   assert(shadow_stats[2][1].checked==1 && shadow_stats[2][1].would_drop==1);
   assert(shadow_stats[2][1].hits[0]==1 && !shadow_stats[2][0].checked);
   assert(shadow_logs[2].used==1 && shadow_logs[2].events[0].mask==1 &&

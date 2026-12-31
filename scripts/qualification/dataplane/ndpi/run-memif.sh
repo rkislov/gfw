@@ -20,7 +20,10 @@ if [[ ${GFW_LAB_REMOTE:-0} == 0 ]];then
   if ((window > 300)); then timeout_seconds=$((window + 2100)); fi
 fi
 [[ ${GFW_LAB_SHADOW:-0} == 0 || ${GFW_LAB_SHADOW:-0} == 1 ]]
-if [[ ${GFW_LAB_SHADOW:-0} == 1 ]]; then test -x "$stage/linux-compiler"; fi
+if [[ ${GFW_LAB_SHADOW:-0} == 1 ]]; then
+  test -x "$stage/linux-compiler"
+  test -s "$stage/load.py"
+fi
 [[ $EUID == 0 && $stage == /* && $stage != / && $stage != *:* ]]
 for f in audit.test suricata memif.so ring.so gfw_audit_plugin.so vpp-memif.sh rate.c direct.py memif.yaml all.rules.gz;do
  [[ -s "$stage/$f" ]] || { echo "Missing $stage/$f" >&2;exit 1; }

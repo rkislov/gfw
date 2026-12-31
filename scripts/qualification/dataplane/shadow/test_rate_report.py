@@ -1,4 +1,5 @@
 import io
+import json
 import runpy
 import unittest
 from contextlib import redirect_stdout
@@ -29,9 +30,31 @@ checked input={n} deny=9691 ips={n-9691} blocked=2 returned={n-9693}
 
 
 class RateTests(unittest.TestCase):
-    def result(self, text, hour=False):
+    def result(self, text, hour=False, measurements=False):
         with redirect_stdout(io.StringIO()):
-            return report(text, hour)
+            return report(text, hour, measurements)
+
+    def test_measurements(self):
+        q = 5000000000//11424
+        n = q*2 + 10025
+        log = fixture()+(
+            f"RTT local_dns rate=1000:5 measured={q} missed=0 p50_us=2 p95_us=3 p99_us=4 max_us=5\n"
+            f"GFW IPS return wan seen {q+320} invalid 0\n"
+            f"GFW IPS return lan seen {q+12} invalid 0\n")
+        for i in range(7):
+            entry = {k: {"cpu_pct": 50, "rss_kib": 1024} for k in ("vpp", "ips", "collector")}
+            entry["credits"] = {"wan": {"rx": q+321, "blocked": 1},
+                                "lan": {"rx": q+13, "blocked": 1}}
+            entry.update(monotonic_s=i, audit={"confirmed": n if i == 6 else 0,
+                         "drained": i == 6, "wal": 0, "stale": False})
+            log += "GFW load "+json.dumps(entry)+"\n"
+        self.assertEqual(self.result(log, measurements=True), 0)
+        for a,b in (("missed=0", "missed=1"), ("seen ", "seen 9"), ("p95_us=3", "p95_us=7"),
+                    ('"blocked": 1', '"blocked": 0'),
+                    ('"drained": true', '"drained": false'), ('"monotonic_s": 6', '"monotonic_s": 9'),
+                    ('"stale": false', '"stale": true')):
+            with self.subTest(a=a):
+                self.assertEqual(self.result(log.replace(a,b), measurements=True), 1)
 
     def test_short(self):
         self.assertEqual(self.result(fixture()), 0)

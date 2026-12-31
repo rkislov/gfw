@@ -64,6 +64,78 @@ static uint64_t now(void) {
     return (uint64_t)ts.tv_sec * SECOND + ts.tv_nsec;
 }
 
+/* Local application RTT, including both endpoints' scheduling. The QNAME
+ * carries the full 32-bit sequence and run tag even as the DNS ID wraps.
+ * Cap timestamps at 8 MiB. A slot holds the top 12 sequence bits and a
+ * 52-bit relative clock in ns (>52 days). Reject stale slots rather than
+ * attributing an old response to a newer request. No packet changes. */
+enum { RTT_SLOTS = 1U << 20, RTT_BINS = 1024 };
+static _Atomic uint64_t *sent_at;
+static uint64_t rtt_epoch;
+/* Only the reply reader writes this histogram. Each octave has 1024
+ * buckets; report nearest-rank upper bounds with <0.1% quantization. */
+static struct {
+    uint64_t count, missed, maximum;
+    uint32_t bins[53 * RTT_BINS];
+} rtt;
+
+static void rtt_init(uint32_t planned) {
+    unsigned n = planned < RTT_SLOTS ? planned : RTT_SLOTS;
+    sent_at = calloc(n, sizeof *sent_at);
+    if (!sent_at) die("RTT timestamps");
+    for (unsigned i = 0; i < n; ++i) atomic_init(&sent_at[i], 0);
+    rtt_epoch = now() - 1; /* reserve zero for an unused slot */
+}
+
+static inline void rtt_send(uint32_t seq, uint64_t at) {
+    uint64_t entry = ((at - rtt_epoch) << 12) | (seq >> 20);
+    atomic_store_explicit(&sent_at[seq % RTT_SLOTS], entry, memory_order_release);
+}
+
+static void rtt_receive(uint32_t seq, uint64_t at) {
+    uint64_t entry = atomic_load_explicit(&sent_at[seq % RTT_SLOTS], memory_order_acquire);
+    uint64_t elapsed = at - rtt_epoch;
+    if (!entry || (entry & 4095) != (seq >> 20) || elapsed < (entry >> 12) || elapsed >> 52) {
+        ++rtt.missed;
+        return;
+    }
+    uint64_t ns = elapsed - (entry >> 12);
+    unsigned exponent = 63U - __builtin_clzll(ns | UINT64_C(1));
+    unsigned shift = exponent > 10 ? exponent - 10 : 0;
+    ++rtt.bins[shift * RTT_BINS + (ns >> shift)];
+    ++rtt.count;
+    if (ns > rtt.maximum) rtt.maximum = ns;
+}
+
+static uint64_t rtt_percentile(unsigned percent) {
+    uint64_t rank = (rtt.count * percent + 99) / 100;
+    for (unsigned i = 0; i < sizeof rtt.bins / sizeof rtt.bins[0]; ++i) {
+        if (rank > rtt.bins[i]) {
+            rank -= rtt.bins[i];
+            continue;
+        }
+        unsigned shift = i < RTT_BINS ? 0 : i / RTT_BINS - 1;
+        uint64_t end = i - shift * RTT_BINS + 1;
+        uint64_t upper = (end << shift) - 1;
+        return upper < rtt.maximum ? upper : rtt.maximum;
+    }
+    return rtt.maximum;
+}
+
+/* stdout is the rate.log input for readDirectRates, one row per trial. */
+static void rtt_report(unsigned rate, unsigned seconds) {
+    fprintf(stderr, "RTT local_dns rate=%u:%u measured=%" PRIu64 " missed=%" PRIu64,
+            rate, seconds, rtt.count, rtt.missed);
+    if (rtt.count && !rtt.missed)
+        fprintf(stderr, " p50_us=%.3f p95_us=%.3f p99_us=%.3f max_us=%.3f percentile_upper_pct=0.1",
+                rtt_percentile(50)/1000., rtt_percentile(95)/1000.,
+                rtt_percentile(99)/1000., rtt.maximum/1000.);
+    else
+        fprintf(stderr, " percentiles=unavailable");
+    fputc('\n', stderr);
+    free(sent_at);
+}
+
 static struct sockaddr_in addr(const char *ip, int port) {
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
     if (inet_pton(AF_INET, ip, &a.sin_addr) != 1) die("inet_pton");
@@ -270,7 +342,9 @@ static int valid(struct counts *c, const uint8_t *expected, const uint8_t *p,
 static void send_request(uint32_t seq, const struct sockaddr_in *dst, const uint8_t *payload) {
     /* Keep both sockets unconnected. A connected UDP socket can allocate
      * sequential IPv4 IDs even for DF datagrams, changing the audit trace. */
-    ssize_t n = sendto(clients[seq % flows], payload, SIZE, MSG_DONTWAIT,
+    int fd = clients[seq % flows];
+    if (sent_at) rtt_send(seq, now()); /* a reply can beat sendto's return */
+    ssize_t n = sendto(fd, payload, SIZE, MSG_DONTWAIT,
                        (const struct sockaddr *)dst, sizeof *dst);
     if (n != SIZE) { ++query.txerr; return; }
     mark(query.sent, seq);
@@ -491,16 +565,18 @@ static void responses(int ep, const struct sockaddr_in *peer, struct messages *i
          * Never issue another syscall just to discover an empty socket. */
         int count = receive_many(clients[flow], in, RX_BATCH / n, &reply);
         if (count <= 0) continue;
+        uint64_t at = sent_at ? now() : 0; /* once per completed recvmmsg */
         int sending = atomic_load(&end) == UINT64_MAX;
         uint64_t before = reply.unique;
         for (int j = 0; j < count; ++j) {
             uint32_t seq;
-            if (check_peer(&reply, peer, &in->peer[j], in->msg[j].msg_hdr.msg_namelen, in->msg[j].msg_len))
-                if (valid(&reply, answer, in->data[j], ntohs(in->peer[j].sin_port), flow, &seq)
-                    && relay >= 0) {
-                    if (send(relay, in->data[j], SIZE, MSG_DONTWAIT) == SIZE) remote_replies++;
-                    else remote_errors++;
-                }
+            if (!check_peer(&reply, peer, &in->peer[j], in->msg[j].msg_hdr.msg_namelen, in->msg[j].msg_len) ||
+                !valid(&reply, answer, in->data[j], ntohs(in->peer[j].sin_port), flow, &seq)) continue;
+            if (sent_at) rtt_receive(seq, at);
+            if (relay >= 0) {
+                if (send(relay, in->data[j], SIZE, MSG_DONTWAIT) == SIZE) remote_replies++;
+                else remote_errors++;
+            }
         }
         received(&reply, before, sending);
     }
@@ -599,6 +675,8 @@ int main(int argc, char **argv) {
     reply.seen = maps + 3*bytes;
     uint32_t tag = (uint32_t)now() ^ (uint32_t)getpid();
     if (external) verify_relay(&tag, external, rate, seconds);
+    const char *shadow = getenv("GFW_LAB_SHADOW");
+    if (!external && shadow && !strcmp(shadow, "1")) rtt_init(total);
     dns(question, 0, tag);
     dns(answer, 1, tag);
     enter("/run/netns/lan");
@@ -699,6 +777,7 @@ int main(int argc, char **argv) {
         mapped += nat_port[i] != 0;
     }
     alarm(0);
+    if (sent_at) rtt_report(rate, seconds);
     save_maps(bytes);
     double elapsed = (finished > deadline ? finished-start : deadline-start)/1e9;
     printf("mbps=%u seconds=%u planned=%u unsent=%u send_ms=%.2f q_mbps=%.3f r_mbps=%.3f",
