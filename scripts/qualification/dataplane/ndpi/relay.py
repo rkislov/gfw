@@ -1,10 +1,12 @@
 """One external UDP trial for the isolated named Podman qualification lab."""
+from contextlib import ExitStack
 import json
 import os
 import re
 import secrets
 import selectors
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -18,6 +20,65 @@ STEPS = (
 )
 LOCAL = ("10.2.0.36", 41236)
 PEER = ("10.2.0.4", 41204)
+
+
+def records(raw, header):
+    base = struct.calcsize(header)
+    while raw:
+        if len(raw) < base:
+            raise ValueError("short netlink header")
+        length, kind, *rest = struct.unpack_from(header, raw)
+        if not base <= length <= len(raw):
+            raise ValueError("bad netlink length")
+        yield kind, rest, raw[base:length]
+        raw = raw[(length+3) & ~3:]
+
+
+def netdev_get(sk, family, command, attrs, dump=False):
+    # linux/{netlink,genetlink,netdev}.h. Read only. CTRL_CMD_GETFAMILY
+    # followed by NETDEV_CMD_QSTATS_GET scoped to one device's queues.
+    flags = 0x301 if dump else 1
+    sk.send(struct.pack("=IHHIIBBH", 20+len(attrs), family, flags, command, 0,
+                        command, 1, 0)+attrs)
+    while True:
+        data, _, status, origin = sk.recvmsg(65536)
+        if origin[0] or status & socket.MSG_TRUNC:
+            raise ValueError("incomplete netlink reply")
+        for kind, (flags, seq, _), body in records(data, "=IHHII"):
+            if seq != command or flags & 16:  # NLM_F_DUMP_INTR
+                raise ValueError("interrupted netlink dump")
+            if kind in (2, 3):  # NLMSG_ERROR, NLMSG_DONE
+                error = struct.unpack_from("=i", body)[0]
+                if error:
+                    raise OSError(-error, os.strerror(-error))
+                return
+            if kind != family or len(body) < 4:
+                raise ValueError("unexpected netlink family")
+            yield {k: int.from_bytes(v, sys.byteorder) for k, _, v in records(body[4:], "=HH")
+                   if len(v) in (2, 4, 8)}
+        if not dump:
+            return
+
+
+def queue_sample():
+    result = {}
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 16) as sk:
+        sk.settimeout(1)
+        family, = netdev_get(sk, 16, 3, struct.pack("=HH8s", 11, 2, b"netdev\0"))
+        index = socket.if_nametoindex("eth1")
+        attrs = struct.pack("=HHIHHI", 8, 1, index, 8, 4, 1)
+        for row in netdev_get(sk, family[1], 12, attrs, True):
+            if row[1] != index or row[2] not in (0, 1):
+                raise ValueError("unexpected queue")
+            name = ("rx", "tx")[row[2]] + str(row[3])
+            if name in result:
+                raise ValueError("duplicate queue")
+            result[name] = row[8+2*row[2]]
+            if row[2] and 33 in row and 34 in row:
+                result[name+"_stop"], result[name+"_wake"] = row[33], row[34]
+    if not all(any(k.startswith(prefix) for k in result) for prefix in ("rx", "tx")):
+        raise ValueError("missing eth1 queue statistics")
+    return result
 
 
 def kernel_sample():
@@ -39,13 +100,15 @@ def kernel_sample():
     root, = (r for r in json.loads(raw) if r.get("root"))
     for key in ("drops", "requeues", "packets"):
         counters["qdisc_"+key] = int(root[key])
+    if os.environ.get("GFW_VIRTIO_STATS") == "1":
+        counters.update(queue_sample())
     return cpus, counters
 
 
 def kernel_delta(before, after):
     a, first = before
     b, last = after
-    if a.keys() != b.keys() or any(last[k] < v for k, v in first.items()):
+    if a.keys() != b.keys() or first.keys() != last.keys() or any(last[k] < v for k, v in first.items()):
         raise ValueError("host counters changed or reset")
     changes = {i: [(y-x) % (1 << 32) for x, y in zip(a[i], b[i])] for i in a}
     fields = [f"{k}={last[k]-v}" for k, v in first.items()]
@@ -93,23 +156,35 @@ print(index, len(plan))
 
 def trial(cid, mbps, seconds, native):
     tag = secrets.token_hex(4)
-    cmd = ["podman", "exec", "--preserve-fds=1",
+    lanes = os.environ.get("GFW_OUTER_FLOWS", "1")
+    if lanes != "1" and (lanes != "4" or not native):
+        raise ValueError("invalid number of external flows")
+    cmd = ["podman", "exec", "--preserve-fds="+lanes, "-e", "GFW_OUTER_FLOWS="+lanes,
            "-e", "GFW_RATE_RELAY=" + tag, "-e", "GFW_RATE_RX_CPU=6" if native else "GFW_RATE_RX_CPU=2",
            "-e", "GFW_RATE_CPUS=1,7" if native else "GFW_RATE_CPUS=1,3", "-e", "GFW_RATE_MAPS=1",
            cid, "/tmp/rate", mbps, seconds]
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_RCVBUFFORCE", 33), 256 << 20)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 256 << 10)
-        sock.bind(LOCAL)
-        sock.connect(PEER)
-        if sock.fileno() != 3:
-            os.dup2(sock.fileno(), 3, inheritable=False)
-        try:
-            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, pass_fds=(3,))
-        finally:
-            if sock.fileno() != 3:
-                os.close(3)
+    with ExitStack() as stack:
+        sockets = []
+        for lane in range(int(lanes)):
+            sock = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            if sock.fileno() != 3+lane:
+                raise RuntimeError("unexpected inherited descriptors")
+            sock.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_RCVBUFFORCE", 33),
+                            (256 << 20)//int(lanes))
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, (256 << 10)//int(lanes))
+            # Reserve the one lab port exclusively before joining more
+            # connected sockets. Never accept arbitrary sender addresses.
+            if lane:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(LOCAL)
+            sock.connect((PEER[0], PEER[1]+lane))
+            if not lane and lanes != "1":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sockets.append(sock)
+        for sock in sockets:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, pass_fds=tuple(s.fileno() for s in sockets))
     # stdout and stderr must stay separate. Only rate's explicit marker
     # authorizes the other VM to start sending to the already bound socket.
     ready = False

@@ -160,7 +160,18 @@ int main(void)
   assert(!CAND(".notbad.example") && !CAND(".bad.example.org"));
   assert(CAND(".Examplezz")==2 && !CAND(".examplezz") && !CAND(".Examplez"));
   assert(CAND(".exampLe")==3 && CAND(".password.test")==4);
+  gfw_dns_hits all;
+#define ALL(x) gfw_dns_match(&d,src,(const uint8_t *)x,sizeof(x)-1,&all)
+  assert(ALL(".bad.example")==1 && all.count==2 && all.words[0]==17);
+  assert(ALL(".word.word.bad.example")==1 && all.count==2 && all.words[0]==9);
+  assert(ALL(".clean")==0 && !all.count && !all.used[0]);
+  for (unsigned k=0;k<GFW_MP_MAX_IDS;k++) {
+    gfw_dns_record(&all,k);
+    gfw_dns_record(&all,k);
+  }
+  assert(all.count==GFW_MP_MAX_IDS && all.words[1023]==UINT64_MAX);
   src[2]=3;
+  assert(!ALL(".bad.example") && !all.count && !all.used[15]);
   assert(!CAND(".bad.example"));
   gfw_dns_index_free(&d);
   uint8_t query[19]={[12]=1,'a',3,'C','O','M',0}, name[254];

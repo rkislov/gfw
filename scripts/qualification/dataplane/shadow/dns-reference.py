@@ -1,0 +1,209 @@
+"""Compare the native DNS index with the original indexed alerts, offline.
+
+This tool does no DNS resolution. Run inside a fresh network namespace.
+The original rules and the generated packet bodies stay in a private directory.
+"""
+import argparse
+import gzip
+import hashlib
+import json
+from pathlib import Path
+import re
+import struct
+import subprocess
+import tempfile
+
+HOME = bytes([192, 0, 2, 0])
+PCAP = struct.pack("<IHHIIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1)
+
+
+def inventory(image):
+    magic, count, skipped, home, bits = struct.unpack_from("!4sII4sI", image)
+    if magic != b"GFD1" or not 1 <= count <= 65536 or home != HOME or bits != 24 << 24:
+        raise ValueError("expected GFD1 for 192.0.2.0/24")
+    rows, offset = {}, 20
+    for _ in range(count):
+        sid, length, flags, size = struct.unpack_from("!IBBH", image, offset)
+        offset += 8
+        literal = image[offset:offset+length]
+        if (not sid or sid in rows or not length or len(literal) != length or flags > 15
+                or (size and not length <= size <= 254)):
+            raise ValueError("ambiguous or invalid index")
+        rows[sid] = literal, flags, size
+        offset += length
+    if offset != len(image):
+        raise ValueError("trailing bytes in index")
+    return rows, skipped
+
+
+def select(lines, rules, skipped):
+    selected, active = {}, 0
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith(b"#"):
+            continue
+        active += 1
+        ids = re.findall(rb"(?:[;(])\s*sid:\s*([0-9]+)\s*;", line)
+        for sid in map(int, ids):
+            if sid in rules:
+                if sid in selected or len(ids) != 1 or not line.startswith(b"alert dns "):
+                    raise ValueError(f"ambiguous SID {sid}")
+                selected[sid] = line
+    if list(selected) != list(rules) or active != len(rules)+skipped:
+        raise ValueError("rules do not correspond to this index")
+    return b"\n".join(selected.values())+b"\n"
+
+
+def valid(name):
+    return len(name) <= 253 and all(0 < len(part) <= 63 for part in name.split(b"."))
+
+
+def positive(sid, literal, flags, size):
+    # A dot introduced by dotprefix does not occupy space on the wire.
+    target = size - bool(flags & 2) if size else 0
+    base = literal.removeprefix(b".") if flags & 2 else literal
+    if base.startswith(b"."):
+        base = b"x"+base
+    if base.endswith(b"."):
+        base += b"x"
+    if not target:
+        target = len(base)
+    if target >= len(base):
+        extra = target-len(base)
+        for n in range(extra+1):
+            name = b"x"*n+base+b"x"*(extra-n)
+            if not valid(name):
+                continue
+            buf = b"."+name if flags & 2 else name
+            if ((flags & 4 and not buf.startswith(literal)) or
+                    (flags & 8 and not buf.endswith(literal)) or literal not in buf):
+                continue
+            return name
+    raise ValueError(f"no positive DNS fixture for SID {sid}")
+
+
+def packet(number, name, external=False):
+    if not valid(name):
+        raise ValueError("invalid DNS fixture")
+    q = b"".join(bytes([len(s)])+s for s in name.split(b"."))+b"\0"
+    dns = struct.pack("!6H", number & 65535, 256, 1, 0, 0, 0)+q+struct.pack("!HH", 1, 1)
+    udp = struct.pack("!HHHH", 1024+number % 64000, 53, len(dns)+8, 0)+dns
+    src = bytes([203, 0, 113, 1]) if external else HOME[:3]+bytes([1+number//64000])
+    ip = struct.pack("!BBHHHBBH4s4s", 69, 0, 20+len(udp), 0, 0x4000, 64, 17,
+                     0, src, bytes([198, 51, 100, 2]))
+    total = sum(struct.unpack("!10H", ip))
+    while total > 65535:
+        total = (total & 65535)+(total >> 16)
+    frame = bytes.fromhex("0200000000020200000000010800")+ip[:10]+struct.pack("!H", 65535-total)+ip[12:]+udp
+    return struct.pack("<4I", 1700000000+number//1000, number%1000*1000, len(frame), len(frame))+frame
+
+
+def fixtures(rows, stream):
+    stream.write(PCAP)
+    checks = []
+    for sid, spec in rows.items():
+        name = positive(sid, *spec)
+        # Keep an explicit expected positive and an out-of-HOME_NET negative
+        # per SID. Other controls can legitimately hit unrelated signatures.
+        for value, external in ((name, False), (name, True), (name.swapcase(), False),
+                                (b"x."+name, False), (name+b".invalid", False)):
+            if valid(value):
+                checks.append((sid, external, value == name))
+                stream.write(packet(len(checks), value, external))
+    return checks
+
+
+def compare(rows, checks, native, eve):
+    expected = [set() for _ in checks]
+    decoded = None
+    for event in eve:
+        if event["event_type"] == "stats":
+            decoded = event["stats"]["decoder"]["pkts"]
+            continue
+        if event["event_type"] != "alert":
+            continue
+        index = event["pcap_cnt"]-1
+        sid = event["alert"]["signature_id"]
+        if (not 0 <= index < len(checks) or sid not in rows or sid in expected[index]
+                or event["alert"]["action"] != "allowed"):
+            raise ValueError("invalid, duplicate or blocking reference alert")
+        expected[index].add(sid)
+    if decoded != len(checks):
+        raise ValueError(f"incomplete reference replay {decoded=} expected={len(checks)}")
+    order = {sid: i for i, sid in enumerate(rows)}
+    actual = native.splitlines()
+    if len(actual) != len(checks):
+        raise ValueError("incomplete replay")
+    missing = extra = bad_order = uncovered = 0
+    examples = []
+    for i, ((sid, external, exact), ref, line) in enumerate(zip(checks, expected, actual), 1):
+        seq, *hits = map(int, line.split())
+        if seq != i or len(hits) != len(set(hits)) or not set(hits) <= rows.keys():
+            raise ValueError("bad native frame or SID")
+        missing += len(ref-set(hits))
+        extra += len(set(hits)-ref)
+        bad_order += hits != sorted(hits, key=order.get)
+        invalid = bool(ref) if external else exact and sid not in ref
+        uncovered += invalid
+        if (invalid or set(hits) != ref) and len(examples) < 6:
+            examples.append((i, sid, sorted(ref), hits))
+    if missing or extra or uncovered or bad_order:
+        raise ValueError(f"{missing=} {extra=} {uncovered=} {bad_order=} {examples=}")
+    return dict(packets=len(checks), alerts=sum(map(len, expected)),
+                multiple=sum(len(s)>1 for s in expected), clean=expected.count(set()))
+
+
+CONFIG = """%YAML 1.1
+---
+vars:
+  address-groups:
+    HOME_NET: "[192.0.2.0/24]"
+default-rule-path: .
+outputs:
+  - eve-log:
+      enabled: yes
+      filetype: regular
+      filename: eve.json
+      types: [alert, stats]
+app-layer:
+  protocols:
+    dns:
+      udp:
+        enabled: yes
+"""
+
+
+def run(rules, image, replay, suricata):
+    data = image.read_bytes()
+    rows, skipped = inventory(data)
+    with gzip.open(rules, "rb") as stream:
+        chosen = select(stream, rows, skipped)
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        pcap = base/"dns.pcap"
+        with pcap.open("wb") as stream:
+            checks = fixtures(rows, stream)
+        (base/"dns.rules").write_bytes(chosen)
+        (base/"dns.yaml").write_text(CONFIG)
+        with pcap.open("rb") as stream:
+            native = subprocess.run([replay.resolve(), image.resolve()], stdin=stream, cwd=base,
+                                    stdout=subprocess.PIPE, timeout=60, check=True).stdout
+        subprocess.run([suricata, "-c", "dns.yaml", "-S", "dns.rules", "-l", ".",
+                        "--init-errors-fatal", "--runmode", "single", "-r", pcap],
+                       cwd=base, timeout=180, check=True)
+        with (base/"eve.json").open() as stream:
+            result = compare(rows, checks, native, (json.loads(row) for row in stream))
+        print(json.dumps(dict(**result, indexed=len(rows), unsupported=skipped,
+                              pcap=hashlib.sha256(pcap.read_bytes()).hexdigest(),
+                              rules=hashlib.sha256(chosen).hexdigest(),
+                              index=hashlib.sha256(data).hexdigest()), sort_keys=True))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("rules", type=Path)
+    parser.add_argument("image", type=Path)
+    parser.add_argument("replay", type=Path)
+    parser.add_argument("--suricata", default="suricata")
+    args = parser.parse_args()
+    run(args.rules, args.image, args.replay, args.suricata)

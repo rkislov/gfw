@@ -24,6 +24,9 @@ gso=${GFW_LAB_UDP_GSO:-0}
 [[ $gso == 0 || ( $gso == 1 && $native == 1 && ${GFW_LAB_REMOTE:-0} == 1 ) ]]
 tx_worker=${GFW_LAB_TX_WORKER:-off}
 spread=${GFW_LAB_WAL_SPREAD:-0}
+elastic=${GFW_LAB_RELAY_SPREAD:-0}
+[[ $elastic == 0 || ( $native == 1 && ${GFW_LAB_REMOTE:-0} == 1 &&
+   ( $elastic == 1 || ( $elastic == irq6 && $spread == 1 ) ) ) ]]
 [[ $spread == 0 || ( $spread == 1 && $native == 1 && ${GFW_LAB_SHARE:-0} == 1 && $tx_worker != off ) ]]
 [[ $tx_worker == off || ( $native == 1 && $tx_worker =~ ^(wan|both)$ ) ]]
 index=${GFW_LAB_INDEX:-0}
@@ -120,7 +123,7 @@ timeout "$timeout_seconds" podman run --rm --pull=never "${lab_name[@]}" --cidfi
  --cap-add=NET_ADMIN --cap-add=SYS_ADMIN --cap-add=NET_RAW \
  -e GFW_AUDIT_LAB=isolated -e GFW_DIRECT_LAB=1 -e GFW_AUDIT_ASYNC=1 -e GFW_PACKET_WAL=segments \
  -e GFW_TEST_NATIVE_PORT=9000 -e GFW_LAB_QUEUE_MODE="${GFW_LAB_QUEUE_MODE:-economy}" -e GFW_RATE_FLOWS=64 \
- -e GFW_LAB_SHARE="${GFW_LAB_SHARE:-0}" -e GFW_LAB_UDP_GSO="$gso" \
+ -e GFW_LAB_SHARE="${GFW_LAB_SHARE:-0}" -e GFW_LAB_UDP_GSO="$gso" -e GFW_LAB_RELAY_SPREAD="$elastic" \
  -e GFW_IPS_QUEUES=2 -e GFW_LAB_INDEX="$index" -e GFW_RATE_MAPS=1 "${engine_args[@]}" \
  -e GFW_LAB_XSK_QUEUES="$xsk" -e GFW_LAB_TX_WORKER="$tx_worker" -e GFW_LAB_WAL_SPREAD="$spread" \
  -e GFW_LAB_BURST="${GFW_LAB_BURST:-0}" -e GFW_LAB_TX_CPU="${GFW_LAB_TX_CPU:-2}" \

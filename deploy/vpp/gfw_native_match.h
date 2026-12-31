@@ -20,6 +20,7 @@ static void native_file_data(unsigned slot,unsigned offset,const uint8_t *p,unsi
 }
 static struct {
   uint64_t dns, candidates, domains, ips, files, invalid;
+  uint64_t signatures, multiple;
   uint64_t regex[64];
   uint32_t last;
 } native_hits;
@@ -100,6 +101,8 @@ native_report(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
   vlib_cli_output(vm,"GFW MPM literals=%u dns_shadow=%u unsupported=%u states=%u ioc=%u fallbacks=%llu",
     native_literals.count,native_dns.mp.count,native_dns.unsupported,native_dns.mp.used,
     native_ioc.entries,(unsigned long long)fallbacks);
+  vlib_cli_output(vm,"GFW DNS shadow hits=%llu multiple=%llu",
+    (unsigned long long)native_hits.signatures,(unsigned long long)native_hits.multiple);
   vlib_cli_output(vm,"GFW IOC dns=%llu candidates=%llu sid=%u domains=%llu ip=%llu files=%llu objects=%llu incomplete=%llu invalid=%llu",
     (unsigned long long)native_hits.dns,(unsigned long long)native_hits.candidates,native_hits.last,
     (unsigned long long)native_hits.domains,(unsigned long long)native_hits.ips,
@@ -177,7 +180,10 @@ native_check(const uint8_t *ip,unsigned n,uint64_t now,uint8_t *r)
       if (!gfw_rx_scan(&native_rx,&scan,name+1,len-1,1)) native_hits.invalid++;
       for (uint64_t hits=scan.hits;hits;hits&=hits-1)
         native_hits.regex[__builtin_ctzll(hits)]++;
-      uint32_t sid=gfw_dns_candidate(&native_dns,ip+12,name,len);
+      static _Thread_local gfw_dns_hits hits;
+      uint32_t sid=gfw_dns_match(&native_dns,ip+12,name,len,&hits);
+      native_hits.signatures+=hits.count;
+      native_hits.multiple+=hits.count>1;
       if (sid) { native_hits.candidates++;native_hits.last=sid; }
       if (!match) match=gfw_ioc_domain(&native_ioc,name+1,len-1);
     } else if (!match && gfw_shadow_u16(dns+6)==1) {

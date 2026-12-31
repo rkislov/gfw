@@ -1,0 +1,50 @@
+import runpy
+import struct
+import unittest
+from pathlib import Path
+from unittest.mock import Mock
+
+ndpi = Path(__file__).resolve().parents[1]/"ndpi"
+source = runpy.run_path(str(ndpi/"source.py"))
+relay = runpy.run_path(str(ndpi/"relay.py"))
+
+
+class LinuxQueues(unittest.TestCase):
+    def test_credit(self):
+        cost = source["BITS"]*1000
+        credit = source["pacing_credit"]
+        # A long stall can't result in more than 32 immediately due packets.
+        self.assertEqual(credit(0, 1000000000, 1000), 32*cost)
+        self.assertEqual(credit(cost, 0, 250), cost)
+        self.assertLess(credit(0, 10000, 1000), cost)
+        self.assertGreaterEqual(credit(0, 11424, 1000), cost)
+
+    def test_attributes(self):
+        attr = struct.pack("=HHQ", 12, 8, 999)
+        packet = struct.pack("=IHHIIBBH", 32, 45, 2, 12, 0, 12, 1, 0)+attr
+        end = struct.pack("=IHHIIi", 20, 3, 2, 12, 0, 0)
+        sk = Mock()
+
+        def read(buf):
+            sk.recvmsg.return_value = (buf, [], 0, (0, 0))
+            return list(relay["netdev_get"](sk, 45, 12, b"", True))
+
+        self.assertEqual(read(packet+end), [{8: 999}])
+        for bad in (packet[:-1], b"\0"*16, packet[:6]+b"\x12\0"+packet[8:],
+                    packet[:20]+b"\x0d"+packet[21:]):
+            with self.assertRaises(ValueError):
+                read(bad)
+        with self.assertRaises(OSError):
+            read(end[:-4]+struct.pack("=i", -95))
+
+    def test_reset(self):
+        before = ({0: [1, 0, 0]}, {"tx0": 4})
+        delta = relay["kernel_delta"]
+        for after in ({"tx0": 3}, {"tx1": 8}, {"tx0": 5, "tx1": 0}):
+            with self.assertRaises(ValueError):
+                delta(before, (before[0], after))
+        self.assertIn("tx0=2 ", delta(before, (before[0], {"tx0": 6})))
+
+
+if __name__ == "__main__":
+    unittest.main()

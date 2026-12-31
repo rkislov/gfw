@@ -42,6 +42,18 @@ checked input={n} deny=9691 ips={n-9691} blocked=2 returned={n-9693}
 
 
 class RateTests(unittest.TestCase):
+    def test_audit_interval(self):
+        samples = [{"audit": dict(elapsed_ms=i*1000, rows=100*i, confirmed=80*i)}
+                   for i in range(8)]
+        samples += [{"audit": dict(elapsed_ms=8000, rows=700, confirmed=700)},
+                    {"audit": dict(drained=True, confirmed=700)}]
+        self.assertEqual(module["audit_interval"](samples), (7000, 700, 560))
+        samples[4]["audit"] = None
+        self.assertIsNone(module["audit_interval"](samples))
+        samples[6]["audit"]["confirmed"] = 0
+        with self.assertRaises(ValueError):
+            module["audit_interval"](samples)
+
     def test_external_sender(self):
         trial = dict(mbps=10, seconds=1, planned=875, relay_tx=875,
                      udp_gso=1, gso_batches=50, gso_segments=800)
@@ -59,6 +71,14 @@ sender_exit 0 relay_exit 0
             queues = sender.replace("kernel 10:1 ", "source_qdisc drops=0 requeues=1 packets=885\n"
                                     "kernel 10:1 qdisc_drops=0 qdisc_requeues=2 qdisc_packets=902 ")
             source_evidence(queues, tuned)
+            multi = queues.replace("missing=0", "outer_flows=4 missing=0").replace(
+                "processed=", "rx0=432 rx1=448 tx0=875 tx1=2 processed=")
+            stage = {"00000abc": dict(tuned["00000abc"], outer_flows=4)}
+            source_evidence(multi, stage)
+            for old, new in (("outer_flows=4", "outer_flows=1"), ("outer_flows=4", ""),
+                             ("tx0=875 tx1=2", ""), ("rx0=432", "rx0=-1")):
+                with self.assertRaises(ValueError):
+                    source_evidence(multi.replace(old, new), stage)
             with self.assertRaises(ValueError):
                 source_evidence(queues.replace("packets=885", "packets=885 rx_packets=875"), tuned)
             with self.assertRaises(ValueError):
@@ -140,7 +160,8 @@ GFW buffer worker 1 queued 0 sent 0 acked 0 batches 0 high-water 0
                 self.assertEqual(self.result(handoff.replace(old, new)), 1, (old, new))
         indexed = text + '{"active":53266,"dns":14047,"indexed":13617,"unsupported":39649}\n'
         indexed += "GFW MPM literals=2 dns_shadow=13617 unsupported=39649 states=160958 ioc=4 fallbacks=0\n"*2
-        indexed += f"""GFW IOC dns={q+2} candidates=2 sid=4000000101 domains=2 ip=1 files=1 objects=1 incomplete=0 invalid=0
+        indexed += f"""GFW DNS shadow hits=4 multiple=2
+GFW IOC dns={q+2} candidates=2 sid=4000000101 domains=2 ip=1 files=1 objects=1 incomplete=0 invalid=0
 GFW regex sid=4000000102 hits={q} states=60 classes=16
 GFW regex sid=4000000103 hits=2 states=60 classes=16
 GFW regex sid=4000000104 hits=0 states=60 classes=16
@@ -150,6 +171,7 @@ GFW WAL mapped row_bytes=456789123 encode_us=100 sync_us=300
 GFW WAL time freeze_us=500 insert_us=300 verify_us=222
 """
         self.assertEqual(self.result(indexed), 0)
+        self.assertEqual(self.result(indexed.replace("hits=4 multiple=2", "hits=2 multiple=0")), 1)
         capture = indexed.replace("ioc=4", "ioc=5").replace("files=1 objects=1", "files=3 objects=4")
         proof = f"pcap={'a'*64} frames=16 flows=4 objects=4 sha256_hits=3 clean=1"
         capture += ("GFW HTTP evidence=http.1234abcd.pcap\n"

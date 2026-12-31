@@ -78,6 +78,8 @@ static int64_t server_drops;
 /* Optional connected UDP descriptor passed only to this test process.
  * The VPP and IPS processes never receive a host network descriptor. */
 static int relay = -1;
+static int relay_spread;
+static unsigned lanes = 1;
 static uint64_t remote_replies, remote_errors;
 static int udp_gso;
 static uint64_t gso_batches, gso_segments;
@@ -418,10 +420,6 @@ static int pending(int fd) {
 }
 
 static void verify_relay(uint32_t *tag, const char *text, unsigned rate, unsigned seconds) {
-    struct sockaddr_in local, peer;
-    socklen_t len = sizeof local;
-    int type = 0;
-    socklen_t optlen = sizeof type;
     static const unsigned stages[][2] = {
         {10,1}, {100,5}, {100,30}, {250,4}, {250,60},
         {350,30}, {400,30}, {500,2}, {500,30}, {750,15},
@@ -431,35 +429,47 @@ static void verify_relay(uint32_t *tag, const char *text, unsigned rate, unsigne
     for (size_t i = 0; i < sizeof stages / sizeof *stages; ++i)
         if (rate == stages[i][0] && seconds == stages[i][1]) allowed = 1;
     if (strlen(text) != 8 || strspn(text,"0123456789abcdef") != 8 ||
-        flows != 64 || !allowed || total > flows * 65536U ||
-        getsockopt(3,SOL_SOCKET,SO_TYPE,&type,&optlen) || type != SOCK_DGRAM ||
-        getsockname(3,(struct sockaddr *)&local,&len) || len != sizeof local ||
-        getpeername(3,(struct sockaddr *)&peer,&len) || len != sizeof peer ||
-        local.sin_family != AF_INET || peer.sin_family != AF_INET ||
-        local.sin_addr.s_addr != inet_addr("10.2.0.36") || ntohs(local.sin_port) != 41236 ||
-        peer.sin_addr.s_addr != inet_addr("10.2.0.4") || ntohs(peer.sin_port) != 41204) {
-        fprintf(stderr, "expected private connected test socket and a bounded trial\n");
+        flows != 64 || !allowed || total > flows * 65536U) {
+        fprintf(stderr, "invalid external trial\n");
         exit(2);
     }
+    const char *outer = getenv("GFW_OUTER_FLOWS");
+    if (outer && !strcmp(outer, "4")) lanes = 4;
+    else if (outer && strcmp(outer, "1")) exit(2);
+    const char *opt = getenv("GFW_LAB_UDP_GSO");
+    udp_gso = opt && !strcmp(opt, "1");
+    if (lanes > 1 && !udp_gso) exit(2);
     *tag = (uint32_t)strtoul(text, NULL, 16);
     relay = 3;
-    /* A nonblocking GSO send can discard 16 already audited responses
-     * when virtio is briefly full. Let only the external reader sleep
-     * for socket space. Incoming reads still use MSG_DONTWAIT; never
-     * replay an accepted datagram or extend the measurement window. */
-    struct timeval limit = {.tv_usec=RELAY_TIMEOUT_MS*1000};
-    int flags = fcntl(relay, F_GETFL);
-    if (flags < 0 || (flags & O_NONBLOCK) ||
-        setsockopt(relay, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit))
-        die("expected blocking relay with SO_SNDTIMEO");
-    /* Segment only on the already verified outer socket. The inner
-     * GFW path must still process each original datagram independently. */
-    const char *opt = getenv("GFW_LAB_UDP_GSO");
-    if (opt && !strcmp(opt, "1")) {
-        int size = SIZE;
-        if (setsockopt(relay, IPPROTO_UDP, UDP_SEGMENT, &size, sizeof size))
-            die("UDP_SEGMENT");
-        udp_gso = 1;
+    const char *spread = getenv("GFW_LAB_RELAY_SPREAD");
+    relay_spread = spread && !strcmp(spread, "irq6") ? 2 : spread && !strcmp(spread, "1");
+    for (unsigned i = 0; i < lanes; ++i) {
+        int fd = relay + i;
+        struct sockaddr_in local, peer;
+        socklen_t len = sizeof local;
+        int type = 0;
+        socklen_t optlen = sizeof type;
+        if (getsockopt(fd,SOL_SOCKET,SO_TYPE,&type,&optlen) || type != SOCK_DGRAM ||
+            getsockname(fd,(struct sockaddr *)&local,&len) || len != sizeof local ||
+            getpeername(fd,(struct sockaddr *)&peer,&len) || len != sizeof peer ||
+            local.sin_family != AF_INET || peer.sin_family != AF_INET ||
+            local.sin_addr.s_addr != inet_addr("10.2.0.36") || ntohs(local.sin_port) != 41236 ||
+            peer.sin_addr.s_addr != inet_addr("10.2.0.4") || ntohs(peer.sin_port) != 41204+i) {
+            fprintf(stderr, "expected connected private test socket\n");
+            exit(2);
+        }
+        /* Only the external reply reader may wait for socket space.
+         * Never repeat a datagram accepted by the kernel. */
+        struct timeval limit = {.tv_usec=RELAY_TIMEOUT_MS*1000};
+        int flags = fcntl(fd, F_GETFL);
+        if (flags < 0 || (flags & O_NONBLOCK) ||
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit))
+            die("expected blocking relay with SO_SNDTIMEO");
+        if (udp_gso) {
+            int size = SIZE;
+            if (setsockopt(fd, IPPROTO_UDP, UDP_SEGMENT, &size, sizeof size))
+                die("UDP_SEGMENT");
+        }
     }
 }
 
@@ -497,13 +507,22 @@ static uint32_t relay_requests(const struct sockaddr_in *dst, uint64_t *start,
     uint64_t limit = now() + 40*SECOND;
     fprintf(stderr, "RELAY_READY\n");
     fflush(stderr);
+    struct pollfd fds[4];
+    for (unsigned i=0;i<lanes;i++)
+        fds[i] = (struct pollfd){.fd=relay+i,.events=POLLIN};
+    unsigned lane = 0, empty = 0;
     while (count < total && now() < limit) {
-        int n = recvmmsg(relay, in.msg, RX_BATCH, MSG_DONTWAIT | MSG_TRUNC, NULL);
+        lane = (lane + 1) & (lanes-1);
+        int n = recvmmsg(fds[lane].fd, in.msg, RX_BATCH, MSG_DONTWAIT | MSG_TRUNC, NULL);
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-            wait_rx(relay, 10);
+            if (++empty == lanes) {
+                if (poll(fds, lanes, 10) < 0 && errno != EINTR) die("relay poll");
+                empty = 0;
+            }
             continue;
         }
         if (n < 0) die("relay recvmmsg");
+        empty = 0;
         if (!count && n) {
             *start = now();
             if (window_seconds) atomic_store_explicit(&window_start, *start, memory_order_release);
@@ -513,7 +532,7 @@ static uint32_t relay_requests(const struct sockaddr_in *dst, uint64_t *start,
         for (int i = 0; i < n; ++i) {
             uint32_t seq;
             if (in.msg[i].msg_len != SIZE || !sequence(question, in.data[i], &seq) ||
-                member(query.sent,seq)) {
+                ((seq >> 4) & (lanes-1)) != lane || member(query.sent,seq)) {
                 fprintf(stderr, "invalid, duplicate or wrong trial datagram\n");
                 exit(2);
             }
@@ -583,10 +602,22 @@ static void parse_cpus(const char *s) {
 }
 
 static void pin(int cpu) {
-    cpu_set_t set;
+    cpu_set_t set, actual;
     CPU_ZERO(&set);
     CPU_SET(cpu,&set);
+    if (relay_spread == 1) {
+        /* Permit Linux to borrow idle ClickHouse CPUs during packet
+         * bursts. Exclude management (0) and both VPP workers (2,3). */
+        if (cpu != 1 && cpu != 6 && cpu != 7) exit(2);
+        CPU_SET(4,&set);
+        CPU_SET(5,&set);
+    }
     if (sched_setaffinity(0,sizeof set,&set)) die("affinity");
+    if (sched_getaffinity(0,sizeof actual,&actual)) die("affinity readback");
+    if (!CPU_EQUAL(&set,&actual)) {
+        fprintf(stderr, "requested CPU mask not available\n");
+        exit(2);
+    }
 }
 
 static void *responder(void *unused) {
@@ -642,7 +673,8 @@ static void responses(int ep, const struct sockaddr_in *peer, struct messages *i
     /* Hold disjoint receive slots until the connected outer socket has
      * consumed the whole batch. Never reuse the inner peer address. */
     struct mmsghdr out[RX_BATCH];
-    struct iovec segments[RX_BATCH];
+    struct iovec segments[4][RX_BATCH];
+    unsigned used[4] = {0};
     int offset = 0, queued = 0;
     for (int i = 0; i < n; ++i) {
         unsigned flow = events[i].data.u32;
@@ -659,7 +691,9 @@ static void responses(int ep, const struct sockaddr_in *peer, struct messages *i
                 !valid(&reply, answer, in->data[j], ntohs(in->peer[j].sin_port), flow, &seq)) continue;
             if (sent_at) rtt_receive(seq, at);
             if (udp_gso) {
-                segments[queued++] = in->vec[j];
+                unsigned lane = (seq >> 4) & (lanes-1);
+                segments[lane][used[lane]++] = in->vec[j];
+                ++queued;
             } else if (relay >= 0) {
                 out[queued++] = (struct mmsghdr){
                     .msg_hdr = {.msg_iov = &in->vec[j], .msg_iovlen = 1}
@@ -673,13 +707,16 @@ static void responses(int ep, const struct sockaddr_in *peer, struct messages *i
     if (!queued) return;
     uint64_t before_send = now();
     if (udp_gso) {
-        struct msghdr datagrams = {.msg_iov = segments, .msg_iovlen = queued};
-        ssize_t sent;
-        do { sent = sendmsg(relay, &datagrams, 0); } while (sent < 0 && errno == EINTR);
-        if (sent != SIZE*queued) remote_errors += queued;
-        else {
-            remote_replies += queued;
-            if (queued > 1) { ++gso_batches; gso_segments += queued; }
+        for (unsigned i=0;i<lanes;i++) {
+            if (!used[i]) continue;
+            struct msghdr datagrams = {.msg_iov = segments[i], .msg_iovlen = used[i]};
+            ssize_t sent;
+            do { sent = sendmsg(relay+i, &datagrams, 0); } while (sent < 0 && errno == EINTR);
+            if (sent != (ssize_t)SIZE*used[i]) remote_errors += used[i];
+            else {
+                remote_replies += used[i];
+                if (used[i] > 1) { ++gso_batches; gso_segments += used[i]; }
+            }
         }
     } else for (int i = 0; i < queued; ) {
         int sent = sendmmsg(relay, out+i, queued-i, 0);
@@ -810,6 +847,10 @@ int main(int argc, char **argv) {
     pthread_t thread, reader;
     const char *cpu = getenv("GFW_RATE_RX_CPU");
     struct reply_reader rx = {.ep=ep, .cpu=cpu ? (int)number(cpu,CPU_SETSIZE-1) : 0, .peer=dst};
+    if (relay_spread == 2) {
+        if (rx.cpu != 6 || client_cpu != 1 || server_cpu != 7) return 2;
+        rx.cpu = 5;
+    }
     atomic_store(&end, UINT64_MAX);
     int err = pthread_create(&thread, NULL, responder, NULL);
     if (err) { errno = err; die("pthread_create"); }
@@ -934,10 +975,14 @@ int main(int argc, char **argv) {
                    tx_time.cpu/1000, tx_time.wait/1000, rx_time.cpu/1000,
                    rx_time.wait/1000, server_time.cpu/1000, server_time.wait/1000);
         }
+        printf(" relay_spread=%d outer_flows=%u",relay_spread,lanes);
         printf(" udp_gso=%d gso_batches=%" PRIu64 " gso_segments=%" PRIu64,
                udp_gso, gso_batches, gso_segments);
-        failed |= remote_errors || remote_replies != total || pending(relay);
-        close(relay);
+        failed |= remote_errors || remote_replies != total;
+        for (unsigned i=0;i<lanes;i++) {
+            failed |= pending(relay+i);
+            close(relay+i);
+        }
     }
     if (tagged) printf(" tag=%08" PRIx32, tag);
     printf(" flows=%u nat_flows=%u nat_errors=%" PRIu64

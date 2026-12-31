@@ -4,6 +4,7 @@ Run as an ordinary user on the source VM. 'preflight' never sends UDP.
 For a run pass Mbps and seconds as arguments and one lowercase 8-hex tag
 on stdin. The remote lab and its readiness are managed independently.
 """
+from contextlib import ExitStack
 import ctypes
 import json
 import math
@@ -147,14 +148,16 @@ def watch(state, baseline, parent):
         time.sleep(0.20)
 
 
-def receive(state, sock, tag, count, parent):
+def receive(state, sockets, tag, count, parent):
     os.sched_setaffinity(0, {2})
     expected = dns(tag, True)
     # One extra byte detects oversize datagrams. Compare the entire reusable
     # buffer, including the zero sentinel, without copying 1400 bytes per ID.
     expected.append(0)
     packet = bytearray(SIZE + 1)
-    read = sock.recv_into
+    readers = [s.recv_into for s in sockets]
+    pending = []
+    mask = len(sockets)-1
     seen = bytearray(count)
     windows = [0] * WINDOWS
     hits = highest = last = live = 0
@@ -170,12 +173,21 @@ def receive(state, sock, tag, count, parent):
                 break
         elif state.start and now - (state.last or state.start) > NS:
             state.stop = 1
+        if mask:
+            if not pending:
+                pending = select.select(sockets, [], [], 0.01)[0]
+                if not pending:
+                    continue
+            lane = sockets.index(pending.pop())
+        else:
+            lane = 0
+        read = readers[lane]
         for i in range(64):
             try:
                 size = read(packet)
             except BlockingIOError:
-                if not i:
-                    select.select([sock], [], [], 0.01)
+                if not i and not mask:
+                    select.select(sockets, [], [], 0.01)
                 break
             at = clock()
             if size != SIZE or not state.start or at <= state.start:
@@ -189,7 +201,7 @@ def receive(state, sock, tag, count, parent):
                 seq = -1
             if 0 <= seq < count:
                 stamp(expected, seq)
-            if seq < 0 or seq >= count or packet != expected:
+            if seq < 0 or seq >= count or packet != expected or ((seq >> 4) & mask) != lane:
                 state.invalid += 1
                 state.stop = 1
             elif seen[seq]:
@@ -219,14 +231,33 @@ def receive(state, sock, tag, count, parent):
     state.done = clock()
 
 
-def transmit(state, sock, tag, rate, seconds, count):
+def pacing_credit(credit, elapsed, rate):
+    # Units of 1/1000 bit. Bound the catch-up after a descheduled vCPU
+    # without changing the offered packet count or the absolute deadline.
+    # The extra 10% is only available to repay accumulated lag.
+    return min(32 * BITS * 1000, credit + elapsed * rate * 11 // 10)
+
+
+def transmit(state, sockets, tag, rate, seconds, count):
     payload = dns(tag, False)
-    send = sock.send
+    send = [s.send for s in sockets]
+    mask = len(send)-1
+    paced = os.environ.get("GFW_SOURCE_PACED") == "1"
+    if paced:
+        # Only the pacing thread, after fork. Watchdog and receiver keep
+        # their original kernel timer slack. No scheduler priority change.
+        libc = ctypes.CDLL(None, use_errno=True)
+        old_slack = libc.prctl(30, 0, 0, 0, 0)  # PR_GET_TIMERSLACK
+        require(old_slack > 0 and libc.prctl(29, min(old_slack, 5000), 0, 0, 0) == 0,
+                "timer_slack")
+        slack = libc.prctl(30, 0, 0, 0, 0)
+        require(slack == min(old_slack, 5000), "timer_slack_readback")
     start = state.start = clock()
     # Allow one scheduling stall at the very end. Keep the packet limit
     # fixed and include the actual overrun in the reported sending rate.
     deadline = start + seconds * NS + NS // 100
     sent = waits = 0
+    last, credit, limited, max_gap = start, 32 * BITS * 1000, 0, 0
     try:
         while sent < count and not state.stop:
             now = clock()
@@ -234,8 +265,18 @@ def transmit(state, sock, tag, rate, seconds, count):
                 state.stop = 1
                 break
             due = min(count, sent + 8, 1 + (now - start) * rate // (BITS * 1000))
+            if paced:
+                max_gap = max(max_gap, now-last)
+                credit = pacing_credit(credit, now-last, rate)
+                last = now
+                cap = sent + credit // (BITS * 1000)
+                if cap < due:
+                    limited += 1
+                    due = cap
             if due <= sent:
                 delay = start + sent * BITS * 1000 // rate - now
+                if paced:
+                    delay = max(delay, (BITS * 1000-credit) * 10 // (11*rate))
                 if delay > 90_000:
                     time.sleep((delay - 40_000) / NS)
                 elif delay > 7_000:
@@ -246,19 +287,26 @@ def transmit(state, sock, tag, rate, seconds, count):
             while sent < due and not state.stop:
                 stamp(payload, sent)
                 try:
-                    accepted = send(payload)
+                    lane = (sent >> 4) & mask
+                    accepted = send[lane](payload)
                 except BlockingIOError:
                     # The kernel has accepted no bytes. Re-check the guard
                     # and the hard deadline before offering this ID again.
                     waits += 1
-                    select.select([], [sock], [], 0.001)
+                    select.select([], [sockets[lane]], [], 0.001)
                     break
                 require(accepted == SIZE, "short_send")
                 sent += 1
+                if paced:
+                    credit -= BITS * 1000
     finally:
         state.sent = sent
         state.finish = clock()
-        print(f"socket_waits={waits} sndbuf={sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)}",
+        if paced:
+            require(libc.prctl(29, old_slack, 0, 0, 0) == 0, "timer_slack_restore")
+            print(f"pacing slack_ns={slack} old_ns={old_slack} limited={limited} max_gap_us={max_gap//1000}",
+                  flush=True)
+        print(f"socket_waits={waits} sndbuf={sockets[0].getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)}",
               flush=True)
 
 
@@ -272,7 +320,7 @@ def report_windows(state, duration_ns):
               f" unique={unique} window_mbps={unique * BITS * 1000 / width:.3f}", flush=True)
 
 
-def run(sock, baseline, tag, rate, seconds):
+def run(sockets, baseline, tag, rate, seconds):
     count = rate * seconds * 1_000_000 // BITS
     require((rate, seconds) in PROFILES and count <= FLOWS * 65536, "unsupported_profile")
     state = State.from_buffer(mmap.mmap(-1, ctypes.sizeof(State)))
@@ -286,7 +334,7 @@ def run(sock, baseline, tag, rate, seconds):
         signal.signal(sig, stop)
     signal.alarm(seconds + 68)
     try:
-        for target, args in ((watch, (baseline,)), (receive, (sock, tag, count))):
+        for target, args in ((watch, (baseline,)), (receive, (sockets, tag, count))):
             pid = os.fork()
             if not pid:
                 try:
@@ -307,7 +355,7 @@ def run(sock, baseline, tag, rate, seconds):
             require(not state.stop and clock() < limit, "startup")
             time.sleep(0.001)
         try:
-            transmit(state, sock, tag, rate, seconds, count)
+            transmit(state, sockets, tag, rate, seconds, count)
         except (OSError, GuardError) as error:
             stop()
             print("guard=stop transmit", error, file=sys.stderr, flush=True)
@@ -330,7 +378,7 @@ def run(sock, baseline, tag, rate, seconds):
         rxrate = received * BITS * 1000 / duration
         report_windows(state, duration)
         print(f"target={rate} seconds={seconds} tag={tag.decode('ascii')} planned={count} sent={state.sent} received={received}"
-              f" missing={missing} dup={state.duplicates} invalid={state.invalid} extra={state.unexpected}"
+              f" outer_flows={len(sockets)} missing={missing} dup={state.duplicates} invalid={state.invalid} extra={state.unexpected}"
               f" send_ms={elapsed/1e6:.3f} total_ms={duration/1e6:.3f} ip_mbps={txrate:.3f}"
               f" tx_mbps={txrate:.3f}"
               f" live_replies={state.live} live_mbps={state.live * BITS * 1000 / elapsed:.3f}"
@@ -358,21 +406,27 @@ def main(args):
         require((rate, seconds) in PROFILES, "unsupported_profile")
         tag = sys.stdin.buffer.readline(10).removesuffix(b"\n")
         require(re.fullmatch(rb"[0-9a-f]{8}", tag), "expected_8_lowercase_hex_chars")
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.bind(LOCAL)
+    lanes = os.environ.get("GFW_OUTER_FLOWS", "1")
+    require(lanes in ("1", "4"), "outer_flows")
+    with ExitStack() as stack:
+        sockets = []
+        for lane in range(int(lanes)):
+            sock = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            sock.bind((LOCAL[0], LOCAL[1]+lane))
+            sockets.append(sock)
         baseline = guard(access=True)
         if preflight:
             return
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
-        # With one flow on one virtio queue, 8 MiB can fill the qdisc
-        # before this socket ever sees EAGAIN. Keep management headroom.
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 256 << 10)
-        sock.setsockopt(socket.IPPROTO_IP, getattr(socket, "IP_MTU_DISCOVER", 10), 2)
-        sock.connect(LAB)
-        sock.setblocking(False)
+        for sock in sockets:
+            # Keep the aggregate budget independent of the number of tuples.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, (4 << 20)//len(sockets))
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, (256 << 10)//len(sockets))
+            sock.setsockopt(socket.IPPROTO_IP, getattr(socket, "IP_MTU_DISCOVER", 10), 2)
+            sock.connect(LAB)
+            sock.setblocking(False)
         first = qdisc()
         try:
-            run(sock, baseline, tag, rate, seconds)
+            run(sockets, baseline, tag, rate, seconds)
         finally:
             last = qdisc()
             delta = [n-m for m, n in zip(first, last)]

@@ -62,7 +62,10 @@ func dnsLiteral(line string) (uint32, []byte) {
 			}
 			if k == "content" {
 				content = v[1 : len(v)-1]
-				if !seen["dns.query"] || len(content) > 254 || strings.ContainsAny(content, "|\x00\r\n") {
+				// Neither adjacent label separators nor a wire label
+				// containing a period are representable by gfw_dns_name.
+				if !seen["dns.query"] || len(content) > 254 || strings.ContainsAny(content, "|\x00\r\n") ||
+					strings.Contains(content, "..") {
 					return 0, nil
 				}
 			}

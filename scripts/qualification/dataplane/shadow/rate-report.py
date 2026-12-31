@@ -73,6 +73,13 @@ def kernel_evidence(block, rate):
         raise ValueError(f"{rate} во время проверки выросли счётчики потерь или ошибок хоста")
     print(f"Linux {rate} потери softnet, ошибки UDP и eth1 не выросли, "
           f"исчерпаний бюджета softnet по хосту {sum(groups[2].values())}.")
+    if any(re.fullmatch(r"(rx|tx)\d+", name) for name in data):
+        for direction in ("rx", "tx"):
+            queues = {k: int(v) for k, v in data.items() if re.fullmatch(direction+r"\d+", k)}
+            if not queues or min(queues.values()) < 0 or not sum(queues.values()):
+                raise ValueError(f"{rate} нет статистики очередей {direction}")
+            busy = max(queues, key=queues.get)
+            print(f"eth1 {rate} {busy} обслужила {queues[busy]} из {sum(queues.values())} пакетов.")
     return data
 
 
@@ -96,6 +103,10 @@ def source_evidence(source, stages):
             raise ValueError(f"{rate} другая метка внешней серии")
         f = {k: number(v) for k, v in raw.items()}
         planned = p["planned"]
+        if "outer_flows" in f or "outer_flows" in p:
+            if f.get("outer_flows") not in (1, 4) or p.get("outer_flows") != f["outer_flows"]:
+                raise ValueError(f"{rate} не совпало число внешних потоков UDP")
+            print(f"{rate} внешних потоков UDP {f['outer_flows']}.")
         if (f["target"] != p["mbps"] or f["seconds"] != p["seconds"]
                 or not f["planned"] == f["sent"] == f["received"] == p["relay_tx"] == planned
                 or any(f[k] for k in ("missing", "dup", "invalid", "extra", "stopped"))
@@ -157,6 +168,35 @@ def source_evidence(source, stages):
               f"ответы в окне {f['live_mbps']}, с ожиданием {f['rx_mbps']} Мбит/с.")
 
 
+def audit_interval(samples, controls=0):
+    """Longest continuous interval with new VPP rows on every poll.
+
+    Compare cumulative counters on the same collector clock. Exclude
+    idle repeats and final catch-up from the estimated confirmation rate.
+    """
+    start = prev = longest = None
+    for row in samples:
+        cur = row["audit"]
+        if not cur or cur.get("drained") or "rows" not in cur or cur["rows"] < controls:
+            start = prev = None
+            continue
+        if not 0 <= cur["confirmed"] <= cur["rows"]:
+            raise ValueError("неверные счётчики подтверждения аудита")
+        if prev:
+            ms = cur["elapsed_ms"]-prev["elapsed_ms"]
+            if ms < 0 or cur["rows"] < prev["rows"] or cur["confirmed"] < prev["confirmed"]:
+                raise ValueError("сброс счётчиков аудита")
+            if cur["rows"] == prev["rows"] or not 0 < ms <= 3000:
+                start = cur
+            elapsed = cur["elapsed_ms"]-start["elapsed_ms"]
+            if elapsed >= 5000 and (not longest or elapsed > longest[0]):
+                longest = elapsed, cur["rows"]-start["rows"], cur["confirmed"]-start["confirmed"]
+        else:
+            start = cur
+        prev = cur
+    return longest
+
+
 def telemetry(text, trials, returned, confirmed, native=False, remote=False):
     """RTT covers the isolated path. Never infer external TX from an ACK."""
     timing = re.findall(r"^RTT relay_dns .*$" if remote else r"^RTT local_dns .*$", text, re.M)
@@ -202,6 +242,14 @@ def telemetry(text, trials, returned, confirmed, native=False, remote=False):
                 stats.append((proc["cpu_pct"], proc["rss_kib"]))
     if not last or not last["drained"] or last["confirmed"] != confirmed:
         raise ValueError("отсутствует финальное подтверждение очереди")
+    if native:
+        # Native ACL, deny and HTTP controls all run before the DNS load.
+        interval = audit_interval(samples, confirmed-2*sum(count for _, count in trials))
+        if interval:
+            elapsed, arrived, acked = interval
+            print(f"Аудит за {elapsed/1000:.2f} с непрерывного поступления по выборке. "
+                  f"VPP {arrived*1000/elapsed:.0f} строк/с, подтверждено {acked*1000/elapsed:.0f} строк/с, "
+                  f"изменение очереди {arrived-acked:+d} строк.")
     for side, seen in state:
         port = samples[-1]["credits"][side]
         if port["blocked"] != 1 or port["rx"] != int(seen)+1:
@@ -441,6 +489,19 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
                   and "GFW TX owner=" in text
                   and len(tags) == len(lines) and all("relay_errors" in p for p in tags.values()),
                   "нет подтверждения внешнего режима")
+            if any("relay_spread" in p for p in tags.values()):
+                modes = {p.get("relay_spread") for p in tags.values()}
+                check(modes in ({0}, {1}, {2}), "сменился режим привязки ядер ретранслятора")
+                placement = ("relay=1 reader=5 responder=7" if 2 in modes else
+                             "relay=1,4,5 reader=4,5,6 responder=4,5,7" if 1 in modes else
+                             "relay=1 reader=6 responder=7")
+                if 2 in modes:
+                    check("GFW scheduler WAL=4,7 ClickHouse_sender=4,7" in text.splitlines()
+                          and all(p["rx_cpu"] == 5 for p in tags.values()),
+                          "CPU 6 не освобождён от потоков ретранслятора и WAL")
+                check(re.findall(r"^Placement external=1 (.*) collector=.+$", text, re.M) == [placement],
+                      "не совпала привязка ядер ретранслятора")
+                print("Привязка потоков Linux", placement)
             source_evidence(source, tags)
         elif source is not None:
             raise ValueError("протокол внешней ВМ не относится к этой серии")
@@ -460,6 +521,8 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
                       and states >= 3, "расхождение состава индекса")
                 queries = totals["q"][0]
                 files, objects = (3, 4) if captured else (1, 1)
+                check(re.findall(r"^GFW DNS shadow .*", text, re.M) ==
+                      ["GFW DNS shadow hits=4 multiple=2"], "не совпало число одновременных сигнатур DNS")
                 check(re.findall(r"^GFW IOC .*", text, re.M) == [
                     f"GFW IOC dns={queries+2} candidates=2 sid=4000000101 domains=2 ip=1 files={files} objects={objects} incomplete=0 invalid=0"],
                     "не совпало покрытие DNS, IOC или проверка файла")

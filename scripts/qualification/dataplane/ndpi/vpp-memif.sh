@@ -72,6 +72,7 @@ if [[ ${GFW_LAB_SHARE:-0} == local ]];then
 elif [[ ${GFW_LAB_SHARE:-0} == 1 ]];then
  [[ ${GFW_LAB_REMOTE:-0} == 1 && $tx == 2 ]]
  collector=1,6,7
+ if [[ ${GFW_LAB_RELAY_SPREAD:-0} == irq6 ]];then collector=1,4,7;fi
  procs=3
  export GFW_IPS_SHARED_CPUS=4,5,6,7
 fi
@@ -99,7 +100,11 @@ if [[ $native == 1 ]];then
  fi
 fi
 if [[ ${GFW_LAB_REMOTE:-0} == 1 ]];then
- if [[ $native == 1 ]];then
+ if [[ ${GFW_LAB_RELAY_SPREAD:-0} == irq6 ]];then
+   echo "Placement external=1 relay=1 reader=5 responder=7 collector=$collector"
+ elif [[ ${GFW_LAB_RELAY_SPREAD:-0} == 1 ]];then
+   echo "Placement external=1 relay=1,4,5 reader=4,5,6 responder=4,5,7 collector=$collector"
+ elif [[ $native == 1 ]];then
    echo "Placement external=1 relay=1 reader=6 responder=7 collector=$collector"
  else
    echo "Placement external=1 relay=1 reader=2 responder=3 collector=$collector"
@@ -162,12 +167,13 @@ while read -r -a args;do
      fi
      ctl gfw shadow-load | grep -Fx "GFW native DNS UDP enforcement rules 2 sha256 $(sha256sum policy-shadow | cut -d' ' -f1)"
      if [[ ${GFW_LAB_INDEX:-0} == 1 ]];then
-       # A known SID and three synthetic feed hits. The full ET snapshot
+       # Two overlapping SIDs and three synthetic feed hits. The full ET snapshot
        # stays local and is parsed only for observation in the VPP process.
        (
         umask 077;set -C
         {
           echo 'alert dns $HOME_NET any -> any any (msg:"GFW DNS control"; dns.query; bsize:13; content:"AUDIT.example"; nocase; sid:4000000101; rev:1;)'
+          echo 'alert dns $HOME_NET any -> any any (msg:"GFW overlapping control"; dns.query; dotprefix; content:".audit.example"; startswith; endswith; nocase; sid:4000000105; rev:1;)'
           gzip -dc /lab/all.rules.gz
         } | /lab/linux-compiler --dns-shadow 192.0.2.0/24 >policy-dns
         /lab/linux-compiler --expressions >policy-rx <<'RX'
@@ -211,7 +217,7 @@ if [[ $audit_test == TestNativeWAL ]];then
    # Change only the test process in this PID namespace. Never move a
    # packet worker or change IRQ affinity on the management interface.
    [[ $tx_worker != off && $GFW_LAB_REMOTE == 1 && $GFW_LAB_SHARE == 1 ]]
-   python3 -IB - "$vpp" <<'PY'
+   python3 -IB - "$vpp" "${GFW_LAB_RELAY_SPREAD:-0}" <<'PY'
 import os
 from pathlib import Path
 import sys
@@ -232,11 +238,14 @@ for path, name in active:
     own = expected[name]
     if os.sched_getaffinity(tid) != {own} or (path / "comm").read_text().strip() != name:
         raise SystemExit("unexpected WAL placement")
-    allowed = {4, 5, own}
+    allowed = {4, 7} if sys.argv[2] == "irq6" else {4, 5, own}
     os.sched_setaffinity(tid, allowed)
     if os.sched_getaffinity(tid) != allowed:
         raise SystemExit("WAL placement failed")
-print("GFW scheduler WAL=4,5,6 ClickHouse_sender=4,5,7")
+if sys.argv[2] == "irq6":
+    print("GFW scheduler WAL=4,7 ClickHouse_sender=4,7")
+else:
+    print("GFW scheduler WAL=4,5,6 ClickHouse_sender=4,5,7")
 PY
  else
    echo 'GFW scheduler WAL=6 ClickHouse_sender=7'
@@ -437,6 +446,7 @@ if [[ $native == 1 ]];then
      entries=5;files=3;objects=4;chunks=2;bytes=200704
    fi
    grep -Eq "^GFW MPM literals=2 dns_shadow=[1-9][0-9]{4,} unsupported=[0-9]+ states=[0-9]+ ioc=$entries fallbacks=0$" index-stats
+   grep -Fxq 'GFW DNS shadow hits=4 multiple=2' index-stats
    grep -Eq "^GFW IOC dns=[0-9]+ candidates=2 sid=4000000101 domains=2 ip=1 files=$files objects=$objects incomplete=0 invalid=0$" index-stats
    grep -Eq "^GFW HTTP completed=$objects chunked=$chunks bytes=$bytes reordered=[0-9]+ repeated=[0-9]+ conflicts=0 pending=0$" index-stats
  fi

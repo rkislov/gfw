@@ -49,10 +49,32 @@ fail:
   return 0;
 }
 
+// One scratch area per reader, indexed in policy order. Clear only the
+// summary on a new question. A repeated literal must not fire a SID twice.
+typedef struct {
+  uint64_t used[GFW_MP_MAX_IDS/4096], words[GFW_MP_MAX_IDS/64];
+  unsigned count;
+} gfw_dns_hits;
+
+static inline void gfw_dns_record(gfw_dns_hits *h,uint32_t id)
+{
+  unsigned word=id/64;
+  uint64_t used=UINT64_C(1)<<(word%64), bit=UINT64_C(1)<<(id%64);
+  if (!(h->used[word/64]&used)) {
+    h->used[word/64]|=used;
+    h->words[word]=0;
+  }
+  if (!(h->words[word]&bit)) {
+    h->words[word]|=bit;
+    h->count++;
+  }
+}
+
 typedef struct {
   const gfw_dns_index *db;
   unsigned bytes;
   uint32_t first;
+  gfw_dns_hits *hits;
 } gfw_dns_result;
 
 static inline void gfw_dns_found(void *arg,uint32_t id,uint64_t end)
@@ -64,17 +86,29 @@ static inline void gfw_dns_found(void *arg,uint32_t id,uint64_t end)
       ((r->flags&4) && end!=offset+r->length) ||
       ((r->flags&8) && end!=s->bytes)) return;
   if (s->first>id) s->first=id;
+  if (s->hits) gfw_dns_record(s->hits,id);
 }
 
 // A leading dot is synthetic. Non-dotprefix rules may not consume it.
 static inline uint32_t
-gfw_dns_candidate(const gfw_dns_index *d,const uint8_t *src,const uint8_t *name,unsigned len)
+gfw_dns_match(const gfw_dns_index *d,const uint8_t *src,const uint8_t *name,unsigned len,
+              gfw_dns_hits *hits)
 {
+  if (hits) {
+    hits->count=0;
+    memset(hits->used,0,sizeof hits->used);
+  }
   if (!d->rules || !len || len>254 || (gfw_shadow_u32(src)&d->mask)!=d->home) return 0;
-  gfw_dns_result r={d,len,UINT32_MAX};
+  gfw_dns_result r={d,len,UINT32_MAX,hits};
   gfw_mp_stream st={0};
   gfw_mp_scan(&d->mp,&st,name,len,gfw_dns_found,&r);
   return r.first==UINT32_MAX ? 0:d->rules[r.first].sid;
+}
+
+static inline uint32_t
+gfw_dns_candidate(const gfw_dns_index *d,const uint8_t *src,const uint8_t *name,unsigned len)
+{
+  return gfw_dns_match(d,src,name,len,NULL);
 }
 
 // Caller already validated DNS framing with gfw_dns_parse. A period

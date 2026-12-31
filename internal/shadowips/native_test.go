@@ -21,6 +21,7 @@ func TestDNSCandidates(t *testing.T) {
 		{"alert", "drop"}, {"dns ", "udp "}, {"$HOME_NET", "any"}, {"sid:100", "sid:0"},
 		{"sid:100", "sid:100; sid:101"}, {"sid:100", "sid:4294967296"},
 		{"content:", "content:!"}, {".example", "ex|2e|ample"}, {".example", "a\\b"},
+		{".example", "..example"},
 		{"nocase;", "pcre:\"/example/\";"}, {"nocase;", "distance:0;"}, {"nocase;", "bsize:7;"},
 		{"nocase;", "content:\"2\";"}, {"nocase;", "nocase:1;"}, {"dns.query;", ""},
 	}
