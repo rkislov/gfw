@@ -128,7 +128,11 @@ func TestDirectAudit(t *testing.T) {
 		t.Errorf("direct collector count mismatch")
 	}
 	t.Logf("direct drained elapsed_ms=%d confirmed=%d peak_ram_rows=%d", time.Since(start).Milliseconds(), col.ConfirmedRows(), q.Peak)
-	verifyDirectRows(t, ctx, d, st)
+	// Keep the two-minute drain deadline strict. A large read-only
+	// reconciliation may take longer than the drain itself.
+	verifyCtx, end := context.WithTimeout(t.Context(), 25*time.Minute)
+	defer end()
+	verifyDirectRows(t, verifyCtx, d, st)
 }
 
 func verifyDirectRows(t *testing.T, ctx context.Context, d traffic.Destination, st traffic.Status) {
@@ -251,6 +255,7 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 	defer body.Close()
 	rows := bufio.NewScanner(body)
 	var total, unexpected, state, icmp uint64
+	var shadow [2][2]uint64 // WAN/LAN by UDP (checked) and TCP (skipped)
 	var sample string
 	for rows.Scan() {
 		line := rows.Text()
@@ -278,6 +283,19 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 				icmp += n
 			}
 		}
+		if os.Getenv("GFW_LAB_SHADOW") == "1" && ok {
+			cols := strings.Split(key, "\t")
+			if cols[7] == "egress" {
+				side, proto := 0, 0
+				if cols[1] == "lan" {
+					side = 1
+				}
+				if cols[4] == "6" {
+					proto = 1
+				}
+				shadow[side][proto] += n
+			}
+		}
 		delete(expected, key)
 		total += n
 	}
@@ -292,6 +310,19 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 	}
 	if total != st.Audit.RingRows {
 		t.Fatalf("direct grouped rows=%d want=%d", total, st.Audit.RingRows)
+	}
+	if os.Getenv("GFW_LAB_SHADOW") == "1" {
+		stats, err := os.ReadFile("/run/gfw-fast/shadow-stats")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, side := range []string{"wan", "lan"} {
+			want := fmt.Sprintf("GFW shadow %s checked %d skipped %d would-drop 1", side, shadow[i][0], shadow[i][1])
+			if !strings.Contains(string(stats), "\n"+want+"\n") {
+				t.Fatalf("direct shadow mismatch against ClickHouse, want %s", want)
+			}
+			t.Log("direct shadow matched", want)
+		}
 	}
 }
 

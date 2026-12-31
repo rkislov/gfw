@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include "gfw_shadow_dns.h"
 
 enum {
   GFW_SHADOW_MAX = 64, GFW_SHADOW_BYTES = 8 + GFW_SHADOW_MAX * 80,
@@ -25,8 +26,19 @@ typedef struct {
 } gfw_shadow_policy;
 
 typedef struct __attribute__((aligned(64))) {
-  uint64_t checked, skipped, would_drop, hits[GFW_SHADOW_MAX];
+  uint64_t checked, skipped, would_drop, fallbacks, hits[GFW_SHADOW_MAX];
 } gfw_shadow_stats;
+
+typedef int (*gfw_shadow_prefilter) (void *, unsigned, const uint8_t *, size_t, uint64_t *);
+
+// Optional, explicitly bounded qualification trace. The test corpus assigns a
+// unique IPv4 ID within a run. Record saturation, never overwrite a result.
+enum { GFW_SHADOW_SAMPLES = 128 };
+typedef struct __attribute__((aligned(64))) {
+  unsigned used;
+  uint64_t overflow;
+  struct { uint64_t mask; uint16_t id; uint8_t side, dns; } events[GFW_SHADOW_SAMPLES];
+} gfw_shadow_log;
 
 static inline uint16_t
 gfw_shadow_u16 (const uint8_t *p)
@@ -106,8 +118,9 @@ gfw_shadow_contains (const uint8_t *data, size_t n, const gfw_shadow_rule *r)
 // n is the contiguous extent from the IP header. Count an unsupported or
 // incomplete packet separately, never as a successful negative comparison.
 static inline uint64_t
-gfw_shadow_observe (const gfw_shadow_policy *policy, gfw_shadow_stats *stats,
-                    const uint8_t *ip, size_t n)
+gfw_shadow_scan (const gfw_shadow_policy *policy, gfw_shadow_stats *stats,
+                 const uint8_t *ip, size_t n, unsigned worker, unsigned side,
+                 gfw_shadow_prefilter prefilter, void *db, gfw_shadow_log *log)
 {
   if (!ip || n < 20 || (ip[0] >> 4) != 4 || ip[9] != 17 ||
       (ip[6] & 0xbf) || ip[7]) goto skip;
@@ -116,9 +129,17 @@ gfw_shadow_observe (const gfw_shadow_policy *policy, gfw_shadow_stats *stats,
   const uint8_t *udp = ip + off;
   if (gfw_shadow_u16 (udp+4) != len - off) goto skip;
   uint16_t src = gfw_shadow_u16 (udp), dst = gfw_shadow_u16 (udp+2);
-  uint64_t hits = 0;
+  uint64_t hits = 0, candidates = UINT64_MAX;
   stats->checked++;
-  for (unsigned i = 0; i < policy->count; i++) {
+  if (prefilter && !prefilter (db, worker, udp+8, len - off - 8, &candidates)) {
+    // A runtime error cannot turn a matching packet into a false negative.
+    candidates = UINT64_MAX;
+    stats->fallbacks++;
+  }
+  if (policy->count < 64) candidates &= (UINT64_C(1) << policy->count) - 1;
+  while (candidates) {
+    unsigned i = (unsigned) __builtin_ctzll (candidates);
+    candidates &= candidates - 1;
     const gfw_shadow_rule *r = &policy->rules[i];
     if ((r->src && r->src != src) || (r->dst && r->dst != dst)) continue;
     if (gfw_shadow_contains (udp+8, len - off - 8, r)) {
@@ -127,10 +148,25 @@ gfw_shadow_observe (const gfw_shadow_policy *policy, gfw_shadow_stats *stats,
     }
   }
   if (hits & policy->drops) stats->would_drop++;
+  if (log) {
+    if (log->used < GFW_SHADOW_SAMPLES) {
+      log->events[log->used].id = gfw_shadow_u16 (ip+4);
+      log->events[log->used].mask = hits;
+      log->events[log->used].dns = (uint8_t) gfw_shadow_dns (udp+8, len-off-8, src, dst);
+      log->events[log->used++].side = (uint8_t) side;
+    } else log->overflow++;
+  }
   return hits;
 skip:
   stats->skipped++;
   return 0;
+}
+
+static inline uint64_t
+gfw_shadow_observe (const gfw_shadow_policy *policy, gfw_shadow_stats *stats,
+                    const uint8_t *ip, size_t n)
+{
+  return gfw_shadow_scan (policy, stats, ip, n, 0, 0, NULL, NULL, NULL);
 }
 
 #endif

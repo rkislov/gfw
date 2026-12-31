@@ -2,6 +2,7 @@ package dataplane
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +11,34 @@ import (
 
 	"github.com/rkislov/gfw/internal/shadowips"
 )
+
+func TestVPPShadowEngines(t *testing.T) {
+	cc, err := exec.LookPath("cc")
+	if err != nil {
+		t.Skip("requires a C11 compiler")
+	}
+	for _, name := range []string{"dns-test", "hs-test"} {
+		t.Run(name, func(t *testing.T) {
+			bin := filepath.Join(t.TempDir(), name)
+			src := filepath.Join("../../scripts/qualification/dataplane/shadow", name+".c")
+			build := exec.CommandContext(t.Context(), cc, "-std=c11", "-Wall", "-Wextra", "-Werror",
+				"-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-O1",
+				"-I../../deploy/vpp", src, "-o", bin, "-ldl")
+			if out, err := build.CombinedOutput(); err != nil {
+				t.Fatalf("compile %s: %v\n%s", name, err, out)
+			}
+			out, err := exec.CommandContext(t.Context(), bin).CombinedOutput()
+			var status *exec.ExitError
+			if name == "hs-test" && errors.As(err, &status) && status.ExitCode() == 77 &&
+				bytes.Contains(out, []byte("fallback=ok")) {
+				t.Skipf("scalar fallback passed, Hyperscan unavailable: %s", out)
+			}
+			if err != nil {
+				t.Fatalf("%s: %v\n%s", name, err, out)
+			}
+		})
+	}
+}
 
 // Exercise the actual Go-to-C wire contract and the VPP packet matcher
 // without linking VPP or opening any sockets.
@@ -226,6 +255,16 @@ int main(void)
     assert(gfw_shadow_decode(&policy,image,IMAGE) && policy.drops==HIGH);
     expect(&stats,ip,n,UINT64_MAX,0);
     assert(stats.would_drop==1);
+    gfw_shadow_log log={0};
+    for (unsigned i=0; i<GFW_SHADOW_SAMPLES+5; i++) {
+        ip[5]=(uint8_t)i;
+        assert(gfw_shadow_scan(&policy,&stats,ip,n,0,1,NULL,NULL,&log)==UINT64_MAX);
+    }
+    assert(log.used==GFW_SHADOW_SAMPLES && log.overflow==5);
+    for (unsigned i=0; i<log.used; i++) {
+        assert(log.events[i].id==i && log.events[i].side==1);
+        assert(log.events[i].mask==UINT64_MAX && log.events[i].dns==0);
+    }
     return 0;
 }
 `

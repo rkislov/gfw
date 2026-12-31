@@ -4,6 +4,23 @@
 set -euo pipefail
 stage=${1:?usage: run-memif.sh /path/to/lab [rates]}
 rates=${2:-100:60}
+# A one-hour local run needs room for engine startup, draining and the
+# full ClickHouse scan. The external relay keeps its separate short limit.
+timeout_seconds=900
+if [[ ${GFW_LAB_REMOTE:-0} == 0 ]];then
+  read -ra stages <<< "$rates"
+  [[ ${#stages[@]} -gt 0 && $rates != *$'\n'* ]]
+  window=0
+  for pair in "${stages[@]}"; do
+    [[ $pair =~ ^([1-9][0-9]{0,4}):([1-9][0-9]{0,3})$ ]]
+    ((BASH_REMATCH[1] <= 10000 && BASH_REMATCH[2] <= 3600))
+    window=$((window + BASH_REMATCH[2] + 70))
+  done
+  ((window <= 4800))
+  if ((window > 300)); then timeout_seconds=$((window + 2100)); fi
+fi
+[[ ${GFW_LAB_SHADOW:-0} == 0 || ${GFW_LAB_SHADOW:-0} == 1 ]]
+if [[ ${GFW_LAB_SHADOW:-0} == 1 ]]; then test -x "$stage/linux-compiler"; fi
 [[ $EUID == 0 && $stage == /* && $stage != / && $stage != *:* ]]
 for f in audit.test suricata memif.so ring.so gfw_audit_plugin.so vpp-memif.sh rate.c direct.py memif.yaml all.rules.gz;do
  [[ -s "$stage/$f" ]] || { echo "Missing $stage/$f" >&2;exit 1; }
@@ -45,8 +62,14 @@ sql "SELECT 1" >/dev/null
 rc=0
 lab_name=()
 if [[ ${GFW_LAB_REMOTE:-0} == 1 ]];then lab_name=(--name gfw-hp25);fi
-timeout 15m podman run --rm --pull=never "${lab_name[@]}" --cidfile "$run_dir/engine" --network "container:$db" "${hp_args[@]}" \
- --cpuset-cpus=1-7 --memory=7g --ulimit nofile=65536:65536 --ulimit memlock=1073741824:1073741824 \
+memlock=$((1024*1024*1024))
+if [[ ${GFW_LAB_BURST:-0} == 1 ]];then
+ # Both MAP_LOCKED RX rings (917504 frames × 2048 bytes each) and
+ # normal allocations must fit even without CAP_IPC_LOCK.
+ memlock=$((memlock + 2*917504*2048))
+fi
+timeout "$timeout_seconds" podman run --rm --pull=never "${lab_name[@]}" --cidfile "$run_dir/engine" --network "container:$db" "${hp_args[@]}" \
+ --cpuset-cpus=1-7 --memory=7g --ulimit nofile=65536:65536 --ulimit "memlock=$memlock:$memlock" \
  --security-opt apparmor=unconfined --tmpfs /run/netns:rw,mode=755 \
  --cap-add=NET_ADMIN --cap-add=SYS_ADMIN --cap-add=NET_RAW \
  -e GFW_AUDIT_LAB=isolated -e GFW_DIRECT_LAB=1 -e GFW_AUDIT_ASYNC=1 -e GFW_PACKET_WAL=segments \
@@ -54,7 +77,7 @@ timeout 15m podman run --rm --pull=never "${lab_name[@]}" --cidfile "$run_dir/en
  -e GFW_LAB_SHARE="${GFW_LAB_SHARE:-0}" \
  -e GFW_IPS_QUEUES=2 -e GFW_RATE_MAPS=1 -v "$stage/suricata:/usr/bin/suricata:ro" \
  -e GFW_LAB_BURST="${GFW_LAB_BURST:-0}" -e GFW_LAB_TX_CPU="${GFW_LAB_TX_CPU:-2}" \
- -e GFW_LAB_REMOTE="${GFW_LAB_REMOTE:-0}" \
+ -e GFW_LAB_REMOTE="${GFW_LAB_REMOTE:-0}" -e GFW_LAB_SHADOW="${GFW_LAB_SHADOW:-0}" \
  -e ET_OPEN=1 -e RATES="$rates" -v "$stage:/lab:ro" --entrypoint /bin/bash \
  localhost/gfw-vpp:202nft /lab/vpp-memif.sh || rc=$?
 if [[ $(sql 'EXISTS TABLE gfw_traffic_v1') == 1 ]]; then

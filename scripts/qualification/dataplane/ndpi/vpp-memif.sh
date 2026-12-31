@@ -88,7 +88,18 @@ while read -r -a args;do
 done <policy-prepare
 ctl set ip neighbor memif2/1 192.0.2.2 02:00:00:00:01:02 static
 for h in 2 3;do ctl set ip neighbor host-wanp "198.51.100.$h" 02:00:00:00:02:02 static;done
-while read -r -a args;do ctl "${args[@]}";done <policy-inspect
+cat >/tmp/inline.rules <<'RULES'
+drop udp any any -> any 9002 (msg:"GFW marker"; content:"audit-deny"; sid:1002001; rev:1;)
+drop udp any 9003 -> any any (msg:"GFW return"; content:"return-deny"; sid:1002002; rev:1;)
+RULES
+while read -r -a args;do
+ if [[ ${GFW_LAB_SHADOW:-0} == 1 && ${args[0]} == gfw && ${args[1]} == wal-async ]];then
+   (umask 077; set -C; /lab/linux-compiler </tmp/inline.rules >policy-shadow)
+   ctl gfw shadow-load hs
+   ctl show gfw shadow-log |grep -Fx "GFW shadow hs capture 0 overflow 0 fallbacks 0 sha256 $(sha256sum policy-shadow | cut -d' ' -f1)"
+ fi
+ ctl "${args[@]}"
+done <policy-inspect
 ctl show gfw audit | grep -Fx 'GFW audit wan 10005 lan 4'
 ctl show gfw audit return-only | grep -Fx 'GFW return lan'
 ctl show gfw wal | grep -Fx 'GFW WAL async'
@@ -96,10 +107,6 @@ capacity=32768
 if [[ ${GFW_LAB_BURST:-0} == 1 ]];then capacity=524288;fi
 ctl show gfw wal stats | grep -F " capacity $capacity "
 ctl show nat44 interfaces
-cat >/tmp/inline.rules <<'RULES'
-drop udp any any -> any 9002 (msg:"GFW marker"; content:"audit-deny"; sid:1002001; rev:1;)
-drop udp any 9003 -> any any (msg:"GFW return"; content:"return-deny"; sid:1002002; rev:1;)
-RULES
 if [[ ${ET_OPEN:-} == 1 ]];then gzip -dc /lab/all.rules.gz >>/tmp/inline.rules;fi
 expected=$(grep -Ec '^(alert|drop) ' /tmp/inline.rules)
 if [[ ${ET_OPEN:-} == 1 ]];then ((expected > 2));fi
@@ -218,6 +225,15 @@ if [[ -n ${RATES:-} && $result == 0 ]];then
  fi
 fi
 sleep 2
+if [[ ${GFW_LAB_SHADOW:-0} == 1 ]];then
+ for dev in lanp wanp;do
+   echo "Linux veth $dev"
+   ip -s link show dev "$dev"
+ done
+ if [[ -r /sys/fs/cgroup/memory.peak ]];then
+   echo "Engine container peak bytes $(</sys/fs/cgroup/memory.peak)"
+ fi
+fi
 ctl show interface | tee interfaces
 for n in 0 1;do
  ctl show hardware-interfaces "memif$((n+1))/$n" | tee "rings$n" | grep -E 'ring [0-9]+|packets sent:|packets received:|no tx slot:'
@@ -225,6 +241,10 @@ done
 du -h /tmp/ips/*|head -10
 ctl show gfw audit contention
 ctl show gfw l7 waits
+if [[ ${GFW_LAB_SHADOW:-0} == 1 ]];then
+ ctl show gfw shadow-log |grep -Fx "GFW shadow hs capture 0 overflow 0 fallbacks 0 sha256 $(sha256sum policy-shadow | cut -d' ' -f1)"
+ ctl show gfw shadow |tee shadow-stats
+fi
 ctl show gfw ips-credit | tee credit-stats
 cp ips.credits credit-snapshot
 ctl show errors|tail -26
@@ -251,11 +271,14 @@ fi
 awk '/direct rows=/ {for (i=1;i<=NF;i++) if ($i ~ /^wal=/) {
     split($i,f,"="); if(f[2]+0>peak) peak=f[2]+0
 }} END{printf "Collector sampled_peak_wal_rows=%d\n",peak}' /tmp/audit
-grep -E 'direct committed|direct reconciled|direct DNS|direct rate|direct unexpected|direct missing|mismatch' /tmp/audit | cut -c1-360 || result=1
+grep -E 'direct committed|direct reconciled|direct DNS|direct rate|direct shadow|direct unexpected|direct missing|mismatch' /tmp/audit | cut -c1-360 || result=1
+if [[ ${GFW_LAB_SHADOW:-0} == 1 ]];then
+ [[ $(grep -c 'direct shadow matched' /tmp/audit) == 2 ]] || result=1
+fi
 # Reject a run with missing IPS packets even if the VPP audit is complete.
 # VPP sees packets before the Suricata drop, in both directions.
 python3 -I - "$queues" <<'PY'
-import re, struct, sys
+import os, re, struct, sys
 from pathlib import Path
 def require(ok, message):
     if not ok:
@@ -280,6 +303,15 @@ for side, name in enumerate(('WAN','LAN')):
     returned = rings(1-side, 'slave-to-master','packets received')
     misses = rings(side, 'master-to-slave','no tx slot')
     print(f'IPS to {name} sent={sent} returned={returned} no_slot={misses}')
+    if os.getenv("GFW_LAB_SHADOW") == "1":
+        lines = Path('shadow-stats').read_text().splitlines()
+        observed = re.fullmatch(rf'GFW shadow {name.lower()} checked (\d+) skipped (\d+) would-drop 1',
+                                lines[1+side*3])
+        require(len(lines) == 7 and observed and sum(map(int,observed.groups())) == sum(sent),
+                f'shadow count to {name}')
+        for i, sid in enumerate((1002001, 1002002)):
+            require(lines[2+side*3+i] == f'GFW shadow {name.lower()} sid {sid} action drop hits {int(i==side)}',
+                    f'shadow SID {sid} to {name}')
     stats = ports[side].split()[2:]
     counters = dict(zip(stats[::2], map(int, stats[1::2])))
     if (counters['port'] != side or counters['issued'] != sum(sent) or

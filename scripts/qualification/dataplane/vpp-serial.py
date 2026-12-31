@@ -36,6 +36,9 @@ harness = r"""
 #define PREDICT_FALSE(x) (x)
 static gfw_shadow_policy shadow_policy;
 static gfw_shadow_stats shadow_stats[3][2];
+static gfw_shadow_log shadow_logs[3];
+static gfw_shadow_prefilter shadow_filter;
+static int shadow_hs, shadow_capture;
 #ifndef MSG_CMSG_CLOEXEC
 #define MSG_CMSG_CLOEXEC 0
 #endif
@@ -204,6 +207,7 @@ int main(void) {
   // The first UDP packet matches a shadow drop. L7 blocks the second.
   // The real IPS must still receive the first and only the first.
   shadow_policy.count=1;
+  shadow_capture=1;
   shadow_policy.drops=1;
   shadow_policy.rules[0]=(gfw_shadow_rule){.sid=7,.action=2,.size=1,.content={'x'}};
   ips_page=1;
@@ -216,6 +220,8 @@ int main(void) {
   assert(ips_gate[1].issued==1 && !ips_gate[0].issued && !ips_wrong_worker);
   assert(shadow_stats[2][1].checked==1 && shadow_stats[2][1].would_drop==1);
   assert(shadow_stats[2][1].hits[0]==1 && !shadow_stats[2][0].checked);
+  assert(shadow_logs[2].used==1 && shadow_logs[2].events[0].mask==1 &&
+         shadow_logs[2].events[0].side==1);
   puts("PASS VPP serial rollover, final state update, fresh handshake, stale ACK, reconnect failure");
 }
 """

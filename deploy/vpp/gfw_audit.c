@@ -26,6 +26,7 @@ static int l7_rule_exists (unsigned, const uint8_t *);
 #include <vnet/hash/hash.h>
 #include "gfw_memif.h"
 #include "gfw_shadow.h"
+#include "gfw_shadow_hs.h"
 
 static void
 gfw_memif_tx (void **frames, u32 *hashes, u32 count)
@@ -400,7 +401,8 @@ ips_input_loop (vlib_main_t *vm, u64 now)
   u64 *peer = &ips_returned[1-side].packets;
   if (packets != __atomic_load_n (peer, __ATOMIC_RELAXED))
     __atomic_store_n (peer, packets, __ATOMIC_RELEASE);
-  if (gate->issued == gate->completed && !gate->fault) return;
+  // Even an idle queue can lose its IPS worker. Check READY before the
+  // next input dispatch, not just when waiting for outstanding packets.
   const u64 *base = ips_page + side * GFW_IPS_STRIDE;
   u64 received = __atomic_load_n (&ips_returned[side].packets, __ATOMIC_ACQUIRE);
   if (gfw_ips_poll (gate, base, ips_queues, received)) {
@@ -437,7 +439,9 @@ ips_start (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
     if (__atomic_load_n (&ptr[GFW_IPS_READY + i], __ATOMIC_ACQUIRE) !=
           (i % GFW_IPS_STRIDE < count) ||
         __atomic_load_n (&ptr[i], __ATOMIC_ACQUIRE) ||
-        ptr[GFW_IPS_RETRY + i] || ptr[GFW_IPS_FAILED + i] || ptr[GFW_IPS_BLOCKED + i]) {
+        __atomic_load_n (&ptr[GFW_IPS_RETRY + i], __ATOMIC_ACQUIRE) ||
+        __atomic_load_n (&ptr[GFW_IPS_FAILED + i], __ATOMIC_ACQUIRE) ||
+        __atomic_load_n (&ptr[GFW_IPS_BLOCKED + i], __ATOMIC_ACQUIRE)) {
       munmap ((void *)ptr, GFW_IPS_BYTES);
       return clib_error_return (0, "missing or stale IPS worker %u", i);
     }
@@ -484,6 +488,45 @@ VLIB_CLI_COMMAND (gfw_ips_show, static) = {
 static gfw_shadow_policy shadow_policy;
 static gfw_shadow_stats shadow_stats[ARRAY_LEN (async_lanes)][2];
 static char shadow_digest[65];
+static gfw_shadow_hs shadow_hs;
+static gfw_shadow_prefilter shadow_filter;
+static int shadow_capture;
+static gfw_shadow_log shadow_logs[ARRAY_LEN (async_lanes)];
+
+static int
+shadow_candidates (void *db, unsigned worker, const uint8_t *data, size_t len, uint64_t *bits)
+{
+  return gfw_shadow_hs_candidates (db, worker, data, len, bits);
+}
+
+static clib_error_t *
+shadow_report (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  if (!shadow_policy.count) return clib_error_return (0, "shadow inactive");
+  unsigned long long overflow = 0, fallbacks = 0;
+  for (unsigned w = 0; w < ARRAY_LEN (shadow_logs); w++) {
+    overflow += shadow_logs[w].overflow;
+    fallbacks += shadow_stats[w][0].fallbacks + shadow_stats[w][1].fallbacks;
+  }
+  vlib_cli_output (vm, "GFW shadow %s capture %u overflow %llu fallbacks %llu sha256 %s",
+                   shadow_filter ? "hs" : "scalar", (unsigned) shadow_capture,
+                   overflow, fallbacks, shadow_digest);
+  if (!shadow_capture) return 0;
+  for (unsigned w = 0; w < ARRAY_LEN (shadow_logs); w++) {
+    const gfw_shadow_log *log = shadow_logs + w;
+    for (unsigned i = 0; i < log->used; i++) {
+      u64 mask = log->events[i].mask;
+      vlib_cli_output (vm, "worker %u side %s id %u mask %llu would-drop %u dns %u",
+                       w, log->events[i].side ? "lan" : "wan",
+                       (unsigned) log->events[i].id, (unsigned long long) mask,
+                       (unsigned) !!(mask & shadow_policy.drops), (unsigned) log->events[i].dns);
+    }
+  }
+  return 0;
+}
+VLIB_CLI_COMMAND (gfw_shadow_report_command, static) = {
+  .path = "show gfw shadow-log", .short_help = "show gfw shadow-log", .function = shadow_report,
+};
 
 static clib_error_t *
 shadow_show (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
@@ -524,6 +567,10 @@ shadow_load (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
   if (shadow_policy.count || async_enabled || ips_page || !egress[0].head ||
       !egress[1].head || vlib_num_workers () >= ARRAY_LEN (shadow_stats))
     return clib_error_return (0, "load shadow once after both ACLs, before async WAL and IPS");
+  int hs = unformat (input, "hs") != 0;
+  int capture = unformat (input, "capture") != 0;
+  if (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+    return clib_error_return (0, "expected [hs] [capture]");
   int fd = open ("/run/gfw-fast/policy-shadow", O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
   struct stat st;
   u8 image[GFW_SHADOW_BYTES+1], digest[32];
@@ -538,9 +585,15 @@ shadow_load (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
     if (!n) break;
     size += n;
   }
-  if (size != (size_t) st.st_size || !gfw_shadow_decode (&shadow_policy, image, size))
+  gfw_shadow_policy candidate;
+  if (size != (size_t) st.st_size || !gfw_shadow_decode (&candidate, image, size))
     goto fail;
   close (fd);
+  if (hs && !gfw_shadow_hs_init (&shadow_hs, &candidate, vlib_num_workers () + 1))
+    return clib_error_return (0, "Hyperscan unavailable or compilation failed, shadow inactive");
+  shadow_policy = candidate;
+  shadow_filter = hs ? shadow_candidates : NULL;
+  shadow_capture = capture;
   clib_sha256 (image, size, digest);
   const char *hex = "0123456789abcdef";
   for (unsigned i = 0; i < 32; i++) {
@@ -553,7 +606,7 @@ fail:
   return clib_error_return (0, "invalid GFS1 shadow policy (regular root-owned 0600 file required)");
 }
 VLIB_CLI_COMMAND (gfw_shadow_load_command, static) = {
-  .path = "gfw shadow-load", .short_help = "gfw shadow-load", .function = shadow_load,
+  .path = "gfw shadow-load", .short_help = "gfw shadow-load [hs] [capture]", .function = shadow_load,
 };
 VLIB_CLI_COMMAND (gfw_shadow_show_command, static) = {
   .path = "show gfw shadow", .short_help = "show gfw shadow", .function = shadow_show,
@@ -762,8 +815,9 @@ invalid:
         shadow_stats[vm->thread_index][side].skipped++;
         continue;
       }
-      gfw_shadow_observe (&shadow_policy, &shadow_stats[vm->thread_index][side],
-                          eth+14, b->current_length-14);
+      unsigned w = vm->thread_index;
+      gfw_shadow_scan (&shadow_policy, &shadow_stats[w][side], eth+14, b->current_length-14,
+                       w, side, shadow_filter, &shadow_hs, shadow_capture ? &shadow_logs[w] : NULL);
     }
   }
   vlib_buffer_enqueue_to_next (vm, node, ids, next, frame->n_vectors);

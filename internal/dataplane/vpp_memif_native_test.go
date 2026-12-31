@@ -93,6 +93,11 @@ int main(void)
     a.issued = GFW_IPS_HIGH;
     assert(gfw_ips_poll(&a,page,2,0) && a.pauses==1 && !a.fault);
     assert(!gfw_ips_poll(&b,page+GFW_IPS_STRIDE,2,0));
+    gfw_ips_gate idle = {0};
+    page[GFW_IPS_READY+1] = 0;
+    assert(gfw_ips_poll(&idle,page,2,0) && idle.fault);
+    page[GFW_IPS_READY+1] = 1;
+    assert(gfw_ips_poll(&idle,page,2,0) && idle.fault);
     page[0] = 100;
     assert(gfw_ips_poll(&a,page,2,100) && a.pauses==1);
     page[1] = GFW_IPS_HIGH-GFW_IPS_LOW-100;

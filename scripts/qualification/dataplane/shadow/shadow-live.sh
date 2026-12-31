@@ -34,8 +34,10 @@ for n in {1..120}; do
   sleep .3
 done
 test -s collector.ready
+runner=/stage/shadow-live.py
+if [[ ${GFW_SHADOW_ENGINE:-plain} != plain ]]; then runner=/stage/shadow-inline.py; fi
 if [[ ${1:-} == replay ]]; then
-  python3 -I /stage/shadow-live.py replay
+  python3 -I "$runner" replay
   exit
 fi
 vpp -c "$PWD/shadow.conf" >vpp.log 2>&1 &
@@ -46,7 +48,7 @@ for n in {1..120}; do
   sleep .05
 done
 vppctl -s "$PWD/cli.sock" show version
-python3 -I /stage/shadow-live.py
+python3 -I "$runner"
 if [[ ${GFW_SHADOW_RECOVER:-} == 1 ]]; then
   # Crash only this child in the disposable PID namespace, after the test
   # has seen the full WAL and zero ClickHouse confirmations.
@@ -58,4 +60,8 @@ if [[ ${GFW_SHADOW_RECOVER:-} == 1 ]]; then
   wait "$vpp" || :
   ip link del lanp
   ip link del wanp
+  if [[ $runner == /stage/shadow-inline.py ]]; then
+    ip link del towan
+    ip link del tolan
+  fi
 fi

@@ -45,11 +45,16 @@ def journal():
         conn.close()
 
 
-def setup():
+def setup(inline_rules=None, hs=False, full=False):
     require({i for _, i in socket.if_nameindex()}, {"lo"})
     require(journal(), [])
-    for port in ("lan", "wan"):
-        dev, peer = port + "p", port + "peer"
+    inline = inline_rules is not None
+    ports = [("lanp", "lanpeer", "0"), ("wanp", "wanpeer", "1")]
+    if inline:
+        # Two extra veth pairs terminate in the real inline IPS. Audit the
+        # output to IPS exactly once, never the loop from IPS to the peers.
+        ports += [("towan", "ipsleft", "0"), ("tolan", "ipsright", "1")]
+    for dev, peer, worker in ports:
         subprocess.run(["ip", "link", "add", dev, "type", "veth", "peer", "name", peer], check=True)
         for link in (dev, peer):
             subprocess.run(["ip", "link", "set", link, "addrgenmode", "none"], check=True)
@@ -57,24 +62,40 @@ def setup():
         require(ctl("create", "host-interface", "name", dev, "v2", "rx-size", "2048",
                     "rx-per-block", "8192", "qdisc-bypass-disable"), "host-" + dev)
         host = "host-" + dev
-        require(ctl("set", "interface", "rx-placement", host, "queue", "0", "worker",
-                    "0" if port == "lan" else "1"), "")
-        acl = bytearray(b"GFW1" + struct.pack("!I", 2))
-        for permit, dport, name in ((0, 9999, b"deny"), (1, 0, b"allow")):
+        require(ctl("set", "interface", "rx-placement", host, "queue", "0", "worker", worker), "")
+    for port in ("lan", "wan"):
+        rules = [(0, 9999, b"deny")]
+        if full:
+            rules.extend((0, port_id, f"{port}deny{port_id}".encode()) for port_id in range(30000, 34998))
+        rules.append((1, 0, b"allow"))
+        acl = bytearray(b"GFW1" + struct.pack("!I", len(rules)))
+        for permit, dport, name in rules:
             row = bytearray(104)
             struct.pack_into("!6BH", row, 0, 4, 17, 0, 0, permit, 0, dport)
             row[40:40+len(name)] = name
             acl.extend(row)
         (base / ("policy-" + port)).write_bytes(acl)
 
-    for src, dst in (("host-lanp", "host-wanp"), ("host-wanp", "host-lanp")):
-        require(ctl("set", "interface", "l2", "xconnect", src, dst), "")
-    require(ctl("gfw", "audit", "host-wanp", "host-lanp"), "GFW audit enabled")
+    pairs = [("host-lanp", "host-towan"), ("host-wanp", "host-tolan")] if inline else [
+        ("host-lanp", "host-wanp")]
+    for a, b in pairs:
+        for src, dst in ((a, b), (b, a)):
+            require(ctl("set", "interface", "l2", "xconnect", src, dst), "")
+    outputs = ("host-towan", "host-tolan") if inline else ("host-wanp", "host-lanp")
+    require(ctl("gfw", "audit", *outputs), "GFW audit enabled")
     for p in ("wan", "lan"):
-        require(ctl("gfw", "policy", p), f"GFW policy {p} 2")
+        require(ctl("gfw", "policy", p), f"GFW policy {p} {len(rules)}")
+    if full:
+        # Bind the actual nDPI classifier to the wildcard permit on each
+        # output. DNS selects group 1. Unknown applications are logged.
+        l7 = b"GFWL7001\x00\x02" + b"".join(
+            bytes((side, 2, 1)) + b"\x05allow\x01\x03DNS\x00\x01\x03DNS\x00\x00"
+            for side in (0, 1))
+        (base / "policy-l7").write_bytes(l7)
+        require(ctl("gfw", "l7-load"), "GFW L7 " + hashlib.sha256(l7).hexdigest())
     require(snapshot(), ["GFW shadow inactive"])
     policy = base / "policy-shadow"
-    blob = pc["execute"](["/stage/linux-compiler"], pc["RULES"])
+    blob = pc["execute"](["/stage/linux-compiler"], inline_rules if inline else pc["RULES"])
     policy.write_bytes(blob[:-1])
     if "invalid GFS1" not in ctl("gfw", "shadow-load"):
         raise SystemExit("truncated policy accepted")
@@ -84,13 +105,15 @@ def setup():
         raise SystemExit("non-private policy accepted")
     policy.chmod(0o600)
     require(snapshot(), ["GFW shadow inactive"])
-    header = "GFW shadow observation only rules 2 sha256 " + hashlib.sha256(blob).hexdigest()
-    require(ctl("gfw", "shadow-load").splitlines()[0], header)
+    count = struct.unpack_from("!I", blob, 4)[0]
+    header = f"GFW shadow observation only rules {count} sha256 " + hashlib.sha256(blob).hexdigest()
+    options = (["hs"] if hs else []) + (["capture"] if inline else [])
+    require(ctl("gfw", "shadow-load", *options).splitlines()[0], header)
     if "load shadow once" not in ctl("gfw", "shadow-load"):
         raise SystemExit("policy replacement accepted")
     require(ctl("gfw", "wal-async"), "GFW WAL async")
-    for dev in ("host-wanp", "host-lanp"):
-        require(ctl("set", "interface", "state", dev, "up"), "")
+    for dev, _, _ in ports:
+        require(ctl("set", "interface", "state", "host-" + dev, "up"), "")
     return header
 
 
