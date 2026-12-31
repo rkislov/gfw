@@ -25,9 +25,114 @@ def number(value):
     return float(value) if "." in value else int(value)
 
 
-def telemetry(text, trials, returned, confirmed, native=False):
-    """Validate measurements from a local shadow run. Never infer TX from an ACK."""
-    timing = re.findall(r"^RTT local_dns .*$", text, re.M)
+def native_tx_counters(text, lan, wan, passed):
+    """Match the TX handoff and Linux device counters to the packet journal."""
+    modes = re.findall(r"^GFW TX owner=2 sender=1 ports=(wan|both)$", text, re.M)
+    if "GFW TX " not in text:
+        return
+    counts = re.findall(r"^GFW TX ports=(wan|both) submitted=(\d+) resumed=(\d+) errors=0$", text, re.M)
+    if len(modes) != 1 or len(counts) != 1 or modes[0] != counts[0][0] or text.count("GFW TX ") != 2:
+        raise ValueError("нет согласованных счётчиков передачи между ядрами")
+    # The fixture has two return drops (DNS and IPS). Both are counted
+    # before TX by VPP, but must never reach the Linux LAN interface.
+    tx_lan = lan - 2
+    tx_wan = passed - tx_lan
+    need = passed if modes[0] == "both" else tx_wan
+    if min(tx_lan, tx_wan) < 1 or not int(counts[0][1]) == int(counts[0][2]) == need:
+        raise ValueError("не совпали счётчики передачи между ядрами")
+    for port, rx, tx in (("lanp", wan, tx_lan), ("wanp", lan, tx_wan)):
+        values = re.findall(rf"^Linux veth {port}\n(?:[^\n]*\n){{2}}"
+                            r"[ \t]+RX:[^\n]*\n[ \t]+\d+[ \t]+(\d+)([ \t0-9]*)\n"
+                            r"[ \t]+TX:[^\n]*\n[ \t]+\d+[ \t]+(\d+)([ \t0-9]*)$", text, re.M)
+        if len(values) != 1:
+            raise ValueError(f"{port} нет счётчиков Linux")
+        received, rx_err, sent, tx_err = values[0]
+        if ((int(received), int(sent)) != (rx, tx)
+                or rx_err.split() != ["0"]*4 or tx_err.split() != ["0"]*4):
+            raise ValueError(f"{port} потери или расхождение с журналом")
+    print(f"Между ядрами передано {need} буферов. Выход LAN {tx_lan}, WAN {tx_wan}.")
+
+
+def kernel_evidence(block, rate):
+    rows = re.findall(r"^kernel .*$", block, re.M)
+    if len(rows) != 1 or not rows[0].startswith(f"kernel {rate} "):
+        raise ValueError(f"{rate} нет замеров ядра для этой ступени")
+    data = fields(rows[0])
+    groups = []
+    for key in ("processed", "dropped", "squeeze"):
+        pairs = data[key].split(",")
+        if not all(re.fullmatch(r"[0-9]+:[0-9]+", pair) for pair in pairs):
+            raise ValueError(f"{rate} некорректный счётчик softnet")
+        group = {int(cpu): int(n) for cpu, n in (pair.split(":") for pair in pairs)}
+        if len(group) != len(pairs) or (groups and group.keys() != groups[0].keys()):
+            raise ValueError(f"{rate} изменился набор CPU")
+        groups.append(group)
+    errors = ("RcvbufErrors", "SndbufErrors", "InErrors", "rx_dropped", "tx_dropped",
+              "rx_errors", "tx_errors")
+    if sum(groups[1].values()) or any(number(data[name]) for name in errors):
+        raise ValueError(f"{rate} во время проверки выросли счётчики потерь или ошибок хоста")
+    print(f"Linux {rate} потери softnet, ошибки UDP и eth1 не выросли, "
+          f"исчерпаний бюджета softnet по хосту {sum(groups[2].values())}.")
+
+
+def source_evidence(source, stages):
+    """Only the external sender can confirm receipt on the original VM."""
+    if not source or not stages or "guard=stop" in source:
+        raise ValueError("нет полного протокола внешнего генератора")
+    trials = re.split(r"^Trial ", source, flags=re.M)
+    if len(trials) != len(stages)+1 or trials[0].strip():
+        raise ValueError("не совпали этапы внешнего генератора")
+    for (tag, p), block in zip(stages.items(), trials[1:]):
+        rate = f"{p['mbps']}:{p['seconds']}"
+        targets = re.findall(r"^target=.*$", block, re.M)
+        if (not block.startswith(rate+"\n") or len(targets) != 1
+                or re.findall(r"^sender_exit.*$", block, re.M) != ["sender_exit 0 relay_exit 0"]
+                or re.findall(r"^(guard=ok|target=\d+) ", block, re.M)
+                    != ["guard=ok", f"target={p['mbps']}", "guard=ok"]):
+            raise ValueError(f"{rate} нет подтверждения запуска и завершения на двух ВМ")
+        raw = fields(targets[0])
+        if raw.pop("tag", None) != tag:
+            raise ValueError(f"{rate} другая метка внешней серии")
+        f = {k: number(v) for k, v in raw.items()}
+        planned = p["planned"]
+        if (f["target"] != p["mbps"] or f["seconds"] != p["seconds"]
+                or not f["planned"] == f["sent"] == f["received"] == p["relay_tx"] == planned
+                or any(f[k] for k in ("missing", "dup", "invalid", "extra", "stopped"))
+                or not 0 <= f["live_replies"] <= planned or not 0 < f["send_ms"] <= f["total_ms"]):
+            raise ValueError(f"{rate} внешняя доставка не подтверждена")
+        for k, count, duration in (("tx_mbps", planned, "send_ms"),
+                                   ("live_mbps", f["live_replies"], "send_ms"),
+                                   ("rx_mbps", planned, "total_ms")):
+            if abs(f[k]*f[duration] - count*BITS/1000) > .00051*(f[duration]+f[k]):
+                raise ValueError(f"{rate} внешняя скорость не согласуется со счётчиками")
+        received, elapsed = 0, 0
+        windows = re.findall(r"^rx_window=.*$", block, re.M)
+        for i, row in enumerate(windows):
+            w = {k: number(v) for k, v in fields(row).items()}
+            width = w["window_ms"]
+            if (w["rx_window"] != i+1 or w["from_ms"] != elapsed or not 0 < width <= 5000
+                    or (i+1 < len(windows) and width != 5000)
+                    or abs(width*w["window_mbps"] - w["unique"]*BITS/1000) > .00051*(width+w["window_mbps"])):
+                raise ValueError(f"{rate} неверный интервал приёма на внешней ВМ")
+            received += w["unique"]
+            elapsed += width
+        if received != planned or abs(elapsed-f["total_ms"]) > .001:
+            raise ValueError(f"{rate} неполная серия интервалов внешней ВМ")
+        if "udp_gso" in p:
+            kernel_evidence(block, rate)
+            segments, batches = p["gso_segments"], p["gso_batches"]
+            if (p["udp_gso"] not in (0, 1) or not 2*batches <= segments <= min(planned, 16*batches)
+                    or (not p["udp_gso"] and segments)):
+                raise ValueError(f"{rate} неверные счётчики UDP GSO")
+            if p["udp_gso"]:
+                print(f"UDP GSO {rate} сгруппировано {segments} из {planned} ответов в {batches} отправок.")
+        print(f"Внешняя ВМ {rate} отправила и получила {planned}, подача {f['tx_mbps']}, "
+              f"ответы в окне {f['live_mbps']}, с ожиданием {f['rx_mbps']} Мбит/с.")
+
+
+def telemetry(text, trials, returned, confirmed, native=False, remote=False):
+    """RTT covers the isolated path. Never infer external TX from an ACK."""
+    timing = re.findall(r"^RTT relay_dns .*$" if remote else r"^RTT local_dns .*$", text, re.M)
     if len(timing) != len(trials):
         raise ValueError("нет измерений RTT по каждому этапу")
     for (stage, count), line in zip(trials, timing):
@@ -37,7 +142,8 @@ def telemetry(text, trials, returned, confirmed, native=False):
         latency = [number(f[k+"_us"])/1000 for k in ("p50", "p95", "p99", "max")]
         if latency != sorted(latency):
             raise ValueError(f"{stage} нарушен порядок квантилей RTT")
-        print(f"{stage} RTT в мс " + " ".join(
+        scope = "от ретранслятора " if remote else ""
+        print(f"{stage} RTT {scope}в мс " + " ".join(
             f"{k}={v:.3f}" for k, v in zip(("p50", "p95", "p99", "max"), latency)))
     state = re.findall(r"^GFW IPS return (wan|lan) seen (\d+) invalid 0$", text, re.M)
     if not native and ([s for s, _ in state] != ["wan", "lan"] or sum(int(n) for _, n in state) != returned):
@@ -45,7 +151,7 @@ def telemetry(text, trials, returned, confirmed, native=False):
     samples = [json.loads(row) for row in re.findall(r"^GFW load (.*)$", text, re.M)]
     if len(samples) < 2:
         raise ValueError("нет секундных измерений")
-    prev, last, peak = None, None, 0
+    prev, last, peak, peak_total = None, None, 0, 0
     usage = {k: [] for k in ("vpp", "collector")}
     if not native:
         usage["ips"] = []
@@ -61,6 +167,7 @@ def telemetry(text, trials, returned, confirmed, native=False):
             if a["stale"] or any(a.get(k, 0) for k in ("lost", "failures", "vpp_errors")):
                 raise ValueError("остановка опроса или ошибки коллектора")
             peak = max(peak, a["wal"])
+            peak_total = max(peak_total, a["wal"] + a.get("ram", 0))
             last = a
         for name, stats in usage.items():
             proc = row[name]
@@ -82,6 +189,8 @@ def telemetry(text, trials, returned, confirmed, native=False):
             wait = sum(t["wait_ms"] for t in intervals) * 100 / elapsed
             print(f"{worker} за {len(intervals)} интервалов CPU {cpu:.1f}%, ожидание запуска {wait:.1f}%")
     print(f"Замеров {len(samples)}, пик WAL по выборке {peak} строк. CPU в процентах одного ядра.")
+    if native:
+        print(f"Пик неподтверждённых записей в RAM и WAL по выборке {peak_total}.")
     for name, stats in usage.items():
         if not stats:
             raise ValueError("нет измерений процесса " + name)
@@ -115,7 +224,9 @@ def windows(text, stages, required):
                 raise ValueError(f"{tag} нарушена последовательность секундных измерений")
             counts = tuple(map(int, m.groups()[2:]))
             # Integer remainder pacing cannot send earlier than slot k.
-            ceiling = (second*p["mbps"]*1000000+BITS-1)//BITS
+            # A relay can receive a burst due to scheduling on either VM.
+            # Its first receive is later than the source's pacer origin.
+            ceiling = p["planned"] if "relay_tx" in p else (second*p["mbps"]*1000000+BITS-1)//BITS
             if (counts[0] > ceiling or not p["planned"] >= counts[0] >= counts[1] >= counts[2] >= counts[3]
                     or any(x < y for x, y in zip(counts, prev))):
                 raise ValueError(f"{tag} нарушен порядок счётчиков на секунде {second}")
@@ -134,7 +245,7 @@ def windows(text, stages, required):
               f"минимум за секунду {min(queries):.3f} Мбит/с запросов и {min(speeds):.3f} Мбит/с ответов")
 
 
-def report(text, hour=False, measurements=False, require_windows=False):
+def report(text, hour=False, measurements=False, require_windows=False, source=None):
     errors = []
 
     def check(ok, detail):
@@ -234,7 +345,17 @@ def report(text, hour=False, measurements=False, require_windows=False):
         n, left, right, passed, deny = map(int, one(r"direct reconciled (\d+) unique VPP IDs, lan=(\d+) wan=(\d+) egress=(\d+) deny=(\d+)"))
         check((n, left, right) == (ch, lan, wan) and passed + deny == n, "не совпали решения VPP")
         native = "GFW engine=native DNS=GFW IPS=GFW NAT=VPP" in text.splitlines()
+        remote = native and ("Placement external=" in text or "relay_tx=" in text)
+        if remote:
+            check("External relay ready" in text.splitlines() and "Placement external=1 " in text
+                  and "GFW TX owner=" in text
+                  and len(tags) == len(lines) and all("relay_errors" in p for p in tags.values()),
+                  "нет подтверждения внешнего режима")
+            source_evidence(source, tags)
+        elif source is not None:
+            raise ValueError("протокол внешней ВМ не относится к этой серии")
         if native:
+            native_tx_counters(text, lan, wan, passed)
             if re.search(r'^(?:GFW (?:MPM|IOC|regex) |\{"active":)', text, re.M):
                 counts = json.loads(one(r'^\{"active":.*\}$'))
                 inventory = re.findall(r"^GFW MPM .*", text, re.M)
@@ -292,6 +413,14 @@ def report(text, hour=False, measurements=False, require_windows=False):
                         r"^GFW WAL time freeze_us=(\d+) insert_us=(\d+) verify_us=(\d+)$"))
                     check(size == z["send_bytes"] and 0 < encode + sync <= freeze and upload and readback,
                           "размер WAL и sendfile или времена этапов не совпадают")
+                    if "GFW WAL prefault" in text:
+                        reserved, prep, fallback = map(int, one(
+                            r"^GFW WAL prefault bytes=(\d+) time_us=(\d+) fallback=(\d+)$"))
+                        check(prep + encode + sync <= freeze and fallback <= z["blocks"],
+                              "не согласуются времена подготовки страниц WAL")
+                        print(f"Подготовлено {reserved} байт WAL за {prep/1e6:.3f} с, "
+                              f"блоков с обычным выделением после отказа ядра {fallback}. "
+                              f"Полная запись сегментов {freeze/1e6:.3f} с.")
                     print(f"RowBinary {size} байт. Суммарно по потокам в секундах "
                           f"кодирование {encode/1e6:.3f}, синхронизация {sync/1e6:.3f}, "
                           f"вставка {upload/1e6:.3f}, чтение {readback/1e6:.3f}.")
@@ -299,7 +428,7 @@ def report(text, hour=False, measurements=False, require_windows=False):
                 check(len(re.findall(r"^GFW buffer worker ", text, re.M)) == 3 and
                       [x[0] for x in buffers] == ["0","1","2"] and
                       sum(int(x[1]) for x in buffers) == n and
-                      all(x[1] == x[2] and int(x[3]) <= int(x[1]) <= int(x[3])*(32768 if direct else 256) for x in buffers),
+                      all(x[1] == x[2] and int(x[3]) <= int(x[1]) <= int(x[3])*(65536 if direct else 256) for x in buffers),
                       "неполная выгрузка из буферов VPP")
                 batches = sum(int(x[3]) for x in buffers)
                 if direct:
@@ -315,7 +444,7 @@ def report(text, hour=False, measurements=False, require_windows=False):
         wal = re.findall(r"^GFW WAL .*acked (\d+) pending 0 lost 0 uncertain 0 errors 0 ", text, re.M)
         check(wal and int(wal[-1]) == n, "нет чистого завершения WAL")
         if measurements:
-            telemetry(text, trials, passed-2, n, native)
+            telemetry(text, trials, passed-2, n, native, remote)
     except (KeyError, TypeError, ValueError, OverflowError) as e:
         errors.append(f"неполный или неверный лог, {e}")
     check(not re.search(r"^--- FAIL|^FAIL\b|\b(?:lost|failures|vpp_errors)=[1-9]|\b(?:overflow|fault|lost|uncertain|errors) [1-9]", text, re.M),
@@ -343,8 +472,10 @@ if __name__ == "__main__":
     parser.add_argument("--hour", action="store_true", help="проверить минимум для часового теста")
     parser.add_argument("--telemetry", action="store_true", help="проверить возврат IPS, RTT и секундные замеры")
     parser.add_argument("--windows", action="store_true", help="требовать секундные счётчики генератора")
+    parser.add_argument("--source", type=Path, help="протокол внешней ВМ с метками тех же прогонов")
     args = parser.parse_args()
     try:
-        sys.exit(report(args.log.read_text(), args.hour, args.telemetry, args.windows))
+        sys.exit(report(args.log.read_text(), args.hour, args.telemetry, args.windows,
+                        args.source.read_text() if args.source else None))
     except (OSError, UnicodeError) as exc:
         sys.exit(str(exc))

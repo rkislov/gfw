@@ -6,6 +6,7 @@
 #error "requires the little-endian Linux native qualification build"
 #endif
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <signal.h>
 #include <stdint.h>
 #include <sys/file.h>
@@ -18,12 +19,13 @@
 #define GW_DIR "/var/lib/gfw-vpp-wal"
 #define GW_DATA 4096u
 #define GW_MAGIC 0x57414c31u
+#define GW_TABLE_ORDER 1u
 
 // One worker owns NAT and both receive queues in this dedicated topology.
 // Its packet graph publishes to the normal bounded RAM lane. Only the disk
 // thread reads those records; only the HTTP thread reads frozen segments.
 typedef struct {
-  u32 magic, count, bytes, reserved;
+  u32 magic, count, bytes, flags;
   u64 first, low_ms, high_ms;
   char run[33];
   u8 digest[32];
@@ -37,10 +39,40 @@ typedef struct {
   u64 lan, denied, inserted, calls, retries, recovered, written, next[2];
   u64 flight, send_bytes, disk_errors;
   u64 freeze_ns, insert_ns, verify_ns, encode_ns, sync_ns, row_bytes;
+  u64 prefault_ns, prefault_bytes, prefault_fallback;
   size_t huge_bytes;
   char names[GW_FILES][64];
 } gw_journal;
 static gw_journal gw;
+
+// Keep the SHA-256 WAL format. Select the CPU-dispatched implementation
+// once before replay. Older images without libcrypto still use VPP.
+typedef unsigned char *(*gw_sha_fn)(const unsigned char *,size_t,unsigned char *);
+static gw_sha_fn gw_sha;
+
+static void
+gw_init_hash(void)
+{
+  static const u8 sample[]="GFW WAL SHA256";
+  u8 reference[32], out[32];
+  if (gw_sha) return;
+  void *lib=dlopen("libcrypto.so.3",RTLD_NOW|RTLD_LOCAL);
+  if (!lib) return;
+  gw_sha_fn sha=(gw_sha_fn)dlsym(lib,"SHA256");
+  clib_sha256((u8 *)sample,sizeof sample,reference);
+  if (!sha || sha(sample,sizeof sample,out)!=out || memcmp(out,reference,32)) {
+    dlclose(lib);
+    return;
+  }
+  gw_sha=sha; // Keep the handle for the lifetime of the plugin.
+}
+
+static void
+gw_hash(u8 *data,size_t bytes,u8 out[32])
+{
+  if (gw_sha && gw_sha(data,bytes,out)==out) return;
+  clib_sha256(data,bytes,out);
+}
 
 static inline u64
 gw_time_ns(void)
@@ -182,10 +214,10 @@ gw_encode (u8 *p, const u8 *r, u64 seq, u64 at, const char *run)
 }
 
 static int
-gw_send (int s, const char *p, size_t n)
+gw_send (int s, const char *p, size_t n, int more)
 {
   while (n) {
-    ssize_t k=send(s,p,n,MSG_NOSIGNAL);
+    ssize_t k=send(s,p,n,MSG_NOSIGNAL | (more ? MSG_MORE : 0));
     if (k<0 && errno==EINTR) continue;
     if (k<=0) return 0;
     p+=k; n-=k;
@@ -198,36 +230,44 @@ gw_send (int s, const char *p, size_t n)
 // original RowBinary payload in serial order. No aggregate substitutes for
 // the byte comparison. A short or invalid reply never advances the WAL.
 enum { GW_FAILED, GW_MATCH, GW_EMPTY, GW_MISMATCH };
+enum { GW_READBACK, GW_INSERT, GW_COUNT, GW_REPLAY };
 static int
 gw_http (int file, const gw_header *h, const u8 *data, int operation)
 {
   u64 start=gw_time_ns();
   char query[1536], head[512], buf[32768];
-  int qlen, insert=operation==1, count_only=operation==2;
+  int qlen, insert=operation==GW_INSERT, count_only=operation==GW_COUNT;
+  // Recovery must also catch a serial already present with a different
+  // timestamp. Bound live readback to this flight, never the replay scan.
+  char time_range[112]="";
+  if (operation==GW_READBACK)
+    snprintf(time_range,sizeof time_range,"at_ms BETWEEN %llu AND %llu AND ",
+      (unsigned long long)h->low_ms,(unsigned long long)h->high_ms);
   if (count_only) {
     // A close-delimited response truncated immediately after HTTP 200 must
     // never turn a lost acknowledgement into a blind resubmission.
     qlen=snprintf(query,sizeof query,
-      "SELECT count() FROM gfw_traffic_v1 PREWHERE at_ms BETWEEN %llu AND %llu "
-      "AND startsWith(event_id,'%.32s-v-') AND toUInt64OrZero(substring(event_id,36)) "
+      "SELECT count() FROM gfw_traffic_v1 PREWHERE "
+      "startsWith(event_id,'%.32s-v-') AND toUInt64OrZero(substring(event_id,36)) "
       "BETWEEN %llu AND %llu FORMAT TabSeparated",
-      (unsigned long long)h->low_ms,(unsigned long long)h->high_ms,h->run,
+      h->run,
       (unsigned long long)h->first,(unsigned long long)(h->first+h->count-1));
     data=(const u8 *)"0\n";
   } else if (insert)
     qlen=snprintf(query,sizeof query,
-      "INSERT INTO gfw_traffic_v1 SETTINGS async_insert=0,insert_deduplication_token='%.32s-%llu' FORMAT RowBinary\n",
+      "INSERT INTO gfw_traffic_v1 SETTINGS async_insert=0,input_format_parallel_parsing=0,insert_deduplication_token='%.32s-%llu' FORMAT RowBinary\n",
       h->run,(unsigned long long)h->first);
   else
     qlen=snprintf(query,sizeof query,
       "SELECT event_id,device,boot,namespace,at_ms,toString(kind),flow_id,zone,src,dst,sport,dport,"
       "reply_src,reply_dst,reply_sport,reply_dport,proto,toUInt8(nat),bytes,packets,reply_bytes,"
       "reply_packets,rule,revision,toString(action),toString(direction),in_ifindex,out_ifindex "
-      "FROM gfw_traffic_v1 PREWHERE at_ms BETWEEN %llu AND %llu AND startsWith(event_id,'%.32s-v-') "
+      "FROM gfw_traffic_v1 PREWHERE %sstartsWith(event_id,'%.32s-v-') "
       "AND toUInt64OrZero(substring(event_id,36)) BETWEEN %llu AND %llu "
-      "ORDER BY toUInt64OrZero(substring(event_id,36)) FORMAT RowBinary",
-      (unsigned long long)h->low_ms,(unsigned long long)h->high_ms,h->run,(unsigned long long)h->first,
-      (unsigned long long)(h->first+h->count-1));
+      "ORDER BY %s FORMAT RowBinary",
+      time_range,h->run,(unsigned long long)h->first,
+      (unsigned long long)(h->first+h->count-1),
+      (h->flags&GW_TABLE_ORDER) ? "at_ms,event_id":"toUInt64OrZero(substring(event_id,36))");
   if (qlen<=0 || qlen>=(int)sizeof query) return GW_FAILED;
   int n=snprintf(head,sizeof head,"POST /?wait_end_of_query=1&buffer_size=%u&max_threads=1 HTTP/1.0\r\n"
     "Host: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/octet-stream\r\n"
@@ -240,7 +280,7 @@ gw_http (int file, const gw_header *h, const u8 *data, int operation)
   if (setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof tv) ||
       setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof tv) ||
       connect(s,(struct sockaddr *)&addr,sizeof addr) ||
-      !gw_send(s,head,n) || !gw_send(s,query,qlen)) goto done;
+      !gw_send(s,head,n,1) || !gw_send(s,query,qlen,insert)) goto done;
   if (insert) {
     off_t pos=GW_DATA;
     size_t remaining=h->bytes;
@@ -303,7 +343,7 @@ gw_run_valid (const char *id)
 static int
 gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *name)
 {
-  if (!count || count>GW_MAX_ROWS) return 0;
+  if (!count || count>GW_MAX_ROWS || !first || first>UINT64_MAX-count) return 0;
   snprintf(name,64,"%.32s-%020llu.wal",gw.run,(unsigned long long)first);
   // Reserve virtual address space for the worst case, disk space for
   // the typical row. Grow the allocation before referencing any page
@@ -318,8 +358,31 @@ gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *na
   if (posix_fallocate(f,0,allocated)) goto done;
   u8 *base=mmap(NULL,len,PROT_READ|PROT_WRITE,MAP_SHARED,f,0);
   if (base==MAP_FAILED) goto done;
+  // Only pre-fault space already reserved on disk. Never touch the
+  // unallocated tail of the worst-case mapping. Include this time in
+  // freeze_ns, separately from the cost of serialising each row.
+#ifdef MADV_POPULATE_WRITE
+  if (allocated >= (256u << 10)) {
+    u64 t=gw_time_ns();
+    if (!madvise(base,allocated,MADV_POPULATE_WRITE))
+      __atomic_fetch_add(&gw.prefault_bytes,allocated,__ATOMIC_RELAXED);
+    else if (errno==EINVAL || errno==ENOSYS || errno==EOPNOTSUPP)
+      __atomic_fetch_add(&gw.prefault_fallback,1,__ATOMIC_RELAXED);
+    else goto unmap;
+    __atomic_fetch_add(&gw.prefault_ns,gw_time_ns()-t,__ATOMIC_RELAXED);
+  }
+#endif
   gw_header *h=(gw_header *)base;
   h->magic=GW_MAGIC; h->count=count; h->first=first;
+  // The table is sorted by (at_ms,event_id). Unpadded decimal serials
+  // preserve lexical order for equal widths. Use the numeric sort for
+  // old segments, digit boundaries or a wall-clock step backwards.
+  h->flags=GW_TABLE_ORDER;
+  for (u64 k=10;k<=first+count-1;) {
+    if (k>first) { h->flags=0; break; }
+    if (k>UINT64_MAX/10) break;
+    k*=10;
+  }
   h->low_ms=h->high_ms=times[0];
   clib_memcpy(h->run,gw.run,33);
   u8 *p=base+GW_DATA;
@@ -331,6 +394,7 @@ gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *na
       allocated+=extra;
     }
     if (!times[i]) goto unmap;
+    if (i && times[i]<times[i-1]) h->flags=0;
     if (times[i]<h->low_ms) h->low_ms=times[i];
     if (times[i]>h->high_ms) h->high_ms=times[i];
     u8 *next=gw_encode(p,rows+i*256,first+i,times[i],gw.run);
@@ -339,7 +403,7 @@ gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *na
   }
   h->bytes=p-base-GW_DATA;
   u8 hash[32];
-  clib_sha256(base,p-base,hash);
+  gw_hash(base,p-base,hash);
   clib_memcpy(h->digest,hash,32);
   u64 syncing=gw_time_ns();
   __atomic_fetch_add(&gw.encode_ns,syncing-encoding,__ATOMIC_RELAXED);
@@ -373,7 +437,7 @@ gw_deliver (const char *name, int replay)
   u8 *map=mmap(NULL,st.st_size,PROT_READ|PROT_WRITE,MAP_PRIVATE,f,0);
   if (map==MAP_FAILED) goto done;
   gw_header *h=(gw_header *)map;
-  if (h->magic!=GW_MAGIC || !gw_run_valid(h->run) || h->count==0 || h->count>GW_MAX_ROWS ||
+  if (h->magic!=GW_MAGIC || (h->flags&~GW_TABLE_ORDER) || !gw_run_valid(h->run) || h->count==0 || h->count>GW_MAX_ROWS ||
       h->bytes!=st.st_size-GW_DATA || !h->first || h->first>UINT64_MAX-h->count ||
       !h->low_ms || h->high_ms<h->low_ms) goto unmap;
   char want[64];
@@ -382,13 +446,13 @@ gw_deliver (const char *name, int replay)
   u8 hash[32], expected[32];
   clib_memcpy(expected,h->digest,32);
   clib_memset(h->digest,0,32); // private header page only
-  clib_sha256(map,st.st_size,hash);
+  gw_hash(map,st.st_size,hash);
   if (memcmp(hash,expected,32)) goto unmap;
   __atomic_fetch_add(&gw.flight,h->count,__ATOMIC_RELAXED);
-  int answer=replay ? gw_http(f,h,map+GW_DATA,0) : GW_EMPTY;
-  if (answer==GW_EMPTY && replay) answer=gw_http(f,h,NULL,2);
+  int answer=replay ? gw_http(f,h,map+GW_DATA,GW_REPLAY) : GW_EMPTY;
+  if (answer==GW_EMPTY && replay) answer=gw_http(f,h,NULL,GW_COUNT);
   if (answer==GW_EMPTY)
-    answer=gw_http(f,h,map+GW_DATA,1)==GW_MATCH ? gw_http(f,h,map+GW_DATA,0) : GW_FAILED;
+    answer=gw_http(f,h,map+GW_DATA,GW_INSERT)==GW_MATCH ? gw_http(f,h,map+GW_DATA,GW_READBACK) : GW_FAILED;
   __atomic_fetch_sub(&gw.flight,h->count,__ATOMIC_RELAXED);
   if (answer!=GW_MATCH) goto unmap;
   if (unlinkat(gw.dir,name,0) || fsync(gw.dir)) goto unmap;
@@ -518,6 +582,7 @@ gw_start (unsigned workers,unsigned capacity,int huge)
 {
   if (async_enabled || workers!=2 || !l7_enabled ||
       (capacity!=32768 && capacity!=524288)) return 0;
+  gw_init_hash();
   clib_memset(&gw,0,sizeof gw);
   int run=open("/run/gfw-fast/wal-run",O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
   if (run<0) return 0;

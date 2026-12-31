@@ -20,6 +20,10 @@ if [[ ${GFW_LAB_REMOTE:-0} == 0 ]];then
   if ((window > 300)); then timeout_seconds=$((window + 2100)); fi
 fi
 native=${GFW_LAB_NATIVE:-0}
+gso=${GFW_LAB_UDP_GSO:-0}
+[[ $gso == 0 || ( $gso == 1 && $native == 1 && ${GFW_LAB_REMOTE:-0} == 1 ) ]]
+tx_worker=${GFW_LAB_TX_WORKER:-off}
+[[ $tx_worker == off || ( $native == 1 && $tx_worker =~ ^(wan|both)$ ) ]]
 index=${GFW_LAB_INDEX:-0}
 xsk=${GFW_LAB_XSK_QUEUES:-}
 if [[ -n $xsk ]];then
@@ -27,7 +31,8 @@ if [[ -n $xsk ]];then
 fi
 [[ $index == 0 || ( $index == 1 && $native == 1 ) ]]
 [[ $native == 0 || $native == 1 ]]
-[[ ${GFW_LAB_IDENTITY:-0} == 0 || ( ${GFW_LAB_IDENTITY:-0} == 1 && ( ${GFW_LAB_SHADOW:-0} == 1 || $native == 1 ) && ${GFW_LAB_REMOTE:-0} == 0 ) ]]
+[[ ${GFW_LAB_REMOTE:-0} =~ ^[01]$ ]]
+[[ ${GFW_LAB_IDENTITY:-0} == 0 || ( ${GFW_LAB_IDENTITY:-0} == 1 && ( $native == 1 || ( ${GFW_LAB_SHADOW:-0} == 1 && ${GFW_LAB_REMOTE:-0} == 0 ) ) ) ]]
 [[ ${GFW_LAB_SHADOW:-0} == 0 || ${GFW_LAB_SHADOW:-0} == 1 ]]
 if [[ ${GFW_LAB_SHADOW:-0} == 1 ]]; then
   test -x "$stage/linux-compiler"
@@ -35,7 +40,12 @@ if [[ ${GFW_LAB_SHADOW:-0} == 1 ]]; then
 fi
 [[ $EUID == 0 && $stage == /* && $stage != / && $stage != *:* ]]
 if [[ $native == 1 ]];then
- [[ ${GFW_LAB_SHADOW:-0} == 0 && ${GFW_LAB_IDENTITY:-0} == 1 && ${GFW_LAB_SHARE:-0} == local ]]
+ [[ ${GFW_LAB_SHADOW:-0} == 0 && ${GFW_LAB_IDENTITY:-0} == 1 ]]
+ if [[ ${GFW_LAB_REMOTE:-0} == 1 ]];then
+   [[ ${GFW_LAB_SHARE:-0} == 1 && $tx_worker != off && -z $xsk ]]
+ else
+   [[ ${GFW_LAB_SHARE:-0} == local ]]
+ fi
  extra=(linux-compiler load.py)
  if [[ $index == 1 ]];then extra+=(all.rules.gz);fi
  engine_args=(-e GFW_LAB_NATIVE=1 -e GFW_LAB_WAL=sendfile)
@@ -101,9 +111,9 @@ timeout "$timeout_seconds" podman run --rm --pull=never "${lab_name[@]}" --cidfi
  --cap-add=NET_ADMIN --cap-add=SYS_ADMIN --cap-add=NET_RAW \
  -e GFW_AUDIT_LAB=isolated -e GFW_DIRECT_LAB=1 -e GFW_AUDIT_ASYNC=1 -e GFW_PACKET_WAL=segments \
  -e GFW_TEST_NATIVE_PORT=9000 -e GFW_LAB_QUEUE_MODE="${GFW_LAB_QUEUE_MODE:-economy}" -e GFW_RATE_FLOWS=64 \
- -e GFW_LAB_SHARE="${GFW_LAB_SHARE:-0}" \
+ -e GFW_LAB_SHARE="${GFW_LAB_SHARE:-0}" -e GFW_LAB_UDP_GSO="$gso" \
  -e GFW_IPS_QUEUES=2 -e GFW_LAB_INDEX="$index" -e GFW_RATE_MAPS=1 "${engine_args[@]}" \
- -e GFW_LAB_XSK_QUEUES="$xsk" \
+ -e GFW_LAB_XSK_QUEUES="$xsk" -e GFW_LAB_TX_WORKER="$tx_worker" \
  -e GFW_LAB_BURST="${GFW_LAB_BURST:-0}" -e GFW_LAB_TX_CPU="${GFW_LAB_TX_CPU:-2}" \
  -e GFW_LAB_IDENTITY="${GFW_LAB_IDENTITY:-0}" -e GFW_LAB_REMOTE="${GFW_LAB_REMOTE:-0}" -e GFW_LAB_SHADOW="${GFW_LAB_SHADOW:-0}" \
  -e RATES="$rates" -v "$stage:/lab:ro" --entrypoint /bin/bash \
@@ -117,5 +127,17 @@ if [[ $native == 1 ]];then
  sql "SELECT 'ClickHouse query', multiIf(query_kind='Insert','insert',position(query,'vpp_ids')!=0,'sparse',position(query,'startsWith(event_id,')!=0,'range','other') stage,
  count(), sum(read_rows),sum(written_rows),sum(query_duration_ms),max(query_duration_ms)
  FROM system.query_log WHERE type='QueryFinish' AND is_initial_query AND position(query,'gfw_traffic_v1')!=0 GROUP BY stage ORDER BY stage"
+ # Include CPU, scheduling and storage delays. Query elapsed times overlap
+ # on parallel uploaders. Neither these counters nor the row totals replace
+ # the ordered, byte-for-byte readback in the VPP WAL.
+ sql "SELECT 'ClickHouse costs', if(query_kind='Insert','insert','verify') stage,
+ sum(ProfileEvents['UserTimeMicroseconds']) user_us, sum(ProfileEvents['SystemTimeMicroseconds']) sys_us,
+ sum(ProfileEvents['OSCPUWaitMicroseconds']) cpu_wait_us, sum(ProfileEvents['OSIOWaitMicroseconds']) io_wait_us,
+ sum(ProfileEvents['DelayedInsertsMilliseconds']) delayed_ms,
+ sum(ProfileEvents['InsertedBytes']) inserted_bytes, sum(result_bytes) result_bytes_total,
+ sum(ProfileEvents['SelectedParts']) selected_parts
+ FROM system.query_log WHERE type='QueryFinish' AND is_initial_query AND position(query,'gfw_traffic_v1')!=0
+ AND (query_kind='Insert' OR (position(query,'PREWHERE at_ms BETWEEN')!=0 AND position(query,'FORMAT RowBinary')!=0))
+ GROUP BY stage ORDER BY stage"
 fi
 exit "$rc"

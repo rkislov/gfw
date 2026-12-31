@@ -14,10 +14,13 @@ PY
 mkdir -m 700 /run/gfw-agent /run/gfw-fast /tmp/ips
 cd /run/gfw-fast
 native=${GFW_LAB_NATIVE:-0}
+tx_worker=${GFW_LAB_TX_WORKER:-off}
 xsk=${GFW_LAB_XSK_QUEUES:-}
 sample=${GFW_LAB_SHADOW:-0}
 if [[ $native == 1 ]];then
- [[ $sample == 0 && $GFW_LAB_IDENTITY == 1 && $GFW_LAB_SHARE == local && $GFW_LAB_REMOTE == 0 ]]
+ [[ $sample == 0 && $GFW_LAB_IDENTITY == 1 ]]
+ [[ ( $GFW_LAB_SHARE == local && $GFW_LAB_REMOTE == 0 ) ||
+    ( $GFW_LAB_SHARE == 1 && $GFW_LAB_REMOTE == 1 && $tx_worker =~ ^(wan|both)$ && -z $xsk ) ]]
  sample=1
 else
 pmd=/usr/lib/x86_64-linux-gnu/dpdk/pmds-24.0
@@ -88,9 +91,19 @@ agent=$!
 responder=3
 if [[ $native == 1 ]];then
  responder=2
+ if [[ $tx_worker != off ]];then
+   # CPU 2 now runs TX. Keep the socket receiver off its run queue.
+   # CPU 7 also serves the two sleeping WAL uploaders, CPU 1 the pacer.
+   responder=7
+   rx=1
+ fi
 fi
 if [[ ${GFW_LAB_REMOTE:-0} == 1 ]];then
- echo "Placement external=1 relay=1 reader=2 responder=3 collector=$collector"
+ if [[ $native == 1 ]];then
+   echo "Placement external=1 relay=1 reader=6 responder=7 collector=$collector"
+ else
+   echo "Placement external=1 relay=1 reader=2 responder=3 collector=$collector"
+ fi
 else
  echo "Placement sender=$tx reader=$rx responder=$responder collector=$collector"
 fi
@@ -270,6 +283,10 @@ awk -v native="$native" -v nq="${xsk:-1}" '/Thread [0-9]+/ {worker=$3}
    seen[$1,$3]++
  }
  END {for(i=0;i<nq;i++) if(seen["host-lanp",i]!=1 || seen["host-wanp",i]!=1) bad=1; exit bad}' placement
+if [[ $tx_worker != off ]];then
+ [[ $audit_test == TestNativeWAL && $tx_worker =~ ^(wan|both)$ ]]
+ ctl gfw tx-worker "$tx_worker" |grep -Fx "GFW TX owner=2 sender=1 ports=$tx_worker"
+fi
 if [[ $native == 0 ]];then [[ $(head -1 policy-activate) == "gfw ips-credit queues $queues" ]];fi
 while read -r -a args;do ctl "${args[@]}";done <policy-activate
 if [[ $native == 1 ]];then
@@ -327,11 +344,13 @@ if [[ -n ${RATES:-} && $result == 0 ]];then
    echo 'External relay ready'
    for i in {1..1200};do
      [[ ! -e /tmp/external-done && ! -e /tmp/external-fail ]] || break
-     kill -0 "$vpp" "$ips" "$agent"
+     kill -0 "$vpp" "$agent"
+     if [[ $native == 0 ]];then kill -0 "$ips";fi
      sleep .5
    done
    [[ -e /tmp/external-done && ! -e /tmp/external-fail ]] || result=1
    if [[ -f /tmp/rate.log ]];then
+     if [[ $native == 1 ]];then cat /tmp/relay-times;fi
      sed -E 's/ [qr]_by_flow=[0-9,]+//g' /tmp/rate.log
    fi
  else
@@ -365,6 +384,11 @@ du -h /tmp/ips/*|head -10
 fi
 ctl show gfw audit contention
 ctl show gfw l7 waits
+if [[ $tx_worker != off ]];then
+ ctl show gfw tx-worker |tee tx-stats
+ awk -F '[ =]' -v mode="$tx_worker" '/^GFW TX ports=/ {if ($4==mode && $6>0 && $6==$8 && $10=="0") ok++}
+ END {exit ok!=1}' tx-stats
+fi
 if [[ $native == 1 ]];then
  if [[ ${GFW_LAB_INDEX:-0} == 1 ]];then
    ctl show gfw native-index |tee index-stats

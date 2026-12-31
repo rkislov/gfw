@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 NAME = "gfw-hp25"
 STEPS = (
@@ -17,6 +18,34 @@ STEPS = (
 )
 LOCAL = ("10.2.0.36", 41236)
 PEER = ("10.2.0.4", 41204)
+
+
+def kernel_sample():
+    # Read in the host namespace where the outer UDP socket lives. softnet
+    # includes the inner veth queues as well as unrelated host activity.
+    cpus = {}
+    for line in Path("/proc/net/softnet_stat").read_text().splitlines():
+        fields = [int(x, 16) for x in line.split()]
+        cpus[fields[12]] = fields[:3]
+    udp = [line.split()[1:] for line in Path("/proc/net/snmp").read_text().splitlines()
+           if line.startswith("Udp:")]
+    stats = dict(zip(udp[0], map(int, udp[1])))
+    counters = {field: stats[field] for field in ("RcvbufErrors", "SndbufErrors", "InErrors")}
+    for field in ("rx_dropped", "tx_dropped", "rx_errors", "tx_errors"):
+        counters[field] = int((Path("/sys/class/net/eth1/statistics") / field).read_text())
+    return cpus, counters
+
+
+def kernel_delta(before, after):
+    a, first = before
+    b, last = after
+    if a.keys() != b.keys() or any(last[k] < v for k, v in first.items()):
+        raise ValueError("host counters changed or reset")
+    changes = {i: [(y-x) % (1 << 32) for x, y in zip(a[i], b[i])] for i in a}
+    fields = [f"{k}={last[k]-v}" for k, v in first.items()]
+    for i, key in enumerate(("processed", "dropped", "squeeze")):
+        fields.append(key + "=" + ",".join(f"{cpu}:{row[i]}" for cpu, row in changes.items()))
+    return " ".join(fields)
 
 
 def container():
@@ -29,7 +58,11 @@ def container():
             or not info["State"]["Running"] or env.get("GFW_DIRECT_LAB") != "1"
             or env.get("GFW_LAB_REMOTE") != "1" or env.get("GFW_AUDIT_LAB") != "isolated"):
         raise ValueError("not a running external GFW lab")
-    return cid
+    native = env.get("GFW_LAB_NATIVE") == "1"
+    if native and (env.get("GFW_LAB_IDENTITY") != "1" or env.get("GFW_LAB_WAL") != "sendfile"
+                   or env.get("GFW_LAB_TX_WORKER") not in {"wan", "both"}):
+        raise ValueError("unexpected native packet path")
+    return cid, native
 
 
 # Exclusively reserve a stage before opening the host socket. A killed or
@@ -52,11 +85,11 @@ print(index, len(plan))
 """
 
 
-def trial(cid, mbps, seconds):
+def trial(cid, mbps, seconds, native):
     tag = secrets.token_hex(4)
     cmd = ["podman", "exec", "--preserve-fds=1",
-           "-e", "GFW_RATE_RELAY=" + tag, "-e", "GFW_RATE_RX_CPU=2",
-           "-e", "GFW_RATE_CPUS=1,3", "-e", "GFW_RATE_MAPS=1",
+           "-e", "GFW_RATE_RELAY=" + tag, "-e", "GFW_RATE_RX_CPU=6" if native else "GFW_RATE_RX_CPU=2",
+           "-e", "GFW_RATE_CPUS=1,7" if native else "GFW_RATE_CPUS=1,3", "-e", "GFW_RATE_MAPS=1",
            cid, "/tmp/rate", mbps, seconds]
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_RCVBUFFORCE", 33), 256 << 20)
@@ -76,6 +109,7 @@ def trial(cid, mbps, seconds):
     ready = False
     output = bytearray()
     err = bytearray()
+    timing = bytearray()
     deadline = time.monotonic() + 20
     try:
         with selectors.DefaultSelector() as sel:
@@ -103,8 +137,10 @@ def trial(cid, mbps, seconds):
                                 deadline = time.monotonic() + int(seconds) + 100
                                 print("READY", tag, flush=True)
                             else:
+                                if native and line.startswith((b"RTT relay_dns ", b"window tag=")):
+                                    timing.extend(line + b"\n")
                                 sys.stderr.buffer.write(line + b"\n")
-                    if len(err) + len(output) > 65536:
+                    if len(err) + len(output) + len(timing) > 65536:
                         raise ValueError("oversized rate output")
             sys.stderr.buffer.write(err)
         rc = proc.wait(timeout=5)
@@ -123,6 +159,13 @@ def trial(cid, mbps, seconds):
     # Keep even a failed measurement intact for ClickHouse reconciliation.
     subprocess.run(["podman", "exec", "-i", cid, "sh", "-c", "cat >> /tmp/rate.log"],
                    input=line, timeout=10, check=True)
+    if native:
+        if (timing.count(b"RTT relay_dns ") != 1
+                or timing.count(b"window tag=" + tag.encode() + b" ") != int(seconds)
+                or b" tag=" + tag.encode() + b" " not in line):
+            raise ValueError("missing relay identity or timing")
+        subprocess.run(["podman", "exec", "-i", cid, "sh", "-c", "cat >> /tmp/relay-times"],
+                       input=timing, timeout=10, check=True)
     sys.stdout.buffer.write(re.sub(rb" [qr]_by_flow=[0-9,]+", b"", line))
     sys.stdout.buffer.flush()
     if not ready or rc != 0:
@@ -133,13 +176,17 @@ def main():
     if (sys.platform != "linux" or os.geteuid() or len(sys.argv) != 4 or sys.argv[1] != NAME
             or ":".join(sys.argv[2:]) not in STEPS):
         raise SystemExit("usage: sudo python3 relay.py gfw-hp25 mbps seconds")
-    cid = container()
+    cid, native = container()
     step = ":".join(sys.argv[2:])
     raw = subprocess.check_output(["podman", "exec", cid, "python3", "-I", "-c", RESERVE,
                                    step, *STEPS], timeout=10)
     try:
         n, count = map(int, raw.split())
-        trial(cid, *sys.argv[2:])
+        before = kernel_sample()
+        try:
+            trial(cid, *sys.argv[2:], native)
+        finally:
+            print("kernel", step, kernel_delta(before, kernel_sample()), flush=True)
         marks = [f"/tmp/external-{n}.ok"]
         if n == count:
             marks.append("/tmp/external-done")

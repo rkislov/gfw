@@ -11,7 +11,7 @@
 
 #define SECOND UINT64_C(1000000000)
 
-/* Local identity runs only. The pacer writes Q_TX, the responder writes
+/* The pacer or connected relay writes Q_TX, the responder writes
  * Q_RX and R_TX, and the sole response reader (or pacer) writes R_RX.
  * The four arrays have disjoint cache lines. Publish only the time origin
  * to the already-running receivers, and read the bins after both joins.
@@ -44,6 +44,7 @@ static void window_report(FILE *out, uint32_t tag) {
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/udp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
@@ -77,6 +78,8 @@ static int64_t server_drops;
  * The VPP and IPS processes never receive a host network descriptor. */
 static int relay = -1;
 static uint64_t remote_replies, remote_errors;
+static int udp_gso;
+static uint64_t gso_batches, gso_segments;
 /* Written by WAN only. Each SNAT port identifies exactly one active flow. */
 static uint16_t nat_port[MAX_FLOWS], port_owner[65536];
 static uint32_t total;
@@ -156,8 +159,8 @@ static uint64_t rtt_percentile(unsigned percent) {
 
 /* stdout is the rate.log input for readDirectRates, one row per trial. */
 static void rtt_report(unsigned rate, unsigned seconds) {
-    fprintf(stderr, "RTT local_dns rate=%u:%u measured=%" PRIu64 " missed=%" PRIu64,
-            rate, seconds, rtt.count, rtt.missed);
+    fprintf(stderr, "RTT %s rate=%u:%u measured=%" PRIu64 " missed=%" PRIu64,
+            relay>=0?"relay_dns":"local_dns", rate, seconds, rtt.count, rtt.missed);
     if (rtt.count && !rtt.missed)
         fprintf(stderr, " p50_us=%.3f p95_us=%.3f p99_us=%.3f max_us=%.3f percentile_upper_pct=0.1",
                 rtt_percentile(50)/1000., rtt_percentile(95)/1000.,
@@ -424,6 +427,15 @@ static void verify_relay(uint32_t *tag, const char *text, unsigned rate, unsigne
     }
     *tag = (uint32_t)strtoul(text, NULL, 16);
     relay = 3;
+    /* Segment only on the already verified outer socket. The inner
+     * GFW path must still process each original datagram independently. */
+    const char *opt = getenv("GFW_LAB_UDP_GSO");
+    if (opt && !strcmp(opt, "1")) {
+        int size = SIZE;
+        if (setsockopt(relay, IPPROTO_UDP, UDP_SEGMENT, &size, sizeof size))
+            die("UDP_SEGMENT");
+        udp_gso = 1;
+    }
 }
 
 struct messages {
@@ -469,6 +481,7 @@ static uint32_t relay_requests(const struct sockaddr_in *dst, uint64_t *start,
         if (n < 0) die("relay recvmmsg");
         if (!count && n) {
             *start = now();
+            if (window_seconds) atomic_store_explicit(&window_start, *start, memory_order_release);
             *deadline = *start + seconds*SECOND;
             limit = *deadline + 6*SECOND;
         }
@@ -498,8 +511,8 @@ static int check_peer(struct counts *c, const struct sockaddr_in *peer,
     return 1;
 }
 
-static int receive_many(int fd, struct messages *in, unsigned count, struct counts *c) {
-    int n = recvmmsg(fd, in->msg, count, MSG_DONTWAIT | MSG_TRUNC, NULL);
+static int receive_many(int fd, struct mmsghdr *msg, unsigned count, struct counts *c) {
+    int n = recvmmsg(fd, msg, count, MSG_DONTWAIT | MSG_TRUNC, NULL);
     if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) ++c->rxerr;
     return n;
 }
@@ -566,7 +579,7 @@ static void *responder(void *unused) {
     init_messages(&out, answer);
     atomic_store(&ready, 1);
     while (now() < atomic_load(&end)) {
-        int n = receive_many(fd, &in, RX_BATCH, &query);
+        int n = receive_many(fd, in.msg, RX_BATCH, &query);
         if (n <= 0) {
             wait_rx(fd, 10);
             continue;
@@ -600,27 +613,56 @@ static void responses(int ep, const struct sockaddr_in *peer, struct messages *i
     struct epoll_event events[RX_BATCH];
     int n = epoll_wait(ep, events, RX_BATCH, wait_ms);
     if (n < 0 && errno != EINTR) die("epoll_wait");
+    /* Hold disjoint receive slots until the connected outer socket has
+     * consumed the whole batch. Never reuse the inner peer address. */
+    struct mmsghdr out[RX_BATCH];
+    struct iovec segments[RX_BATCH];
+    int offset = 0, queued = 0;
     for (int i = 0; i < n; ++i) {
         unsigned flow = events[i].data.u32;
         /* With many round-robin flows most ready sockets carry one reply.
          * Never issue another syscall just to discover an empty socket. */
-        int count = receive_many(clients[flow], in, RX_BATCH / n, &reply);
+        int count = receive_many(clients[flow], in->msg + offset, RX_BATCH / n, &reply);
         if (count <= 0) continue;
         uint64_t at = sent_at || window_seconds ? now() : 0; /* once per completed recvmmsg */
         int sending = atomic_load(&end) == UINT64_MAX;
         uint64_t before = reply.unique;
-        for (int j = 0; j < count; ++j) {
+        for (int j = offset; j < offset + count; ++j) {
             uint32_t seq;
             if (!check_peer(&reply, peer, &in->peer[j], in->msg[j].msg_hdr.msg_namelen, in->msg[j].msg_len) ||
                 !valid(&reply, answer, in->data[j], ntohs(in->peer[j].sin_port), flow, &seq)) continue;
             if (sent_at) rtt_receive(seq, at);
-            if (relay >= 0) {
-                if (send(relay, in->data[j], SIZE, MSG_DONTWAIT) == SIZE) remote_replies++;
-                else remote_errors++;
+            if (udp_gso) {
+                segments[queued++] = in->vec[j];
+            } else if (relay >= 0) {
+                out[queued++] = (struct mmsghdr){
+                    .msg_hdr = {.msg_iov = &in->vec[j], .msg_iovlen = 1}
+                };
             }
         }
         received(&reply, before, sending);
         if (window_seconds) window_add(R_RX, at, reply.unique - before);
+        offset += count; /* at most n * floor(RX_BATCH / n) */
+    }
+    if (udp_gso && queued) {
+        struct msghdr datagrams = {.msg_iov = segments, .msg_iovlen = queued};
+        ssize_t sent;
+        do { sent = sendmsg(relay, &datagrams, MSG_DONTWAIT); } while (sent < 0 && errno == EINTR);
+        if (sent != SIZE*queued) remote_errors += queued;
+        else {
+            remote_replies += queued;
+            if (queued > 1) { ++gso_batches; gso_segments += queued; }
+        }
+        return;
+    }
+    for (int i = 0; i < queued; ) {
+        int sent = sendmmsg(relay, out+i, queued-i, MSG_DONTWAIT);
+        if (sent < 0 && errno == EINTR) continue;
+        if (sent <= 0) { remote_errors += queued-i; break; }
+        for (int j = 0; j < sent; ++j, ++i) {
+            if (out[i].msg_len == SIZE) ++remote_replies;
+            else ++remote_errors;
+        }
     }
 }
 
@@ -719,9 +761,9 @@ int main(int argc, char **argv) {
     if (external) verify_relay(&tag, external, rate, seconds);
     const char *identity = getenv("GFW_LAB_IDENTITY");
     int tagged = identity && !strcmp(identity, "1");
-    if (tagged && !external) window_seconds = seconds;
+    if (tagged) window_seconds = seconds;
     const char *shadow = getenv("GFW_LAB_SHADOW");
-    if (!external && (tagged || (shadow && !strcmp(shadow, "1")))) rtt_init(total);
+    if (tagged || (!external && shadow && !strcmp(shadow, "1"))) rtt_init(total);
     dns(question, 0, tag);
     dns(answer, 1, tag);
     enter("/run/netns/lan");
@@ -755,7 +797,7 @@ int main(int argc, char **argv) {
     const unsigned step = BITS * 1000 / rate, remainder = BITS * 1000 % rate;
     const unsigned slack = step > 75000 ? 0 : (step > 15000 ? 75000 : step * 5);
     uint64_t start = now(), deadline = start + (uint64_t)seconds * SECOND;
-    if (window_seconds) atomic_store_explicit(&window_start, start, memory_order_release);
+    if (window_seconds && !external) atomic_store_explicit(&window_start, start, memory_order_release);
     uint64_t next = start;
     unsigned fraction = 0;
     uint32_t sent = 0;
@@ -852,6 +894,8 @@ int main(int argc, char **argv) {
     failed |= report("r", &reply);
     if (external) {
         printf(" relay_tx=%" PRIu64 " relay_errors=%" PRIu64,remote_replies,remote_errors);
+        printf(" udp_gso=%d gso_batches=%" PRIu64 " gso_segments=%" PRIu64,
+               udp_gso, gso_batches, gso_segments);
         failed |= remote_errors || remote_replies != total || pending(relay);
         close(relay);
     }

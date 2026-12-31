@@ -80,7 +80,7 @@ int main(void) {
     int f=openat(gw.dir,name,O_RDONLY);
     gw_header h;
     assert(f>=0 && read(f,&h,sizeof h)==sizeof h);
-    assert(gw_http(f,&h,NULL,1)==GW_MATCH);
+    assert(gw_http(f,&h,NULL,GW_INSERT)==GW_MATCH);
     close(f);
     // Batch two has reached disk only.
     assert(gw_freeze(rows,times,2,3,name));
@@ -89,6 +89,9 @@ int main(void) {
   }
   int status;
   assert(waitpid(child,&status,0)==child && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+  // Recover the writer's VPP digests with the runtime-selected implementation.
+  gw_init_hash();
+  printf("WAL SHA256 reader=%s writer=clib\n",gw_sha?"libcrypto":"clib");
   open_dir();
   assert(gw_recover() && gw.recovered==4 && gw.inserted==2 && gw.calls==1);
   // Exercise two-byte flow lengths, the largest ordinal, decimal ID
@@ -107,10 +110,15 @@ int main(void) {
     at[i]=times[0];
   }
   assert(gw_freeze(bulk,at,BULK,9,name));
+#ifdef MADV_POPULATE_WRITE
+  assert(gw.prefault_bytes == GW_DATA+BULK*288u+GW_ROW_LIMIT || gw.prefault_fallback==1);
+  printf("WAL prefault bytes=%llu fallback=%llu\n",
+         (unsigned long long)gw.prefault_bytes,(unsigned long long)gw.prefault_fallback);
+#endif
   int large=openat(gw.dir,name,O_RDONLY);
   gw_header header;
   assert(large>=0 && read(large,&header,sizeof header)==sizeof header);
-  assert(header.count==BULK && header.bytes>288*BULK && header.first==9);
+  assert(header.count==BULK && header.bytes>288*BULK && header.first==9 && !header.flags);
   u8 encoded[GW_ROW_LIMIT];
   assert(pread(large,encoded,sizeof encoded,GW_DATA)==sizeof encoded);
   assert(encoded[0]==36 && !memcmp(encoded+33,"-v-9",4));
@@ -127,11 +135,27 @@ int main(void) {
   assert(!gw_deliver(name,1) && gw.inserted==2);
   assert(!unlinkat(gw.dir,name,0));
   rows[6]=1;
+  u64 shifted[2]={times[0]+3000,times[0]+3001};
+  assert(gw_freeze(rows,shifted,2,1,name));
+  assert(!gw_deliver(name,1) && gw.inserted==2);
+  assert(!unlinkat(gw.dir,name,0));
+  puts("WAL replay same serial different timestamps=held");
   disk_stall(rows,times);
+  // Equal timestamps preserve order for serials of equal width.
+  u64 equal[2]={times[0],times[0]}, reverse[2]={times[1],times[0]};
+  for (int i=0;i<3;i++) {
+    u64 first=i==0?9:i==1?11:13;
+    assert(gw_freeze(rows,i==2?reverse:equal,2,first,name));
+    int file=openat(gw.dir,name,O_RDONLY);
+    assert(file>=0 && read(file,&header,sizeof header)==sizeof header && !close(file));
+    assert(header.flags==(i==1?GW_TABLE_ORDER:0));
+    assert(gw_deliver(name,0)==2);
+  }
+  puts("WAL ordered readback equal=ok digit_boundary=ok clock_step=ok");
   assert(gw_freeze(rows,times,2,5,name));
   int f=openat(gw.dir,name,O_WRONLY);
   assert(f>=0 && pwrite(f,"!",1,GW_DATA)==1 && !close(f));
-  assert(!gw_deliver(name,1) && gw.inserted==2);
+  assert(!gw_deliver(name,1) && gw.inserted==8);
   assert(!faccessat(gw.dir,name,F_OK,0));
   puts("WAL SIGKILL recovered=4 already_present=2 replay_insert=2 mismatch=held corrupt=held");
   return 0;

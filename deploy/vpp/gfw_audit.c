@@ -249,6 +249,11 @@ show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
     return 0;
   }
   if (async_enabled && unformat(input,"timing")) {
+    vlib_cli_output(vm,"GFW WAL SHA256=%s",gw_sha?"libcrypto":"clib");
+    vlib_cli_output(vm,"GFW WAL prefault bytes=%llu time_us=%llu fallback=%llu",
+       (unsigned long long)GFW_READ(gw.prefault_bytes),
+       (unsigned long long)(GFW_READ(gw.prefault_ns)/1000),
+       (unsigned long long)GFW_READ(gw.prefault_fallback));
     vlib_cli_output(vm,"GFW WAL mapped row_bytes=%llu encode_us=%llu sync_us=%llu",
        (unsigned long long)GFW_READ(gw.row_bytes),
        (unsigned long long)(GFW_READ(gw.encode_ns)/1000),
@@ -1230,6 +1235,100 @@ VNET_FEATURE_INIT (gfw_audit_feature, static) = {
   .arc_name = "interface-output", .node_name = "gfw-audit",
   .runs_before = VNET_FEATURES ("interface-output-arc-end"),
 };
+#ifdef GFW_VPP_WAL
+// Isolated two-worker topology only. The NAT owner makes all decisions.
+// The optional one-way TX queue transfers VPP buffer indices after the
+// output checks. No packet data or audit slots are copied between workers.
+static u32 native_tx_queue = ~0;
+static u64 native_tx_submit, native_tx_resume, native_tx_error;
+static int native_tx_both;
+
+static inline void
+native_tx_continue (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+{
+  u32 *ids=vlib_frame_vector_args(frame);
+  u16 next[VLIB_FRAME_SIZE];
+  for (u32 j=0;j<frame->n_vectors;j++)
+    vnet_feature_next_u16(&next[j],vlib_get_buffer(vm,ids[j]));
+  vlib_buffer_enqueue_to_next(vm,node,ids,next,frame->n_vectors);
+}
+
+VLIB_NODE_FN (gfw_tx_handoff_node) (vlib_main_t *vm,vlib_node_runtime_t *node,vlib_frame_t *frame)
+{
+  u32 n=frame->n_vectors;
+  // Locally generated control traffic does not belong to the NAT owner.
+  if (vm->thread_index!=2) {
+    native_tx_continue(vm,node,frame);
+    return n;
+  }
+  u16 worker[VLIB_FRAME_SIZE];
+  for (u32 i=0;i<n;i++) worker[i]=1;
+  // Only worker 2 can send and worker 1 has no input queues. Never form
+  // a cycle or request drop-on-congestion from the frame queue.
+  u32 sent=vlib_buffer_enqueue_to_thread(vm,node,native_tx_queue,
+                                         vlib_frame_vector_args(frame),worker,n,0);
+  __atomic_fetch_add(&native_tx_submit,n,__ATOMIC_RELAXED);
+  if (sent!=n) __atomic_fetch_add(&native_tx_error,1,__ATOMIC_RELAXED);
+  return n;
+}
+VLIB_REGISTER_NODE (gfw_tx_handoff_node) = {
+  .name="gfw-tx-handoff", .vector_size=sizeof(u32), .type=VLIB_NODE_TYPE_INTERNAL,
+};
+VLIB_NODE_FN (gfw_tx_resume_node) (vlib_main_t *vm,vlib_node_runtime_t *node,vlib_frame_t *frame)
+{
+  u32 n=frame->n_vectors;
+  if (vm->thread_index!=1) __atomic_fetch_add(&native_tx_error,1,__ATOMIC_RELAXED);
+  native_tx_continue(vm,node,frame);
+  __atomic_fetch_add(&native_tx_resume,n,__ATOMIC_RELAXED);
+  return n;
+}
+VLIB_REGISTER_NODE (gfw_tx_resume_node) = {
+  .name="gfw-tx-resume", .vector_size=sizeof(u32), .type=VLIB_NODE_TYPE_INTERNAL,
+  .sibling_of="gfw-tx-handoff",
+};
+VNET_FEATURE_INIT (gfw_tx_handoff_feature, static) = {
+  .arc_name="interface-output", .node_name="gfw-tx-handoff",
+  .runs_after=VNET_FEATURES("gfw-audit"),
+  .runs_before=VNET_FEATURES("interface-output-arc-end"),
+};
+static clib_error_t *
+native_tx (vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
+{
+  int both=unformat(input,"both");
+  if ((!both && !unformat(input,"wan")) || unformat_check_input(input)!=UNFORMAT_END_OF_INPUT ||
+      native_tx_queue!=~0u || !async_enabled || !gw.lane || gw.lane->worker!=2 ||
+      vlib_num_workers()!=2 || wan==~0u || lan==~0u || GFW_READ(gw.lane->head))
+    return clib_error_return(0,"requires an idle two-worker native lab before activation");
+  native_tx_queue=vlib_frame_queue_main_init(gfw_tx_resume_node.index,64);
+  if (native_tx_queue==~0u || vnet_feature_enable_disable("interface-output","gfw-tx-handoff",wan,1,0,0))
+    return clib_error_return(0,"cannot enable WAN transfer");
+  if (both && vnet_feature_enable_disable("interface-output","gfw-tx-handoff",lan,1,0,0)) {
+    vnet_feature_enable_disable("interface-output","gfw-tx-handoff",wan,0,0,0);
+    return clib_error_return(0,"cannot enable LAN transfer");
+  }
+  native_tx_both=both;
+  vlib_cli_output(vm,"GFW TX owner=2 sender=1 ports=%s",both?"both":"wan");
+  return 0;
+}
+VLIB_CLI_COMMAND (gfw_native_tx_command,static) = {
+  .path="gfw tx-worker", .short_help="gfw tx-worker <wan|both>", .function=native_tx,
+};
+static clib_error_t *
+show_native_tx (vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
+{
+  if (native_tx_queue==~0u ||
+      vnet_feature_is_enabled("interface-output","gfw-tx-handoff",wan)!=1 ||
+      vnet_feature_is_enabled("interface-output","gfw-tx-handoff",lan)!=native_tx_both)
+    return clib_error_return(0,"invalid TX queue configuration");
+  vlib_cli_output(vm,"GFW TX ports=%s submitted=%llu resumed=%llu errors=%llu",
+    native_tx_both?"both":"wan",(unsigned long long)GFW_READ(native_tx_submit),
+    (unsigned long long)GFW_READ(native_tx_resume),(unsigned long long)GFW_READ(native_tx_error));
+  return 0;
+}
+VLIB_CLI_COMMAND (gfw_native_tx_show,static) = {
+  .path="show gfw tx-worker", .short_help="show gfw tx-worker", .function=show_native_tx,
+};
+#endif
 
 // A TX_RING kick is nonblocking. If the socket runs out of send memory
 // at the end of a burst there may be no further packet to kick it again.

@@ -7,7 +7,9 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 
-report = runpy.run_path(str(Path(__file__).with_name("rate-report.py")))["report"]
+module = runpy.run_path(str(Path(__file__).with_name("rate-report.py")))
+report = module["report"]
+source_evidence = module["source_evidence"]
 
 
 def fixture(seconds=5, tags=()):
@@ -40,6 +42,36 @@ checked input={n} deny=9691 ips={n-9691} blocked=2 returned={n-9693}
 
 
 class RateTests(unittest.TestCase):
+    def test_external_sender(self):
+        trial = dict(mbps=10, seconds=1, planned=875, relay_tx=875,
+                     udp_gso=1, gso_batches=50, gso_segments=800)
+        sender = """Trial 10:1
+guard=ok queue=0
+rx_window=1 from_ms=0 window_ms=1000 unique=875 window_mbps=9.996
+target=10 seconds=1 tag=00000abc planned=875 sent=875 received=875 missing=0 dup=0 invalid=0 extra=0 stopped=0 live_replies=875 send_ms=1000 total_ms=1000 tx_mbps=9.996 live_mbps=9.996 rx_mbps=9.996
+guard=ok queue=0
+kernel 10:1 RcvbufErrors=0 SndbufErrors=0 InErrors=0 rx_dropped=0 tx_dropped=0 rx_errors=0 tx_errors=0 processed=0:100,1:880 dropped=0:0,1:0 squeeze=0:0,1:2
+sender_exit 0 relay_exit 0
+"""
+        with redirect_stdout(io.StringIO()):
+            source_evidence(sender, {"00000abc": trial})
+            for old, new in (("tag=00000abc", "tag=00000abd"), ("Trial 10:1", "Trial 10:2"),
+                             ("sender_exit 0", "sender_exit 2"), ("relay_exit 0", ""),
+                             ("guard=ok", "guard=stop"), ("dup=0", "dup=1"),
+                             ("dropped=0:0", "dropped=0:1"), ("rx_errors=0", "rx_errors=1"),
+                             ("kernel 10:1", "kernel 10:2"), ("1:880", "0:880"),
+                             ("received=875", "received=874"), ("live_mbps=9.996", "live_mbps=10"),
+                             ("unique=875", "unique=874"), ("rx_window=1", "rx_window=2")):
+                with self.subTest(field=old), self.assertRaises(ValueError):
+                    source_evidence(sender.replace(old, new), {"00000abc": trial})
+            for change in (dict(udp_gso=0), dict(gso_batches=49), dict(relay_tx=874)):
+                with self.assertRaises(ValueError):
+                    source_evidence(sender, {"00000abc": {**trial, **change}})
+            for partial in (None, sender+sender, sender.split("target=")[0]):
+                with self.assertRaises(ValueError):
+                    source_evidence(partial, {"00000abc": trial})
+            self.assertEqual(report(fixture(tags=("00000abc",)), False, False, False, sender), 1)
+
     def result(self, text, hour=False, measurements=False):
         with redirect_stdout(io.StringIO()):
             return report(text, hour, measurements)
@@ -67,6 +99,20 @@ GFW buffer worker 1 queued 0 sent 0 acked 0 batches 0 high-water 0
                  f"inserted={n} retries=0 recovered=0 disk_errors=0 lost=0 high_water=33333\n")
         self.assertEqual(self.result(text), 0)
         self.assertEqual(self.result(text+"1 nat44-in2out-worker-handoff congestion drop\n"), 1)
+        devices = ""
+        for port, incoming, outgoing in (("wanp", q+11, q+323), ("lanp", q+10014, q+9)):
+            devices += (f"Linux veth {port}\n2: {port}\n    link/ether\n"
+                        f"    RX: bytes packets errors dropped missed mcast\n    80000 {incoming} 0 0 0 0\n"
+                        f"    TX: bytes packets errors dropped carrier collsns\n    78000 {outgoing} 0 0 0 0\n")
+        for mode, count in (("wan", q+323), ("both", n-9693)):
+            handoff = text + devices + (f"GFW TX owner=2 sender=1 ports={mode}\n"
+                                        f"GFW TX ports={mode} submitted={count} resumed={count} errors=0\n")
+            self.assertEqual(self.result(handoff), 0)
+            for old, new in (("owner=2", "owner=1"), ("resumed=", "resumed=1"),
+                             ("78000 ", "78000 1"), ("0 0 0 0", "0 1 0 0"),
+                             ("errors=0", "errors=1"), ("Linux veth wanp", "Linux veth lanp"),
+                             (f"submitted={count} resumed={count}", "submitted=3 resumed=3")):
+                self.assertEqual(self.result(handoff.replace(old, new)), 1, (old, new))
         indexed = text + '{"active":53266,"dns":14047,"indexed":13617,"unsupported":39649}\n'
         indexed += "GFW MPM literals=2 dns_shadow=13617 unsupported=39649 states=160958 ioc=4 fallbacks=0\n"*2
         indexed += f"""GFW IOC dns={q+2} candidates=2 sid=4000000101 domains=2 ip=1 files=1 objects=1 incomplete=0 invalid=0

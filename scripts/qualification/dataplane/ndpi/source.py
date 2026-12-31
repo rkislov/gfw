@@ -317,7 +317,7 @@ def run(sock, baseline, tag, rate, seconds):
         txrate = state.sent * BITS * 1000 / elapsed
         rxrate = received * BITS * 1000 / duration
         report_windows(state, duration)
-        print(f"target={rate} seconds={seconds} planned={count} sent={state.sent} received={received}"
+        print(f"target={rate} seconds={seconds} tag={tag.decode('ascii')} planned={count} sent={state.sent} received={received}"
               f" missing={missing} dup={state.duplicates} invalid={state.invalid} extra={state.unexpected}"
               f" send_ms={elapsed/1e6:.3f} total_ms={duration/1e6:.3f} ip_mbps={txrate:.3f}"
               f" tx_mbps={txrate:.3f}"
