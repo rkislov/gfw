@@ -10,6 +10,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <sys/file.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/sendfile.h>
 
@@ -481,6 +482,7 @@ gw_upload (void *arg)
   sigemptyset(&signals); sigaddset(&signals,SIGPIPE);
   pthread_sigmask(SIG_BLOCK,&signals,NULL);
   gw_pin(7);
+  prctl(PR_SET_NAME,stream?"gfw-insert-1":"gfw-insert-0",0L,0L,0L);
   unsigned retry=0;
   while (!GFW_READ(q->stopping)) {
     u64 idx=GFW_READ(gw.next[stream]);
@@ -504,6 +506,7 @@ gw_disk (void *arg)
 {
   gfw_async_lane *q=arg;
   gw_pin(6);
+  prctl(PR_SET_NAME,"gfw-wal",0L,0L,0L);
   while (!GFW_READ(q->stopping)) {
     u64 tail=GFW_READ(q->tail), avail=GFW_READ(q->head)-tail;
     u64 idx=GFW_READ(gw.written);

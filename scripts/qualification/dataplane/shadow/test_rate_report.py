@@ -55,6 +55,20 @@ sender_exit 0 relay_exit 0
 """
         with redirect_stdout(io.StringIO()):
             source_evidence(sender, {"00000abc": trial})
+            tuned = {"00000abc": dict(trial, relay_timeout_ms=100, relay_slow_batches=5, relay_max_us=1245)}
+            queues = sender.replace("kernel 10:1 ", "source_qdisc drops=0 requeues=1 packets=885\n"
+                                    "kernel 10:1 qdisc_drops=0 qdisc_requeues=2 qdisc_packets=902 ")
+            source_evidence(queues, tuned)
+            with self.assertRaises(ValueError):
+                source_evidence(queues.replace("packets=885", "packets=885 rx_packets=875"), tuned)
+            with self.assertRaises(ValueError):
+                source_evidence(queues, {"00000abc": trial})
+            for marker in ("source_qdisc", "qdisc_drops=0", "drops=0 requeues", "qdisc_packets=902"):
+                with self.assertRaises(ValueError):
+                    source_evidence(queues.replace(marker, "absent"), tuned)
+            for change in (dict(relay_timeout_ms=0), dict(relay_slow_batches=0), dict(relay_max_us=999)):
+                with self.assertRaises(ValueError):
+                    source_evidence(queues, {"00000abc": {**tuned["00000abc"], **change}})
             for old, new in (("tag=00000abc", "tag=00000abd"), ("Trial 10:1", "Trial 10:2"),
                              ("sender_exit 0", "sender_exit 2"), ("relay_exit 0", ""),
                              ("guard=ok", "guard=stop"), ("dup=0", "dup=1"),
@@ -72,9 +86,20 @@ sender_exit 0 relay_exit 0
                     source_evidence(partial, {"00000abc": trial})
             self.assertEqual(report(fixture(tags=("00000abc",)), False, False, False, sender), 1)
 
-    def result(self, text, hour=False, measurements=False):
+    def test_partial_delivery_cannot_pass(self):
+        source = """Trial 1000:1
+target=1000 sent=100 received=81 tag=12345678
+mbps=1000 tag=12345678 q_tx=93 q_unique=93 r_tx=93 r_unique=93 relay_tx=81
+guard=stop incomplete_delivery
+"""
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(report("", source=source), 1)
+        self.assertIn("100 → 93 → 93 → 93 → 93 → 81 → 81", output.getvalue())
+
+    def result(self, text, hour=False, measurements=False, reference=None):
         with redirect_stdout(io.StringIO()):
-            return report(text, hour, measurements)
+            return report(text, hour, measurements, reference=reference)
 
     def test_native_wal(self):
         q = 5000000000//11424
@@ -125,6 +150,24 @@ GFW WAL mapped row_bytes=456789123 encode_us=100 sync_us=300
 GFW WAL time freeze_us=500 insert_us=300 verify_us=222
 """
         self.assertEqual(self.result(indexed), 0)
+        capture = indexed.replace("ioc=4", "ioc=5").replace("files=1 objects=1", "files=3 objects=4")
+        proof = f"pcap={'a'*64} frames=16 flows=4 objects=4 sha256_hits=3 clean=1"
+        capture += ("GFW HTTP evidence=http.1234abcd.pcap\n"
+                    "test=web status=ok flows=4 bytes=200704 frames=16 capture_loss=0\n"
+                    "GFW HTTP completed=4 chunked=2 bytes=200704 reordered=0 repeated=0 conflicts=0 pending=0\n"
+                    f"    native_wal_linux_test.go:90: HTTP receipts {proof} missing=0 unexpected=0\n")
+        reference = f"HTTP reference {proof}\nHTTP alert frame delta 8060=2 8061=2 8063=2\n"
+        self.assertEqual(self.result(capture), 0)
+        self.assertEqual(self.result(capture, reference=reference), 0)
+        for key in ("capture_loss=0", "pending=0", "HTTP receipts", "chunked=2",
+                    "completed=4", "sha256_hits=3", "clean=1", "GFW HTTP evidence=", "frames=16"):
+            self.assertEqual(self.result(capture.replace(key, "absent")), 1, key)
+        self.assertEqual(self.result(capture + capture.splitlines()[-1]), 1)
+        self.assertEqual(self.result(capture.replace("frames=16", "frames=17")), 1)
+        self.assertEqual(self.result(indexed, reference=reference), 1)
+        for invalid in ("", reference*2, reference.replace("aa", "ab"), reference.replace("=2 ", "=16 "),
+                        reference.replace("8063=2", "8062=2"), reference.replace("=16 ", "=15 ")):
+            self.assertEqual(self.result(capture, reference=invalid), 1)
         for key in ("fallbacks=0", "invalid=0", "files=1", "hits=0 states", "domains=2",
                     "HugeTLB=137216", "unsupported=39649", f"dns={q+2}", "row_bytes=456789123", "sync_us=300"):
             self.assertEqual(self.result(indexed.replace(key, "missing")), 1, key)

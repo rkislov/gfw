@@ -5,6 +5,7 @@ For a run pass Mbps and seconds as arguments and one lowercase 8-hex tag
 on stdin. The remote lab and its readiness are managed independently.
 """
 import ctypes
+import json
 import math
 import mmap
 import os
@@ -14,6 +15,7 @@ import select
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import time
 
@@ -61,6 +63,16 @@ def metrics():
     queued = result.get("traffic_queue_events", math.inf)
     require(0 <= queued <= 50000, "queue")
     return int(queued)
+
+
+def qdisc():
+    # mq aggregates the per-queue leaves. Counting both doubles losses.
+    raw = subprocess.check_output(["/usr/sbin/tc", "-j", "-s", "qdisc", "show", "dev", "eth1"],
+                                  timeout=3)
+    root, = (r for r in json.loads(raw) if r.get("root"))
+    queue = tuple(int(root[k]) for k in ("drops", "requeues", "packets"))
+    link = tuple(int((NIC / k).read_text()) for k in ("rx_packets", "tx_packets", "rx_bytes", "tx_bytes"))
+    return queue + link
 
 
 def listening():
@@ -352,16 +364,26 @@ def main(args):
         if preflight:
             return
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)
+        # With one flow on one virtio queue, 8 MiB can fill the qdisc
+        # before this socket ever sees EAGAIN. Keep management headroom.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 256 << 10)
         sock.setsockopt(socket.IPPROTO_IP, getattr(socket, "IP_MTU_DISCOVER", 10), 2)
         sock.connect(LAB)
         sock.setblocking(False)
-        run(sock, baseline, tag, rate, seconds)
+        first = qdisc()
+        try:
+            run(sock, baseline, tag, rate, seconds)
+        finally:
+            last = qdisc()
+            delta = [n-m for m, n in zip(first, last)]
+            keys = ("drops", "requeues", "packets", "rx_packets", "tx_packets", "rx_bytes", "tx_bytes")
+            print("source_qdisc", *(f"{k}={v}" for k, v in zip(keys, delta)), flush=True)
+        require(delta[0] == 0 and min(delta) == 0, "source_qdisc_loss_or_reset")
 
 
 if __name__ == "__main__":
     try:
         main(sys.argv[1:])
-    except (GuardError, OSError, ValueError) as exc:
+    except (GuardError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         print("guard=stop", str(exc) if isinstance(exc, GuardError) else type(exc).__name__, file=sys.stderr)
         sys.exit(1)

@@ -27,6 +27,18 @@ class SchedulerTests(unittest.TestCase):
         (path / "schedstat").write_text(counts + "\n")
         return path
 
+    def test_native_includes_background_writer_only_when_requested(self):
+        threads = VPPWorkers(self.root, native=True)
+        for tid, name in enumerate(("gfw-wal", "gfw-insert-0", "gfw-insert-1"), 254):
+            self.task(tid, name)
+        self.assertEqual(self.worker.sample(1), EMPTY)
+        threads.sample(1)
+        self.task(254, "gfw-wal", "1000100 250000200 8")
+        times = threads.sample(2)
+        self.assertEqual(times["gfw-wal"]["wait_ms"], 250)
+        self.assertEqual(times["gfw-insert-1"]["tid"], 256)
+        self.assertEqual(self.worker.sample(2), EMPTY)
+
     def test_only_workers_and_interval_scaling(self):
         self.task(250, A)  # process leader
         self.task(253, "vpp_wk_2")

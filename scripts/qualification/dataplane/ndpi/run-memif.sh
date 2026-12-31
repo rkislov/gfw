@@ -23,8 +23,12 @@ native=${GFW_LAB_NATIVE:-0}
 gso=${GFW_LAB_UDP_GSO:-0}
 [[ $gso == 0 || ( $gso == 1 && $native == 1 && ${GFW_LAB_REMOTE:-0} == 1 ) ]]
 tx_worker=${GFW_LAB_TX_WORKER:-off}
+spread=${GFW_LAB_WAL_SPREAD:-0}
+[[ $spread == 0 || ( $spread == 1 && $native == 1 && ${GFW_LAB_SHARE:-0} == 1 && $tx_worker != off ) ]]
 [[ $tx_worker == off || ( $native == 1 && $tx_worker =~ ^(wan|both)$ ) ]]
 index=${GFW_LAB_INDEX:-0}
+capture=${GFW_LAB_HTTP_CAPTURE:-0}
+[[ $capture == 0 || ( $capture == 1 && $index == 1 && $native == 1 ) ]]
 xsk=${GFW_LAB_XSK_QUEUES:-}
 if [[ -n $xsk ]];then
  [[ $native == 1 && $xsk =~ ^(1|2|4|8)$ && ${GFW_LAB_SMALL_PAGES:-0} == 0 ]]
@@ -88,7 +92,7 @@ if [[ ${GFW_LAB_SHARE:-0} == local ]];then
  db_cpu=4,5
 elif [[ ${GFW_LAB_SHARE:-0} == 1 ]];then
  [[ ${GFW_LAB_REMOTE:-0} == 1 && ${GFW_LAB_TX_CPU:-2} == 2 ]]
- # Leave the external relay and WAL senders on CPU 1.
+ # Keep CPU 1 available to the external relay.
  db_cpu=4,5
 fi
 echo "ClickHouse cores=$db_cpu"
@@ -99,6 +103,11 @@ sql "SELECT 1" >/dev/null
 rc=0
 lab_name=()
 if [[ ${GFW_LAB_REMOTE:-0} == 1 ]];then lab_name=(--name gfw-hp25);fi
+if [[ $capture == 1 ]];then
+ pcap=$(mktemp "$stage/http.XXXXXXXX.pcap")
+ echo "GFW HTTP evidence=${pcap##*/}"
+ engine_args+=(-e GFW_LAB_HTTP_CAPTURE=1 -v "$pcap:/tmp/gfw-http.pcap:rw")
+fi
 memlock=$((1024*1024*1024))
 if [[ ${GFW_LAB_BURST:-0} == 1 ]];then
  # Both MAP_LOCKED RX rings (917504 frames × 2048 bytes each) and
@@ -113,7 +122,7 @@ timeout "$timeout_seconds" podman run --rm --pull=never "${lab_name[@]}" --cidfi
  -e GFW_TEST_NATIVE_PORT=9000 -e GFW_LAB_QUEUE_MODE="${GFW_LAB_QUEUE_MODE:-economy}" -e GFW_RATE_FLOWS=64 \
  -e GFW_LAB_SHARE="${GFW_LAB_SHARE:-0}" -e GFW_LAB_UDP_GSO="$gso" \
  -e GFW_IPS_QUEUES=2 -e GFW_LAB_INDEX="$index" -e GFW_RATE_MAPS=1 "${engine_args[@]}" \
- -e GFW_LAB_XSK_QUEUES="$xsk" -e GFW_LAB_TX_WORKER="$tx_worker" \
+ -e GFW_LAB_XSK_QUEUES="$xsk" -e GFW_LAB_TX_WORKER="$tx_worker" -e GFW_LAB_WAL_SPREAD="$spread" \
  -e GFW_LAB_BURST="${GFW_LAB_BURST:-0}" -e GFW_LAB_TX_CPU="${GFW_LAB_TX_CPU:-2}" \
  -e GFW_LAB_IDENTITY="${GFW_LAB_IDENTITY:-0}" -e GFW_LAB_REMOTE="${GFW_LAB_REMOTE:-0}" -e GFW_LAB_SHADOW="${GFW_LAB_SHADOW:-0}" \
  -e RATES="$rates" -v "$stage:/lab:ro" --entrypoint /bin/bash \

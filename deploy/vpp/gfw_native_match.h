@@ -11,6 +11,13 @@ static gfw_dns_index native_dns;
 static gfw_ioc_index native_ioc;
 static gfw_rx native_rx;
 static gfw_http_table native_http; // one owner for both RX queues
+static clib_sha2_ctx_t native_hash[GFW_HTTP_SLOTS];
+
+static void native_file_data(unsigned slot,unsigned offset,const uint8_t *p,unsigned n)
+{
+  if (!offset) clib_sha2_init(native_hash+slot,CLIB_SHA2_256);
+  clib_sha2_update(native_hash+slot,p,n);
+}
 static struct {
   uint64_t dns, candidates, domains, ips, files, invalid;
   uint64_t regex[64];
@@ -77,6 +84,13 @@ native_report(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
 {
   if (!native_dns.rules || !native_ioc.entries)
     return clib_error_return(0,"no native index");
+  unsigned pending=0;
+  for (unsigned i=0;i<GFW_HTTP_SLOTS;i++)
+    pending+=native_http.slots[i].seen_ms && native_http.slots[i].phase<GH_END;
+  vlib_cli_output(vm,"GFW HTTP completed=%llu chunked=%llu bytes=%llu reordered=%llu repeated=%llu conflicts=%llu pending=%u",
+    (unsigned long long)native_http.complete,(unsigned long long)native_http.chunked,
+    (unsigned long long)native_http.body_bytes,(unsigned long long)native_http.reordered,
+    (unsigned long long)native_http.repeated,(unsigned long long)native_http.conflicts,pending);
   for (unsigned j=0;j<native_rx.count;j++)
     vlib_cli_output(vm,"GFW regex sid=%u hits=%llu states=%u classes=%u",
       native_rx.ids[j],(unsigned long long)native_hits.regex[j],native_rx.states,native_rx.classes);
@@ -173,11 +187,10 @@ native_check(const uint8_t *ip,unsigned n,uint64_t now,uint8_t *r)
       match=gfw_ioc_addr(&native_ioc,dns+at+10,gfw_shadow_u16(dns+at)==28);
     }
   } else if (ip[9]==6 && r[1] && n>=40 && native_ioc.files && gfw_shadow_u16(ip+20)==8080) {
-    unsigned size;
-    const uint8_t *body=gfw_http_segment(&native_http,ip,n,now,&size);
-    if (body && !match) {
+    unsigned object=gfw_http_segment(&native_http,ip,n,now,native_file_data);
+    if (object && !match) {
       uint8_t digest[32];
-      clib_sha256((uint8_t *)body,size,digest);
+      clib_sha2_final(native_hash+object-1,digest);
       match=gfw_ioc_digest(&native_ioc,digest,32);
     }
   }

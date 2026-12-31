@@ -94,16 +94,25 @@ def read_exact(sock, size):
     return data
 
 
-def web():
+def web(port=8060):
     request = b"GET /audit HTTP/1.1\r\nHost: audit.example\r\nConnection: close\r\n\r\n"
-    body = b"gfw-test" * 512
-    response = (f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n"
-                "Content-Type: text/plain\r\nConnection: close\r\n\r\n").encode() + body
+    body = b"gfw-test" * 512 if port == 8060 else bytes(range(256))*256
+    if port == 8062:
+        body = body[:-1]+b"\x00"  # identical prefix, clean object
+    if port in (8061, 8062):
+        coding = "Transfer-Encoding: chunked"
+        parts = [body[k:k+2039] for k in range(0, len(body), 2039)]
+        wire = b"".join(b"%X\r\n" % len(p) + p + b"\r\n" for p in parts) + b"0\r\n\r\n"
+    else:
+        coding = f"Content-Length: {len(body)}"
+        wire = body
+    response = (f"HTTP/1.1 200 OK\r\n{coding}\r\n"
+                "Content-Type: application/octet-stream\r\nConnection: close\r\n\r\n").encode() + wire
     enter("wan")
     with bound(WAN, 8080, socket.SOCK_STREAM) as listener:
         listener.listen(1)
         enter("lan")
-        with bound(LAN, 8060, socket.SOCK_STREAM) as client:
+        with bound(LAN, port, socket.SOCK_STREAM) as client:
             client.connect((WAN, 8080))
             peer, addr = listener.accept()
             with peer:
@@ -118,6 +127,38 @@ def web():
                 client.shutdown(socket.SHUT_WR)
                 check(peer.recv(1) == b"", "unexpected_request_bytes")
                 return f"nat={addr[0]}:{addr[1]} get=ok download={len(body)}"
+
+
+def files():
+    # Restricted to this lab's LAN namespace, only the four synthetic TCP
+    # exchanges. No packet socket is left open for the UDP rate trials.
+    enter("lan")
+    with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)) as capture:
+        capture.bind(("eth0", 3))
+        capture.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
+        capture.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_TIMESTAMPNS", 35), 1)
+        for port in range(8060, 8064):
+            web(port)
+        capture.settimeout(.1)
+        packets = 0
+        with open("/tmp/gfw-http.pcap", "wb") as stream:
+            stream.write(struct.pack("<IHHIIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))
+            while True:
+                try:
+                    frame, meta, flags, _ = capture.recvmsg(65535, 128)
+                except TimeoutError:
+                    break
+                check(not flags and len(frame) >= 54 and frame[12:15] == b"\x08\x00\x45"
+                      and frame[23] == 6 and packets < 2048, "unexpected_test_packet")
+                (ts,) = (data for level, kind, data in meta if level == socket.SOL_SOCKET
+                         and kind == getattr(socket, "SO_TIMESTAMPNS", 35))
+                sec, ns = struct.unpack("@ll", ts)
+                stream.write(struct.pack("<IIII", sec, ns//1000, len(frame), len(frame)))
+                stream.write(frame)
+                packets += 1
+        seen, lost = struct.unpack("II", capture.getsockopt(263, 6, 8))  # SOL_PACKET, PACKET_STATISTICS
+        check(packets == seen and packets > 0 and not lost, "incomplete_tcp_capture")
+    return f"flows=4 bytes=200704 frames={packets} capture_loss=0"
 
 
 def acl():
@@ -193,7 +234,7 @@ def main():
         "ips-request": lambda: exchange(8052, WAN, 9002, b"audit-deny"),
         "ips-return": lambda: exchange(8054, WAN, 9003, b"return-test", b"return-deny", True),
         "default-deny": lambda: exchange(8055, WAN, 9004, b"default-test"),
-        "web": web,
+        "web": files if os.getenv("GFW_LAB_HTTP_CAPTURE") == "1" else web,
         "acl": acl,
     }
     failed = 0

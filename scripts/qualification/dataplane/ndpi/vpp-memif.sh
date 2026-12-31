@@ -82,7 +82,7 @@ if [[ $native == 1 && ${GFW_LAB_WAL:-collector} == sendfile ]];then
  echo 'GFW WAL backend=VPP encoding=RowBinary upload=sendfile'
 fi
 if [[ $native == 1 ]];then
- echo "Independent verifier cores=$collector WAL=6 ClickHouse_sender=7"
+ echo "Independent verifier cores=$collector"
 else
  echo "Collector mode=$GFW_LAB_QUEUE_MODE cores=$collector GOMAXPROCS=$procs"
 fi
@@ -176,12 +176,15 @@ while read -r -a args;do
  {"sid":4000000104,"pattern":"^audit[.]invalid$"}]
 RX
         python3 -I - <<'IOC' | /lab/linux-compiler --ioc >policy-ioc
-import hashlib,json
+import hashlib,json,os
 def pin(key,exc):
     return dict(values=[key],exceptions=exc,sha256=hashlib.sha256((key+chr(10)).encode()).hexdigest())
+files=[b"gfw-test"*512]
+if os.getenv("GFW_LAB_HTTP_CAPTURE") == "1":
+    files.append(bytes(range(256))*256)
 print(json.dumps(dict(action="log",domains=pin("audit.example",["*.audit.example"]),
     ip=pin("192.0.2.43/32",[]),
-    files=[dict(algorithm="sha256",hash=hashlib.sha256(b"gfw-test"*512).hexdigest(),source="isolated")])))
+    files=[dict(algorithm="sha256",hash=hashlib.sha256(body).hexdigest(),source="isolated") for body in files])))
 IOC
        )
        ctl gfw native-index |grep '^GFW MPM literals=2 dns_shadow='
@@ -204,6 +207,40 @@ if [[ ${GFW_LAB_BURST:-0} == 1 ]];then capacity=524288;fi
 ctl show gfw wal stats | grep -F " capacity $capacity "
 if [[ $audit_test == TestNativeWAL ]];then
  ctl show gfw wal direct | grep '^GFW direct '
+ if [[ ${GFW_LAB_WAL_SPREAD:-0} == 1 ]];then
+   # Change only the test process in this PID namespace. Never move a
+   # packet worker or change IRQ affinity on the management interface.
+   [[ $tx_worker != off && $GFW_LAB_REMOTE == 1 && $GFW_LAB_SHARE == 1 ]]
+   python3 -IB - "$vpp" <<'PY'
+import os
+from pathlib import Path
+import sys
+import time
+
+tasks = Path("/proc") / sys.argv[1] / "task"
+expected = {"gfw-wal": 6, "gfw-insert-0": 7, "gfw-insert-1": 7}
+for _ in range(100):
+    found = [(p, (p / "comm").read_text().strip()) for p in tasks.iterdir()]
+    active = [(p, name) for p, name in found if name in expected]
+    if sorted(name for _, name in active) == sorted(expected):
+        break
+    time.sleep(.01)
+else:
+    raise SystemExit("WAL threads missing or ambiguous")
+for path, name in active:
+    tid = int(path.name)
+    own = expected[name]
+    if os.sched_getaffinity(tid) != {own} or (path / "comm").read_text().strip() != name:
+        raise SystemExit("unexpected WAL placement")
+    allowed = {4, 5, own}
+    os.sched_setaffinity(tid, allowed)
+    if os.sched_getaffinity(tid) != allowed:
+        raise SystemExit("WAL placement failed")
+print("GFW scheduler WAL=4,5,6 ClickHouse_sender=4,5,7")
+PY
+ else
+   echo 'GFW scheduler WAL=6 ClickHouse_sender=7'
+ fi
  touch /tmp/wal-active
 fi
 ctl show nat44 interfaces
@@ -395,8 +432,13 @@ if [[ $native == 1 ]];then
    grep -Eq '^GFW regex sid=4000000102 hits=[1-9][0-9]* states=[0-9]+ classes=[0-9]+$' index-stats
    grep -Eq '^GFW regex sid=4000000103 hits=2 states=[0-9]+ classes=[0-9]+$' index-stats
    grep -Eq '^GFW regex sid=4000000104 hits=0 states=[0-9]+ classes=[0-9]+$' index-stats
-   grep -Eq '^GFW MPM literals=2 dns_shadow=[1-9][0-9]{4,} unsupported=[0-9]+ states=[0-9]+ ioc=4 fallbacks=0$' index-stats
-   grep -Eq '^GFW IOC dns=[0-9]+ candidates=2 sid=4000000101 domains=2 ip=1 files=1 objects=1 incomplete=0 invalid=0$' index-stats
+   entries=4;files=1;objects=1;chunks=0;bytes=4096
+   if [[ ${GFW_LAB_HTTP_CAPTURE:-0} == 1 ]];then
+     entries=5;files=3;objects=4;chunks=2;bytes=200704
+   fi
+   grep -Eq "^GFW MPM literals=2 dns_shadow=[1-9][0-9]{4,} unsupported=[0-9]+ states=[0-9]+ ioc=$entries fallbacks=0$" index-stats
+   grep -Eq "^GFW IOC dns=[0-9]+ candidates=2 sid=4000000101 domains=2 ip=1 files=$files objects=$objects incomplete=0 invalid=0$" index-stats
+   grep -Eq "^GFW HTTP completed=$objects chunked=$chunks bytes=$bytes reordered=[0-9]+ repeated=[0-9]+ conflicts=0 pending=0$" index-stats
  fi
  ctl show runtime
  ctl show gfw shadow |tee shadow-stats
@@ -445,7 +487,10 @@ fi
 awk '/direct rows=/ {for (i=1;i<=NF;i++) if ($i ~ /^wal=/) {
     split($i,f,"="); if(f[2]+0>peak) peak=f[2]+0
 }} END{printf "Collector sampled_peak_wal_rows=%d\n",peak}' /tmp/audit
-grep -E 'GFW direct rows=|direct committed|direct reconciled|direct identity|direct DNS|direct rate|direct shadow|direct unexpected|direct missing|mismatch' /tmp/audit | cut -c1-720 || result=1
+grep -E 'HTTP receipts|GFW direct rows=|direct committed|direct reconciled|direct identity|direct DNS|direct rate|direct shadow|direct unexpected|direct missing|mismatch' /tmp/audit | cut -c1-720 || result=1
+if [[ ${GFW_LAB_HTTP_CAPTURE:-0} == 1 ]];then
+ [[ $(grep -c 'HTTP receipts .*missing=0 unexpected=0' /tmp/audit) == 1 ]] || result=1
+fi
 if [[ $sample == 1 ]];then
  if [[ ${GFW_LAB_IDENTITY:-0} == 1 ]];then
    [[ $(grep -c 'direct identity .*duplicates=0 missing=0 unexpected=0' /tmp/audit) == 1 ]] || result=1

@@ -73,6 +73,7 @@ def kernel_evidence(block, rate):
         raise ValueError(f"{rate} во время проверки выросли счётчики потерь или ошибок хоста")
     print(f"Linux {rate} потери softnet, ошибки UDP и eth1 не выросли, "
           f"исчерпаний бюджета softnet по хосту {sum(groups[2].values())}.")
+    return data
 
 
 def source_evidence(source, stages):
@@ -119,13 +120,39 @@ def source_evidence(source, stages):
         if received != planned or abs(elapsed-f["total_ms"]) > .001:
             raise ValueError(f"{rate} неполная серия интервалов внешней ВМ")
         if "udp_gso" in p:
-            kernel_evidence(block, rate)
+            kernel = kernel_evidence(block, rate)
             segments, batches = p["gso_segments"], p["gso_batches"]
             if (p["udp_gso"] not in (0, 1) or not 2*batches <= segments <= min(planned, 16*batches)
                     or (not p["udp_gso"] and segments)):
                 raise ValueError(f"{rate} неверные счётчики UDP GSO")
             if p["udp_gso"]:
                 print(f"UDP GSO {rate} сгруппировано {segments} из {planned} ответов в {batches} отправок.")
+        if "relay_timeout_ms" in p or "source_qdisc " in block or "qdisc_drops=" in block:
+            rows = re.findall(r"^source_qdisc .*$", block, re.M)
+            if len(rows) != 1 or "udp_gso" not in p or "relay_timeout_ms" not in p:
+                raise ValueError(f"{rate} нет подтверждения qdisc на обеих ВМ")
+            sender = fields(rows[0])
+            for name, stats, prefix in (("генератор", sender, ""),
+                                        ("ретранслятор", kernel, "qdisc_")):
+                drops, requeues, packets = (int(stats.get(prefix+k, "-1"))
+                                             for k in ("drops", "requeues", "packets"))
+                if drops or requeues < 0 or packets <= 0:
+                    raise ValueError(f"{rate} потери или неверные счётчики qdisc, {name}")
+                print(f"Linux {rate} qdisc, {name} по eth1. Пакетов {packets}, "
+                      f"повторно поставлено в очередь {requeues}, сбросов {drops}.")
+            counters = ("rx_packets", "tx_packets", "rx_bytes", "tx_bytes")
+            if any(k in sender or k in kernel for k in counters):
+                for stats in (sender, kernel):
+                    if any(int(stats.get(k, "-1")) <= 0 for k in counters):
+                        raise ValueError(f"{rate} нет полных замеров eth1")
+                print(f"eth1 {rate} за период наблюдения, включая служебный трафик. "
+                      f"Туда {sender['tx_packets']} → {kernel['rx_packets']}, "
+                      f"обратно {kernel['tx_packets']} → {sender['rx_packets']}.")
+            slow, longest = p["relay_slow_batches"], p["relay_max_us"]
+            if (p["relay_timeout_ms"] != 100 or not 0 <= slow <= planned or longest < 0
+                    or (longest >= 1000) != bool(slow)):
+                raise ValueError(f"{rate} неверный замер времени отправки")
+            print(f"{rate} отправок длительностью от 1 мс было {slow}, максимум {longest/1000:.3f} мс.")
         print(f"Внешняя ВМ {rate} отправила и получила {planned}, подача {f['tx_mbps']}, "
               f"ответы в окне {f['live_mbps']}, с ожиданием {f['rx_mbps']} Мбит/с.")
 
@@ -179,7 +206,7 @@ def telemetry(text, trials, returned, confirmed, native=False, remote=False):
         port = samples[-1]["credits"][side]
         if port["blocked"] != 1 or port["rx"] != int(seen)+1:
             raise ValueError(f"{side} не совпали счётчики memif и IPS")
-    for worker in ("vpp_wk_0", "vpp_wk_1"):
+    for worker in ("vpp_wk_0", "vpp_wk_1", "gfw-wal", "gfw-insert-0", "gfw-insert-1"):
         intervals = [r["vpp_workers"][worker] for r in samples if r.get("vpp_workers", {}).get(worker)]
         if intervals:
             elapsed = sum(t["interval_ms"] for t in intervals)
@@ -187,7 +214,9 @@ def telemetry(text, trials, returned, confirmed, native=False, remote=False):
                 raise ValueError(f"{worker} некорректное время планировщика")
             cpu = sum(t["cpu_ms"] for t in intervals) * 100 / elapsed
             wait = sum(t["wait_ms"] for t in intervals) * 100 / elapsed
-            print(f"{worker} за {len(intervals)} интервалов CPU {cpu:.1f}%, ожидание запуска {wait:.1f}%")
+            peak_wait = max(t["wait_ms"] for t in intervals)
+            print(f"{worker} за {len(intervals)} интервалов CPU {cpu:.1f}%, ожидание запуска {wait:.1f}%, "
+                  f"максимум за интервал {peak_wait:.2f} мс")
     print(f"Замеров {len(samples)}, пик WAL по выборке {peak} строк. CPU в процентах одного ядра.")
     if native:
         print(f"Пик неподтверждённых записей в RAM и WAL по выборке {peak_total}.")
@@ -245,7 +274,63 @@ def windows(text, stages, required):
               f"минимум за секунду {min(queries):.3f} Мбит/с запросов и {min(speeds):.3f} Мбит/с ответов")
 
 
-def report(text, hour=False, measurements=False, require_windows=False, source=None):
+def http_evidence(text, reference, total, queries):
+    def single(pattern, data):
+        found = re.findall(pattern, data, re.M)
+        if len(found) != 1:
+            raise ValueError("нет единственного подтверждения HTTP " + pattern.split("(")[0])
+        return found[0]
+
+    frames = int(single(r"^test=web status=ok flows=4 bytes=200704 frames=(\d+) capture_loss=0$", text))
+    single(r"^GFW HTTP evidence=http\.[a-zA-Z0-9]{8}\.pcap$", text)
+    evidence = r"pcap=([0-9a-f]{64}) frames=(\d+) flows=4 objects=4 sha256_hits=3 clean=1"
+    digest, count = single(r"HTTP receipts " + evidence + r" missing=0 unexpected=0$", text)
+    if frames != int(count) or not 1 <= frames <= 2048 or total != 2*queries+10009+frames:
+        raise ValueError("не совпали захват HTTP, метки IOC и строки ClickHouse")
+    print(f"Проверка TCP по захвату LAN. Кадров {frames}, объектов 4, совпадений SHA-256 3. PCAP {digest}")
+    if reference is None:
+        print("Сравнение с эталоном не проводилось.")
+        return
+    if single(r"^HTTP reference " + evidence + "$", reference) != (digest, count):
+        raise ValueError("эталон проверял другой захват")
+    offsets = single(r"^HTTP alert frame delta 8060=(-?\d+) 8061=(-?\d+) 8063=(-?\d+)$", reference)
+    if any(abs(int(v)) >= frames for v in offsets):
+        raise ValueError("кадр срабатывания вне захвата")
+    print("Состав файловых IOC совпал. Смещение событий эталона в кадрах " + ", ".join(offsets))
+
+
+def failed_delivery(source):
+    """Localise missing datagrams even when final admission was refused.
+
+    Never substitute host-wide interface counters for receipt of an ID.
+    """
+    for trial in re.split("^Trial ", source or "", flags=re.M)[1:]:
+        targets = re.findall(r"^target=.*$", trial, re.M)
+        relays = re.findall(r"^mbps=.*$", trial, re.M)
+        if len(targets) != 1 or len(relays) != 1:
+            continue
+        try:
+            f, r = fields(targets[0]), fields(relays[0])
+            if f["tag"] != r["tag"]:
+                continue
+            counts = [int(x) for x in (f["sent"], r["q_tx"], r["q_unique"], r["r_tx"],
+                                        r["r_unique"], r["relay_tx"], f["received"])]
+            if len(set(counts)) > 1:
+                print(f"Диагностика {f['tag']} по пакетам. Генератор → пересылка запроса → "
+                      "приём запроса → ответ → приём ответа → внешняя отправка → генератор")
+                print(" → ".join(map(str, counts)))
+                for label, marker in (("Источник", "source_qdisc"), ("Стенд", "kernel")):
+                    rows = re.findall("^" + marker + r" .*$", trial, re.M)
+                    if len(rows) == 1:
+                        stats = fields(rows[0])
+                        keys = ("rx_packets", "tx_packets", "drops", "qdisc_drops", "rx_dropped", "tx_dropped",
+                                "InErrors", "SndbufErrors", "RcvbufErrors")
+                        print(label, "eth1 и UDP за интервал", *(f"{k}={int(stats[k])}" for k in keys if k in stats))
+        except (KeyError, ValueError):
+            continue
+
+
+def report(text, hour=False, measurements=False, require_windows=False, source=None, reference=None):
     errors = []
 
     def check(ok, detail):
@@ -280,6 +365,11 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
                 tags[tag] = p
             title = f"{rate}:{sec}"
             trials.append((title, plan))
+            if "tx_cpu_us" in p:
+                for role in ("tx", "rx", "server"):
+                    cpu, wait = p[role+"_cpu_us"], p[role+"_wait_us"]
+                    check(cpu > 0 and wait >= 0, title + " неверные замеры планировщика")
+                    print(f"{title} {role} CPU {cpu/1000:.2f} мс, ожидание запуска {wait/1000:.2f} мс")
             flows.add(p["flows"])
             check(0 < p["send_ms"] and p.get("relay_errors", 0) == 0 and p.get("relay_tx", plan) == plan,
                   title + " неверное время или ошибка ретрансляции")
@@ -354,21 +444,32 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
             source_evidence(source, tags)
         elif source is not None:
             raise ValueError("протокол внешней ВМ не относится к этой серии")
+        if reference is not None and (not native or "GFW HTTP evidence=" not in text):
+            raise ValueError("для эталона требуется захват HTTP в собственном движке")
         if native:
             native_tx_counters(text, lan, wan, passed)
-            if re.search(r'^(?:GFW (?:MPM|IOC|regex) |\{"active":)', text, re.M):
+            captured = "GFW HTTP evidence=" in text or "HTTP receipts " in text or "capture_loss=" in text
+            if captured or re.search(r'^(?:GFW (?:MPM|IOC|regex|HTTP) |\{"active":)', text, re.M):
                 counts = json.loads(one(r'^\{"active":.*\}$'))
                 inventory = re.findall(r"^GFW MPM .*", text, re.M)
-                indexed, skipped, states = map(int, one(
-                    r"^GFW MPM literals=2 dns_shadow=(\d+) unsupported=(\d+) states=(\d+) ioc=4 fallbacks=0$"))
-                check(len(inventory) == 2 and inventory[0] == inventory[1] and
+                indexed, skipped, states, entries = map(int, one(
+                    r"^GFW MPM literals=2 dns_shadow=(\d+) unsupported=(\d+) states=(\d+) ioc=(\d+) fallbacks=0$"))
+                check(len(inventory) == 2 and inventory[0] == inventory[1] and entries == (5 if captured else 4) and
                       counts["active"] == indexed + skipped and counts["indexed"] == indexed and
                       counts["unsupported"] == skipped and 10000 <= indexed <= counts["dns"] <= counts["active"]
                       and states >= 3, "расхождение состава индекса")
                 queries = totals["q"][0]
+                files, objects = (3, 4) if captured else (1, 1)
                 check(re.findall(r"^GFW IOC .*", text, re.M) == [
-                    f"GFW IOC dns={queries+2} candidates=2 sid=4000000101 domains=2 ip=1 files=1 objects=1 incomplete=0 invalid=0"],
+                    f"GFW IOC dns={queries+2} candidates=2 sid=4000000101 domains=2 ip=1 files={files} objects={objects} incomplete=0 invalid=0"],
                     "не совпало покрытие DNS, IOC или проверка файла")
+                if captured or "GFW HTTP completed=" in text:
+                    summary = re.findall(r"^GFW HTTP completed=(\d+) chunked=(\d+) bytes=(\d+) "
+                                         r"reordered=\d+ repeated=\d+ conflicts=0 pending=0$", text, re.M)
+                    check(summary == ([("4","2","200704")] if captured else [("1","0","4096")]),
+                          "не совпали счётчики сборки файлов")
+                if captured:
+                    http_evidence(text, reference, n, queries)
                 expr = re.findall(r"^GFW regex sid=(\d+) hits=(\d+) states=(\d+) classes=(\d+)$", text, re.M)
                 check(len(expr) == 3 and len({(s, a) for _, _, s, a in expr}) == 1 and
                       [(int(sid), int(hits)) for sid, hits, _, _ in expr] ==
@@ -452,6 +553,7 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
     print("Разница отправки и журнала сама по себе не локализует потерю. "
           "Покрытие правил проверяется отдельно.")
     if errors:
+        failed_delivery(source)
         print("НЕ ПРОЙДЕНО · " + " · ".join(dict.fromkeys(errors)))
         return 1
     if tags:
@@ -473,9 +575,11 @@ if __name__ == "__main__":
     parser.add_argument("--telemetry", action="store_true", help="проверить возврат IPS, RTT и секундные замеры")
     parser.add_argument("--windows", action="store_true", help="требовать секундные счётчики генератора")
     parser.add_argument("--source", type=Path, help="протокол внешней ВМ с метками тех же прогонов")
+    parser.add_argument("--reference", type=Path, help="протокол http-reference.py для того же захвата")
     args = parser.parse_args()
     try:
         sys.exit(report(args.log.read_text(), args.hour, args.telemetry, args.windows,
-                        args.source.read_text() if args.source else None))
+                        args.source.read_text() if args.source else None,
+                        args.reference.read_text() if args.reference else None))
     except (OSError, UnicodeError) as exc:
         sys.exit(str(exc))

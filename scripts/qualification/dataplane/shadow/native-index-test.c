@@ -14,17 +14,31 @@ static size_t read_image(const char *file,uint8_t *p)
   return n;
 }
 static gfw_http_table table;
-static unsigned size;
-static const uint8_t *segment(unsigned seq,unsigned flags,const char *s)
+static unsigned size,port=1,now=1000;
+static uint8_t result[GFW_HTTP_BODY];
+static void consume(unsigned slot,unsigned offset,const uint8_t *data,unsigned len)
 {
-  uint8_t p[512]={0x45};
-  size_t n=strlen(s)+40;
+  assert(slot<GFW_HTTP_SLOTS && len && len<=sizeof result-offset);
+  if (!offset) size=0;
+  assert(offset==size);
+  memcpy(result+offset,data,len);
+  size+=len;
+}
+static const uint8_t *packet(unsigned seq,unsigned flags,const void *s,unsigned len)
+{
+  uint8_t p[1536]={0x45};
+  size_t n=len+40;
   assert(n<=sizeof p);
   p[2]=n>>8; p[3]=n; p[9]=6;
+  p[23]=port;
   p[24]=seq>>24; p[25]=seq>>16; p[26]=seq>>8; p[27]=seq;
   p[32]=0x50; p[33]=flags;
   memcpy(p+40,s,n-40);
-  return gfw_http_segment(&table,p,n,1000,&size);
+  return gfw_http_segment(&table,p,n,now,consume)?result:NULL;
+}
+static const uint8_t *segment(unsigned seq,unsigned flags,const char *s)
+{
+  return packet(seq,flags,s,strlen(s));
 }
 static void http(void)
 {
@@ -35,6 +49,7 @@ static void http(void)
   const uint8_t *p=segment(strlen(s)-1,17,"bcd");
   assert(p && size==4 && !memcmp(p,"abcd",4));
   for (int i=0;i<3;i++) {
+    port++;
     assert(!segment(0,18,""));
     assert(!segment(1,16,s));
     assert(!segment(strlen(s)+(i==0?2:0),i==1?4:16,"xcd"));
@@ -44,14 +59,92 @@ static void http(void)
     "Content-Length: 4\r\nContent-Length: 4",
     "Content-Length: 32768", "Content-Length: -1", "Content-Length: 3",
     "Transfer-Encoding: chunked", "Content-Encoding: gzip\r\nContent-Length: 4",
+    "Transfer-Encoding: chunked\r\nContent-Length: 4",
+    "Content-Length: 4\r\nTransfer-Encoding: chunked", "Content-Length: 8388609",
+    "Transfer-Encoding: gzip, chunked", "Content-Length : 4", "Content-Length: 0",
   };
   for (unsigned i=0;i<sizeof bad/sizeof bad[0];i++) {
+    port++;
     char response[256];
     snprintf(response,sizeof response,"HTTP/1.1 200 OK\r\n%s\r\n\r\nabcd",bad[i]);
     assert(!segment(100,18,""));
     assert(!segment(101,17,response));
   }
-  assert(table.complete==1 && table.unsupported>=9);
+  assert(table.complete==1 && table.unsupported==3+sizeof bad/sizeof bad[0]);
+}
+
+static void chunked(void)
+{
+  const char hdr[]="HTTP/1.1 200 OK\r\nTransfer-Encoding:\tChuNKeD \r\n\r\n";
+  const char chunks[]="1\r\na\r\nA\r\nbcdefghijk\r\n2\r\nlm\r\n0\r\n\r\n";
+  char wire[256];
+  unsigned len=snprintf(wire,sizeof wire,"%s%s",hdr,chunks);
+  // Every split, including the header terminator and final CRLF. Deliver
+  // the tail with FIN first and duplicate it, then fill the hole.
+  for (unsigned split=1;split<len;split++) {
+    uint32_t first=0xffffffe0u+split;
+    assert(!segment(first-1,18,""));
+    assert(!packet(first+split,17,wire+split,len-split));
+    assert(!packet(first+split,17,wire+split,len-split));
+    assert(!segment(first-1,18,"")); // duplicate handshake must keep tail
+    assert(packet(first,16,wire,split));
+    assert(size==13 && !memcmp(result,"abcdefghijklm",size));
+    assert(!segment(first,17,wire)); // no second result
+  }
+  assert(table.chunked==len-1 && table.reordered>=len-1 && table.repeated>=len-1);
+  uint64_t conflicts=table.conflicts;
+  assert(!segment(0xffffffe0u+len-1,16,"x"));
+  assert(table.conflicts==conflicts+1 && table.chunked==len-1);
+  const char *bad[]={
+    "2\r\na", "2\r\nab\r\n", "1\r\na\r\n0\r\n", "0\r\n\r\n",
+    "1;ext\r\na\r\n0\r\n\r\n", "1\r\na\r\n0\r\nTrailer: v\r\n\r\n",
+    "1\r\na\r\n0\r\n\r\nx", "100000000\r\n", "800001\r\n",
+    "1\r\na\r\n800000\r\n", "1\na\r\n0\r\n\r\n", "1\r\na\rX0\r\n\r\n"
+  };
+  uint64_t before=table.unsupported;
+  for (unsigned i=0;i<sizeof bad/sizeof bad[0];i++) {
+    assert(!segment(i+500,18,""));
+    assert(!segment(i+501,16,hdr));
+    assert(!segment(i+501+strlen(hdr),17,bad[i]));
+  }
+  assert(table.unsupported-before==sizeof bad/sizeof bad[0]);
+  // Two contradictory retransmissions while a preceding hole is open.
+  before=table.conflicts;
+  assert(!segment(880,18,""));
+  assert(!segment(887,16,".1"));
+  assert(!segment(887,16,".2"));
+  assert(!segment(881,17,wire));
+  assert(table.conflicts==before+1);
+  assert(!segment(881,18,""));
+  now+=30001;
+  assert(!segment(882,17,wire));
+  assert(!segment(882,18,""));
+  assert(!segment(883+GFW_HTTP_WINDOW,16,"x"));
+  assert(!segment(883,17,wire));
+}
+
+static void large_file(void)
+{
+  static uint8_t wire[GFW_HTTP_BODY+256];
+  unsigned head=snprintf((char *)wire,256,"HTTP/1.1 200 OK\r\nContent-Length: %u\r\n\r\n",GFW_HTTP_BODY);
+  for (unsigned i=0;i<GFW_HTTP_BODY;i++) wire[head+i]=(i*97u)^(i>>8);
+  const unsigned length=head+GFW_HTTP_BODY;
+  uint32_t first=0xfffe0000;
+  assert(!segment(first-1,18,""));
+  for (unsigned i=0;i<length;) {
+    unsigned step=length-i>1448?1448:length-i, n=step;
+    if (i%3==0 && n>100) {
+      assert(!packet(first+i+97,16,wire+i+97,n-97));
+      n=97;
+    }
+    const uint8_t *out=packet(first+i,16,wire+i,n);
+    if (out) {
+      assert(i+step==length && size==GFW_HTTP_BODY && !memcmp(result,wire+head,size));
+      return;
+    }
+    i+=step;
+  }
+  assert(0);
 }
 
 int main(void)
@@ -118,5 +211,7 @@ int main(void)
   p[n-1]=p[n-2]=255;
   assert(!gfw_rx_build(&rx,p,n));
   http();
+  chunked();
+  large_file();
   return 0;
 }

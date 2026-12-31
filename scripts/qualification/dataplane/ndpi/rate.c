@@ -54,6 +54,7 @@ static void window_report(FILE *out, uint32_t tag) {
 #include <sys/file.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -80,6 +81,21 @@ static int relay = -1;
 static uint64_t remote_replies, remote_errors;
 static int udp_gso;
 static uint64_t gso_batches, gso_segments;
+static uint64_t slow_batches, max_batch_ns;
+enum { RELAY_TIMEOUT_MS = 100 };
+/* One snapshot per thread at exit. Includes initialisation and the
+ * duplicate guard, excludes sleep from runnable wait. No per-packet I/O. */
+struct task_time { uint64_t cpu, wait; };
+static struct task_time tx_time, rx_time, server_time;
+
+static void task_time_read(struct task_time *result) {
+    FILE *s = fopen("/proc/thread-self/schedstat", "r");
+    if (!s) return;
+    struct task_time t;
+    if (fscanf(s, "%" SCNu64 " %" SCNu64, &t.cpu, &t.wait) == 2 && t.cpu)
+        *result = t;
+    fclose(s);
+}
 /* Written by WAN only. Each SNAT port identifies exactly one active flow. */
 static uint16_t nat_port[MAX_FLOWS], port_owner[65536];
 static uint32_t total;
@@ -427,6 +443,15 @@ static void verify_relay(uint32_t *tag, const char *text, unsigned rate, unsigne
     }
     *tag = (uint32_t)strtoul(text, NULL, 16);
     relay = 3;
+    /* A nonblocking GSO send can discard 16 already audited responses
+     * when virtio is briefly full. Let only the external reader sleep
+     * for socket space. Incoming reads still use MSG_DONTWAIT; never
+     * replay an accepted datagram or extend the measurement window. */
+    struct timeval limit = {.tv_usec=RELAY_TIMEOUT_MS*1000};
+    int flags = fcntl(relay, F_GETFL);
+    if (flags < 0 || (flags & O_NONBLOCK) ||
+        setsockopt(relay, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit))
+        die("expected blocking relay with SO_SNDTIMEO");
     /* Segment only on the already verified outer socket. The inner
      * GFW path must still process each original datagram independently. */
     const char *opt = getenv("GFW_LAB_UDP_GSO");
@@ -604,6 +629,7 @@ static void *responder(void *unused) {
      * read first. Both sockets remain open until the final backlog check. */
     atomic_store(&server_done, 1);
     server_drops = udp_drops(&fd, 1);
+    if (relay >= 0) task_time_read(&server_time);
     return NULL;
 }
 
@@ -644,19 +670,19 @@ static void responses(int ep, const struct sockaddr_in *peer, struct messages *i
         if (window_seconds) window_add(R_RX, at, reply.unique - before);
         offset += count; /* at most n * floor(RX_BATCH / n) */
     }
-    if (udp_gso && queued) {
+    if (!queued) return;
+    uint64_t before_send = now();
+    if (udp_gso) {
         struct msghdr datagrams = {.msg_iov = segments, .msg_iovlen = queued};
         ssize_t sent;
-        do { sent = sendmsg(relay, &datagrams, MSG_DONTWAIT); } while (sent < 0 && errno == EINTR);
+        do { sent = sendmsg(relay, &datagrams, 0); } while (sent < 0 && errno == EINTR);
         if (sent != SIZE*queued) remote_errors += queued;
         else {
             remote_replies += queued;
             if (queued > 1) { ++gso_batches; gso_segments += queued; }
         }
-        return;
-    }
-    for (int i = 0; i < queued; ) {
-        int sent = sendmmsg(relay, out+i, queued-i, MSG_DONTWAIT);
+    } else for (int i = 0; i < queued; ) {
+        int sent = sendmmsg(relay, out+i, queued-i, 0);
         if (sent < 0 && errno == EINTR) continue;
         if (sent <= 0) { remote_errors += queued-i; break; }
         for (int j = 0; j < sent; ++j, ++i) {
@@ -664,6 +690,9 @@ static void responses(int ep, const struct sockaddr_in *peer, struct messages *i
             else ++remote_errors;
         }
     }
+    uint64_t elapsed = now() - before_send;
+    if (elapsed >= 1000000) ++slow_batches;
+    if (elapsed > max_batch_ns) max_batch_ns = elapsed;
 }
 
 /* For the high-rate test the pacer only transmits. The reader is the
@@ -683,6 +712,7 @@ static void *read_replies(void *arg) {
         responses(rx->ep, &rx->peer, &in, 10);
         atomic_store(&rx->received, (uint32_t)reply.unique);
     }
+    if (relay >= 0) task_time_read(&rx_time);
     return NULL;
 }
 
@@ -855,6 +885,7 @@ int main(int argc, char **argv) {
     err = pthread_join(thread, NULL);
     if (err) { errno = err; die("pthread_join"); }
     uint64_t joined = now();
+    if (external) task_time_read(&tx_time);
     int server_pending = pending(server_fd), client_pending = pending(ep);
     close(server_fd);
     close(ep);
@@ -894,6 +925,15 @@ int main(int argc, char **argv) {
     failed |= report("r", &reply);
     if (external) {
         printf(" relay_tx=%" PRIu64 " relay_errors=%" PRIu64,remote_replies,remote_errors);
+        printf(" relay_timeout_ms=%d relay_slow_batches=%" PRIu64 " relay_max_us=%" PRIu64,
+               RELAY_TIMEOUT_MS, slow_batches, max_batch_ns/1000);
+        if (tx_time.cpu && rx_time.cpu && server_time.cpu) {
+            printf(" tx_cpu_us=%" PRIu64 " tx_wait_us=%" PRIu64
+                   " rx_cpu_us=%" PRIu64 " rx_wait_us=%" PRIu64
+                   " server_cpu_us=%" PRIu64 " server_wait_us=%" PRIu64,
+                   tx_time.cpu/1000, tx_time.wait/1000, rx_time.cpu/1000,
+                   rx_time.wait/1000, server_time.cpu/1000, server_time.wait/1000);
+        }
         printf(" udp_gso=%d gso_batches=%" PRIu64 " gso_segments=%" PRIu64,
                udp_gso, gso_batches, gso_segments);
         failed |= remote_errors || remote_replies != total || pending(relay);

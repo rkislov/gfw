@@ -222,6 +222,9 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 				once = true
 			case rule == "web-reply" && l7 == "file":
 				h := sha256.Sum256(bytes.Repeat([]byte("gfw-test"), 512))
+				if dport != 8060 {
+					h = sha256.Sum256(httpBody(dport))
+				}
 				fields = "GFW-IOC\tSHA256 " + base64.RawURLEncoding.EncodeToString(h[:]) + "\tlog\t1"
 			}
 		}
@@ -273,6 +276,16 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 	add("web-reply", "lan", 6, 8080, 8060, "egress", "", false)
 	if index {
 		add("web-reply", "lan", 6, 8080, 8060, "egress", "file", true)
+		if os.Getenv("GFW_LAB_HTTP_CAPTURE") == "1" {
+			for port := 8061; port <= 8063; port++ {
+				add("web", "wan", 6, port, 8080, "egress", "", false)
+				add("web-reply", "lan", 6, 8080, port, "egress", "", false)
+				if port != 8062 {
+					add("web-reply", "lan", 6, 8080, port, "egress", "file", true)
+				}
+			}
+			verifyHTTP(t, ctx, d, st.Run)
+		}
 	}
 
 	query := fmt.Sprintf(`WITH splitByChar('|', flow_id) AS f

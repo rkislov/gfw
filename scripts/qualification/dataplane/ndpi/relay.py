@@ -31,8 +31,14 @@ def kernel_sample():
            if line.startswith("Udp:")]
     stats = dict(zip(udp[0], map(int, udp[1])))
     counters = {field: stats[field] for field in ("RcvbufErrors", "SndbufErrors", "InErrors")}
-    for field in ("rx_dropped", "tx_dropped", "rx_errors", "tx_errors"):
+    for field in ("rx_dropped", "tx_dropped", "rx_errors", "tx_errors",
+                  "rx_packets", "tx_packets", "rx_bytes", "tx_bytes"):
         counters[field] = int((Path("/sys/class/net/eth1/statistics") / field).read_text())
+    raw = subprocess.check_output(["/usr/sbin/tc", "-j", "-s", "qdisc", "show", "dev", "eth1"],
+                                  timeout=3)
+    root, = (r for r in json.loads(raw) if r.get("root"))
+    for key in ("drops", "requeues", "packets"):
+        counters["qdisc_"+key] = int(root[key])
     return cpus, counters
 
 
@@ -93,7 +99,7 @@ def trial(cid, mbps, seconds, native):
            cid, "/tmp/rate", mbps, seconds]
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_RCVBUFFORCE", 33), 256 << 20)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 256 << 10)
         sock.bind(LOCAL)
         sock.connect(PEER)
         if sock.fileno() != 3:
@@ -186,7 +192,10 @@ def main():
         try:
             trial(cid, *sys.argv[2:], native)
         finally:
-            print("kernel", step, kernel_delta(before, kernel_sample()), flush=True)
+            after = kernel_sample()
+            print("kernel", step, kernel_delta(before, after), flush=True)
+        if after[1]["qdisc_drops"] != before[1]["qdisc_drops"]:
+            raise RuntimeError("relay qdisc dropped traffic")
         marks = [f"/tmp/external-{n}.ok"]
         if n == count:
             marks.append("/tmp/external-done")
