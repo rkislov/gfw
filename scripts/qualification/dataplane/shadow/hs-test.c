@@ -87,6 +87,46 @@ partial_scan (const struct hs_database *db, const char *data, unsigned len, unsi
 }
 
 static void
+port_index (void)
+{
+  gfw_shadow_policy p = policy (64);
+  uint8_t ip[SIZE] = {0};
+  packet (ip, PAYLOAD);
+  for (unsigned i = 0; i < p.count; i++) {
+    // Include repeated octets, repeated ports, opposite directions and bit 63.
+    uint16_t port = (uint16_t) (1 + (i % 5) * 256 + ((i / 4) % 4));
+    if (i & 1) p.rules[i].dst = port;
+    else p.rules[i].src = port;
+  }
+  p.rules[63].dst = UINT16_MAX;
+  p.tcp = (UINT64_C(1) << 28) | 2;
+  gfw_shadow_index_udp (&p);
+  for (uint32_t port = 0; port <= UINT16_MAX; port++) {
+    uint16_t other = (uint16_t) (UINT16_MAX - port);
+    ip[20] = port >> 8; ip[21] = (uint8_t) port;
+    ip[22] = other >> 8; ip[23] = (uint8_t) other;
+    uint64_t expected = 0;
+    for (unsigned i = 0; i < p.count; i++) {
+      const gfw_shadow_rule *r = p.rules+i;
+      if ((!r->src || r->src == port) && (!r->dst || r->dst == other))
+        expected |= UINT64_C(1) << i;
+    }
+    CHECK (gfw_shadow_udp_mask (&p, ip+20) == (expected & ~p.tcp));
+  }
+  gfw_shadow_stats s = {0};
+  gfw_shadow_log log = {0};
+  gfw_shadow_hs hs = {0};
+  memcpy (ip+HEADER, p.rules[63].content, p.rules[63].size);
+  CHECK (!gfw_shadow_scan (&p, &s, ip, SIZE, 0, 0, shadow_candidates, &hs, &log));
+  CHECK (s.checked == 1 && !s.fallbacks && log.used == 1 && !log.events[0].mask);
+  p.rules[63].dst = 0;
+  gfw_shadow_index_udp (&p);
+  CHECK (gfw_shadow_scan (&p, &s, ip, SIZE, 0, 0, shadow_candidates, &hs, &log) ==
+         (UINT64_C(1) << 63));
+  CHECK (s.checked == 2 && s.fallbacks == 1 && s.would_drop == 1);
+}
+
+static void
 fallback (void)
 {
   gfw_shadow_hs hs = {0};
@@ -221,6 +261,7 @@ bench (unsigned count)
 int
 main (void)
 {
+  port_index ();
   fallback ();
   gfw_shadow_policy p = policy (1);
   gfw_shadow_hs hs = {0};

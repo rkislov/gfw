@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 // GFW policy and audit at a VPP output arc. In the direct IPS path this
 // records a decision before memif transmission, not an IPS verdict or TX receipt.
 #include <errno.h>
@@ -28,6 +31,12 @@ static int l7_rule_exists (unsigned, const uint8_t *);
 #include "gfw_shadow.h"
 #include "gfw_shadow_tcp.h"
 #include "gfw_shadow_hs.h"
+#ifdef GFW_NATIVE_LAB
+#ifndef GFW_TEST_IDENTITY
+#error "Native qualification requires the isolated test collector"
+#endif
+#include <stdio.h>
+#endif
 
 static void
 gfw_memif_tx (void **frames, u32 *hashes, u32 count)
@@ -65,6 +74,9 @@ l7_rule_exists (unsigned side, const u8 *id)
   for (u32 i = 0; i < a->count; i++) {
     const u8 *r = a->rules + a->width*i;
     if (memcmp(r+40,id,64)) continue;
+#ifdef GFW_NATIVE_LAB
+    if (r[0] != 4 || r[1] != 17) return 0;
+#endif
     if (!r[4] || (r[1]!=6 && r[1]!=17)) return 0;
     found = 1;
   }
@@ -200,6 +212,9 @@ fail:
 
 // Optional additional restriction for routed, untranslated TCP/UDP.
 #include "gfw_async.h"
+#ifdef GFW_VPP_WAL
+#include "gfw_wal_native.h"
+#endif
 
 static clib_error_t *
 wal_async (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
@@ -209,8 +224,13 @@ wal_async (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
       (!unformat(input,"backlog %u",&backlog) ||
        unformat_check_input(input)!=UNFORMAT_END_OF_INPUT))
     return clib_error_return(0,"expected optional backlog size");
+#ifdef GFW_VPP_WAL
+  if (!egress[0].head || !egress[1].head || !gw_start(vlib_num_workers(),backlog))
+    return clib_error_return(0,"native VPP WAL unavailable, inspect pending segments");
+#else
   if (!egress[0].head || !egress[1].head || !async_start(vlib_num_workers(),backlog))
     return clib_error_return(0,"enable async once after both policies and L7");
+#endif
   vlib_cli_output(vm,"GFW WAL async");
   return 0;
 }
@@ -220,6 +240,32 @@ VLIB_CLI_COMMAND(gfw_wal_command,static) = {
 static clib_error_t *
 show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 {
+#ifdef GFW_VPP_WAL
+  if (async_enabled && unformat(input,"direct")) {
+    gfw_async_lane *q=gw.lane;
+#define GW_COUNT(x) ((unsigned long long)GFW_READ(x))
+    u64 acked=GFW_READ(q->acked), durable=GFW_READ(q->tail);
+    vlib_cli_output(vm,"GFW direct rows=%llu lan=%llu denied=%llu durable=%llu confirmed=%llu "
+                      "blocks=%llu flight=%llu calls=%llu send_bytes=%llu inserted=%llu "
+                      "retries=%llu recovered=%llu disk_errors=%llu lost=%llu high_water=%llu",
+                    GW_COUNT(q->head),GW_COUNT(gw.lan),GW_COUNT(gw.denied),(unsigned long long)durable,
+                    (unsigned long long)acked,GW_COUNT(gw.written),GW_COUNT(gw.flight),GW_COUNT(gw.calls),
+                    GW_COUNT(gw.send_bytes),GW_COUNT(gw.inserted),GW_COUNT(gw.retries),
+                    GW_COUNT(gw.recovered),GW_COUNT(gw.disk_errors),GW_COUNT(q->lost),GW_COUNT(q->high_water));
+#undef GW_COUNT
+    return 0;
+  }
+#endif
+  if (async_enabled && unformat(input,"buffers")) {
+    for (unsigned i=0;i<=vlib_num_workers();i++) {
+      gfw_async_lane *q=async_lanes[i];
+      unsigned long long acked=GFW_READ(q->acked), tail=GFW_READ(q->tail), head=GFW_READ(q->head);
+      vlib_cli_output(vm,"GFW buffer worker %u queued %llu sent %llu acked %llu batches %llu high-water %llu",
+                      i,head-tail,tail,acked,(unsigned long long)GFW_READ(q->batches),
+                      (unsigned long long)GFW_READ(q->high_water));
+    }
+    return 0;
+  }
   if (!async_enabled || !unformat(input,"stats")) {
     vlib_cli_output(vm,"GFW WAL %s", async_enabled?"async":"strict");
     return 0;
@@ -239,7 +285,7 @@ show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
   return 0;
 }
 VLIB_CLI_COMMAND(gfw_wal_show,static) = {
-  .path="show gfw wal", .short_help="show gfw wal [stats]", .function=show_wal,
+  .path="show gfw wal", .short_help="show gfw wal [stats|buffers]", .function=show_wal,
 };
 
 // The reverse ACL still runs for every packet. The direct topology commits
@@ -726,7 +772,11 @@ shadow_show (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
     vlib_cli_output (vm, "GFW shadow inactive");
     return 0;
   }
+#ifdef GFW_NATIVE_LAB
+  vlib_cli_output (vm, "GFW native DNS UDP enforcement rules %u sha256 %s",
+#else
   vlib_cli_output (vm, "GFW shadow observation only rules %u sha256 %s",
+#endif
                    shadow_policy.count, shadow_digest);
   for (unsigned side = 0; side < 2; side++) {
     gfw_shadow_stats total = {0};
@@ -780,6 +830,10 @@ shadow_load (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
   if (size != (size_t) st.st_size || !gfw_shadow_decode (&candidate, image, size))
     goto fail;
   close (fd);
+#ifdef GFW_NATIVE_LAB
+  if (candidate.tcp || capture || hs)
+    return clib_error_return (0, "native lab supports UDP literals only");
+#endif
   if (candidate.tcp) {
     tcp_tables = calloc (SHADOW_SHARDS, sizeof (*tcp_tables));
     if (!tcp_tables) return clib_error_return (0, "cannot allocate shadow TCP flow tables");
@@ -811,15 +865,28 @@ VLIB_CLI_COMMAND (gfw_shadow_show_command, static) = {
 };
 
 static char *errors[] = { "GFW audit unavailable", "GFW unsupported frame", "GFW policy deny",
-                          "GFW L7 deny", "GFW L7 failure" };
-VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
-                               vlib_frame_t *frame)
+                          "GFW L7 deny", "GFW L7 failure", "GFW native IPS deny" };
+static inline uword
+gfw_audit_frame (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame, int ingress)
 {
   u32 *ids = vlib_frame_vector_args (frame);
   u16 next[VLIB_FRAME_SIZE], slots[VLIB_FRAME_SIZE];
   // Strict mode owns a synchronous ring. Forwarding-first mode uses
   // a separate sender and never keeps a VPP buffer while waiting on I/O.
   gfw_async_lane *lane=async_enabled ? async_lanes[vm->thread_index] : NULL;
+#ifdef GFW_VPP_WAL
+  // The qualification topology binds both ports to the NAT owner.
+  if (!lane || lane!=gw.lane) {
+    if (lane) __atomic_fetch_add(&lane->errors,1,__ATOMIC_RELAXED);
+    for (int i=0;i<frame->n_vectors;i++) next[i]=0;
+    vlib_buffer_enqueue_to_next(vm,node,ids,next,frame->n_vectors);
+    return frame->n_vectors;
+  }
+  unsigned lan_count=0, deny_count=0;
+  u64 start=GFW_READ(lane->head);
+  u64 room=lane->capacity-(start-GFW_READ(lane->tail));
+  u8 *rows=lane->data;
+#else
   u8 initial[256];
   // The preceding frame has consumed its ACK and finished using its
   // rows for return state. Renew before selecting a slot, so the first
@@ -827,6 +894,7 @@ VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
   if (serial==UINT32_MAX || (ring && mapped_length!=GFW_RING)) close_ring();
   u8 *rows = ring ? ring + (serial%4)*GFW_SLOT : 0;
   if (lane) rows=async_reserve(lane,frame->n_vectors);
+#endif
   const int width = GFW_WIDTH;
   struct timespec ts;
   int timed = (l7_enabled || shadow_policy.tcp) && !clock_gettime(CLOCK_MONOTONIC,&ts);
@@ -842,9 +910,14 @@ VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
         __builtin_prefetch(vlib_buffer_get_current(ahead),0,1);
       }
       vlib_buffer_t *b = vlib_get_buffer (vm, ids[i]);
-      u32 tx = vnet_buffer (b)->sw_if_index[VLIB_TX];
+      u32 tx = ingress ? wan : vnet_buffer (b)->sw_if_index[VLIB_TX];
       u8 *eth = vlib_buffer_get_current (b);
       vnet_feature_next_u16 (&next[i], b);
+#ifdef GFW_NATIVE_LAB
+      if (!lane || !l7_enabled || !shadow_policy.count || !trial_dns || ips_page ||
+          return_side != 1 || (ingress ? vnet_buffer (b)->sw_if_index[VLIB_RX] : tx) != lan)
+        goto invalid;
+#endif
       if (b->current_length < 14 || (tx != wan && tx != lan))
         goto invalid;
       if (eth[12] == 8 && eth[13] == 6) // ARP
@@ -860,7 +933,13 @@ VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
       if (off < 20 || len < off || len > 65535 ||
           len + 14 > vlib_buffer_length_in_chain (vm, b))
         goto invalid;
+#ifdef GFW_VPP_WAL
+      // Even at wrap-around, encode directly in the final RAM slot.
+      // Keep filtering if the disk is unavailable and the ring fills.
+      u8 *r = (u64)n<room ? rows+((start+n)&(lane->capacity-1))*width : lane->scratch;
+#else
       u8 *r = rows ? rows+n*width : initial;
+#endif
       clib_memset (r, 0, width);
       r[0] = l7_enabled ? 5 : 3;
       r[1] = tx == lan;
@@ -957,7 +1036,39 @@ VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
         }
       }
 #endif
-#ifdef GFW_TEST_IDENTITY
+#ifdef GFW_NATIVE_LAB
+      // Both decisions are made on inside tuples. Publish state only for
+      // accepted packets and before the synthetic identity uses IPv4 padding.
+      if (next[i] && r[3] == 17) {
+        gfw_shadow_stats *st = &shadow_stats[vm->thread_index][r[1]];
+        u64 skipped = st->skipped;
+        u64 hits = gfw_shadow_scan (&shadow_policy, st, ip, b->current_length-14,
+                                    vm->thread_index, r[1], NULL, NULL, NULL);
+        if (st->skipped != skipped) {
+          clib_memset (r+128, 0, 128);
+          r[128] = 5;
+          clib_memcpy (r+132, "Unknown", 7);
+          b->error = node->errors[4];
+          next[i] = 0;
+        } else if (hits) {
+          u64 drops = hits & shadow_policy.drops;
+          const gfw_shadow_rule *hit = shadow_policy.rules + __builtin_ctzll (drops ? drops : hits);
+          // All matches have independent counters. Journal the first SID
+          // that determined the result. Retain the ACL ID at offset 48.
+          clib_memset (r+128, 0, 128);
+          r[128] = drops ? 3 : 2;
+          r[129] = 1;
+          clib_memcpy (r+132, "GFW-IPS", 7);
+          snprintf ((char *) r+196, 60, "SID %u", hit->sid);
+          if (drops) {
+            b->error = node->errors[5];
+            next[i] = 0;
+          }
+        }
+      }
+      if (next[i] && r[112] && (r[3]==6 || r[3]==17)) state_match (r, 1);
+      trial_stamp (r, ip, b->current_length-14);
+#elif defined(GFW_TEST_IDENTITY)
       if (trial_dns && ips_page) trial_stamp (r, ip, b->current_length-14);
 #endif
       // Stage only the first validated record before the handshake. The
@@ -968,12 +1079,35 @@ VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
         rows=ring;
         clib_memcpy(rows,r,width);
       }
+#ifdef GFW_VPP_WAL
+      lan_count+=r[1];
+      deny_count+=!next[i];
+#endif
       slots[n++] = i;
       continue;
 invalid:
       b->error = node->errors[1];
       next[i] = 0;
     }
+#ifdef GFW_VPP_WAL
+  // Stamp at observation, not after a possible disk backlog. Never touch
+  // a slot that is still in use, including a failed full-ring reservation.
+  if ((u64)n<=room) {
+    struct timespec stamp;
+    if (clock_gettime(CLOCK_REALTIME,&stamp)) {
+      __atomic_fetch_add(&lane->lost,n,__ATOMIC_RELAXED);
+      n=0;
+    } else {
+      u64 ms=(u64)stamp.tv_sec*1000+stamp.tv_nsec/1000000;
+      for (int j=0;j<n;j++) gw.at[(start+j)&(lane->capacity-1)]=ms;
+    }
+  } else {
+    __atomic_fetch_add(&lane->lost,n,__ATOMIC_RELAXED);
+    n=0;
+  }
+  __atomic_fetch_add(&gw.lan,lan_count,__ATOMIC_RELAXED);
+  __atomic_fetch_add(&gw.denied,deny_count,__ATOMIC_RELAXED);
+#endif
   if (lane && n) async_publish(lane,rows,n);
   if (!lane && n && (!rows || !commit_frame (rows, n*width)))
     for (int j = 0; j < n; j++)
@@ -982,6 +1116,7 @@ invalid:
         vlib_get_buffer (vm, ids[i])->error = node->errors[0];
         next[i] = 0;
       }
+#ifndef GFW_NATIVE_LAB
   else if (return_side!=-1 && !ips_page)
     for (int j=0;j<n;j++)
       {
@@ -1025,9 +1160,36 @@ invalid:
                        w, side, shadow_filter, &shadow_hs, shadow_capture ? &shadow_logs[w] : NULL);
     }
   }
+#endif
   vlib_buffer_enqueue_to_next (vm, node, ids, next, frame->n_vectors);
   return frame->n_vectors;
 }
+VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
+                               vlib_frame_t *frame)
+{
+  return gfw_audit_frame (vm, node, frame, 0);
+}
+#ifdef GFW_NATIVE_LAB
+VLIB_NODE_FN (gfw_native_input_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
+                                     vlib_frame_t *frame)
+{
+  return gfw_audit_frame (vm, node, frame, 1);
+}
+VLIB_REGISTER_NODE (gfw_native_input_node) = {
+  .name = "gfw-native-input", .vector_size = sizeof (u32), .type = VLIB_NODE_TYPE_INTERNAL,
+  .n_errors = ARRAY_LEN (errors), .error_strings = errors,
+  .n_next_nodes = 1, .next_nodes = { [0] = "error-drop" },
+};
+VNET_FEATURE_INIT (gfw_native_input_feature, static) = {
+  .arc_name = "device-input", .node_name = "gfw-native-input",
+  .runs_before = VNET_FEATURES ("ethernet-input"),
+};
+#define GFW_WAN_FEATURE "device-input", "gfw-native-input"
+#define GFW_WAN_PORT(a,b) (b)
+#else
+#define GFW_WAN_FEATURE "interface-output", "gfw-audit"
+#define GFW_WAN_PORT(a,b) (a)
+#endif
 VLIB_REGISTER_NODE (gfw_audit_node) = {
   .name = "gfw-audit",
   .vector_size = sizeof (u32),
@@ -1154,11 +1316,11 @@ enable (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
       !unformat (input, "%U %U", unformat_vnet_sw_interface, vnet_get_main (), &a,
                   unformat_vnet_sw_interface, vnet_get_main (), &b) || a == b)
     return clib_error_return (0, "expected two distinct ports and at most 32 workers");
-  if (vnet_feature_enable_disable ("interface-output","gfw-audit",a,1,0,0))
+  if (vnet_feature_enable_disable (GFW_WAN_FEATURE,GFW_WAN_PORT(a,b),1,0,0))
     return clib_error_return (0, "cannot attach WAN");
   if (vnet_feature_enable_disable ("interface-output","gfw-audit",b,1,0,0))
     {
-      vnet_feature_enable_disable ("interface-output","gfw-audit",a,0,0,0);
+      vnet_feature_enable_disable (GFW_WAN_FEATURE,GFW_WAN_PORT(a,b),0,0,0);
       return clib_error_return (0, "cannot attach LAN");
     }
   wan = a;
@@ -1176,7 +1338,7 @@ static clib_error_t *
 show_audit (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 {
   if (wan == ~0u || lan == ~0u ||
-      vnet_feature_is_enabled ("interface-output", "gfw-audit", wan) != 1 ||
+      vnet_feature_is_enabled (GFW_WAN_FEATURE, GFW_WAN_PORT(wan,lan)) != 1 ||
       vnet_feature_is_enabled ("interface-output", "gfw-audit", lan) != 1)
     return clib_error_return (0, "missing GFW output feature");
   if (unformat(input,"contention"))

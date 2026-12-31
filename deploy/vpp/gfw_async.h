@@ -17,6 +17,7 @@ typedef struct {
   int notify;
   unsigned worker, capacity;
   u64 high_water;
+  u64 batches;
   pthread_t sender;
   u8 data[];
 } gfw_async_lane;
@@ -67,6 +68,7 @@ async_publish (gfw_async_lane *q, const u8 *rows, unsigned count)
       __atomic_exchange_n(&q->waiting,0,__ATOMIC_SEQ_CST)) async_notify(q);
 }
 
+#ifndef GFW_VPP_WAL
 static void *
 async_sender (void *arg)
 {
@@ -90,6 +92,7 @@ async_sender (void *arg)
       if (a<n) clib_memcpy(dest+a*GFW_WIDTH,q->data,(n-a)*GFW_WIDTH);
       u32 desc[2]={clib_host_to_net_u32(serial+1),clib_host_to_net_u32(n*GFW_WIDTH)};
       if (send(fd,desc,sizeof desc,MSG_NOSIGNAL)!=sizeof desc) goto fault;
+      __atomic_fetch_add(&q->batches,1,__ATOMIC_RELAXED);
       serial++;
       pending[slot]=n;
       inflight+=n;
@@ -178,4 +181,5 @@ async_start (unsigned workers, unsigned backlog)
   }
   return 0;
 }
+#endif
 #endif

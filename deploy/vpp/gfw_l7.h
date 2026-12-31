@@ -6,6 +6,9 @@
  * shard. Never retain a packet or use the classifier to grant L3/L4 access. */
 #include "gfw_ndpi.h"
 #include <time.h>
+#ifdef GFW_NATIVE_LAB
+#include "gfw_shadow_dns.h"
+#endif
 
 typedef struct {
     uint8_t action;
@@ -215,11 +218,26 @@ static inline const char *gfw_l7_load(const uint8_t *image, size_t len, unsigned
     if (!cfg) return "L7 allocation failed";
     const char *why = "invalid GFWL7001 policy";
     if (!gfw_l7_parse_image(cfg, image, len)) goto fail;
+#ifdef GFW_NATIVE_LAB
+    // This profile has exactly one application and no category matcher.
+    // Refuse the entire policy instead of silently ignoring any selector.
+    why = "native lab requires DNS-only groups and unknown=drop";
+    for (unsigned i = 0; i < 128; i++) {
+        const gfw_l7_binding *b = &cfg->rules[i];
+        if (!b->id[0]) continue;
+        if (!b->count || b->unknown != 3) goto fail;
+        for (unsigned h = 0; h < 256; ++h)
+            if (b->heads[1][h]) goto fail;
+        for (unsigned j = 0; j < b->count; ++j)
+            if (strcmp(b->tokens[j].text, "dns")) goto fail;
+    }
+#else
     cfg->shards = shards;
     for (unsigned i = 0; i < shards; ++i) {
         why = gfw_ndpi_init(&cfg->shard[i].dpi, GFW_NDPI_CAPACITY);
         if (why) goto fail;
     }
+#endif
     __atomic_store_n(&gfw_l7_live, cfg, __ATOMIC_RELEASE);
     return NULL;
 fail:
@@ -261,6 +279,22 @@ static inline void gfw_l7_apply(const uint8_t *ip, size_t length, uint64_t now_m
     if (!id) return;
     const gfw_l7_binding *b = &cfg->rules[id-1];
 
+#ifdef GFW_NATIVE_LAB
+    (void)now_ms;
+    if (!ip || length < 28 || ip[0] != 0x45 || ip[9] != 17 ||
+        (ip[6] & 0xbf) || ip[7] || gfw_shadow_dns_u16(ip+2) != length ||
+        gfw_shadow_dns_u16(ip+24) != length-20) goto failed;
+    int dns = gfw_dns_parse(ip+28, length-28, gfw_shadow_dns_u16(ip+20),
+                            gfw_shadow_dns_u16(ip+22), 1);
+    if (!dns) {
+        row[128] = b->unknown;
+        memcpy(row+132, "Unknown", 7);
+        return;
+    }
+    unsigned best = gfw_l7_lookup(b, 0, "DNS", 33);
+    if (best > 32) goto failed;
+    memcpy(row+132, "DNS", 3);
+#else
     gfw_ndpi_packet packet;
     if (!gfw_ndpi_parse(ip, length, &packet)) goto failed;
     /* Use the high hash bits for sharding, leaving low bits for the
@@ -304,6 +338,7 @@ static inline void gfw_l7_apply(const uint8_t *ip, size_t length, uint64_t now_m
     }
     memcpy(row+132, app, size);
     __atomic_clear(&s->lock, __ATOMIC_RELEASE);
+#endif
     if (best <= 32) {
         const gfw_l7_group *g = &b->groups[best-1];
         row[128] = g->action;
@@ -312,8 +347,10 @@ static inline void gfw_l7_apply(const uint8_t *ip, size_t length, uint64_t now_m
     }
     return;
 
+#ifndef GFW_NATIVE_LAB
 unlock_error:
     __atomic_clear(&s->lock, __ATOMIC_RELEASE);
+#endif
 failed:
     row[128] = 5;
     memcpy(row+132, "Unknown", 7);

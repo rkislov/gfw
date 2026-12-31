@@ -25,7 +25,7 @@ def number(value):
     return float(value) if "." in value else int(value)
 
 
-def telemetry(text, trials, returned, confirmed):
+def telemetry(text, trials, returned, confirmed, native=False):
     """Validate measurements from a local shadow run. Never infer TX from an ACK."""
     timing = re.findall(r"^RTT local_dns .*$", text, re.M)
     if len(timing) != len(trials):
@@ -40,14 +40,18 @@ def telemetry(text, trials, returned, confirmed):
         print(f"{stage} RTT в мс " + " ".join(
             f"{k}={v:.3f}" for k, v in zip(("p50", "p95", "p99", "max"), latency)))
     state = re.findall(r"^GFW IPS return (wan|lan) seen (\d+) invalid 0$", text, re.M)
-    if [s for s, _ in state] != ["wan", "lan"] or sum(int(n) for _, n in state) != returned:
+    if not native and ([s for s, _ in state] != ["wan", "lan"] or sum(int(n) for _, n in state) != returned):
         raise ValueError("не совпали счётчики возврата из IPS")
     samples = [json.loads(row) for row in re.findall(r"^GFW load (.*)$", text, re.M)]
     if len(samples) < 2:
         raise ValueError("нет секундных измерений")
     prev, last, peak = None, None, 0
-    usage = {k: [] for k in ("vpp", "ips", "collector")}
+    usage = {k: [] for k in ("vpp", "collector")}
+    if not native:
+        usage["ips"] = []
     for row in samples:
+        if native and (row.get("credits") is not None or row.get("ips") is not None):
+            raise ValueError("смешаны измерения разных движков")
         stamp = row["monotonic_s"]
         if prev is not None and not 0 < stamp-prev <= 3:
             raise ValueError("разрыв измерений более трёх секунд или неверное время")
@@ -81,6 +85,8 @@ def telemetry(text, trials, returned, confirmed):
     for name, stats in usage.items():
         if not stats:
             raise ValueError("нет измерений процесса " + name)
+        if name == "collector" and "GFW WAL backend=VPP " in text:
+            name = "Проверка ClickHouse"
         print(f"{name} средний CPU {sum(p for p,_ in stats)/len(stats):.1f}% "
               f"пик RSS {max(r for _,r in stats)/1024:.1f} МиБ")
 
@@ -227,21 +233,60 @@ def report(text, hour=False, measurements=False, require_windows=False):
               "расхождение VPP и ClickHouse")
         n, left, right, passed, deny = map(int, one(r"direct reconciled (\d+) unique VPP IDs, lan=(\d+) wan=(\d+) egress=(\d+) deny=(\d+)"))
         check((n, left, right) == (ch, lan, wan) and passed + deny == n, "не совпали решения VPP")
-        check(f"checked input={n} deny={deny} ips={passed} blocked=2 returned={passed-2}" in text.splitlines(),
-              "нет финальной проверки входа и IPS")
+        native = "GFW engine=native DNS=GFW IPS=GFW NAT=VPP" in text.splitlines()
+        if native:
+            check(deny == 9693 and tags and "congestion drop" not in text and
+                  f"native checked input={n} deny={deny} egress={passed} ips_drop=2" in text.splitlines(),
+                  "нет финальной проверки GFW или потеря при передаче NAT")
+            check("tests=8 failures=0" in text.splitlines() and "ACL=10000 specials=10" in text,
+                  "нет результатов проверки правил")
+            for i, side in enumerate(("wan", "lan")):
+                for j, sid in enumerate((1002001, 1002002)):
+                    check(f"GFW shadow {side} sid {sid} action drop hits {int(i==j)}" in text.splitlines(),
+                          f"не совпали срабатывания {side} SID {sid}")
+            buffers = re.findall(r"^GFW buffer worker (\d+) queued 0 sent (\d+) acked (\d+) batches (\d+) high-water (\d+)$", text, re.M)
+            direct = "GFW WAL backend=VPP encoding=RowBinary upload=sendfile" in text.splitlines()
+            snapshots = re.findall(r"^\s*native_wal_linux_test.go:\d+: GFW direct (.*)$", text, re.M)
+            check(direct == bool(snapshots), "не совпадает режим прямой записи")
+            if direct:
+                if len(snapshots) != 1:
+                    raise ValueError("нет итоговых счётчиков прямой записи")
+                z = {k: number(v) for k, v in fields(snapshots[0]).items()}
+                check(all(type(v) is int for v in z.values())
+                      and all(z[k] == n for k in ("rows", "durable", "confirmed", "inserted"))
+                      and z["lan"] == lan and z["denied"] == deny and z["send_bytes"] > 0
+                      and z["calls"] >= z["blocks"] > 0
+                      and not any(z[k] for k in ("flight", "retries", "recovered", "disk_errors", "lost")),
+                      "расхождение прямой записи VPP")
+                print(f"VPP записал {z['durable']} строк в WAL, подтвердил {z['confirmed']} в ClickHouse. "
+                      f"Вызовов sendfile {z['calls']}, передано {z['send_bytes']} байт.")
+            if buffers or "native VPP buffer" in text or direct:
+                check(len(re.findall(r"^GFW buffer worker ", text, re.M)) == 3 and
+                      [x[0] for x in buffers] == ["0","1","2"] and
+                      sum(int(x[1]) for x in buffers) == n and
+                      all(x[1] == x[2] and int(x[3]) <= int(x[1]) <= int(x[3])*(32768 if direct else 256) for x in buffers),
+                      "неполная выгрузка из буферов VPP")
+                batches = sum(int(x[3]) for x in buffers)
+                if direct:
+                    check(batches == z["blocks"], "не совпало число блоков WAL")
+                if batches:
+                    print(f"VPP передал {batches} блоков, в среднем {n/batches:.1f} записи на блок")
+        else:
+            check(f"checked input={n} deny={deny} ips={passed} blocked=2 returned={passed-2}" in text.splitlines(),
+                  "нет финальной проверки входа и IPS")
         check(int(one(r"^Collector drained .*confirmed=(\d+)\b")) == n, "нет подтверждения выгрузки")
         for t in re.findall(r"^ClickHouse load_and_verify_s=([0-9.]+)$", text, re.M):
             print(f"Нагрузка и проверка ClickHouse заняли {t} с")
         wal = re.findall(r"^GFW WAL .*acked (\d+) pending 0 lost 0 uncertain 0 errors 0 ", text, re.M)
         check(wal and int(wal[-1]) == n, "нет чистого завершения WAL")
         if measurements:
-            telemetry(text, trials, passed-2, n)
+            telemetry(text, trials, passed-2, n, native)
     except (KeyError, TypeError, ValueError, OverflowError) as e:
         errors.append(f"неполный или неверный лог, {e}")
     check(not re.search(r"^--- FAIL|^FAIL\b|\b(?:lost|failures|vpp_errors)=[1-9]|\b(?:overflow|fault|lost|uncertain|errors) [1-9]", text, re.M),
           "в логе есть сбой или переполнение")
     print("Разница отправки и журнала сама по себе не локализует потерю. "
-          "Покрытие ACL, сигнатур и nDPI проверяется отдельно.")
+          "Покрытие правил проверяется отдельно.")
     if errors:
         print("НЕ ПРОЙДЕНО · " + " · ".join(dict.fromkeys(errors)))
         return 1

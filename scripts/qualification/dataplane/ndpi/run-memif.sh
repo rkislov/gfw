@@ -19,14 +19,24 @@ if [[ ${GFW_LAB_REMOTE:-0} == 0 ]];then
   ((window <= 4800))
   if ((window > 300)); then timeout_seconds=$((window + 2100)); fi
 fi
-[[ ${GFW_LAB_IDENTITY:-0} == 0 || ( ${GFW_LAB_IDENTITY:-0} == 1 && ${GFW_LAB_SHADOW:-0} == 1 && ${GFW_LAB_REMOTE:-0} == 0 ) ]]
+native=${GFW_LAB_NATIVE:-0}
+[[ $native == 0 || $native == 1 ]]
+[[ ${GFW_LAB_IDENTITY:-0} == 0 || ( ${GFW_LAB_IDENTITY:-0} == 1 && ( ${GFW_LAB_SHADOW:-0} == 1 || $native == 1 ) && ${GFW_LAB_REMOTE:-0} == 0 ) ]]
 [[ ${GFW_LAB_SHADOW:-0} == 0 || ${GFW_LAB_SHADOW:-0} == 1 ]]
 if [[ ${GFW_LAB_SHADOW:-0} == 1 ]]; then
   test -x "$stage/linux-compiler"
   test -s "$stage/load.py"
 fi
 [[ $EUID == 0 && $stage == /* && $stage != / && $stage != *:* ]]
-for f in audit.test suricata memif.so ring.so gfw_audit_plugin.so vpp-memif.sh rate.c direct.py memif.yaml all.rules.gz;do
+if [[ $native == 1 ]];then
+ [[ ${GFW_LAB_SHADOW:-0} == 0 && ${GFW_LAB_IDENTITY:-0} == 1 && ${GFW_LAB_SHARE:-0} == local ]]
+ extra=(linux-compiler load.py)
+ engine_args=(-e GFW_LAB_NATIVE=1 -e GFW_LAB_WAL=sendfile)
+else
+ extra=(suricata memif.so ring.so memif.yaml all.rules.gz)
+ engine_args=(-e ET_OPEN=1 -v "$stage/suricata:/usr/bin/suricata:ro")
+fi
+for f in audit.test gfw_audit_plugin.so vpp-memif.sh rate.c direct.py "${extra[@]}";do
  [[ -s "$stage/$f" ]] || { echo "Missing $stage/$f" >&2;exit 1; }
 done
 source "$(dirname "$0")/hugepages.sh"
@@ -85,13 +95,19 @@ timeout "$timeout_seconds" podman run --rm --pull=never "${lab_name[@]}" --cidfi
  -e GFW_AUDIT_LAB=isolated -e GFW_DIRECT_LAB=1 -e GFW_AUDIT_ASYNC=1 -e GFW_PACKET_WAL=segments \
  -e GFW_TEST_NATIVE_PORT=9000 -e GFW_LAB_QUEUE_MODE="${GFW_LAB_QUEUE_MODE:-economy}" -e GFW_RATE_FLOWS=64 \
  -e GFW_LAB_SHARE="${GFW_LAB_SHARE:-0}" \
- -e GFW_IPS_QUEUES=2 -e GFW_RATE_MAPS=1 -v "$stage/suricata:/usr/bin/suricata:ro" \
+ -e GFW_IPS_QUEUES=2 -e GFW_RATE_MAPS=1 "${engine_args[@]}" \
  -e GFW_LAB_BURST="${GFW_LAB_BURST:-0}" -e GFW_LAB_TX_CPU="${GFW_LAB_TX_CPU:-2}" \
  -e GFW_LAB_IDENTITY="${GFW_LAB_IDENTITY:-0}" -e GFW_LAB_REMOTE="${GFW_LAB_REMOTE:-0}" -e GFW_LAB_SHADOW="${GFW_LAB_SHADOW:-0}" \
- -e ET_OPEN=1 -e RATES="$rates" -v "$stage:/lab:ro" --entrypoint /bin/bash \
+ -e RATES="$rates" -v "$stage:/lab:ro" --entrypoint /bin/bash \
  localhost/gfw-vpp:202nft /lab/vpp-memif.sh || rc=$?
 if [[ $(sql 'EXISTS TABLE gfw_traffic_v1') == 1 ]]; then
  sql "SELECT direction, action, if(startsWith(rule,'acl'),'scale',rule) family,count(), uniqExact(rule)
  FROM gfw_traffic_v1 WHERE kind='vpp' GROUP BY direction,action,family ORDER BY direction,family"
+fi
+if [[ $native == 1 ]];then
+ sql 'SYSTEM FLUSH LOGS'
+ sql "SELECT 'ClickHouse query', multiIf(query_kind='Insert','insert',position(query,'vpp_ids')!=0,'sparse',position(query,'startsWith(event_id,')!=0,'range','other') stage,
+ count(), sum(read_rows),sum(written_rows),sum(query_duration_ms),max(query_duration_ms)
+ FROM system.query_log WHERE type='QueryFinish' AND is_initial_query AND position(query,'gfw_traffic_v1')!=0 GROUP BY stage ORDER BY stage"
 fi
 exit "$rc"

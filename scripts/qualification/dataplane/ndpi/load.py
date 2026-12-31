@@ -213,12 +213,14 @@ class Audit:
 
 
 def main(pids):
-    if (len(pids) != 3 or not all(p.isdecimal() for p in pids)
+    native = os.getenv("GFW_LAB_NATIVE") == "1"
+    names = ("vpp", "collector") if native else ("vpp", "ips", "collector")
+    if (len(pids) != len(names) or not all(p.isdecimal() for p in pids)
             or os.getenv("GFW_AUDIT_LAB") != "isolated"
-            or os.getenv("GFW_DIRECT_LAB") != "1" or os.getenv("GFW_LAB_SHADOW") != "1"):
-        raise SystemExit("use vpp-memif.sh in the isolated shadow lab")
+            or os.getenv("GFW_DIRECT_LAB") != "1" or not (native or os.getenv("GFW_LAB_SHADOW") == "1")):
+        raise SystemExit("use vpp-memif.sh in the isolated lab")
     procs = {k: Process(Path("/proc") / pid / "stat")
-             for k, pid in zip(("vpp", "ips", "collector"), pids)}
+             for k, pid in zip(names, pids)}
     workers = VPPWorkers(procs["vpp"].path.parent)
     audit = Audit(Path("/tmp/audit"))
     page = Path("/run/gfw-fast/ips.credits")
@@ -229,7 +231,7 @@ def main(pids):
         row = dict(monotonic_s=round(now, 6), elapsed_s=round(now - start, 3))
         row.update({name: proc.sample(now) for name, proc in procs.items()})
         row["vpp_workers"] = workers.sample(now, row["vpp"] is not None)
-        row.update(credits=credits(page), audit=audit.sample(now))
+        row.update(credits=None if native else credits(page), audit=audit.sample(now))
         print(json.dumps(row, separators=(",", ":")), flush=True)
         if audit.drained or stop.exists() or row["collector"] is None:
             return

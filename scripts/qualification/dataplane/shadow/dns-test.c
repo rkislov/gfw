@@ -43,6 +43,37 @@ message (uint8_t *p, unsigned kind, unsigned type, const uint8_t *q, size_t qlen
 }
 
 static void
+padding (void)
+{
+  uint8_t p[1400];
+  for (unsigned kind = QUERY; kind <= NX; ++kind) {
+    uint16_t src = kind == QUERY ? CLIENT : 53, dst = kind == QUERY ? 53 : CLIENT;
+    memset (p, 0, sizeof p);
+    size_t off = message (p, kind, 1, name, sizeof name);
+    uint8_t *o = p+off;
+    size_t size = sizeof p-off;
+    p[11] = 1;
+    o[2] = 41;
+    o[3] = 5; o[4] = 120;
+    o[9] = (size-11)>>8; o[10] = (uint8_t) (size-11);
+    o[12] = 12;
+    o[13] = (size-15)>>8; o[14] = (uint8_t) (size-15);
+    CHECK (gfw_dns_parse (p, sizeof p, src, dst, 1) == (kind == QUERY ? 1 : 2));
+    CHECK (!gfw_shadow_dns (p, sizeof p, src, dst));
+    for (size_t i = 0; i < sizeof p; ++i)
+      CHECK (!gfw_dns_parse (p, i, src, dst, 1));
+    for (unsigned i = 0; i < 15; ++i) {
+      if (i == 3 || i == 4) continue;
+      o[i] ^= 1;
+      CHECK (!gfw_dns_parse (p, sizeof p, src, dst, 1));
+      o[i] ^= 1;
+    }
+    p[11] = 2;
+    CHECK (!gfw_dns_parse (p, sizeof p, src, dst, 1));
+  }
+}
+
+static void
 check_message (const uint8_t *p, size_t n, unsigned kind)
 {
   uint16_t src = kind == QUERY ? CLIENT : 53;
@@ -75,6 +106,7 @@ bad_field (uint8_t *p, size_t n, size_t offset, uint8_t value)
 int
 main (void)
 {
+  padding ();
   uint8_t p[CAP] = {0};
   CHECK (!gfw_shadow_dns (NULL, 20, CLIENT, 53));
   CHECK (!gfw_shadow_dns (p, SIZE_MAX, CLIENT, 53));

@@ -13,9 +13,16 @@ assert set(range(1,8)) <= os.sched_getaffinity(0)
 PY
 mkdir -m 700 /run/gfw-agent /run/gfw-fast /tmp/ips
 cd /run/gfw-fast
+native=${GFW_LAB_NATIVE:-0}
+sample=${GFW_LAB_SHADOW:-0}
+if [[ $native == 1 ]];then
+ [[ $sample == 0 && $GFW_LAB_IDENTITY == 1 && $GFW_LAB_SHARE == local && $GFW_LAB_REMOTE == 0 ]]
+ sample=1
+else
 pmd=/usr/lib/x86_64-linux-gnu/dpdk/pmds-24.0
 cp /lab/memif.so "$pmd/librte_net_memif.so.24.0"
 cp /lab/ring.so "$pmd/librte_mempool_ring.so.24.0"
+fi
 cp /lab/gfw_audit_plugin.so /usr/lib/x86_64-linux-gnu/vpp_plugins/
 ctl() {
  local msg
@@ -29,7 +36,7 @@ ctl() {
 cleanup() {
  rc=$?
  set +e
- if [[ ${GFW_LAB_SHADOW:-0} == 1 && -n ${load_pid:-} ]];then
+ if [[ $sample == 1 && -n ${load_pid:-} ]];then
    : >/tmp/gfw-load.stop
    wait "$load_pid" || { echo 'GFW load sampler failed' >&2;rc=1; }
    if [[ -s /tmp/gfw-load.err ]];then tail -5 /tmp/gfw-load.err >&2;fi
@@ -37,7 +44,7 @@ cleanup() {
  fi
  if ((rc)); then
    for f in /tmp/vpp /tmp/suri /tmp/audit; do [[ ! -e $f ]] || tail -9 "$f" |cut -c1-245;done
-   if [[ -S cli.sock ]]; then ctl show interface; ctl show errors |tail -18;ctl show gfw wal stats;ctl show gfw ips-credit;fi
+   if [[ -S cli.sock ]]; then ctl show interface; ctl show errors |tail -18;ctl show gfw wal stats; if [[ $native == 0 ]];then ctl show gfw ips-credit;fi;fi
  fi
  for pid in ${ips:-} ${vpp:-} ${agent:-}; do kill -TERM "$pid" 2>/dev/null;done
  exit "$rc"
@@ -64,13 +71,27 @@ elif [[ ${GFW_LAB_SHARE:-0} == 1 ]];then
  procs=3
  export GFW_IPS_SHARED_CPUS=4,5,6,7
 fi
-echo "Collector mode=$GFW_LAB_QUEUE_MODE cores=$collector GOMAXPROCS=$procs"
-GOMAXPROCS=$procs taskset -c "$collector" /lab/audit.test -test.run '^TestDirectAudit$' -test.v -test.timeout=2h >/tmp/audit 2>&1 &
+audit_test=TestDirectAudit
+if [[ $native == 1 && ${GFW_LAB_WAL:-collector} == sendfile ]];then
+ mkdir -m700 /var/lib/gfw-vpp-wal
+ audit_test=TestNativeWAL
+ echo 'GFW WAL backend=VPP encoding=RowBinary upload=sendfile'
+fi
+if [[ $native == 1 ]];then
+ echo "Independent verifier cores=$collector WAL=6 ClickHouse_sender=7"
+else
+ echo "Collector mode=$GFW_LAB_QUEUE_MODE cores=$collector GOMAXPROCS=$procs"
+fi
+GOMAXPROCS=$procs taskset -c "$collector" /lab/audit.test -test.run "^${audit_test}$" -test.v -test.timeout=2h >/tmp/audit 2>&1 &
 agent=$!
+responder=3
+if [[ $native == 1 ]];then
+ responder=2
+fi
 if [[ ${GFW_LAB_REMOTE:-0} == 1 ]];then
  echo "Placement external=1 relay=1 reader=2 responder=3 collector=$collector"
 else
- echo "Placement sender=$tx reader=$rx responder=3 collector=$collector"
+ echo "Placement sender=$tx reader=$rx responder=$responder collector=$collector"
 fi
 for i in {1..300};do [[ ! -s /tmp/direct-ready ]] || break; kill -0 "$agent"; sleep .1;done
 test -s /tmp/direct-ready
@@ -98,20 +119,26 @@ ctl show version
 while read -r -a args;do
  ctl "${args[@]}"
 done <policy-prepare
-ctl set ip neighbor memif2/1 192.0.2.2 02:00:00:00:01:02 static
+inside=memif2/1
+if [[ $native == 1 ]];then inside=host-lanp;fi
+ctl set ip neighbor "$inside" 192.0.2.2 02:00:00:00:01:02 static
 for h in 2 3;do ctl set ip neighbor host-wanp "198.51.100.$h" 02:00:00:00:02:02 static;done
 cat >/tmp/inline.rules <<'RULES'
 drop udp any any -> any 9002 (msg:"GFW marker"; content:"audit-deny"; sid:1002001; rev:1;)
 drop udp any 9003 -> any any (msg:"GFW return"; content:"return-deny"; sid:1002002; rev:1;)
 RULES
 while read -r -a args;do
- if [[ ${GFW_LAB_SHADOW:-0} == 1 && ${args[0]} == gfw && ${args[1]} == wal-async ]];then
+ if [[ $sample == 1 && ${args[0]} == gfw && ${args[1]} == wal-async ]];then
    (umask 077; set -C; /lab/linux-compiler </tmp/inline.rules >policy-shadow)
+   if [[ $native == 1 ]];then
+     ctl gfw shadow-load | grep -Fx "GFW native DNS UDP enforcement rules 2 sha256 $(sha256sum policy-shadow | cut -d' ' -f1)"
+   else
    ctl gfw shadow-load hs
+   fi
    if [[ ${GFW_LAB_IDENTITY:-0} == 1 ]];then
      ctl gfw test-identity dns | grep -Fx 'GFW test DNS identity enabled'
    fi
-   ctl show gfw shadow-log |grep -Fx "GFW shadow hs capture 0 overflow 0 fallbacks 0 sha256 $(sha256sum policy-shadow | cut -d' ' -f1)"
+   if [[ $native == 0 ]];then ctl show gfw shadow-log |grep -Fx "GFW shadow hs capture 0 overflow 0 fallbacks 0 sha256 $(sha256sum policy-shadow | cut -d' ' -f1)"; fi
  fi
  ctl "${args[@]}"
 done <policy-inspect
@@ -121,7 +148,12 @@ ctl show gfw wal | grep -Fx 'GFW WAL async'
 capacity=32768
 if [[ ${GFW_LAB_BURST:-0} == 1 ]];then capacity=524288;fi
 ctl show gfw wal stats | grep -F " capacity $capacity "
+if [[ $audit_test == TestNativeWAL ]];then
+ ctl show gfw wal direct | grep '^GFW direct '
+ touch /tmp/wal-active
+fi
 ctl show nat44 interfaces
+if [[ $native == 0 ]];then
 if [[ ${ET_OPEN:-} == 1 ]];then gzip -dc /lab/all.rules.gz >>/tmp/inline.rules;fi
 expected=$(grep -Ec '^(alert|drop) ' /tmp/inline.rules)
 if [[ ${ET_OPEN:-} == 1 ]];then ((expected > 2));fi
@@ -149,8 +181,10 @@ if grep -iE 'failed to compile hyperscan database|compile error:|failed to alloc
  echo 'Incomplete Hyperscan database' >&2
  exit 1
 fi
+fi
 [[ $(ctl show gfw audit images) == "GFW images wan $(sha256sum policy-wan | cut -d' ' -f1) lan $(sha256sum policy-lan | cut -d' ' -f1)" ]]
 [[ $(ctl show gfw l7) == "GFW L7 $(sha256sum policy-l7 | cut -d' ' -f1)" ]]
+if [[ $native == 0 ]];then
 ctl show memif > links
 [[ $(grep -c 'flags admin-up connected' links) == 2 ]]
 queues=${GFW_IPS_QUEUES:-2}
@@ -173,8 +207,10 @@ for process in "VPP:$vpp" "Suricata:$ips";do
  if [[ ${GFW_LAB_SMALL_PAGES:-0} != 1 ]];then ((kb > 0));fi
 done
 [[ $(grep -c "num-s2m-rings $queues num-m2s-rings $queues " links) == 2 ]]
+fi
 while read -r -a args;do ctl "${args[@]}";done <policy-placement
 ctl show interface rx-placement | tee placement
+if [[ $native == 0 ]];then
 for n in 0 1;do
  dev=memif$((n+1))/$n
  ctl show interface tx-hash "$dev" | grep -F 'name: gfw-ips-sym '
@@ -185,25 +221,34 @@ for n in 0 1;do
  $1==dev && $2=="queue" {if (!worker || $4!="(polling)") bad=1;seen[$3]++}
  END {for(i=0;i<count;i++)if(seen[i]!=1)bad=1;exit bad}' placement
 done
-awk '/Thread [0-9]+/ {worker=$3}
+fi
+awk -v native="$native" '/Thread [0-9]+/ {worker=$3}
  $1=="host-lanp" || $1=="host-wanp" {
-   want=($1=="host-lanp" ? "(vpp_wk_0):" : "(vpp_wk_1):")
+   want=($1=="host-lanp" && !native ? "(vpp_wk_0):" : "(vpp_wk_1):")
    if (worker!=want || $2!="queue" || $3!=0 || $4!="(polling)") bad=1
    seen[$1]++
  }
  END {exit bad || seen["host-lanp"]!=1 || seen["host-wanp"]!=1}' placement
-[[ $(head -1 policy-activate) == "gfw ips-credit queues $queues" ]]
+if [[ $native == 0 ]];then [[ $(head -1 policy-activate) == "gfw ips-credit queues $queues" ]];fi
 while read -r -a args;do ctl "${args[@]}";done <policy-activate
-grep -iE 'mpm-algo|Hyperscan' /tmp/ips/suricata.log|head -3 || :
+if [[ $native == 1 ]];then
+ ctl gfw packet-idle on |grep -Fx "GFW AF_PACKET idle on"
+ if grep -Eq 'libndpi|libhs\.|memif_plugin' "/proc/$vpp/maps";then exit 1;fi
+ echo 'GFW engine=native DNS=GFW IPS=GFW NAT=VPP'
+else
+ grep -iE 'mpm-algo|Hyperscan' /tmp/ips/suricata.log|head -3 || :
+fi
 result=0
-if [[ ${GFW_LAB_SHADOW:-0} == 1 ]];then
- python3 -I /lab/load.py "$vpp" "$ips" "$agent" </dev/null >/tmp/gfw-load.jsonl 2>/tmp/gfw-load.err &
+if [[ $sample == 1 ]];then
+ watch=("$vpp")
+ if [[ $native == 0 ]];then watch+=("$ips");fi
+ python3 -I /lab/load.py "${watch[@]}" "$agent" </dev/null >/tmp/gfw-load.jsonl 2>/tmp/gfw-load.err &
  load_pid=$!
 fi
 python3 -I /lab/direct.py || result=1
 rate_trial() {
  local rc=0 helper
- if [[ $tx == 1 ]];then
+ if [[ $tx == 1 && $native == 0 ]];then
    # No changes to VPP, the IPS workers or the generator's affinity.
    # Once the sender has finished, lend its core to the WAL collector
    # and leave CPU 3 to NAT and the responder during the drain.
@@ -212,8 +257,8 @@ rate_trial() {
    helper=$!
    export GFW_RATE_NOTIFY=1
  fi
- GFW_RATE_RX_CPU=$rx GFW_RATE_CPUS=$tx,3 taskset -c 1-3 /tmp/rate "$1" "$2" || rc=1
- if [[ $tx == 1 ]];then
+ GFW_RATE_RX_CPU=$rx GFW_RATE_CPUS=$tx,$responder taskset -c 1-3 /tmp/rate "$1" "$2" || rc=1
+ if [[ $tx == 1 && $native == 0 ]];then
    exec 3>&-
    wait "$helper" || rc=1
  fi
@@ -221,6 +266,7 @@ rate_trial() {
 }
 if [[ -n ${RATES:-} && $result == 0 ]];then
  cc -Wall -O3 -std=gnu11 -pthread /lab/rate.c -o /tmp/rate
+ if [[ $native == 1 ]];then ctl clear runtime;fi
  started=$(cut -d' ' -f1 /proc/uptime)
  if [[ ${GFW_LAB_REMOTE:-0} == 1 ]];then
    # No external interface is attached to the lab. Only the short-lived
@@ -240,16 +286,17 @@ if [[ -n ${RATES:-} && $result == 0 ]];then
  else
   for param in $RATES;do
    rate_trial "${param%:*}" "${param#*:}" | tee -a /tmp/rate.log | sed -E 's/ [qr]_by_flow=[0-9,]+//g' || result=1
+   if [[ $native == 1 && $result != 0 ]];then break;fi
    ip netns exec wan grep '^Udp:' /proc/net/snmp|tail -1
    ctl show gfw wal stats
-   ctl show gfw ips-credit
+   if [[ $native == 0 ]];then ctl show gfw ips-credit;fi
    tail -1 /tmp/audit |cut -c1-210
    sleep 3
   done
  fi
 fi
 sleep 2
-if [[ ${GFW_LAB_SHADOW:-0} == 1 ]];then
+if [[ $sample == 1 ]];then
  for dev in lanp wanp;do
    echo "Linux veth $dev"
    ip -s link show dev "$dev"
@@ -259,12 +306,18 @@ if [[ ${GFW_LAB_SHADOW:-0} == 1 ]];then
  fi
 fi
 ctl show interface | tee interfaces
+if [[ $native == 0 ]];then
 for n in 0 1;do
  ctl show hardware-interfaces "memif$((n+1))/$n" | tee "rings$n" | grep -E 'ring [0-9]+|packets sent:|packets received:|no tx slot:'
 done
 du -h /tmp/ips/*|head -10
+fi
 ctl show gfw audit contention
 ctl show gfw l7 waits
+if [[ $native == 1 ]];then
+ ctl show runtime
+ ctl show gfw shadow |tee shadow-stats
+else
 if [[ ${GFW_LAB_SHADOW:-0} == 1 ]];then
  ctl show gfw shadow-log |grep -Fx "GFW shadow hs capture 0 overflow 0 fallbacks 0 sha256 $(sha256sum policy-shadow | cut -d' ' -f1)"
  ctl show gfw shadow |tee shadow-stats
@@ -272,10 +325,21 @@ fi
 ctl show gfw ips-credit | tee credit-stats
 ctl show gfw ips-state | tee state-stats
 cp ips.credits credit-snapshot
-ctl show errors|tail -26
-for i in {1..300};do ctl show gfw wal stats >stats;grep -q 'pending 0 ' stats && break;sleep .1;done
+fi
+ctl show errors |tee errors |tail -26
+if [[ $native == 1 ]] && grep -Fq 'congestion drop' errors;then result=1;fi
+polls=300
+if [[ $audit_test == TestNativeWAL ]];then polls=1000;fi
+for ((i=1;i<=polls;i++)); do
+ ctl show gfw wal stats >stats
+ if grep -q 'pending 0 ' stats;then break;fi
+ if [[ $audit_test == TestNativeWAL && $((i%40)) == 0 ]];then ctl show gfw wal direct;fi
+ sleep .1
+done
 cat stats
+if [[ $native == 1 ]];then ctl show gfw wal buffers;fi
 grep -q 'pending 0 lost 0 uncertain 0 errors 0 ' stats || result=1
+if [[ $native == 0 ]];then
 kill -INT "$ips"
 wait "$ips"
 if grep -Ei 'EAL: Error|invalid memory|^E: ' /tmp/suri; then result=1;fi
@@ -286,6 +350,7 @@ grep 'stopped and closed' /tmp/suri || result=1
 ips=
 grep -E '^(decoder.pkts|ips\.|capture\.)' /tmp/ips/stats.log|tail -12 || :
 grep -oE '1:100200[12]:1' /tmp/ips/fast.log|sort|uniq -c || :
+fi
 touch /tmp/direct-stop
 wait "$agent" || result=1
 agent=
@@ -296,12 +361,36 @@ fi
 awk '/direct rows=/ {for (i=1;i<=NF;i++) if ($i ~ /^wal=/) {
     split($i,f,"="); if(f[2]+0>peak) peak=f[2]+0
 }} END{printf "Collector sampled_peak_wal_rows=%d\n",peak}' /tmp/audit
-grep -E 'direct committed|direct reconciled|direct identity|direct DNS|direct rate|direct shadow|direct unexpected|direct missing|mismatch' /tmp/audit | cut -c1-360 || result=1
-if [[ ${GFW_LAB_SHADOW:-0} == 1 ]];then
+grep -E 'GFW direct rows=|direct committed|direct reconciled|direct identity|direct DNS|direct rate|direct shadow|direct unexpected|direct missing|mismatch' /tmp/audit | cut -c1-720 || result=1
+if [[ $sample == 1 ]];then
  if [[ ${GFW_LAB_IDENTITY:-0} == 1 ]];then
    [[ $(grep -c 'direct identity .*duplicates=0 missing=0 unexpected=0' /tmp/audit) == 1 ]] || result=1
  fi
  [[ $(grep -c 'direct shadow matched' /tmp/audit) == 2 ]] || result=1
+fi
+if [[ $native == 1 ]];then
+ python3 -I - <<'END_NATIVE'
+from pathlib import Path
+import re
+def require(test, name):
+    if not test:
+        raise SystemExit('Native validation failed: '+name)
+text = Path('/tmp/audit').read_text()
+m = re.search(r'direct reconciled (\d+) unique VPP IDs, lan=(\d+) wan=(\d+) egress=(\d+) deny=(\d+)', text)
+require(m, 'audit')
+n, lan, wan, permitted, denied = map(int,m.groups())
+acked = int(re.search(r'acked (\d+)', Path('stats').read_text())[1])
+rx = {name:int(value) for name, value in re.findall(
+    r'^(host-lanp|host-wanp)\s+.*rx packets\s+(\d+)', Path('interfaces').read_text(), re.M)}
+require(n == acked and n == permitted+denied and denied == 9693 and lan == rx['host-wanp'] and wan == rx['host-lanp'], 'ingress, policy or WAL')
+stats = Path('shadow-stats').read_text().splitlines()
+require(len(stats) == 7, 'signature count')
+for i,name in enumerate(('wan','lan')):
+    for j,sid in enumerate((1002001,1002002)):
+        require(stats[2+i*3+j] == f'GFW shadow {name} sid {sid} action drop hits {int(i==j)}', 'signature hits')
+print(f'native checked input={n} deny={denied} egress={permitted} ips_drop=2')
+END_NATIVE
+ exit "$result"
 fi
 # Reject a run with missing IPS packets even if the VPP audit is complete.
 # VPP sees packets before the Suricata drop, in both directions.

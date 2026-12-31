@@ -2,7 +2,7 @@
 set -eu
 cd "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 gfw_arch=${GFW_PACKAGE_ARCH:-$(go env GOARCH)}
-gfw_version=${GFW_PACKAGE_VERSION:-0.22.7-dev.203}
+gfw_version=${GFW_PACKAGE_VERSION:-0.22.7-dev.204}
 gfw_build=${GFW_PACKAGE_RELEASE:-1}
 case "$gfw_build" in ''|0*|*[!0-9]*) echo 'Invalid package release' >&2; exit 1;; esac
 gfw_target=${1:-altp10}
@@ -94,6 +94,7 @@ for integration in dpdk vpp qemu-guest-agent open-vm-tools nut ndpi frr sd-wan; 
         printf '  - src: ./deploy/vpp/gfw_policy.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_policy.h\n' >> "$gfw_stage/$integration.yaml"
         printf '  - src: ./deploy/vpp/gfw_l7.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_l7.h\n' >> "$gfw_stage/$integration.yaml"
         printf '  - src: ./deploy/vpp/gfw_async.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_async.h\n' >> "$gfw_stage/$integration.yaml"
+        printf '  - src: ./deploy/vpp/gfw_wal_native.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_wal_native.h\n' >> "$gfw_stage/$integration.yaml"
         printf '  - src: ./deploy/vpp/gfw_memif.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_memif.h\n' >> "$gfw_stage/$integration.yaml"
         printf '  - src: ./deploy/vpp/gfw_shadow.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_shadow.h\n' >> "$gfw_stage/$integration.yaml"
         printf '  - src: ./deploy/vpp/gfw_shadow_hs.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_shadow_hs.h\n' >> "$gfw_stage/$integration.yaml"

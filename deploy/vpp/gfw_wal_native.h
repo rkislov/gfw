@@ -1,0 +1,500 @@
+#ifndef GFW_WAL_NATIVE_H
+#define GFW_WAL_NATIVE_H
+// Isolated Linux VPP qualification only. No collector socket, packet payload,
+// credentials, configurable destinations or external network access.
+#if !defined(GFW_NATIVE_LAB) || !defined(GFW_TEST_IDENTITY) || !defined(__linux__) || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "requires the little-endian Linux native qualification build"
+#endif
+#include <arpa/inet.h>
+#include <signal.h>
+#include <stdint.h>
+#include <sys/file.h>
+#include <sys/syscall.h>
+#include <sys/sendfile.h>
+
+#define GW_MAX_ROWS 32768u
+#define GW_ROW_LIMIT 768u
+#define GW_FILES 32u
+#define GW_DIR "/var/lib/gfw-vpp-wal"
+#define GW_DATA 4096u
+#define GW_MAGIC 0x57414c31u
+
+// One worker owns NAT and both receive queues in this dedicated topology.
+// Its packet graph publishes to the normal bounded RAM lane. Only the disk
+// thread reads those records; only the HTTP thread reads frozen segments.
+typedef struct {
+  u32 magic, count, bytes, reserved;
+  u64 first, low_ms, high_ms;
+  char run[33];
+  u8 digest[32];
+} gw_header;
+typedef struct {
+  gfw_async_lane *lane;
+  int dir;
+  char run[33];
+  pthread_t http[2];
+  u64 *at;
+  u64 lan, denied, inserted, calls, retries, recovered, written, next[2];
+  u64 flight, send_bytes, disk_errors;
+  char names[GW_FILES][64];
+} gw_journal;
+static gw_journal gw;
+
+static inline void
+gw_sleep (unsigned ms)
+{
+  struct timespec delay = { .tv_sec=ms/1000, .tv_nsec=(ms%1000)*1000000 };
+  nanosleep (&delay, NULL);
+}
+
+static u8 *
+gw_str (u8 *p, const void *value, size_t n)
+{
+  if (n>=128) { *p++=128|(n&127); *p++=n>>7; }
+  else *p++=n;
+  if (n) clib_memcpy(p,value,n);
+  return p+n;
+}
+
+static u8 *
+gw_hex (u8 *p, const u8 *bytes, unsigned n)
+{
+  const char *table="0123456789abcdef";
+  for (unsigned i=0;i<n;i++) {
+    *p++=table[bytes[i]>>4]; *p++=table[bytes[i]&15];
+  }
+  return p;
+}
+
+static u8 *
+gw_le (u8 *p, u64 value, unsigned n)
+{
+  clib_memcpy(p,&value,n);
+  return p+n;
+}
+
+static u8 *
+gw_ip (u8 *p, const u8 *address, int v4)
+{
+  char s[INET6_ADDRSTRLEN];
+  if (!inet_ntop(v4?AF_INET:AF_INET6,address,s,sizeof s)) return NULL;
+  return gw_str(p,s,strlen(s));
+}
+
+// Same RowBinary field order and flow_id positions as traffic.appendRow.
+// Serialize once into the mapped segment. No per-event allocations.
+static u8 *
+gw_encode (u8 *p, const u8 *r, u64 seq, u64 at, const char *run)
+{
+  static const char *actions[]={"","allow","log","drop","except","error"};
+  u8 flow[224], *f=flow, digest[32];
+  char id[64];
+  unsigned action=r[128], ordinal=r[129];
+  int v4=r[2]==4, identity=v4 && !memcmp(r+20,"GID1",4);
+  if (r[0]!=7 || r[1]>1 || (!v4 && r[2]!=6) || r[6]>2 || action>5 || ordinal>32)
+    return NULL;
+  int idlen=snprintf(id,sizeof id,"%s-v-%llu",run,(unsigned long long)seq);
+  if (idlen<=0 || idlen>=(int)sizeof id) return NULL;
+  p=gw_str(p,id,idlen);
+  p=gw_str(p,"gfw-vpp-lab",11);
+  p=gw_str(p,run,32);
+  p=gw_str(p,"isolated",8);
+  p=gw_le(p,at,8);
+  p=gw_str(p,"vpp",3);
+  if (action || identity || r[112]) {
+    *f++='|'; *f++='|';
+    size_t app=strnlen((const char *)r+132,64), group=strnlen((const char *)r+196,60);
+    if (app==64 || group==60) return NULL;
+    clib_memcpy(f,r+132,app); f+=app;
+    *f++='|'; *f++='|';
+    clib_memcpy(f,r+196,group); f+=group;
+    *f++='|'; *f++='|';
+    if (r[112]) {
+      clib_sha256((u8 *)r+112,16,digest);
+      f=gw_hex(f,digest,16);
+    }
+    if (action || identity) {
+      clib_memcpy(f,"|0|||",5); f+=5;
+      size_t n=strlen(actions[action]);
+      clib_memcpy(f,actions[action],n); f+=n;
+      *f++='|';
+      if (action) {
+        if (ordinal>=10) *f++='0'+ordinal/10;
+        *f++='0'+ordinal%10;
+      }
+      if (identity) { *f++='|'; f=gw_hex(f,r+12,8); }
+    }
+  }
+  p=gw_str(p,flow,f-flow);
+  p=gw_le(p,0,2);
+  if (!(p=gw_ip(p,r+8,v4)) || !(p=gw_ip(p,r+24,v4))) return NULL;
+  p=gw_le(p,r[40]*256u+r[41],2);
+  p=gw_le(p,r[42]*256u+r[43],2);
+  p=gw_le(p,0,6); // two empty reply addresses, two zero ports
+  *p++=r[3]; *p++=0;
+  *p++=0; p=gw_le(p,r[4]*256u+r[5],8);
+  *p++=0; p=gw_le(p,1,8);
+  *p++=1; *p++=1;
+  p=gw_str(p,r+48,strnlen((const char *)r+48,64));
+  p=gw_le(p,0,8);
+  p=(r[6]==2 || action==3 || action==5) ? gw_str(p,"drop",4) : gw_str(p,"egress",6);
+  p=gw_str(p,r[1]?"lan":"wan",3);
+  p=gw_le(p,0,4);
+  return gw_le(p,(u32)r[44]<<24 | (u32)r[45]<<16 | (u32)r[46]<<8 | r[47],4);
+}
+
+static int
+gw_send (int s, const char *p, size_t n)
+{
+  while (n) {
+    ssize_t k=send(s,p,n,MSG_NOSIGNAL);
+    if (k<0 && errno==EINTR) continue;
+    if (k<=0) return 0;
+    p+=k; n-=k;
+  }
+  return 1;
+}
+
+// HTTP/1.0, response delimited by close, local private ClickHouse only.
+// INSERT must have an empty success body. SELECT must return the entire
+// original RowBinary payload in serial order. No aggregate substitutes for
+// the byte comparison. A short or invalid reply never advances the WAL.
+enum { GW_FAILED, GW_MATCH, GW_EMPTY, GW_MISMATCH };
+static int
+gw_http (int file, const gw_header *h, const u8 *data, int operation)
+{
+  char query[1536], head[512], buf[32768];
+  int qlen, insert=operation==1, count_only=operation==2;
+  if (count_only) {
+    // A close-delimited response truncated immediately after HTTP 200 must
+    // never turn a lost acknowledgement into a blind resubmission.
+    qlen=snprintf(query,sizeof query,
+      "SELECT count() FROM gfw_traffic_v1 PREWHERE at_ms BETWEEN %llu AND %llu "
+      "AND startsWith(event_id,'%.32s-v-') AND toUInt64OrZero(substring(event_id,36)) "
+      "BETWEEN %llu AND %llu FORMAT TabSeparated",
+      (unsigned long long)h->low_ms,(unsigned long long)h->high_ms,h->run,
+      (unsigned long long)h->first,(unsigned long long)(h->first+h->count-1));
+    data=(const u8 *)"0\n";
+  } else if (insert)
+    qlen=snprintf(query,sizeof query,
+      "INSERT INTO gfw_traffic_v1 SETTINGS async_insert=0,insert_deduplication_token='%.32s-%llu' FORMAT RowBinary\n",
+      h->run,(unsigned long long)h->first);
+  else
+    qlen=snprintf(query,sizeof query,
+      "SELECT event_id,device,boot,namespace,at_ms,toString(kind),flow_id,zone,src,dst,sport,dport,"
+      "reply_src,reply_dst,reply_sport,reply_dport,proto,toUInt8(nat),bytes,packets,reply_bytes,"
+      "reply_packets,rule,revision,toString(action),toString(direction),in_ifindex,out_ifindex "
+      "FROM gfw_traffic_v1 PREWHERE at_ms BETWEEN %llu AND %llu AND startsWith(event_id,'%.32s-v-') "
+      "AND toUInt64OrZero(substring(event_id,36)) BETWEEN %llu AND %llu "
+      "ORDER BY toUInt64OrZero(substring(event_id,36)) FORMAT RowBinary",
+      (unsigned long long)h->low_ms,(unsigned long long)h->high_ms,h->run,(unsigned long long)h->first,
+      (unsigned long long)(h->first+h->count-1));
+  if (qlen<=0 || qlen>=(int)sizeof query) return GW_FAILED;
+  int n=snprintf(head,sizeof head,"POST /?wait_end_of_query=1&max_threads=2 HTTP/1.0\r\n"
+    "Host: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/octet-stream\r\n"
+    "Content-Length: %u\r\n\r\n",qlen+(insert?h->bytes:0));
+  int s=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);
+  if (s<0) return GW_FAILED;
+  int result=GW_FAILED;
+  struct timeval tv={.tv_sec=8};
+  struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons(8123),.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
+  if (setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof tv) ||
+      setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof tv) ||
+      connect(s,(struct sockaddr *)&addr,sizeof addr) ||
+      !gw_send(s,head,n) || !gw_send(s,query,qlen)) goto done;
+  if (insert) {
+    off_t pos=GW_DATA;
+    size_t remaining=h->bytes;
+    while (remaining) {
+      ssize_t k=sendfile(s,file,&pos,remaining);
+      if (k<0 && errno==EINTR) continue;
+      if (k<=0) goto done;
+      remaining-=k;
+      __atomic_fetch_add(&gw.calls,1,__ATOMIC_RELAXED);
+      __atomic_fetch_add(&gw.send_bytes,k,__ATOMIC_RELAXED);
+    }
+    __atomic_fetch_add(&gw.inserted,h->count,__ATOMIC_RELAXED);
+  }
+  size_t used=0, compared=0, expect=count_only ? 2 : h->bytes;
+  int header=1;
+  for (;;) {
+    ssize_t got=recv(s,buf+used,sizeof buf-used-1,0);
+    if (got<0 && errno==EINTR) continue;
+    if (got<0) goto done;
+    if (!got) {
+      if (header) goto done;
+      if (count_only) result=compared==2 ? GW_EMPTY : GW_FAILED;
+      else result=insert ? GW_MATCH : compared==expect ? GW_MATCH : compared ? GW_MISMATCH : GW_EMPTY;
+      break;
+    }
+    const char *body=buf;
+    used+=got;
+    if (header) {
+      buf[used]=0;
+      char *end=strstr(buf,"\r\n\r\n");
+      if (!end) { if (used>=sizeof buf-1) goto done; continue; }
+      *end=0;
+      if ((strncmp(buf,"HTTP/1.0 200 ",13) && strncmp(buf,"HTTP/1.1 200 ",13)) ||
+          strstr(buf,"Transfer-Encoding:") || strstr(buf,"Content-Encoding:") ||
+          strstr(buf,"X-ClickHouse-Exception-Code:")) goto done;
+      body=end+4;
+      used-=body-buf;
+      header=0;
+    }
+    if (used && (insert || used>expect-compared || memcmp(body,data+compared,used))) {
+      result=GW_MISMATCH;
+      break;
+    }
+    compared+=used; used=0;
+  }
+done:
+  close(s);
+  return result;
+}
+
+static int
+gw_run_valid (const char *id)
+{
+  return id[32]==0 && strspn(id,"0123456789abcdef")==32;
+}
+
+// A WAL file contains one immutable flight. The hash includes the metadata
+// (with digest zeroed) and all the RowBinary bytes. Only linkat publishes it.
+static int
+gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *name)
+{
+  if (!count || count>GW_MAX_ROWS) return 0;
+  snprintf(name,64,"%.32s-%020llu.wal",gw.run,(unsigned long long)first);
+  size_t len=GW_DATA+count*GW_ROW_LIMIT;
+  // An incomplete file never appears in the replay directory.
+  int f=openat(gw.dir,".",O_RDWR|O_TMPFILE|O_CLOEXEC,0600);
+  if (f<0) return 0;
+  int ok=0;
+  if (posix_fallocate(f,0,len)) goto done;
+  u8 *base=mmap(NULL,len,PROT_READ|PROT_WRITE,MAP_SHARED,f,0);
+  if (base==MAP_FAILED) goto done;
+  gw_header *h=(gw_header *)base;
+  h->magic=GW_MAGIC; h->count=count; h->first=first;
+  h->low_ms=h->high_ms=times[0];
+  clib_memcpy(h->run,gw.run,33);
+  u8 *p=base+GW_DATA;
+  for (unsigned i=0;i<count;i++) {
+    if (!times[i]) goto unmap;
+    if (times[i]<h->low_ms) h->low_ms=times[i];
+    if (times[i]>h->high_ms) h->high_ms=times[i];
+    u8 *next=gw_encode(p,rows+i*256,first+i,times[i],gw.run);
+    if (!next || next-p>GW_ROW_LIMIT) goto unmap;
+    p=next;
+  }
+  h->bytes=p-base-GW_DATA;
+  u8 hash[32];
+  clib_sha256(base,p-base,hash);
+  clib_memcpy(h->digest,hash,32);
+  ok=!msync(base,p-base,MS_SYNC) && !ftruncate(f,p-base) && !fdatasync(f);
+unmap:
+  munmap(base,len);
+done:
+  if (ok) {
+    char path[64];
+    snprintf(path,sizeof path,"/proc/self/fd/%d",f);
+    ok=!linkat(AT_FDCWD,path,gw.dir,name,AT_SYMLINK_FOLLOW) && !fsync(gw.dir);
+  }
+  close(f);
+  return ok;
+}
+
+// Do not release space or advance the durable frontier on a short read,
+// mismatch or ambiguous INSERT. Before replay, verify with the same SELECT.
+static int
+gw_deliver (const char *name, int replay)
+{
+  int f=openat(gw.dir,name,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  if (f<0) return 0;
+  struct stat st;
+  int ok=0;
+  if (fstat(f,&st) || !S_ISREG(st.st_mode) || st.st_size<=GW_DATA ||
+      st.st_size>GW_DATA+GW_MAX_ROWS*GW_ROW_LIMIT) goto done;
+  u8 *map=mmap(NULL,st.st_size,PROT_READ|PROT_WRITE,MAP_PRIVATE,f,0);
+  if (map==MAP_FAILED) goto done;
+  gw_header *h=(gw_header *)map;
+  if (h->magic!=GW_MAGIC || !gw_run_valid(h->run) || h->count==0 || h->count>GW_MAX_ROWS ||
+      h->bytes!=st.st_size-GW_DATA || !h->first || h->first>UINT64_MAX-h->count ||
+      !h->low_ms || h->high_ms<h->low_ms) goto unmap;
+  char want[64];
+  snprintf(want,sizeof want,"%.32s-%020llu.wal",h->run,(unsigned long long)h->first);
+  if (strcmp(want,name)) goto unmap;
+  u8 hash[32], expected[32];
+  clib_memcpy(expected,h->digest,32);
+  clib_memset(h->digest,0,32); // private header page only
+  clib_sha256(map,st.st_size,hash);
+  if (memcmp(hash,expected,32)) goto unmap;
+  __atomic_fetch_add(&gw.flight,h->count,__ATOMIC_RELAXED);
+  int answer=replay ? gw_http(f,h,map+GW_DATA,0) : GW_EMPTY;
+  if (answer==GW_EMPTY && replay) answer=gw_http(f,h,NULL,2);
+  if (answer==GW_EMPTY)
+    answer=gw_http(f,h,map+GW_DATA,1)==GW_MATCH ? gw_http(f,h,map+GW_DATA,0) : GW_FAILED;
+  __atomic_fetch_sub(&gw.flight,h->count,__ATOMIC_RELAXED);
+  if (answer!=GW_MATCH) goto unmap;
+  if (unlinkat(gw.dir,name,0) || fsync(gw.dir)) goto unmap;
+  ok=h->count;
+unmap:
+  munmap(map,st.st_size);
+done:
+  close(f);
+  return ok;
+}
+
+static void
+gw_pin (unsigned cpu)
+{
+  // CPU 0 is reserved for management. Only used on the 8-vCPU isolated VM.
+  unsigned long mask=1ul<<cpu;
+  (void)syscall(SYS_sched_setaffinity,0,sizeof mask,&mask);
+}
+
+static void *
+gw_upload (void *arg)
+{
+  gfw_async_lane *q=gw.lane;
+  unsigned stream=(uintptr_t)arg;
+  sigset_t signals;
+  sigemptyset(&signals); sigaddset(&signals,SIGPIPE);
+  pthread_sigmask(SIG_BLOCK,&signals,NULL);
+  gw_pin(7);
+  unsigned retry=0;
+  while (!GFW_READ(q->stopping)) {
+    u64 idx=GFW_READ(gw.next[stream]);
+    if (idx>=GFW_READ(gw.written)) { gw_sleep(5); continue; }
+    int n=gw_deliver(gw.names[idx%GW_FILES],retry!=0);
+    if (!n) {
+      __atomic_fetch_add(&gw.retries,1,__ATOMIC_RELAXED);
+      if (retry<5) retry++;
+      gw_sleep(50u<<retry);
+      continue;
+    }
+    retry=0;
+    __atomic_fetch_add(&q->acked,n,__ATOMIC_RELEASE);
+    GFW_WRITE(gw.next[stream],idx+2);
+  }
+  return NULL;
+}
+
+static void *
+gw_disk (void *arg)
+{
+  gfw_async_lane *q=arg;
+  gw_pin(6);
+  while (!GFW_READ(q->stopping)) {
+    u64 tail=GFW_READ(q->tail), avail=GFW_READ(q->head)-tail;
+    u64 idx=GFW_READ(gw.written);
+    if (!avail || idx>=GFW_READ(gw.next[idx%2])+GW_FILES) { gw_sleep(5); continue; }
+    // A block cannot straddle the ring. Bound the partial-block delay even
+    // when the final packet is the only one in the queue.
+    unsigned off=tail&(q->capacity-1);
+    unsigned limit=clib_min(GW_MAX_ROWS,q->capacity-off);
+    for (unsigned j=0;avail<limit && j<32;j++) {
+      gw_sleep(5);
+      avail=GFW_READ(q->head)-tail;
+    }
+    unsigned n=clib_min(avail,limit);
+    if (!gw_freeze(q->data+256*off,gw.at+off,n,tail+1,gw.names[idx%GW_FILES])) {
+      __atomic_fetch_add(&gw.disk_errors,1,__ATOMIC_RELAXED);
+      gw_sleep(100);
+      continue;
+    }
+    GFW_WRITE(q->tail,tail+n);
+    GFW_WRITE(q->batches,idx+1);
+    GFW_WRITE(gw.written,idx+1);
+  }
+  return NULL;
+}
+
+static int
+gw_recover_files (void)
+{
+  // Startup runs before the ports are enabled. Check a previous crash in
+  // the INSERT/ACK window before generating any new event IDs.
+  int d=openat(gw.dir,".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+  if (d<0) return 0;
+  DIR *files=fdopendir(d);
+  if (!files) {close(d); return 0;}
+  int ok=1;
+  for (;;) {
+    errno=0;
+    struct dirent *entry=readdir(files);
+    if (!entry) { if (errno) ok=0; break; }
+    const char *name=entry->d_name;
+    if (!strcmp(name,".") || !strcmp(name,"..")) continue;
+    int n=gw_deliver(name,1);
+    if (!n) {ok=0;break;}
+    gw.recovered+=n;
+  }
+  closedir(files);
+  gw.flight=0;
+  return ok;
+}
+
+// sendfile can generate SIGPIPE on a disconnect. Replay must never
+// change signal handling on the VPP main thread.
+static void *
+gw_replay_thread (void *arg)
+{
+  sigset_t set;
+  sigemptyset(&set); sigaddset(&set,SIGPIPE);
+  if (!pthread_sigmask(SIG_BLOCK,&set,NULL))
+    *(int *)arg=gw_recover_files();
+  return NULL;
+}
+
+static int
+gw_recover (void)
+{
+  int ok=0;
+  pthread_t replay;
+  if (pthread_create(&replay,NULL,gw_replay_thread,&ok)) return 0;
+  return !pthread_join(replay,NULL) && ok;
+}
+
+static int
+gw_start (unsigned workers,unsigned capacity)
+{
+  if (async_enabled || workers!=2 || !l7_enabled ||
+      (capacity!=32768 && capacity!=524288)) return 0;
+  clib_memset(&gw,0,sizeof gw);
+  int run=open("/run/gfw-fast/wal-run",O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  if (run<0) return 0;
+  ssize_t n=read(run,gw.run,33);
+  close(run);
+  if (n!=32 || !gw_run_valid(gw.run)) return 0;
+  gw.dir=open(GW_DIR,O_DIRECTORY|O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+  struct stat st;
+  if (gw.dir<0) return 0;
+  if (fstat(gw.dir,&st) || st.st_uid!=geteuid() || (st.st_mode&077) ||
+      flock(gw.dir,LOCK_EX|LOCK_NB) || !gw_recover()) goto fail;
+  for (unsigned i=0;i<=workers;i++) {
+    gfw_async_lane *q=calloc(1,sizeof *q+(i==2 ? capacity*256ul : 0));
+    if (!q) goto fail;
+    q->worker=i; q->capacity=capacity;
+    async_lanes[i]=q;
+  }
+  gw.lane=async_lanes[2];
+  gw.at=calloc(capacity,sizeof *gw.at);
+  if (!gw.at) goto fail;
+  gw.next[1]=1;
+  unsigned active=0;
+  while (active<2 && !pthread_create(&gw.http[active],NULL,gw_upload,(void *)(uintptr_t)active))
+    active++;
+  if (active!=2 || pthread_create(&gw.lane->sender,NULL,gw_disk,gw.lane)) {
+    GFW_WRITE(gw.lane->stopping,1);
+    while (active) pthread_join(gw.http[--active],NULL);
+    free(gw.at);
+    goto fail;
+  }
+  async_enabled=1;
+  return 1;
+fail:
+  for (unsigned i=0;i<=workers;i++) {free(async_lanes[i]);async_lanes[i]=NULL;}
+  close(gw.dir);
+  return 0;
+}
+#endif

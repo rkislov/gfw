@@ -10,18 +10,34 @@ gfw_shadow_dns_u16 (const uint8_t *p)
   return (uint16_t) ((p[0] << 8) | p[1]);
 }
 
+// In the native lab only, accept one EDNS0 OPT with a single padding
+// option. Bounds are relative to the end of the question/answer. Never
+// reinterpret unknown additional records or options as padding.
+static inline int
+gfw_dns_end (const uint8_t *p, size_t len, size_t pos, unsigned opt)
+{
+  if (!opt) return pos == len;
+  if (pos > len || len-pos < 15) return 0;
+  const uint8_t *o = p+pos;
+  return o[0] == 0 && gfw_shadow_dns_u16 (o+1) == 41 &&
+         gfw_shadow_dns_u16 (o+3) >= 512 && !o[5] && !o[6] && !o[7] && !o[8] &&
+         gfw_shadow_dns_u16 (o+9) == len-pos-11 && gfw_shadow_dns_u16 (o+11) == 12 &&
+         gfw_shadow_dns_u16 (o+13) == len-pos-15;
+}
+
 // Inspect exactly one complete UDP payload. No flow correlation or verdict.
 // 1 = ordinary IN A/AAAA question, 2 = matching answer format or bare
 // NXDOMAIN, 0 = unsupported or malformed. Never follow arbitrary pointers.
 static inline int
-gfw_shadow_dns (const uint8_t *p, size_t len, uint16_t sport, uint16_t dport)
+gfw_dns_parse (const uint8_t *p, size_t len, uint16_t sport, uint16_t dport, int padded)
 {
-  if (!p || !sport || !dport || len < 12 || len > 12 + 255 + 4 + 255 + 10 + 16)
+  if (!p || !sport || !dport || len < 12 || len > (padded ? 65507u : 552u))
     return 0;
   unsigned flags = gfw_shadow_dns_u16 (p + 2);
   unsigned response = flags >> 15, rcode = flags & 15;
+  unsigned opt = gfw_shadow_dns_u16 (p + 10);
   if (gfw_shadow_dns_u16 (p + 4) != 1 || gfw_shadow_dns_u16 (p + 8) ||
-      gfw_shadow_dns_u16 (p + 10)) return 0;
+      opt > (unsigned) !!padded) return 0;
   unsigned answers = gfw_shadow_dns_u16 (p + 6);
   if (response) {
     // QR, AA, RD, RA, RCODE. No TC, nonzero opcode or DNSSEC extensions.
@@ -45,7 +61,7 @@ gfw_shadow_dns (const uint8_t *p, size_t len, uint16_t sport, uint16_t dport)
   if ((type != 1 && type != 28) || gfw_shadow_dns_u16 (p + pos + 2) != 1)
     return 0;
   pos += 4;
-  if (!answers) return pos == len ? (response ? 2 : 1) : 0;
+  if (!answers) return gfw_dns_end (p, len, pos, opt) ? (response ? 2 : 1) : 0;
 
   if (len - pos >= 2 && gfw_shadow_dns_u16 (p + pos) == 0xc00c) {
     pos += 2;
@@ -61,10 +77,16 @@ gfw_shadow_dns (const uint8_t *p, size_t len, uint16_t sport, uint16_t dport)
     pos += name_len;
   }
   unsigned bytes = type == 1 ? 4 : 16;
-  if (len - pos != 10 + bytes || gfw_shadow_dns_u16 (p + pos) != type ||
+  if (len - pos < 10 + bytes || gfw_shadow_dns_u16 (p + pos) != type ||
       gfw_shadow_dns_u16 (p + pos + 2) != 1 ||
       gfw_shadow_dns_u16 (p + pos + 8) != bytes) return 0;
-  return 2;
+  return gfw_dns_end (p, len, pos+10+bytes, opt) ? 2 : 0;
+}
+
+static inline int
+gfw_shadow_dns (const uint8_t *p, size_t len, uint16_t sport, uint16_t dport)
+{
+  return gfw_dns_parse (p, len, sport, dport, 0);
 }
 
 #endif

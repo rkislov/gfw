@@ -48,6 +48,7 @@ typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
+typedef uintptr_t uword;
 static struct { int *wait_at_barrier; } worker_info;
 #define vlib_worker_threads (&worker_info)
 #define clib_memcpy memcpy
@@ -157,7 +158,7 @@ static int tracked_match(u8 *r,int commit){
 #define vlib_buffer_length_in_chain(vm,b) ((b)->current_length)
 #define vlib_buffer_enqueue_to_next(vm,node,ids,next,n) memcpy(out,next,(n)*sizeof(u16))
 #define state_match tracked_match
-""" + section("VLIB_NODE_FN (gfw_audit_node)", "VLIB_REGISTER_NODE (gfw_audit_node)") + r"""
+""" + section("static inline uword\ngfw_audit_frame", "VLIB_REGISTER_NODE (gfw_audit_node)") + r"""
 #undef state_match
 """ + section("static struct __attribute__((aligned(64))) { u64 seen, invalid;", "static char *ips_return_errors") + r"""
 static void frame(int success) {

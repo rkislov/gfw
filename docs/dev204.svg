@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="980" viewBox="0 0 1600 980" role="img" aria-labelledby="title description">
+  <title id="title">GFW dev.204. Как VPP проверяет пакеты и ведёт журнал</title>
+  <desc id="description">На стенде исходящий пакет проверяется перед NAT44, ответ после обратного преобразования. В обоих случаях VPP публикует решение в кольце RAM. Потоки записи формируют WAL, отправляют его через sendfile в ClickHouse и сверяют данные перед удалением. При неизменных правилах перераспределение CPU повысило скорость со 107,197 до 216,432 Мбит/с.</desc>
+  <defs>
+    <style>
+      text {font-family:"Arial","DejaVu Sans",sans-serif; fill:#152f46}
+      .k {font-weight:700;font-size:19px;letter-spacing:1.6px;fill:#08736f}
+      .h {font-size:27px;font-weight:700}
+      .s {font-size:22px;fill:#435c71}
+      .tag {font-size:19px;font-weight:700;fill:#0a706b}
+      .base {fill:white;stroke:#cedfe6;stroke-width:2}
+      .path {fill:none;stroke:#087b74;stroke-width:4;stroke-linecap:round;stroke-linejoin:round;marker-end:url(#arrow)}
+    </style>
+    <marker id="arrow" orient="auto" markerWidth="10" markerHeight="10" refX="8" refY="5">
+      <path d="M2 1L8 5L2 9" fill="none" stroke="#087b74" stroke-width="1.5"/>
+    </marker>
+  </defs>
+  <rect width="1600" height="980" fill="#f3f7fa"/>
+  <path d="M0 0H1600V125H0Z" fill="#0c253a"/>
+  <text x="54" y="46" class="k" style="fill:#66e4ce">GFW  /  0.22.7-dev.204</text>
+  <text x="54" y="98" font-size="41" font-weight="700" style="fill:white">Путь пакета и журнал внутри VPP</text>
+  <text x="1546" y="91" text-anchor="end" font-size="23" style="fill:#c0d8e6">Изолированный стенд  ·  AF_PACKET</text>
+
+  <text x="54" y="177" class="k">01   ОБРАБОТКА ПАКЕТОВ</text>
+  <text x="1546" y="177" text-anchor="end" class="s">Обе очереди приёма обслуживает один поток VPP</text>
+  <rect x="54" y="204" width="235" height="144" rx="14" class="base"/>
+  <rect x="376" y="204" width="508" height="144" rx="14" fill="#def6ef" stroke="#71c7b6" stroke-width="2"/>
+  <rect x="971" y="204" width="253" height="144" rx="14" class="base"/>
+  <rect x="1311" y="204" width="235" height="144" rx="14" class="base"/>
+  <path class="path" d="M292 251H366"/>
+  <path class="path" d="M887 251H961"/>
+  <path class="path" d="M1227 251H1301"/>
+  <path class="path" d="M373 301H299"/>
+  <path class="path" d="M968 301H894"/>
+  <path class="path" d="M1308 301H1234"/>
+  <g text-anchor="middle">
+    <text x="171" y="267" class="h">LAN</text>
+    <text x="171" y="305" class="s">Клиент DNS</text>
+    <text x="630" y="246" class="h">Правила GFW</text>
+    <text x="630" y="283" class="s">ACL  ·  DNS  ·  2 сигнатуры UDP</text>
+    <text x="630" y="317" class="tag">Пропустить или заблокировать</text>
+    <text x="1097" y="267" class="h">NAT44</text>
+    <text x="1097" y="305" class="s">Туда и обратно</text>
+    <text x="1428" y="267" class="h">WAN</text>
+    <text x="1428" y="305" class="s">Сервер DNS</text>
+  </g>
+  <path class="path" d="M630 349V397H385V438H215V454"/>
+  <text x="658" y="405" class="s">Решение по каждому пакету, включая блокировки в обе стороны</text>
+  <rect x="54" y="466" width="319" height="155" rx="14" class="base"/>
+  <rect x="453" y="466" width="335" height="155" rx="14" class="base"/>
+  <rect x="868" y="466" width="287" height="155" rx="14" class="base"/>
+  <rect x="1235" y="466" width="311" height="155" rx="14" class="base"/>
+  <path class="path" d="M376 543H443"/>
+  <path class="path" d="M791 543H858"/>
+  <path class="path" d="M1158 543H1225"/>
+  <g text-anchor="middle">
+    <text x="214" y="510" class="h">Кольцо в RAM</text>
+    <text x="214" y="552" class="s">256 байт на событие</text>
+    <text x="214" y="586" class="s">Без тела пакета</text>
+    <text x="620" y="510" class="h">WAL на диске</text>
+    <text x="620" y="552" class="s">mmap  ·  RowBinary</text>
+    <text x="620" y="586" class="s">До 32 768 строк</text>
+    <text x="1011" y="510" class="h">sendfile</text>
+    <text x="1011" y="552" class="s">Два потока</text>
+    <text x="1011" y="586" class="s">из файла в сокет</text>
+    <text x="1390" y="510" class="h">ClickHouse</text>
+    <text x="1390" y="552" class="s">Вставка блока</text>
+    <text x="1390" y="586" class="s">и чтение для сверки</text>
+  </g>
+  <path class="path" d="M1390 623V682H620V632"/>
+  <text x="1005" y="666" text-anchor="middle" class="tag">Удаляем сегмент только после полной сверки</text>
+  <text x="54" y="406" class="k">02   ЖУРНАЛ В ФОНЕ</text>
+  <text x="54" y="721" class="s">При заполнении кольца фильтрация продолжается. Пропуски в журнале учитываются отдельно.</text>
+  <rect x="54" y="744" width="1492" height="201" rx="16" fill="#0c253a"/>
+  <text x="88" y="788" class="k" style="fill:#66e4ce">СРАВНЕНИЕ С ОДИНАКОВЫМИ ПРАВИЛАМИ  /  ИСХОДНЫЙ ВАРИАНТ С ВНЕШНЕЙ IPS</text>
+  <text x="87" y="867" font-size="65" font-weight="700" style="fill:white">×2,02</text>
+  <path d="M324 820V904" stroke="#466076" stroke-width="2"/>
+  <text x="364" y="845" font-weight="700" font-size="32" style="fill:white">107,197 → 216,432 Мбит/с</text>
+  <text x="364" y="887" font-size="23" style="fill:#d7e5ef">Разнесли обработку, журнал и ClickHouse по ядрам.</text>
+  <text x="364" y="920" font-size="21" style="fill:#b5cfdf">Подача 1 Гбит/с в течение 5 с. Скорость ответов с учётом ожидания. Вклад sendfile отдельно не измерен.</text>
+</svg>

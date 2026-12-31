@@ -1,5 +1,6 @@
 import io
 import json
+import re
 import runpy
 import unittest
 from contextlib import redirect_stdout
@@ -42,6 +43,38 @@ class RateTests(unittest.TestCase):
     def result(self, text, hour=False, measurements=False):
         with redirect_stdout(io.StringIO()):
             return report(text, hour, measurements)
+
+    def test_native_wal(self):
+        q = 5000000000//11424
+        n = q*2 + 10025
+        text = fixture(tags=("00000abc",)).replace(
+            f"egress={n-9691} deny=9691", f"egress={n-9693} deny=9693").replace(
+            f"checked input={n} deny=9691 ips={n-9691} blocked=2 returned={n-9693}",
+            f"native checked input={n} deny=9693 egress={n-9693} ips_drop=2")
+        text += """GFW engine=native DNS=GFW IPS=GFW NAT=VPP
+tests=8 failures=0
+GFW shadow wan sid 1002001 action drop hits 1
+GFW shadow wan sid 1002002 action drop hits 0
+GFW shadow lan sid 1002001 action drop hits 0
+GFW shadow lan sid 1002002 action drop hits 1
+GFW WAL backend=VPP encoding=RowBinary upload=sendfile
+GFW buffer worker 0 queued 0 sent 0 acked 0 batches 0 high-water 0
+GFW buffer worker 1 queued 0 sent 0 acked 0 batches 0 high-water 0
+"""
+        text += (f"GFW buffer worker 2 queued 0 sent {n} acked {n} batches 40 high-water 33333\n"
+                 f"    native_wal_linux_test.go:81: GFW direct rows={n} lan={q+11} denied=9693 "
+                 f"durable={n} confirmed={n} blocks=40 flight=0 calls=41 send_bytes=456789123 "
+                 f"inserted={n} retries=0 recovered=0 disk_errors=0 lost=0 high_water=33333\n")
+        self.assertEqual(self.result(text), 0)
+        self.assertEqual(self.result(text+"1 nat44-in2out-worker-handoff congestion drop\n"), 1)
+        for key in ("durable", "confirmed", "inserted", "blocks", "send_bytes", "calls",
+                    "retries", "recovered", "disk_errors", "lost", "flight"):
+            with self.subTest(key=key):
+                changed = re.sub(r"\b"+key+r"=\d+", key+("=0" if key=="send_bytes" else "=1"), text)
+                self.assertEqual(self.result(changed), 1)
+        for a,b in (("queued 0", "queued 1"), ("hits 1", "hits 0"), ("calls=41", "calls=39"),
+                    ("batches 40", "batches 41"), ("upload=sendfile", "upload=unknown")):
+            self.assertEqual(self.result(text.replace(a,b)), 1)
 
     def test_cumulative_windows(self):
         src = fixture(tags=("00000abc",))

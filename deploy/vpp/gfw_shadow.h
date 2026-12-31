@@ -23,7 +23,44 @@ typedef struct {
   unsigned count;
   uint64_t drops, tcp;
   gfw_shadow_rule rules[GFW_SHADOW_MAX];
+  // One bit per original rule, split by octet to avoid two 65536-entry tables.
+  // Only fully decoded, immutable policies use the index.
+  uint64_t udp_ports[2][2][256], udp_any;
+  unsigned indexed;
 } gfw_shadow_policy;
+
+static inline void
+gfw_shadow_index_udp (gfw_shadow_policy *p)
+{
+  memset (p->udp_ports, 0, sizeof p->udp_ports);
+  p->udp_any = 0;
+  for (unsigned i = 0; i < p->count; i++) {
+    uint64_t bit = UINT64_C(1) << i;
+    if (p->tcp & bit) continue;
+    const gfw_shadow_rule *r = p->rules + i;
+    // The decoder permits at most one constrained endpoint.
+    unsigned side = r->src ? 0 : 1;
+    unsigned port = r->src ? r->src : r->dst;
+    if (!port) p->udp_any |= bit;
+    else {
+      p->udp_ports[side][0][port >> 8] |= bit;
+      p->udp_ports[side][1][port & 255] |= bit;
+    }
+  }
+  p->indexed = 1;
+}
+
+static inline uint64_t
+gfw_shadow_udp_mask (const gfw_shadow_policy *p, const uint8_t *udp)
+{
+  if (!p->indexed) {
+    uint64_t all = p->count < 64 ? (UINT64_C(1) << p->count) - 1 : UINT64_MAX;
+    return all & ~p->tcp;
+  }
+  return p->udp_any |
+         (p->udp_ports[0][0][udp[0]] & p->udp_ports[0][1][udp[1]]) |
+         (p->udp_ports[1][0][udp[2]] & p->udp_ports[1][1][udp[3]]);
+}
 
 typedef struct __attribute__((aligned(64))) {
   uint64_t checked, skipped, would_drop, fallbacks, hits[GFW_SHADOW_MAX];
@@ -101,6 +138,7 @@ gfw_shadow_decode (gfw_shadow_policy *out, const uint8_t *p, size_t n)
     if (r->action == GFW_SHADOW_DROP) next.drops |= UINT64_C(1) << i;
   }
   if (v2 && !next.tcp) return 0;
+  gfw_shadow_index_udp (&next);
   *out = next;
   return 1;
 }
@@ -146,15 +184,16 @@ gfw_shadow_scan (const gfw_shadow_policy *policy, gfw_shadow_stats *stats,
   const uint8_t *udp = ip + off;
   if (gfw_shadow_u16 (udp+4) != len - off) goto skip;
   uint16_t src = gfw_shadow_u16 (udp), dst = gfw_shadow_u16 (udp+2);
-  uint64_t hits = 0, candidates = UINT64_MAX;
+  uint64_t hits = 0, candidates = gfw_shadow_udp_mask (policy, udp);
   stats->checked++;
-  if (prefilter && !prefilter (db, worker, udp+8, len - off - 8, &candidates)) {
-    // A runtime error cannot turn a matching packet into a false negative.
-    candidates = UINT64_MAX;
-    stats->fallbacks++;
+  if (candidates && prefilter) {
+    // Discard any partial mask on error and check all eligible literals.
+    uint64_t matches = 0;
+    if (prefilter (db, worker, udp+8, len - off - 8, &matches))
+      candidates &= matches;
+    else
+      stats->fallbacks++;
   }
-  if (policy->count < 64) candidates &= (UINT64_C(1) << policy->count) - 1;
-  candidates &= ~policy->tcp;
   while (candidates) {
     unsigned i = (unsigned) __builtin_ctzll (candidates);
     candidates &= candidates - 1;

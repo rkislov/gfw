@@ -721,7 +721,7 @@ int main(int argc, char **argv) {
     int tagged = identity && !strcmp(identity, "1");
     if (tagged && !external) window_seconds = seconds;
     const char *shadow = getenv("GFW_LAB_SHADOW");
-    if (!external && shadow && !strcmp(shadow, "1")) rtt_init(total);
+    if (!external && (tagged || (shadow && !strcmp(shadow, "1")))) rtt_init(total);
     dns(question, 0, tag);
     dns(answer, 1, tag);
     enter("/run/netns/lan");

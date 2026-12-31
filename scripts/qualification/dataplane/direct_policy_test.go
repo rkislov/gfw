@@ -74,6 +74,37 @@ func TestDirectPolicy(t *testing.T) {
 	if len(p.Bindings) != 2 || p.L7Bindings != 4 {
 		t.Fatal("missing policy")
 	}
+	if os.Getenv("GFW_LAB_NATIVE") == "1" {
+		// Native inspection runs on the inside of NAT at LAN device input
+		// and LAN output. No external link or IPS queue is attached.
+		p.Startup = strings.Replace(p.Startup, "plugin memif_plugin.so { enable } ", "", 1)
+		var ports []string
+		for _, line := range p.Prepare {
+			if strings.HasPrefix(line, "create host-interface name ") {
+				// Both test links are private veth pairs without a qdisc.
+				ports = append(ports, strings.TrimSuffix(line, " qdisc-bypass-disable"))
+			}
+		}
+		if len(ports) != 2 {
+			t.Fatal("missing native lab ports")
+		}
+		p.Prepare = append(ports,
+			"set interface mac address host-lanp 02:00:00:00:01:01",
+			"set interface mac address host-wanp 02:00:00:00:02:01",
+			"set interface ip address host-lanp 192.0.2.1/24",
+			"set interface ip address host-wanp 198.51.100.1/24",
+			"set nat workers 1", "nat44 plugin enable sessions 65536",
+			"nat44 add address 198.51.100.10",
+			"set interface nat44 in host-lanp out host-wanp",
+			"set interface rx-mode host-lanp polling",
+			"set interface rx-mode host-wanp polling",
+			"gfw audit host-wanp host-lanp")
+		// Avoid the finite nat44-in2out-worker-handoff FIFO. Both RX
+		// queues must run on the owner selected by set nat workers.
+		p.Place = []string{"set interface rx-placement host-lanp queue 0 worker 1",
+			"set interface rx-placement host-wanp queue 0 worker 1"}
+		p.Activate = []string{"set interface state host-lanp up", "set interface state host-wanp up"}
+	}
 	lines := func(cmds []string) []byte { return []byte(strings.Join(cmds, "\n") + "\n") }
 	images := map[string][]byte{
 		"l7": p.L7, "startup": []byte(p.Startup),

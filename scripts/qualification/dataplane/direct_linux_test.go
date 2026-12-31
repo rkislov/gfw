@@ -201,11 +201,20 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 	// The audit hook observes both legs on the inside of NAT, before IPS.
 	// The two IPS markers must reach the IPS engine with an ACL permit.
 	const aclCount = 10000
+	native := os.Getenv("GFW_LAB_NATIVE") == "1"
 	expected := make(map[string]bool, aclCount+11)
 	add := func(rule, side string, proto, sport, dport int, action, l7 string, once bool) {
 		fields := "\t\t\t"
 		if l7 != "" {
 			fields = "DNS\tDNS " + side + "\t" + l7 + "\t1"
+		}
+		if native && (rule == "ips-request" || rule == "ips-return") {
+			action = "drop"
+			sid := "1002001"
+			if side == "lan" {
+				sid = "1002002"
+			}
+			fields = "GFW-IPS\tSID " + sid + "\tdrop\t1"
 		}
 		src, dst := "192.0.2.2", "198.51.100.2"
 		if side == "lan" {
@@ -283,9 +292,9 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 				icmp += n
 			}
 		}
-		if os.Getenv("GFW_LAB_SHADOW") == "1" && ok {
+		if (native || os.Getenv("GFW_LAB_SHADOW") == "1") && ok {
 			cols := strings.Split(key, "\t")
-			if cols[7] == "egress" {
+			if cols[7] == "egress" || (native && cols[8] == "GFW-IPS") {
 				side, proto := 0, 0
 				if cols[1] == "lan" {
 					side = 1
@@ -311,12 +320,17 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 	if total != st.Audit.RingRows {
 		t.Fatalf("direct grouped rows=%d want=%d", total, st.Audit.RingRows)
 	}
-	if os.Getenv("GFW_LAB_SHADOW") == "1" {
+	if native || os.Getenv("GFW_LAB_SHADOW") == "1" {
 		stats, err := os.ReadFile("/run/gfw-fast/shadow-stats")
 		if err != nil {
 			t.Fatal(err)
 		}
 		for i, side := range []string{"wan", "lan"} {
+			if native {
+				// TCP is filtered by the ACL. Only UDP enters the native
+				// literal program, including both confirmed IPS drops.
+				shadow[i][1] = 0
+			}
 			want := fmt.Sprintf("GFW shadow %s checked %d skipped %d would-drop 1", side, shadow[i][0], shadow[i][1])
 			if !strings.Contains(string(stats), "\n"+want+"\n") {
 				t.Fatalf("direct shadow mismatch against ClickHouse, want %s", want)
