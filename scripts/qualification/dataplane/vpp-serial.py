@@ -31,6 +31,11 @@ harness = r"""
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include "gfw_shadow.h"
+#define ARRAY_LEN(x) (sizeof(x)/sizeof((x)[0]))
+#define PREDICT_FALSE(x) (x)
+static gfw_shadow_policy shadow_policy;
+static gfw_shadow_stats shadow_stats[3][2];
 #ifndef MSG_CMSG_CLOEXEC
 #define MSG_CMSG_CLOEXEC 0
 #endif
@@ -195,10 +200,22 @@ int main(void) {
   async_enabled=refused=1;
   frame(1);
   assert(published==2 && !ring && fd==-1 && channels==7);
+  assert(!shadow_stats[2][0].checked && !shadow_stats[2][0].skipped);
+  // The first UDP packet matches a shadow drop. L7 blocks the second.
+  // The real IPS must still receive the first and only the first.
+  shadow_policy.count=1;
+  shadow_policy.drops=1;
+  shadow_policy.rules[0]=(gfw_shadow_rule){.sid=7,.action=2,.size=1,.content={'x'}};
   ips_page=1;
-  for(int i=0;i<2;i++) bufs[i].sw_if_index[0]=lan;
+  for(int i=0;i<2;i++) {
+    bufs[i].sw_if_index[0]=lan;
+    bufs[i].data[39]=28;
+    bufs[i].data[61]='x';
+  }
   frame(1);
   assert(ips_gate[1].issued==1 && !ips_gate[0].issued && !ips_wrong_worker);
+  assert(shadow_stats[2][1].checked==1 && shadow_stats[2][1].would_drop==1);
+  assert(shadow_stats[2][1].hits[0]==1 && !shadow_stats[2][0].checked);
   puts("PASS VPP serial rollover, final state update, fresh handshake, stale ACK, reconnect failure");
 }
 """
@@ -207,5 +224,6 @@ with tempfile.TemporaryDirectory(prefix="gfw-vpp-serial-") as work:
     exe = str(Path(work) / "rollover")
     subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-O2",
                     "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                    "-I", str(Path(__file__).resolve().parents[3] / "deploy/vpp"),
                     "-x", "c", "-", "-o", exe], input=harness, text=True, check=True)
     subprocess.run([exe], check=True, timeout=15)

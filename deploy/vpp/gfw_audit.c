@@ -25,6 +25,7 @@ static int l7_rule_exists (unsigned, const uint8_t *);
 #include <vpp/app/version.h>
 #include <vnet/hash/hash.h>
 #include "gfw_memif.h"
+#include "gfw_shadow.h"
 
 static void
 gfw_memif_tx (void **frames, u32 *hashes, u32 count)
@@ -478,6 +479,86 @@ VLIB_CLI_COMMAND (gfw_ips_show, static) = {
   .path = "show gfw ips-credit", .short_help = "show gfw ips-credit", .function = ips_status,
 };
 
+// Explicit opt-in before traffic. These CLI commands run at the worker
+// barrier. Only the owning worker writes its counters between snapshots.
+static gfw_shadow_policy shadow_policy;
+static gfw_shadow_stats shadow_stats[ARRAY_LEN (async_lanes)][2];
+static char shadow_digest[65];
+
+static clib_error_t *
+shadow_show (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  if (!shadow_policy.count) {
+    vlib_cli_output (vm, "GFW shadow inactive");
+    return 0;
+  }
+  vlib_cli_output (vm, "GFW shadow observation only rules %u sha256 %s",
+                   shadow_policy.count, shadow_digest);
+  for (unsigned side = 0; side < 2; side++) {
+    gfw_shadow_stats total = {0};
+    for (unsigned w = 0; w < ARRAY_LEN (shadow_stats); w++) {
+      const gfw_shadow_stats *s = &shadow_stats[w][side];
+      total.checked += s->checked;
+      total.skipped += s->skipped;
+      total.would_drop += s->would_drop;
+      for (unsigned j = 0; j < shadow_policy.count; j++)
+        total.hits[j] += s->hits[j];
+    }
+    const char *name = side ? "lan" : "wan";
+    vlib_cli_output (vm, "GFW shadow %s checked %llu skipped %llu would-drop %llu",
+                     name, (unsigned long long) total.checked, (unsigned long long) total.skipped,
+                     (unsigned long long) total.would_drop);
+    for (unsigned j = 0; j < shadow_policy.count; j++) {
+      const gfw_shadow_rule *r = &shadow_policy.rules[j];
+      vlib_cli_output (vm, "GFW shadow %s sid %u action %s hits %llu", name, r->sid,
+                       r->action == GFW_SHADOW_DROP ? "drop" : "alert",
+                       (unsigned long long) total.hits[j]);
+    }
+  }
+  return 0;
+}
+
+static clib_error_t *
+shadow_load (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
+{
+  if (shadow_policy.count || async_enabled || ips_page || !egress[0].head ||
+      !egress[1].head || vlib_num_workers () >= ARRAY_LEN (shadow_stats))
+    return clib_error_return (0, "load shadow once after both ACLs, before async WAL and IPS");
+  int fd = open ("/run/gfw-fast/policy-shadow", O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+  struct stat st;
+  u8 image[GFW_SHADOW_BYTES+1], digest[32];
+  size_t size = 0;
+  if (fd < 0 || fstat (fd, &st) || !S_ISREG (st.st_mode) || st.st_uid ||
+      (st.st_mode & 07777) != 0600 || st.st_size < 88 || st.st_size > GFW_SHADOW_BYTES)
+    goto fail;
+  while (size < sizeof image) {
+    ssize_t n = read (fd, image + size, sizeof image - size);
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0) goto fail;
+    if (!n) break;
+    size += n;
+  }
+  if (size != (size_t) st.st_size || !gfw_shadow_decode (&shadow_policy, image, size))
+    goto fail;
+  close (fd);
+  clib_sha256 (image, size, digest);
+  const char *hex = "0123456789abcdef";
+  for (unsigned i = 0; i < 32; i++) {
+    shadow_digest[2*i] = hex[digest[i] >> 4];
+    shadow_digest[2*i+1] = hex[digest[i] & 15];
+  }
+  return shadow_show (vm, input, cmd);
+fail:
+  if (fd >= 0) close (fd);
+  return clib_error_return (0, "invalid GFS1 shadow policy (regular root-owned 0600 file required)");
+}
+VLIB_CLI_COMMAND (gfw_shadow_load_command, static) = {
+  .path = "gfw shadow-load", .short_help = "gfw shadow-load", .function = shadow_load,
+};
+VLIB_CLI_COMMAND (gfw_shadow_show_command, static) = {
+  .path = "show gfw shadow", .short_help = "show gfw shadow", .function = shadow_show,
+};
+
 static char *errors[] = { "GFW audit unavailable", "GFW unsupported frame", "GFW policy deny",
                           "GFW L7 deny", "GFW L7 failure" };
 VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
@@ -667,6 +748,23 @@ invalid:
       } else passed++;
     }
     if (passed) ips_gate[side].issued += passed;
+  }
+  // Observe only frames actually selected for forwarding by this node.
+  // The matcher has no access to next[], the WAL, or mutable packet data.
+  if (PREDICT_FALSE (shadow_policy.count) && vm->thread_index < ARRAY_LEN (shadow_stats)) {
+    for (int i = 0; i < frame->n_vectors; i++) {
+      if (!next[i]) continue;
+      vlib_buffer_t *b = vlib_get_buffer (vm, ids[i]);
+      unsigned side = vnet_buffer (b)->sw_if_index[VLIB_TX] == lan;
+      const u8 *eth = vlib_buffer_get_current (b);
+      // ARP also traverses this node. Its hardware type is not an IP header.
+      if (b->current_length < 14 || eth[12] != 8 || eth[13] != 0) {
+        shadow_stats[vm->thread_index][side].skipped++;
+        continue;
+      }
+      gfw_shadow_observe (&shadow_policy, &shadow_stats[vm->thread_index][side],
+                          eth+14, b->current_length-14);
+    }
   }
   vlib_buffer_enqueue_to_next (vm, node, ids, next, frame->n_vectors);
   return frame->n_vectors;
