@@ -20,8 +20,12 @@ import subprocess
 import sys
 import time
 
-LOCAL = ("10.2.0.4", 41204)
-LAB = ("10.2.0.36", 41236)
+PAIR = os.getenv("GFW_LAB_PAIR", "default")
+if PAIR not in ("default", "ubuntu-debian"):
+    raise ValueError("unknown GFW lab pair")
+TEST_PAIR = PAIR == "ubuntu-debian"
+LOCAL = ("10.2.0.36" if TEST_PAIR else "10.2.0.4", 41204)
+LAB = ("10.2.0.30" if TEST_PAIR else "10.2.0.36", 41236)
 PROFILES = {
     (10, 1), (100, 5), (250, 4), (500, 2), (1000, 1),
     (100, 30), (250, 60), (350, 30), (400, 30), (500, 30),
@@ -78,6 +82,7 @@ def qdisc():
 
 def listening():
     ports = set()
+    local_address = socket.inet_aton(LOCAL[0])[::-1].hex().upper()
     for filename in ("/proc/net/tcp", "/proc/net/tcp6"):
         if not os.path.exists(filename):
             continue
@@ -86,7 +91,7 @@ def listening():
             for line in f:
                 fields = line.split()
                 address, port = fields[1].split(":")
-                if fields[3] == "0A" and address in ("00000000", "0400020A", "0" * 32):
+                if fields[3] == "0A" and address in ("00000000", local_address, "0" * 32):
                     ports.add(int(port, 16))
                     if 22 in ports and 8443 in ports:
                         return
@@ -97,14 +102,21 @@ def guard(previous=None, access=False):
     counters = tuple(int((NIC / field).read_text()) for field in
                      ("tx_dropped", "tx_errors", "rx_dropped", "rx_errors"))
     require(previous is None or counters == previous, "eth1_drops_or_errors")
-    queued = metrics()
+    # This isolated generator has no Prometheus exporter. Never use this
+    # profile on the working gateway, which requires its full metric guard.
+    if TEST_PAIR:
+        require(socket.gethostname() == "dlpfw" and (NIC.parent / "operstate").read_text().strip() == "up",
+                "lab_generator_only")
+        queued = "n/a"
+    else:
+        queued = metrics()
     disk = os.statvfs("/")
     free = disk.f_bavail * disk.f_frsize
     require(free >= 5 << 30, "disk")
     mem = int(Path("/proc/meminfo").read_text().split("MemAvailable:")[1].split()[0])
     require(mem >= 1 << 20, "memory")
     load = os.getloadavg()[0]
-    require(load <= 3.6, "load")
+    require(load <= (8 if TEST_PAIR else 3.6), "load")
     listening()
     if access:
         # Only the local panel, never a UDP or SSH probe to the other VM.

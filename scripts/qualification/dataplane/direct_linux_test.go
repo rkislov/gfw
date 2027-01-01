@@ -152,14 +152,18 @@ func verifyDirectRows(t *testing.T, ctx context.Context, d traffic.Destination, 
 	// Dense, canonical serials 1..n plus exact cardinality and row count prove
 	// the full ID set without returning millions of strings to the test process.
 	// Do not use FINAL: visible duplicate rows must fail reconciliation.
+	invalidNAT := ""
+	if os.Getenv("GFW_LAB_LCP") == "1" {
+		invalidNAT = " OR nat OR reply_src!='' OR reply_dst!='' OR reply_sport!=0 OR reply_dport!=0"
+	}
 	query := fmt.Sprintf(`WITH '%s-v-' AS prefix,
  toUInt64OrZero(substring(event_id, length(prefix)+1)) AS serial
  SELECT count(), groupBitmap(serial), min(serial), max(serial),
  countIf(direction='lan'), countIf(direction='wan'),
  countIf(action='drop'), countIf(action='egress'),
- countIf(event_id!=concat(prefix,toString(serial)) OR ifNull(packets,0)!=1)
+ countIf(event_id!=concat(prefix,toString(serial)) OR ifNull(packets,0)!=1%s)
  FROM gfw_traffic_v1 WHERE kind='vpp' AND startsWith(event_id,'%s')
- FORMAT TabSeparated`, st.Run, st.Run)
+ FORMAT TabSeparated`, st.Run, invalidNAT, st.Run)
 	body := directQuery(t, ctx, d, query)
 	defer body.Close()
 	data, err := io.ReadAll(io.LimitReader(body, 4096))
@@ -208,6 +212,7 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 	// The audit hook observes both legs on the inside of NAT, before IPS.
 	// The two IPS markers must reach the IPS engine with an ACL permit.
 	const aclCount = 10000
+	routed := os.Getenv("GFW_LAB_LCP") == "1"
 	native := os.Getenv("GFW_LAB_NATIVE") == "1"
 	index := native && os.Getenv("GFW_LAB_INDEX") == "1"
 	expected := make(map[string]bool, aclCount+11)
@@ -246,11 +251,14 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 			}
 			fields = "GFW-IPS\tSID " + sid + "\tdrop\t1"
 		}
-		src, dst := "192.0.2.2", "198.51.100.2"
+		src, dst, blocked := "192.0.2.2", "198.51.100.2", "198.51.100.3"
+		if routed {
+			src, dst, blocked = "10.50.0.2", "10.2.0.15", "10.2.0.16"
+		}
 		if side == "lan" {
 			src, dst = dst, src
 		} else if rule == "dns-deny-wan" {
-			dst = "198.51.100.3"
+			dst = blocked
 		}
 		key := fmt.Sprintf("%s\t%s\t%s\t%s\t%d\t%d\t%d\t%s\t%s", rule, side, src, dst, proto, sport, dport, action, fields)
 		expected[key] = once
@@ -268,6 +276,9 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 	add("ips-response", "wan", 17, 8054, 9003, "egress", "", true)
 	add("ips-return", "lan", 17, 9003, 8054, "egress", "", true)
 	add("@default", "wan", 17, 8055, 9004, "drop", "", true)
+	if routed {
+		add("@state", "lan", 17, 9003, 8057, "drop", "", true)
+	}
 	// verifyDirectDNS checks DNS controls and load separately, including
 	// one-flow runs that reuse 8044. TCP segmentation can vary.
 	add("dns-wan", "wan", 17, 8044, 53, "egress", "log", false)
@@ -688,7 +699,19 @@ func verifyDirectDNS(t *testing.T, ctx context.Context, d traffic.Destination, r
 			maps = sent
 		}
 	}
-	p, err := readDirectLedger(input, maps, rates, flows, os.Getenv("GFW_LAB_IDENTITY") == "1", os.Getenv("GFW_LAB_REMOTE") == "1")
+	var p *directDNSPlan
+	var err error
+	if os.Getenv("GFW_LAB_LCP") == "1" {
+		if len(rates) != 0 || os.Getenv("GFW_LAB_REMOTE") == "1" || os.Getenv("GFW_LAB_IDENTITY") != "1" {
+			t.Fatal("routed lab expects only direct DNS controls")
+		}
+		// An empty set of rate trials still requires all five controls
+		// exactly once. Any rate token or unrelated DNS record must fail.
+		p = &directDNSPlan{flows: 1, identity: new(directIdentity)}
+		p.sent = [2][]uint64{{0}, {0}}
+	} else {
+		p, err = readDirectLedger(input, maps, rates, flows, os.Getenv("GFW_LAB_IDENTITY") == "1", os.Getenv("GFW_LAB_REMOTE") == "1")
+	}
 	if err != nil {
 		t.Fatalf("direct rate: %v", err)
 	}

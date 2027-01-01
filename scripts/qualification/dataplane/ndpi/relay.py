@@ -18,8 +18,13 @@ STEPS = (
     "350:30", "400:30", "500:2", "500:30", "750:15",
     "1000:1", "1000:5", "1000:15", "1000:30",
 )
-LOCAL = ("10.2.0.36", 41236)
-PEER = ("10.2.0.4", 41204)
+PAIR = os.getenv("GFW_LAB_PAIR", "default")
+if PAIR not in ("default", "ubuntu-debian"):
+    raise ValueError("unknown GFW lab pair")
+TEST_PAIR = PAIR == "ubuntu-debian"
+LOCAL = ("10.2.0.30" if TEST_PAIR else "10.2.0.36", 41236)
+PEER = ("10.2.0.36" if TEST_PAIR else "10.2.0.4", 41204)
+NIC = "eth2" if TEST_PAIR else "eth1"
 
 
 def records(raw, header):
@@ -65,7 +70,7 @@ def queue_sample():
     with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 16) as sk:
         sk.settimeout(1)
         family, = netdev_get(sk, 16, 3, struct.pack("=HH8s", 11, 2, b"netdev\0"))
-        index = socket.if_nametoindex("eth1")
+        index = socket.if_nametoindex(NIC)
         attrs = struct.pack("=HHIHHI", 8, 1, index, 8, 4, 1)
         for row in netdev_get(sk, family[1], 12, attrs, True):
             if row[1] != index or row[2] not in (0, 1):
@@ -77,7 +82,7 @@ def queue_sample():
             if row[2] and 33 in row and 34 in row:
                 result[name+"_stop"], result[name+"_wake"] = row[33], row[34]
     if not all(any(k.startswith(prefix) for k in result) for prefix in ("rx", "tx")):
-        raise ValueError("missing eth1 queue statistics")
+        raise ValueError(f"missing {NIC} queue statistics")
     return result
 
 
@@ -115,8 +120,8 @@ def kernel_sample():
     counters = {field: stats[field] for field in ("RcvbufErrors", "SndbufErrors", "InErrors")}
     for field in ("rx_dropped", "tx_dropped", "rx_errors", "tx_errors",
                   "rx_packets", "tx_packets", "rx_bytes", "tx_bytes"):
-        counters[field] = int((Path("/sys/class/net/eth1/statistics") / field).read_text())
-    raw = subprocess.check_output(["/usr/sbin/tc", "-j", "-s", "qdisc", "show", "dev", "eth1"],
+        counters[field] = int((Path("/sys/class/net") / NIC / "statistics" / field).read_text())
+    raw = subprocess.check_output(["/usr/sbin/tc", "-j", "-s", "qdisc", "show", "dev", NIC],
                                   timeout=3)
     root, = (r for r in json.loads(raw) if r.get("root"))
     for key in ("drops", "requeues", "packets"):
@@ -181,7 +186,10 @@ def trial(cid, mbps, seconds, native):
     lanes = os.environ.get("GFW_OUTER_FLOWS", "1")
     if lanes != "1" and (lanes != "4" or not native):
         raise ValueError("invalid number of external flows")
+    if TEST_PAIR and (not native or socket.gethostname() != "dlpgw2"):
+        raise ValueError("expected Debian test VM and native engine")
     cmd = ["podman", "exec", "--preserve-fds="+lanes, "-e", "GFW_OUTER_FLOWS="+lanes,
+           "-e", "GFW_LAB_PAIR=" + PAIR,
            "-e", "GFW_RATE_RELAY=" + tag, "-e", "GFW_RATE_RX_CPU=6" if native else "GFW_RATE_RX_CPU=2",
            "-e", "GFW_RATE_CPUS=1,7" if native else "GFW_RATE_CPUS=1,3", "-e", "GFW_RATE_MAPS=1",
            cid, "/tmp/rate", mbps, seconds]

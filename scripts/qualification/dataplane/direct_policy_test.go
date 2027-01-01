@@ -2,6 +2,7 @@ package bench
 
 import (
 	"fmt"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -78,14 +79,43 @@ func TestDirectPolicy(t *testing.T) {
 		}
 		xsk = n
 	}
-	p, err := dataplane.CompileDirect(dataplane.DirectConfig{LargeBurst: os.Getenv("GFW_LAB_BURST") == "1", SmallPages: os.Getenv("GFW_LAB_SMALL_PAGES") == "1", XSKQueues: xsk, IPSQueues: queues, CPU: 1, Workers: []int{2, 3}, Inside: "192.0.2.1/24", Outside: "198.51.100.1/24", Policy: fw})
+	config := dataplane.DirectConfig{LargeBurst: os.Getenv("GFW_LAB_BURST") == "1", SmallPages: os.Getenv("GFW_LAB_SMALL_PAGES") == "1", XSKQueues: xsk, IPSQueues: queues, CPU: 1, Workers: []int{2, 3}, Inside: "192.0.2.1/24", Outside: "198.51.100.1/24", Policy: fw}
+	var p dataplane.DirectPlan
+	var err error
+	var routed dataplane.RoutedLabPlan
+	lcp := os.Getenv("GFW_LAB_LCP") == "1"
+	if lcp {
+		if os.Getenv("GFW_LAB_NATIVE") != "1" || xsk != 0 {
+			t.Fatal("LCP is for native AF_PACKET tests only")
+		}
+		config.Inside = "192.0.2.1/30"
+		config.Outside = "10.2.0.4/24"
+		config.IPSQueues = 0
+		config.Policy.NAT = nil
+		for i := range config.Policy.Rules {
+			r := &config.Policy.Rules[i]
+			if r.SourceZone == "lan" {
+				r.Source, r.Destination = "10.50.0.2/32", "10.2.0.15/32"
+				if r.ID == "dns-deny-wan" {
+					r.Destination = "10.2.0.16/32"
+				}
+			} else {
+				r.Source, r.Destination = "10.2.0.15/32", "10.50.0.2/32"
+			}
+		}
+		routed, err = dataplane.CompileRoutedLab(config, netip.MustParsePrefix("10.50.0.0/24"), netip.MustParseAddr("192.0.2.2"))
+		p = routed.DirectPlan
+	} else {
+		p, err = dataplane.CompileDirect(config)
+	}
+
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(p.Bindings) != 2 || p.L7Bindings != 4 {
 		t.Fatal("missing policy")
 	}
-	if os.Getenv("GFW_LAB_NATIVE") == "1" {
+	if !lcp && os.Getenv("GFW_LAB_NATIVE") == "1" {
 		// Native inspection runs on the inside of NAT at LAN device input
 		// and LAN output. No external link or IPS queue is attached.
 		p.Startup = strings.Replace(p.Startup, "plugin memif_plugin.so { enable } ", "", 1)
@@ -125,6 +155,12 @@ func TestDirectPolicy(t *testing.T) {
 	images := map[string][]byte{
 		"l7": p.L7, "startup": []byte(p.Startup),
 		"prepare": lines(p.Prepare), "inspect": lines(p.Inspect), "placement": lines(p.Place), "activate": lines(p.Activate),
+	}
+	if lcp {
+		images["mirrors"] = lines(routed.Mirrors)
+		images["linux"] = lines(routed.Linux)
+		images["install"] = lines([]string{routed.Install})
+		images["withdraw"] = lines([]string{routed.Withdraw})
 	}
 	for _, b := range p.Bindings {
 		images[b.Side] = b.AuditImage()

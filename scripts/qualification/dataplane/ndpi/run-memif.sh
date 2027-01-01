@@ -7,7 +7,15 @@ rates=${2:-100:60}
 # A one-hour local run needs room for engine startup, draining and the
 # full ClickHouse scan. The external relay keeps its separate short limit.
 timeout_seconds=900
-if [[ ${GFW_LAB_REMOTE:-0} == 0 ]];then
+lcp=${GFW_LAB_LCP:-0}
+[[ $lcp == 0 || $lcp == 1 ]]
+if [[ $lcp == 1 ]];then
+  # The rate generator uses a different topology with SNAT.
+  [[ $rates == controls && ${GFW_LAB_NATIVE:-0} == 1 && ${GFW_LAB_REMOTE:-0} == 0 &&
+     ${GFW_LAB_TX_WORKER:-off} == off && -z ${GFW_LAB_XSK_QUEUES:-} &&
+     ${GFW_LAB_BURST:-0} == 0 && ${GFW_LAB_NATIVE_WAL:-0} == 1 && ${GFW_LAB_TLS:-0} == 1 ]]
+  rates=''
+elif [[ ${GFW_LAB_REMOTE:-0} == 0 ]];then
   read -ra stages <<< "$rates"
   [[ ${#stages[@]} -gt 0 && $rates != *$'\n'* ]]
   window=0
@@ -68,6 +76,10 @@ if [[ $native == 1 ]];then
  extra=(linux-compiler load.py)
  if [[ $index == 1 ]];then extra+=(all.rules.gz);fi
  engine_args=(-e GFW_LAB_NATIVE=1 -e GFW_LAB_WAL=sendfile)
+ if [[ $lcp == 1 ]];then
+   extra+=(routed.sh)
+   engine_args+=(-e GFW_LAB_LCP=1 --device=/dev/net/tun --device=/dev/vhost-net)
+ fi
 else
  extra=(suricata memif.so ring.so memif.yaml all.rules.gz)
  engine_args=(-e ET_OPEN=1 -v "$stage/suricata:/usr/bin/suricata:ro")
@@ -118,6 +130,10 @@ elif [[ ${GFW_LAB_SHARE:-0} == 1 ]];then
  if [[ $db_spread == weighted ]];then db_args+=(--cpu-shares=128);fi
 fi
 echo "ClickHouse cores=$db_cpu"
+if [[ $lcp == 1 ]];then
+  # Only the blank network namespace shared by the test engine and DB.
+  db_args+=(--sysctl net.ipv4.ip_forward=0 --sysctl net.ipv6.conf.default.addr_gen_mode=1)
+fi
 db=$(podman run --cidfile "$run_dir/database" --pull=never --network none --cpuset-cpus="$db_cpu" "${db_args[@]}" --memory=4g -d --rm docker.io/clickhouse/clickhouse-server:25.8)
 sql(){ podman exec "$db" clickhouse-client -q "$1"; }
 for i in {1..100}; do if sql "SELECT 1" >/dev/null 2>&1;then break; fi; sleep .3;done

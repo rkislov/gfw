@@ -1,8 +1,9 @@
+import os
 import runpy
 import struct
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ndpi = Path(__file__).resolve().parents[1]/"ndpi"
 source = runpy.run_path(str(ndpi/"source.py"))
@@ -10,6 +11,27 @@ relay = runpy.run_path(str(ndpi/"relay.py"))
 
 
 class LinuxQueues(unittest.TestCase):
+    def test_isolated_pair(self):
+        with patch.dict(os.environ, GFW_LAB_PAIR="ubuntu-debian"):
+            sender = runpy.run_path(str(ndpi/"source.py"))
+            receiver = runpy.run_path(str(ndpi/"relay.py"))
+        self.assertEqual(sender["LOCAL"], ("10.2.0.36", 41204))
+        self.assertEqual(sender["LAB"], ("10.2.0.30", 41236))
+        self.assertEqual(sender["LOCAL"], receiver["PEER"])
+        self.assertEqual(sender["LAB"], receiver["LOCAL"])
+        self.assertEqual(receiver["NIC"], "eth2")
+        with patch.dict(os.environ, GFW_LAB_PAIR="debian-typo"):
+            for file in ("source.py", "relay.py"):
+                with self.assertRaises(ValueError):
+                    runpy.run_path(str(ndpi/file))
+
+    def test_routed_source(self):
+        with patch.dict(os.environ, GFW_LAB_LCP="1"):
+            correct = runpy.run_path(str(ndpi/"direct.py"))["valid_source"]
+        self.assertTrue(correct(("10.50.0.2", 8044), 8044))
+        self.assertFalse(correct(("10.50.0.2", 8045), 8044))
+        self.assertFalse(correct(("10.2.0.4", 8044), 8044))
+
     def test_credit(self):
         cost = source["BITS"]*1000
         credit = source["pacing_credit"]

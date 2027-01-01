@@ -8,10 +8,11 @@ import struct
 import time
 from contextlib import ExitStack
 
-LAN = "192.0.2.2"
-WAN = "198.51.100.2"
-DENY = "198.51.100.3"
-NAT = "198.51.100.10"
+ROUTED = os.getenv("GFW_LAB_LCP") == "1"
+if ROUTED:
+    LAN, WAN, DENY = "10.50.0.2", "10.2.0.15", "10.2.0.16"
+else:
+    LAN, WAN, DENY = "192.0.2.2", "198.51.100.2", "198.51.100.3"
 PORTS = range(10000, 20000)
 ALLOWED = {port for n, port in enumerate(PORTS) if n % 32 == 31}
 
@@ -28,7 +29,16 @@ def enter(ns):
                 raise OSError(err, os.strerror(err))
     finally:
         os.close(fd)
-    check({iface for _, iface in socket.if_nameindex()} == {"lo", "eth0"}, "invalid_namespace")
+    expected = {"lo", "eth0"}
+    if ROUTED and ns in ("lan", "vpn"):
+        expected.add("wgtest")
+        if ns == "vpn":
+            expected.add("outer")
+    check({iface for _, iface in socket.if_nameindex()} == expected, "invalid_namespace")
+
+
+def valid_source(addr, port):
+    return addr == (LAN, port) if ROUTED else addr[0] == "198.51.100.10"
 
 
 def bound(ip, port, kind=socket.SOCK_DGRAM):
@@ -60,7 +70,7 @@ def exchange(client_port, dest, port, request, response=None, deny_reply=False):
             check(client.sendto(request, (dest, port)) == len(request), "short_send")
             if response is not None:
                 payload, addr = server.recvfrom(65535)
-                check(payload == request and addr[0] == NAT, f"invalid_request_from_{addr}")
+                check(payload == request and valid_source(addr, client_port), f"invalid_request_from_{addr}")
                 # Use the observed mapping, even if the NAT changed the port.
                 check(server.sendto(response, addr) == len(response), "short_reply")
                 if not deny_reply:
@@ -73,7 +83,19 @@ def exchange(client_port, dest, port, request, response=None, deny_reply=False):
             if response is None:
                 return "request=blocked"
             reply = "blocked" if deny_reply else "ok"
-            return f"request=ok nat={addr[0]}:{addr[1]} reply={reply}"
+            return f"request=ok source={addr[0]}:{addr[1]} reply={reply}"
+
+
+def unsolicited():
+    # Same reverse ACL as ips-return, but no forward state for this port.
+    enter("wan")
+    with bound(WAN, 9003) as server:
+        enter("lan")
+        with bound(LAN, 8057) as client, selectors.DefaultSelector() as sel:
+            sel.register(client, selectors.EVENT_READ)
+            check(server.sendto(b"no-state", (LAN, 8057)) == 8, "short_send")
+            check(not sel.select(.5), "unsolicited_reply_delivered")
+    return "unsolicited=blocked"
 
 
 def dns(client_port, dest=WAN, deny_reply=False):
@@ -117,7 +139,7 @@ def web(port=8060):
             peer, addr = listener.accept()
             with peer:
                 peer.settimeout(2)
-                check(addr[0] == NAT, f"invalid_nat_{addr}")
+                check(valid_source(addr, port), f"invalid_source_{addr}")
                 client.sendall(request)
                 check(read_exact(peer, len(request)) == request, "invalid_get")
                 peer.sendall(response)
@@ -126,7 +148,7 @@ def web(port=8060):
                 check(client.recv(1) == b"", "unexpected_response_bytes")
                 client.shutdown(socket.SHUT_WR)
                 check(peer.recv(1) == b"", "unexpected_request_bytes")
-                return f"nat={addr[0]}:{addr[1]} get=ok download={len(body)}"
+                return f"source={addr[0]}:{addr[1]} get=ok download={len(body)}"
 
 
 def tls():
@@ -153,7 +175,7 @@ def tls():
                 peer, addr = listener.accept()
                 with peer:
                     peer.settimeout(2)
-                    check(addr[0] == NAT, "tls_nat")
+                    check(valid_source(addr, port), "tls_source")
                     for part in (data[:2], data[2:-4], data[-4:]):
                         client.sendall(part)
                         check(read_exact(peer, len(part)) == part, "tls_segment")
@@ -161,13 +183,13 @@ def tls():
                     check(peer.recv(1) == b"", "tls_client_fin")
                     peer.shutdown(socket.SHUT_WR)
                     check(client.recv(1) == b"", "tls_peer_fin")
-    return "sessions=6 nat=ok"
+    return "sessions=6 source=ok"
 
 
 def capture_tcp(is_tls=False):
     # Restricted to this lab's LAN namespace, only the synthetic TCP
     # exchanges. No packet socket is left open for the UDP rate trials.
-    enter("lan")
+    enter("vpn" if ROUTED else "lan")
     with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)) as capture:
         capture.bind(("eth0", 3))
         capture.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
@@ -226,7 +248,7 @@ def acl():
             for key, _ in sel.select(timeout):
                 data, addr = key.fileobj.recvfrom(65535)
                 port = key.data
-                if addr[0] != NAT or data != payload(port):
+                if not valid_source(addr, 8077) or data != payload(port):
                     bad += 1
                 if port in seen:
                     duplicates += 1
@@ -260,12 +282,16 @@ def acl():
 
 
 def main():
+    interfaces = {"lo", "lanp", "wanp"}
+    paths = ["/proc/self/ns/net", "/run/netns/lan", "/run/netns/wan"]
+    if ROUTED:
+        interfaces.update(("lcp-lanp", "lcp-wanp"))
+        paths.append("/run/netns/vpn")
     if (os.getenv("GFW_AUDIT_LAB") != "isolated" or os.getenv("GFW_DIRECT_LAB") != "1"
             or os.geteuid() != 0
-            or {iface for _, iface in socket.if_nameindex()} != {"lo", "lanp", "wanp"}):
+            or {iface for _, iface in socket.if_nameindex()} != interfaces):
         raise SystemExit("requires the isolated GFW qualification container")
-    namespaces = {os.stat(p).st_ino for p in ("/proc/self/ns/net", "/run/netns/lan", "/run/netns/wan")}
-    check(len(namespaces) == 3, "distinct network namespaces required")
+    check(len({os.stat(p).st_ino for p in paths}) == len(paths), "distinct network namespaces required")
     tests = {
         "dns": lambda: dns(8044),
         "dns-deny-wan": lambda: dns(8045, DENY),
@@ -276,6 +302,8 @@ def main():
         "web": capture_tcp if os.getenv("GFW_LAB_HTTP_CAPTURE") == "1" else web,
         "acl": acl,
     }
+    if ROUTED:
+        tests["no-state"] = unsolicited
     if os.getenv("GFW_LAB_TLS") == "1":
         tests["tls"] = lambda: capture_tcp(True)
     failed = 0

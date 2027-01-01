@@ -122,6 +122,13 @@ else
 fi
 for i in {1..300};do [[ ! -s /tmp/direct-ready ]] || break; kill -0 "$agent"; sleep .1;done
 test -s /tmp/direct-ready
+lcp=${GFW_LAB_LCP:-0}
+home_net=192.0.2.0/24
+if [[ $lcp == 1 ]];then
+ source /lab/routed.sh
+ routed_prepare
+ home_net=10.50.0.0/24
+else
 for ns in lan wan;do
  port=${ns}p
  ip netns add "$ns"
@@ -139,6 +146,7 @@ for ns in lan wan;do
 done
 ip -n wan addr add 198.51.100.3/32 dev eth0
 ip -n wan neigh replace 198.51.100.10 lladdr 02:00:00:00:02:01 nud permanent dev eth0
+fi
 if [[ -n $xsk ]];then
  # A veth-only lab normally cannot qualify zero-copy. Reject this run
  # before starting VPP rather than claiming AF_PACKET measurements.
@@ -160,8 +168,10 @@ while read -r -a args;do
 done <policy-prepare
 inside=memif2/1
 if [[ $native == 1 ]];then inside=host-lanp;fi
-ctl set ip neighbor "$inside" 192.0.2.2 02:00:00:00:01:02 static
-for h in 2 3;do ctl set ip neighbor host-wanp "198.51.100.$h" 02:00:00:00:02:02 static;done
+if [[ $lcp == 0 ]];then
+ ctl set ip neighbor "$inside" 192.0.2.2 02:00:00:00:01:02 static
+ for h in 2 3;do ctl set ip neighbor host-wanp "198.51.100.$h" 02:00:00:00:02:02 static;done
+fi
 cat >/tmp/inline.rules <<'RULES'
 drop udp any any -> any 9002 (msg:"GFW marker"; content:"audit-deny"; sid:1002001; rev:1;)
 drop udp any 9003 -> any any (msg:"GFW return"; content:"return-deny"; sid:1002002; rev:1;)
@@ -183,13 +193,13 @@ while read -r -a args;do
           echo 'alert dns $HOME_NET any -> any any (msg:"GFW DNS control"; dns.query; bsize:13; content:"AUDIT.example"; nocase; sid:4000000101; rev:1;)'
           echo 'alert dns $HOME_NET any -> any any (msg:"GFW overlapping control"; dns.query; dotprefix; content:".audit.example"; startswith; endswith; nocase; sid:4000000105; rev:1;)'
           gzip -dc /lab/all.rules.gz
-        } | /lab/linux-compiler --dns-shadow 192.0.2.0/24 >policy-dns
+        } | /lab/linux-compiler --dns-shadow "$home_net" >policy-dns
         if [[ ${GFW_LAB_TLS:-0} == 1 ]];then
           {
             echo 'alert tls $HOME_NET any -> $EXTERNAL_NET any (msg:"GFW TLS control"; flow:established,to_server; tls.sni; dotprefix; content:".tls.audit.example"; endswith; nocase; sid:4000000111; rev:1;)'
             echo 'alert tls $HOME_NET any -> any any (msg:"GFW TLS exact"; flow:established,to_server; tls.sni; content:"tls.audit.example"; startswith; endswith; nocase; sid:4000000112; rev:1;)'
             gzip -dc /lab/all.rules.gz
-          } | /lab/linux-compiler --tls-shadow 192.0.2.0/24 >policy-tls
+          } | /lab/linux-compiler --tls-shadow "$home_net" >policy-tls
         fi
         /lab/linux-compiler --expressions >policy-rx <<'RX'
 [{"sid":4000000102,"pattern":"^([0-9a-f]{8}[.]){2}audit[.]example$"},
@@ -276,7 +286,7 @@ PY
  fi
  touch /tmp/wal-active
 fi
-ctl show nat44 interfaces
+if [[ $lcp == 0 ]];then ctl show nat44 interfaces;fi
 if [[ $native == 0 ]];then
 if [[ ${ET_OPEN:-} == 1 ]];then gzip -dc /lab/all.rules.gz >>/tmp/inline.rules;fi
 expected=$(grep -Ec '^(alert|drop) ' /tmp/inline.rules)
@@ -358,7 +368,11 @@ if [[ $tx_worker != off ]];then
  ctl gfw tx-worker "$tx_worker" |grep -Fx "GFW TX owner=2 sender=1 ports=$tx_worker"
 fi
 if [[ $native == 0 ]];then [[ $(head -1 policy-activate) == "gfw ips-credit queues $queues" ]];fi
-while read -r -a args;do ctl "${args[@]}";done <policy-activate
+if [[ $lcp == 1 ]];then
+ routed_activate
+else
+ while read -r -a args;do ctl "${args[@]}";done <policy-activate
+fi
 if [[ $native == 1 ]];then
  if [[ $audit_test == TestNativeWAL && ${GFW_LAB_SMALL_PAGES:-0} == 0 ]];then
    wal_kb=$(ctl show gfw wal memory | tee /dev/stderr | sed -n 's/^GFW WAL HugeTLB=\([0-9]*\) KiB$/\1/p')
@@ -372,7 +386,11 @@ if [[ $native == 1 ]];then
    echo "GFW transport=AF_XDP requested=zero-copy queues=$xsk"
  fi
  if grep -Eq 'libndpi|libhs\.|memif_plugin' "/proc/$vpp/maps";then exit 1;fi
- echo 'GFW engine=native DNS=GFW IPS=GFW NAT=VPP'
+ if [[ $lcp == 1 ]];then
+   echo 'GFW engine=native DNS=GFW IPS=GFW NAT=off WireGuard=Linux routing=LCP'
+ else
+   echo 'GFW engine=native DNS=GFW IPS=GFW NAT=VPP'
+ fi
 else
  grep -iE 'mpm-algo|Hyperscan' /tmp/ips/suricata.log|head -3 || :
 fi
@@ -384,6 +402,7 @@ if [[ $sample == 1 ]];then
  load_pid=$!
 fi
 python3 -I /lab/direct.py || result=1
+if [[ $lcp == 1 ]];then routed_verify || result=1;fi
 rate_trial() {
  local rc=0 helper
  if [[ $tx == 1 && $native == 0 ]];then
@@ -465,7 +484,9 @@ if [[ $native == 1 ]];then
    if [[ ${GFW_LAB_TLS:-0} == 1 ]];then
      grep -Eq '^GFW TLS indexed=[1-9][0-9]* unsupported=[0-9]+ names=4 matched=2 alerts=3 multiple=1 omitted=0 tcp_errors=0 incomplete=0 invalid=0 limited=0 ech=1 no_name=1 other=4$' index-stats
    fi
-   grep -Eq '^GFW regex sid=4000000102 hits=[1-9][0-9]* states=[0-9]+ classes=[0-9]+$' index-stats
+   rate_hits='[1-9][0-9]*'
+   if [[ $lcp == 1 ]];then rate_hits=0;fi
+   grep -Eq "^GFW regex sid=4000000102 hits=$rate_hits states=[0-9]+ classes=[0-9]+$" index-stats
    grep -Eq '^GFW regex sid=4000000103 hits=2 states=[0-9]+ classes=[0-9]+$' index-stats
    grep -Eq '^GFW regex sid=4000000104 hits=0 states=[0-9]+ classes=[0-9]+$' index-stats
    entries=4;files=1;objects=1;chunks=0;bytes=4096
@@ -537,7 +558,7 @@ fi
 if [[ $native == 1 ]];then
  python3 -I - <<'END_NATIVE'
 from pathlib import Path
-import re
+import re, os
 def require(test, name):
     if not test:
         raise SystemExit('Native validation failed: '+name)
@@ -548,7 +569,8 @@ n, lan, wan, permitted, denied = map(int,m.groups())
 acked = int(re.search(r'acked (\d+)', Path('stats').read_text())[1])
 rx = {name:int(value) for name, value in re.findall(
     r'^(host-lanp|host-wanp)\s+.*rx packets\s+(\d+)', Path('interfaces').read_text(), re.M)}
-require(n == acked and n == permitted+denied and denied == 9693 and lan == rx['host-wanp'] and wan == rx['host-lanp'], 'ingress, policy or WAL')
+expected_drops = 9693 + int(os.getenv("GFW_LAB_LCP") == "1")
+require(n == acked and n == permitted+denied and denied == expected_drops and lan == rx['host-wanp'] and wan == rx['host-lanp'], 'ingress, policy or WAL')
 stats = Path('shadow-stats').read_text().splitlines()
 require(len(stats) == 7, 'signature count')
 for i,name in enumerate(('wan','lan')):

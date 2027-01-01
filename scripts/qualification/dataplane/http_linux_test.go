@@ -49,6 +49,10 @@ func tcpReceipts(pcap []byte, tls bool) (map[string]int, int, error) {
 	ledger := map[string]int{}
 	streams := make([]webStream, 4)
 	client, server := 8060, 8080
+	request, reply := uint64(0xc0000202c6336402), uint64(0xc6336402c0000202)
+	if os.Getenv("GFW_LAB_LCP") == "1" {
+		request, reply = 0x0a3200020a02000f, 0x0a02000f0a320002
+	}
 	if tls {
 		client, server = 8070, 443
 		streams = make([]webStream, 6)
@@ -75,8 +79,8 @@ func tcpReceipts(pcap []byte, tls bool) (map[string]int, int, error) {
 		}
 		src, dst := int(be.Uint16(tcp)), int(be.Uint16(tcp[2:]))
 		addr := be.Uint64(ip[12:])
-		inbound := src == server && dst >= client && dst < client+len(streams) && addr == 0xc6336402c0000202
-		outbound := dst == server && src >= client && src < client+len(streams) && addr == 0xc0000202c6336402
+		inbound := src == server && dst >= client && dst < client+len(streams) && addr == reply
+		outbound := dst == server && src >= client && src < client+len(streams) && addr == request
 		if !inbound && !outbound {
 			return nil, 0, fmt.Errorf("unexpected TCP tuple")
 		}
