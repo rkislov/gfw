@@ -217,11 +217,19 @@ while read -r -a args;do
           } | /lab/linux-compiler --tls-shadow "$home_net" >policy-tls
         fi
         if [[ ${GFW_LAB_HOST:-0} != 0 ]];then
-          {
-            echo 'alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"GFW Host suffix"; flow:established,to_server; http.host; dotprefix; content:".web.audit.example"; endswith; sid:4000000121; rev:1;)'
-            echo 'alert http $HOME_NET any -> any any (msg:"GFW Host exact"; flow:established,to_server; http.host; content:"web.audit.example"; startswith; endswith; sid:4000000122; rev:1;)'
+          web_rules() {
+            if [[ ${GFW_LAB_URI:-0} == 1 ]];then
+              cat /lab/web-controls.rules
+            else
+              echo 'alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"GFW Host suffix"; flow:established,to_server; http.host; dotprefix; content:".web.audit.example"; endswith; sid:4000000121; rev:1;)'
+              echo 'alert http $HOME_NET any -> any any (msg:"GFW Host exact"; flow:established,to_server; http.host; content:"web.audit.example"; startswith; endswith; sid:4000000122; rev:1;)'
+            fi
             gzip -dc /lab/all.rules.gz
-          } | /lab/linux-compiler "--http-shadow-$GFW_LAB_HOST" "$home_net" >policy-host
+          }
+          web_rules | /lab/linux-compiler "--http-shadow-$GFW_LAB_HOST" "$home_net" >policy-host
+          if [[ ${GFW_LAB_URI:-0} == 1 ]];then
+            web_rules | /lab/linux-compiler --uri-shadow-8 "$home_net" >policy-uri
+          fi
         fi
         /lab/linux-compiler --expressions >policy-rx <<'RX'
 [{"sid":4000000102,"pattern":"^([0-9a-f]{8}[.]){2}audit[.]example$"},
@@ -243,6 +251,7 @@ IOC
        native_args=()
        if [[ ${GFW_LAB_TLS:-0} == 1 ]];then native_args+=(tls);fi
        if [[ ${GFW_LAB_HOST:-0} != 0 ]];then native_args+=(host);fi
+       if [[ ${GFW_LAB_URI:-0} == 1 ]];then native_args+=(uri);fi
        if [[ $profiles == 1 ]];then native_args+=(profiles);fi
        if [[ $cache == 1 ]];then native_args+=(cache);fi
        if [[ $defaults == 1 ]];then native_args+=(defaults);fi
@@ -544,6 +553,9 @@ if [[ $native == 1 ]];then
    if [[ ${GFW_LAB_HOST:-0} != 0 ]];then
      host_counts='matched=2 alerts=3 multiple=1'
      if [[ $GFW_LAB_HOST == 8 ]];then host_counts='matched=3 alerts=5 multiple=2';fi
+     if [[ ${GFW_LAB_URI:-0} == 1 ]];then
+       grep -Eq '^GFW URI indexed=[1-9][0-9]* unsupported=[0-9]+ checked=[1-9][0-9]* skipped=0 matched=3 alerts=5 overlap=1$' index-stats
+     fi
      grep -Eq "^GFW Host version=$GFW_LAB_HOST indexed=[1-9][0-9]* unsupported=[0-9]+ names=$((names+3*defaults)) $host_counts omitted=0 incomplete=0 invalid=0 limited=0 no_name=$((profiles+defaults)) other=0 extra=$((20*cache+4*defaults))$" index-stats
    fi
    if [[ ${GFW_LAB_TLS:-0} == 1 ]];then
@@ -623,6 +635,9 @@ if [[ ${GFW_LAB_L7_COMPARE:-0} == 1 ]];then
 fi
 if [[ ${GFW_LAB_HTTP_CAPTURE:-0} == 1 ]];then
  [[ $(grep -c 'HTTP receipts .*missing=0 unexpected=0' /tmp/audit) == 1 ]] || result=1
+ if [[ ${GFW_LAB_URI:-0} == 1 ]];then
+   grep 'URI receipts .*missing=0 unexpected=0' /tmp/audit || result=1
+ fi
 fi
 if [[ $sample == 1 ]];then
  if [[ ${GFW_LAB_IDENTITY:-0} == 1 ]];then

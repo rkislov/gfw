@@ -3,12 +3,14 @@
 #include "gfw_native_file.h"
 #include "gfw_regex.h"
 #include "gfw_native_tls.h"
+#include "gfw_native_uri.h"
 #include <arpa/inet.h>
 
 // Disconnected native VPP qualification. No external IPS, sockets or
 // dynamic matcher libraries. Control plane runs under the worker barrier.
 static gfw_mp native_literals;
 static gfw_dns_index native_dns, native_tls, native_host;
+static gfw_uri_index native_uri;
 static gfw_ioc_index native_ioc;
 static gfw_rx native_rx;
 #ifdef GFW_L7_COMPARE
@@ -37,6 +39,8 @@ typedef struct {
 
 typedef struct {
   native_counts hits;
+  gfw_uri_stats uri;
+  gfw_uri_work uri_work;
   gfw_tls_table *sni;
   gfw_http_table http;
   clib_sha2_ctx_t hash[GFW_HTTP_SLOTS];
@@ -290,6 +294,17 @@ native_report(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
       (unsigned long long)h->outcomes[GT_LIMIT],(unsigned long long)h->outcomes[GT_NO_NAME],
       (unsigned long long)h->outcomes[GT_OTHER],(unsigned long long)h->extra);
   }
+  if (native_uri.rules) {
+    gfw_uri_stats u=native_primary.uri;
+    if (native_second) {
+      const gfw_uri_stats *v=&native_second->uri;
+      u.checked+=v->checked;u.skipped+=v->skipped;u.matched+=v->matched;
+      u.alerts+=v->alerts;u.overlap+=v->overlap;
+    }
+    vlib_cli_output(vm,"GFW URI indexed=%u unsupported=%u checked=%llu skipped=%llu matched=%llu alerts=%llu overlap=%llu",
+      native_uri.mp.count,native_uri.unsupported,(unsigned long long)u.checked,(unsigned long long)u.skipped,
+      (unsigned long long)u.matched,(unsigned long long)u.alerts,(unsigned long long)u.overlap);
+  }
   unsigned pending=0;
   struct { uint64_t complete,unsupported,chunked,reordered,repeated,conflicts,body_bytes; } native_http={0};
   for (unsigned j=0;j<(native_second?2:1);j++) {
@@ -332,6 +347,7 @@ native_load(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
 {
   int tls=unformat(input,"tls");
   int host=tls && unformat(input,"host");
+  int uri=host && unformat(input,"uri");
 #ifdef GFW_L7_COMPARE
   int profiles=host && unformat(input,"profiles");
   int cache=profiles && unformat(input,"cache");
@@ -361,6 +377,12 @@ native_load(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
     ok=h && gfw_name_build(&native_host,h,nh,GFW_NAME_HTTP) &&
       native_host.home==native_dns.home && native_host.mask==native_dns.mask;
     free(h);
+  }
+  if (uri && ok) {
+    size_t nu=0;
+    uint8_t *u=native_image("/run/gfw-fast/policy-uri",16u<<20,&nu);
+    ok=u && gfw_uri_build(&native_uri,u,nu,&native_host);
+    free(u);
   }
 #ifdef GFW_L7_COMPARE
   if (profiles && ok) {
@@ -394,13 +416,14 @@ native_load(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
     free(native_l7h);native_l7h=NULL;native_cache_enabled=native_compare_defaults=0;
 #endif
     free(native_primary.sni);native_primary.sni=NULL;gfw_dns_index_free(&native_tls);gfw_dns_index_free(&native_host);
+    gfw_uri_free(&native_uri);
     gfw_dns_index_free(&native_dns);gfw_ioc_free(&native_ioc);gfw_rx_free(&native_rx);free(i);
     return clib_error_return(0,"invalid index or unsupported file policy (requires SHA256 log)");
   }
   return native_report(vm,input,cmd);
 }
 VLIB_CLI_COMMAND(gfw_native_load,static)={
- .path="gfw native-index",.short_help="gfw native-index [tls [host]]",.function=native_load,
+ .path="gfw native-index",.short_help="gfw native-index [tls [host [uri]]]",.function=native_load,
 };
 
 // Preserve all 32 bytes of a SHA-256 in the 60-byte group slot.
@@ -419,10 +442,10 @@ static void native_sha_label(char *g,const uint8_t *p)
 // A TLS or HTTP observation cannot overwrite another reason. Keep the matching
 // SIDs in policy order and count any omitted IDs explicitly.
 static inline void native_name_label(uint8_t *r,const gfw_dns_hits *hits,
-                                     const gfw_dns_index *db,gfw_host_stats *stats)
+                                     const gfw_dns_predicate *rules,unsigned http,gfw_host_stats *stats)
 {
   r[128]=2;r[129]=1;
-  if (db==&native_host) memcpy(r+132,"GFW-HTTP",8);
+  if (http) memcpy(r+132,"GFW-HTTP",8);
   else memcpy(r+132,"GFW-TLS",7);
   char *group=(char *)r+196;
   unsigned used=0,stored=0;
@@ -432,7 +455,7 @@ static inline void native_name_label(uint8_t *r,const gfw_dns_hits *hits,
       for (uint64_t b=hits->words[word];b;b&=b-1) {
         unsigned id=64*word+__builtin_ctzll(b);
         char part[16];
-        int len=snprintf(part,sizeof part,"%s%u",stored?",":"SID ",db->rules[id].sid);
+        int len=snprintf(part,sizeof part,"%s%u",stored?",":"SID ",rules[id].sid);
         if (len<=0 || len>=(int)sizeof part || used+len>=60) {
           stats->omitted+=hits->count-stored;
           return;
@@ -494,21 +517,30 @@ native_check(const uint8_t *ip,unsigned n,uint64_t now,uint8_t *r,native_shard *
   if (native_sni && ip[9]==6) {
     static _Thread_local gfw_dns_hits hits;
     unsigned http;
-    gfw_host_observation *out=NULL;
-#ifdef GFW_L7_COMPARE
     gfw_host_observation obs;
+    gfw_host_observation *out=native_uri.rules?&obs:NULL;
+#ifdef GFW_L7_COMPARE
     int bound=native_l7h && !r[1] && !memcmp(r+48,native_l7h->rule,64);
     if (native_cache_enabled || bound) out=&obs;
 #endif
     uint32_t sid=gfw_host_scan_observed(native_sni,&native_tls,native_host.rules?&native_host:NULL,
                                         ip,n,r[1],now,&hits,&http,out);
 #ifdef GFW_L7_COMPARE
-    if (out) native_host_record(shard,seq,ip,out,bound,r[1]);
+    if (native_cache_enabled || bound) native_host_record(shard,seq,ip,out,bound,r[1]);
 #endif
-    if (sid) {
+    const gfw_dns_hits *labels=&hits;
+    const gfw_dns_predicate *rules=http?native_host.rules:native_tls.rules;
+    if (native_uri.rules && (obs.line_end || (sid && http))) {
+      const gfw_tls_stream *s=obs.line_end?native_sni->stream+obs.slot_plus_one-1:NULL;
+      gfw_uri_match(&native_uri,s,ip,&hits,&shard->uri_work,&shard->uri);
+      labels=&shard->uri_work.combined;
+      rules=native_uri.rules;
+      http=1;
+    }
+    if (labels->count) {
       gfw_host_stats *stats=http ? &native_sni->http:&native_sni->tls;
-      if (match || r[128]) stats->omitted+=hits.count;
-      else native_name_label(r,&hits,http?&native_host:&native_tls,stats);
+      if (match || r[128]) stats->omitted+=labels->count;
+      else native_name_label(r,labels,rules,http,stats);
     }
   }
   if (!match) return 0;

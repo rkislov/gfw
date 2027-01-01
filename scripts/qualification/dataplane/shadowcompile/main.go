@@ -23,11 +23,13 @@ func run(args []string, src io.Reader, dst io.Writer) error {
 	var image []byte
 	var err error
 	switch {
-	case len(args) == 2 && (args[0] == "--dns-shadow" || args[0] == "--tls-shadow" || args[0] == "--http-shadow-7" || args[0] == "--http-shadow-8"):
+	case len(args) == 2 && (args[0] == "--dns-shadow" || args[0] == "--tls-shadow" || args[0] == "--http-shadow-7" || args[0] == "--http-shadow-8" || args[0] == "--uri-shadow-8"):
 		var report any
 		var prefix netip.Prefix
 		if prefix, err = netip.ParsePrefix(args[1]); err == nil {
 			switch args[0] {
+			case "--uri-shadow-8":
+				image, report, err = shadowips.URICandidates(src, prefix)
 			case "--http-shadow-7":
 				image, report, err = shadowips.HTTPCandidates(src, prefix, 7)
 			case "--http-shadow-8":
@@ -64,7 +66,7 @@ func run(args []string, src io.Reader, dst io.Writer) error {
 	case len(args) == 0:
 		image, err = shadowips.Compile(src)
 	default:
-		return errors.New("usage: shadowcompile [--coverage | --dns-shadow HOME_CIDR | --tls-shadow HOME_CIDR | --http-shadow-{7,8} HOME_CIDR | --ioc | --expressions]")
+		return errors.New("usage: shadowcompile [--coverage | --dns-shadow HOME_CIDR | --tls-shadow HOME_CIDR | --http-shadow-{7,8} HOME_CIDR | --uri-shadow-8 HOME_CIDR | --ioc | --expressions]")
 	}
 	if err != nil {
 		return err

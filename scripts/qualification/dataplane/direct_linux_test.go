@@ -297,6 +297,14 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 					sids += ",4000000112"
 				}
 				fields = "GFW-TLS\tSID " + sids + "\tlog\t1"
+			case rule == "web" && l7 == "uri":
+				sids := "4000000131"
+				if sport == 8060 {
+					sids = "4000000131,4000000121,4000000132,4000000122"
+				} else if sport == 8061 {
+					sids += ",4000000132"
+				}
+				fields = "GFW-HTTP\tSID " + sids + "\tlog\t1"
 			case rule == "web" && l7 == "host":
 				sids := "4000000121"
 				if sport == 8060 || sport == 8063 {
@@ -412,7 +420,15 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 					add("web", "wan", 6, 8063, 8080, "egress", "host", true)
 				}
 				for port := 8060; port <= 8061; port++ {
+					if port == 8060 && os.Getenv("GFW_LAB_URI") == "1" {
+						continue
+					}
 					add("web", "wan", 6, port, 8080, "egress", "host", true)
+				}
+				if os.Getenv("GFW_LAB_URI") == "1" {
+					for port := 8060; port <= 8062; port++ {
+						add("web", "wan", 6, port, 8080, "egress", "uri", true)
+					}
 				}
 			}
 			verifyTCP(t, ctx, d, st.Run, false)

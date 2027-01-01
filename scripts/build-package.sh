@@ -102,6 +102,7 @@ for integration in dpdk vpp qemu-guest-agent open-vm-tools nut ndpi frr sd-wan; 
         printf '  - src: ./deploy/vpp/gfw_native_index.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_native_index.h\n' >> "$gfw_stage/$integration.yaml"
         printf '  - src: ./deploy/vpp/gfw_native_tls.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_native_tls.h\n' >> "$gfw_stage/$integration.yaml"
         printf '  - src: ./deploy/vpp/gfw_native_host.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_native_host.h\n' >> "$gfw_stage/$integration.yaml"
+        printf '  - src: ./deploy/vpp/gfw_native_uri.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_native_uri.h\n' >> "$gfw_stage/$integration.yaml"
         printf '  - src: ./deploy/vpp/gfw_native_file.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_native_file.h\n' >> "$gfw_stage/$integration.yaml"
         printf '  - src: ./deploy/vpp/gfw_native_match.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_native_match.h\n' >> "$gfw_stage/$integration.yaml"
         printf '  - src: ./deploy/vpp/gfw_memif.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_memif.h\n' >> "$gfw_stage/$integration.yaml"

@@ -5,6 +5,7 @@
 #include "gfw_native_file.h"
 #include "gfw_regex.h"
 #include "gfw_native_tls.h"
+#include "gfw_native_uri.h"
 
 static size_t read_image(const char *file,uint8_t *p)
 {
@@ -286,8 +287,87 @@ static void test_http_host(void)
   gfw_dns_index_free(&d);
 }
 
+static void test_uri(void)
+{
+  uint8_t bytes[4097],ip[20]={0},host[254];
+  unsigned len;
+  size_t n=read_image("host",bytes);
+  gfw_dns_index h={0};
+  assert(gfw_name_build(&h,bytes,n,GFW_NAME_HTTP));
+  n=read_image("uri",bytes);
+  gfw_uri_index d={0};
+  for (size_t j=0;j<n;j++) assert(!gfw_uri_build(&d,bytes,j,&h));
+  assert(!gfw_uri_build(&d,bytes,n+1,&h));
+  h.rules[1].sid++;
+  assert(!gfw_uri_build(&d,bytes,n,&h));
+  h.rules[1].sid--;
+  bytes[25]=9;
+  assert(!gfw_uri_build(&d,bytes,n,&h));
+  bytes[25]=2;
+  bytes[24]=17;
+  assert(!gfw_uri_build(&d,bytes,n,&h));
+  bytes[24]=31;
+  assert(gfw_uri_build(&d,bytes,n,&h));
+  memset(bytes,0,n);
+  assert(d.count==5 && d.mp.count==3 && d.rules[0].sid==31 &&
+         d.rules[1].sid==17 && d.rules[2].sid==11 && d.rules[3].sid==16 && d.rules[4].sid==51);
+  gfw_dns_hits names={0};
+  gfw_uri_work work;
+  gfw_uri_stats stats={0};
+  gfw_dns_record(&names,0);gfw_dns_record(&names,1);
+  const uint8_t addr[]={192,0,2,2,198,51,100,2};
+  memcpy(ip+12,addr,8);
+  static const struct { const char *path; unsigned mask; } cases[]={
+    {"/LEFT~right",15}, {"/LEFTright",14}, {"/right~left",14},
+    {"/left~RIGHT",10}, {"/left",10}, {"/left~right~left~right",15},
+    {"/a?arg=LEFT~right",15}, {"/left~right%31",10}, {"/left//right",10},
+    {"/left/../right",10}, {"/left+right",10}
+  };
+  for (unsigned i=0;i<sizeof cases/sizeof *cases;i++) {
+    gfw_tls_stream s={0};
+    s.http=1;
+    int total=snprintf((char *)bytes,sizeof bytes,"GET %s HTTP/1.1\r\nHost: bad.example\r\n\r\n",cases[i].path);
+    for (int j=0;j<total;j++) {
+      s.result=gfw_host_feed(8,&s,bytes+j,1,host,&len);
+      if (j+1==(int)strlen(cases[i].path)+15) assert(s.line_end==j+1 && !s.result);
+    }
+    assert(s.result==GT_NAME);
+    unsigned count=gfw_uri_match(&d,&s,ip,&names,&work,&stats);
+    assert(count==(unsigned)__builtin_popcount(cases[i].mask) && work.combined.words[0]==cases[i].mask);
+    if (!i) {
+      memcpy(ip+12,addr+4,4);
+      assert(gfw_uri_match(&d,&s,ip,&names,&work,&stats)==2);
+      memcpy(ip+16,addr,4);
+      assert(gfw_uri_match(&d,&s,ip,&names,&work,&stats)==3 && work.combined.words[0]==26);
+      memcpy(ip+12,addr,8);
+      assert(gfw_uri_match(&d,NULL,ip,&names,&work,&stats)==2 && work.combined.words[0]==10);
+    }
+  }
+  assert(stats.skipped==4);
+  // The method is recognized in an earlier read only after the space.
+  // Exercise every possible first split including a split CRLF.
+  const char *methods[]={"GET","HEAD"};
+  for (unsigned m=0;m<2;m++) {
+    unsigned line=snprintf((char *)bytes,sizeof bytes,"%s /left~right HTTP/1.1\r\n",methods[m]);
+    bytes[line]='H';
+    for (unsigned split=0;split<line;split++) {
+      gfw_tls_stream s={0};
+      s.http=1;
+      if (split) assert(!gfw_host_feed(8,&s,bytes,split,host,&len));
+      assert(!s.line_end && !s.uri_wait);
+      assert(!gfw_host_feed(8,&s,bytes+split,line-split,host,&len));
+      assert(s.line_end==line && s.uri_wait==(split>strlen(methods[m])));
+      assert(!gfw_host_feed(8,&s,bytes+line,1,host,&len));
+      assert(s.line_end==line && !s.uri_wait);
+      assert(gfw_uri_match(&d,&s,ip,&names,&work,&stats)==4);
+    }
+  }
+  gfw_uri_free(&d);gfw_dns_index_free(&h);
+}
+
 int main(void)
 {
+  test_uri();
   test_client_hello();
   test_http_host();
   uint8_t b[4097], *p=b+1;

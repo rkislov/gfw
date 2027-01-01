@@ -42,6 +42,28 @@ checked input={n} deny=9691 ips={n-9691} blocked=2 returned={n-9693}
 
 
 class RateTests(unittest.TestCase):
+    def test_uri_companion_and_trace(self):
+        digest = "f"*64
+        text = ("GFW URI indexed=2336 unsupported=47770 checked=28 skipped=0 matched=3 alerts=5 overlap=1\n"
+                f"HTTP receipts pcap={digest} frames=270 flows=4 objects=4 sha256_hits=3 clean=1 host_profile=8 missing=0 unexpected=0\n"
+                f"URI receipts pcap={digest} frames=270 flows=4 combined=1 separate=1 uri_only=1 host_only=1 missing=0 unexpected=0\n")
+        host = dict(active=53269, http=22490, indexed=3163)
+        inv = dict(active=53269, http=22490, hosts=3163, uris=2336, unsupported=47770)
+        run = module["uri_evidence"]
+        with redirect_stdout(io.StringIO()):
+            run(text, host, inv, 28)
+        for field in inv:
+            with self.assertRaises(ValueError):
+                run(text, host, dict(inv, **{field: inv[field]-1}), 28)
+        for key in ["indexed=2336", "checked=28", "alerts=5", "overlap=1", "combined=1",
+                    "separate=1", "host_only=1", "frames=270", digest]:
+            with self.assertRaises(ValueError):
+                run(text.replace(key, key[:-1]+"2", 1), host, inv, 28)
+        with self.assertRaises(ValueError):
+            run(text+text, host, inv, 28)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(report(fixture(), uri=True), 1)
+
     def test_mixed_service_shadow(self):
         controls = f"""GFW L7 host shadow {'e'*64}
 GFW L7 service selectors=21 unmapped=3
@@ -423,6 +445,8 @@ GFW WAL mapped row_bytes=456789123 encode_us=100 sync_us=300
 GFW WAL time freeze_us=500 insert_us=300 verify_us=222
 """
         self.assertEqual(self.result(indexed), 0)
+        self.assertEqual(self.result(indexed.replace("GFW WAL mapped", "missing mapped")), 1)
+        self.assertEqual(self.result(indexed.replace("verify_us=222", "verify_us=0")), 1)
         self.assertEqual(self.result(indexed.replace("hits=4 multiple=2", "hits=2 multiple=0")), 1)
         capture = indexed.replace("ioc=4", "ioc=5").replace("files=1 objects=1", "files=3 objects=4")
         proof = f"pcap={'a'*64} frames=16 flows=4 objects=4 sha256_hits=3 clean=1"

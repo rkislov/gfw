@@ -1,0 +1,190 @@
+#ifndef GFW_NATIVE_URI_H
+#define GFW_NATIVE_URI_H
+#include "gfw_native_tls.h"
+
+// GFU8 augments GFH8. All offsets are into one immutable policy image.
+// One longest anchor per rule feeds the shared GFW multiple-pattern scanner.
+typedef struct {
+  gfw_mp mp;
+  uint8_t *image;
+  uint32_t *offset,*host_ids;
+  gfw_dns_predicate *rules;
+  uint32_t count,unsupported,home,mask;
+} gfw_uri_index;
+typedef struct { uint64_t checked,skipped,matched,alerts,overlap; } gfw_uri_stats;
+typedef struct { gfw_dns_hits candidates,combined; } gfw_uri_work;
+
+static inline void gfw_uri_free(gfw_uri_index *d)
+{
+  gfw_mp_free(&d->mp);
+  free(d->rules);free(d->image);free(d->offset);free(d->host_ids);
+  memset(d,0,sizeof *d);
+}
+
+static inline int gfw_uri_sid_cmp(const void *a,const void *b)
+{
+  uint32_t x=*(const uint32_t *)a,y=*(const uint32_t *)b;
+  return (x>y)-(x<y);
+}
+
+// Check all Host positions, address scope and snapshot size before accepting
+// a pair of indexes. Duplicated SIDs across the two buffers are invalid.
+static inline int
+gfw_uri_build(gfw_uri_index *d,const uint8_t *image,size_t n,const gfw_dns_index *host)
+{
+  if (!d || d->image || !host || !host->rules || host->http_version!=8 ||
+      !image || n<20 || n>(16u<<20) || memcmp(image,"GFU8",4) ||
+      !image[16] || image[16]>32 || image[17] || image[18] || image[19]) return 0;
+  unsigned count=gfw_shadow_u32(image+4),unsupported=gfw_shadow_u32(image+8);
+  unsigned hosts=host->mp.count;
+  if (count<=hosts || count>GFW_MP_MAX_IDS ||
+      (uint64_t)count+unsupported!=(uint64_t)hosts+host->unsupported ||
+      gfw_shadow_u32(image+12)!=host->home || (UINT32_MAX<<(32-image[16]))!=host->mask) return 0;
+  uint32_t *sids=calloc(count,sizeof *sids);
+  d->rules=calloc(count,sizeof *d->rules);
+  d->offset=calloc(count,sizeof *d->offset);
+  d->host_ids=calloc(hosts,sizeof *d->host_ids);
+  d->image=malloc(n);
+  if (!sids || !d->rules || !d->offset || !d->host_ids || !d->image ||
+      !gfw_mp_init(&d->mp,count-hosts)) goto fail;
+  memcpy(d->image,image,n);
+  const uint8_t *p=d->image+20,*end=d->image+n;
+  unsigned k=0;
+  for (unsigned id=0;id<count;id++) {
+    if (end-p<5 || p[0]>2 || !(sids[id]=gfw_shadow_u32(p+1))) goto fail;
+    d->rules[id].sid=sids[id];
+    if (!p[0]) {
+      if (k>=hosts || host->rules[k].sid!=sids[id]) goto fail;
+      d->host_ids[k++]=id;
+      p+=5;
+      continue;
+    }
+    if (end-p<6 || !p[5] || p[5]>8) goto fail;
+    d->offset[id]=p-d->image;
+    const uint8_t *anchor=NULL;
+    unsigned parts=p[5];
+    p+=6;
+    for (unsigned j=0;j<parts;j++) {
+      if (end-p<4 || !p[0] || end-p<4+p[0] || p[1]>1 ||
+          gfw_shadow_u16(p+2)>(j?8193:0)) goto fail;
+      for (unsigned z=0;z<p[0];z++) {
+        unsigned c=p[4+z];
+        if (c<33 || c>126 || c=='|' || c=='%' || c=='+' || c=='#' || c=='\\' || c=='"') goto fail;
+      }
+      if (!anchor || p[0]>anchor[0]) anchor=p;
+      p+=4+p[0];
+    }
+    if (!anchor || !gfw_mp_add(&d->mp,anchor+4,anchor[0],anchor[1],id)) goto fail;
+  }
+  if (k!=hosts || p!=end || !gfw_mp_finish(&d->mp)) goto fail;
+  qsort(sids,count,sizeof *sids,gfw_uri_sid_cmp);
+  for (unsigned j=1;j<count;j++) if (sids[j-1]==sids[j]) goto fail;
+  free(sids);
+  d->count=count;d->unsupported=unsupported;d->home=host->home;d->mask=host->mask;
+  return 1;
+fail:
+  free(sids);gfw_uri_free(d);return 0;
+}
+
+// Only accept origin-form request targets for which the byte sequence
+// already is the normalized URI. Defer ambiguous transformations to libhtp.
+static inline unsigned
+gfw_uri_bytes(const gfw_tls_stream *s,const uint8_t **uri)
+{
+  if (!s->http || s->used>GT_MAX || s->line_end>s->used || s->line_end<16) return 0;
+  const uint8_t *p=s->payload;
+  unsigned at=!memcmp(p,"GET /",5)?4:!memcmp(p,"HEAD /",6)?5:0;
+  unsigned end=s->line_end-11;
+  if (!at || end<=at || (memcmp(p+end," HTTP/1.1\r\n",11) && memcmp(p+end," HTTP/1.0\r\n",11))) return 0;
+  unsigned path=1,seg=at+1;
+  for (unsigned i=at;i<=end;i++) {
+    uint8_t c=p[i];
+    if (c=='%' || c=='+' || c=='\\' || c=='#' || c<32 || c>126) return 0;
+    if (path && i>at && (c==' ' || c=='/' || c=='?')) {
+      if (i==seg && c=='/') return 0;
+      if ((i==seg+1 && p[seg]=='.') ||
+          (i==seg+2 && p[seg]=='.' && p[seg+1]=='.')) return 0;
+      if (c=='?') path=0;
+      seg=i+1;
+    }
+    if (c==' ') { *uri=p+at;return i==end?i-at:0; }
+  }
+  return 0;
+}
+
+// Without a relative modifier, search the full buffer. With non-negative
+// distance and no upper bound, the earliest prior end is sufficient.
+static inline int
+gfw_uri_verify(const uint8_t *r,const uint8_t *uri,unsigned n)
+{
+  unsigned prev=0,count=r[5];
+  const uint8_t *p=r+6;
+  for (unsigned i=0;i<count;i++) {
+    unsigned dist=gfw_shadow_u16(p+2);
+    unsigned start=dist?prev+dist-1:0,len=p[0];
+    if (len>n || start>n-len) return 0;
+    for (;;start++) {
+      if (start>n-len) return 0;
+      if (!p[1]) {
+        if (!memcmp(uri+start,p+4,len)) break;
+      } else {
+        unsigned j=0;
+        while (j<len && gfw_fold(uri[start+j])==gfw_fold(p[4+j])) j++;
+        if (j==len) break;
+      }
+    }
+    prev=start+len;
+    p+=4+len;
+  }
+  return 1;
+}
+
+static inline void gfw_uri_candidate(void *arg,uint32_t id,uint64_t end)
+{
+  (void)end;
+  gfw_dns_record((gfw_dns_hits *)arg,id);
+}
+
+// Supply the slot only on the segment completing the request line. Preserve
+// Host matches even when the URI needs normalization outside this engine.
+static inline unsigned
+gfw_uri_match(const gfw_uri_index *d,const gfw_tls_stream *s,const uint8_t *ip,
+              const gfw_dns_hits *hosts,gfw_uri_work *w,gfw_uri_stats *stats)
+{
+  gfw_dns_hits *out=&w->combined,*c=&w->candidates;
+  memset(out->used,0,sizeof out->used);out->count=0;
+  for (unsigned i=0;i<sizeof hosts->used/sizeof *hosts->used;i++)
+    for (uint64_t a=hosts->used[i];a;a&=a-1) {
+      unsigned word=64*i+__builtin_ctzll(a);
+      for (uint64_t b=hosts->words[word];b;b&=b-1)
+        gfw_dns_record(out,d->host_ids[64*word+__builtin_ctzll(b)]);
+    }
+  if (!s) return out->count;
+  const uint8_t *uri;
+  unsigned n=gfw_uri_bytes(s,&uri);
+  if (!n) { stats->skipped++;return out->count; }
+  stats->checked++;
+  int from_home=(gfw_shadow_u32(ip+12)&d->mask)==d->home;
+  int to_home=(gfw_shadow_u32(ip+16)&d->mask)==d->home;
+  if (from_home==to_home) return out->count;
+  unsigned scope=from_home?2:1;
+  memset(c->used,0,sizeof c->used);c->count=0;
+  gfw_mp_stream st={0};
+  gfw_mp_scan(&d->mp,&st,uri,n,gfw_uri_candidate,c);
+  for (unsigned i=0;i<sizeof c->used/sizeof *c->used;i++)
+    for (uint64_t a=c->used[i];a;a&=a-1) {
+      unsigned word=64*i+__builtin_ctzll(a);
+      for (uint64_t b=c->words[word];b;b&=b-1) {
+        unsigned id=64*word+__builtin_ctzll(b);
+        const uint8_t *r=d->image+d->offset[id];
+        if (r[0]==scope && gfw_uri_verify(r,uri,n)) gfw_dns_record(out,id);
+      }
+    }
+  if (out->count>hosts->count) {
+    stats->matched++;
+    stats->alerts+=out->count-hosts->count;
+    stats->overlap+=!!hosts->count;
+  }
+  return out->count;
+}
+#endif

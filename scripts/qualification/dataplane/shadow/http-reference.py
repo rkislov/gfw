@@ -2,9 +2,12 @@
 The only input is the isolated lab pcap. The reference never opens a NIC.
 """
 import argparse
+import gzip
 import hashlib
 import json
+import itertools
 from pathlib import Path
+import runpy
 import struct
 import subprocess
 import tempfile
@@ -93,16 +96,80 @@ def compare(events, ends):
     return {p: hits[p]-ends[p] for p in sorted(hits)}
 
 
-def run(pcap, program):
+def web_frames(data):
+    """Derive URI and Host boundaries independently of the VPP capture reader."""
+    offset, number = 24, 0
+    seq, streams, expected = {}, {}, {}
+    while offset < len(data):
+        size = struct.unpack_from("<I", data, offset+8)[0]
+        frame = data[offset+16:offset+16+size]
+        offset += size+16
+        number += 1
+        port, dst, start = struct.unpack_from("!HHI", frame, 34)
+        if dst != 8080:
+            continue
+        if frame[47] & 2:
+            seq.setdefault(port, (start+1) & 0xffffffff)
+            streams.setdefault(port, b"")
+        payload = frame[34+4*(frame[46] >> 4):]
+        if not payload:
+            continue
+        pos = (start-seq[port]) & 0xffffffff
+        prior = streams[port]
+        if pos > len(prior) or prior[pos:pos+len(payload)] != payload[:len(prior)-pos]:
+            raise ValueError("ambiguous request capture")
+        current = prior+payload[len(prior)-pos:]
+        streams[port] = current
+        for delimiter, selectors in (
+                (b"\r\n", {8060: (131, 132), 8061: (131, 132)}),
+                (b"\r\n\r\n", {8060: (121, 122), 8061: (121,), 8062: (131,), 8063: (121, 122)})):
+            if delimiter == b"\r\n" and delimiter in current and delimiter not in prior:
+                # The dedicated split at 8062 has no lookahead until the
+                # last request segment. 8061 includes the first header byte.
+                if port in (8061, 8062) and (len(prior) != 13 or
+                        len(current)-current.index(delimiter)-2 != int(port == 8061)):
+                    raise ValueError("unexpected URI lookahead fixture")
+            if delimiter in current and delimiter not in prior:
+                for suffix in selectors.get(port, ()):
+                    expected[port, 4000000000+suffix] = number
+    if len(expected) != 10 or len(set(expected.values())) != 5:
+        raise ValueError("incomplete URI/Host fixture")
+    return expected
+
+
+def compare_web(events, expected, frames):
+    actual, decoded = {}, []
+    for event in events:
+        if event["event_type"] == "stats":
+            decoded.append(event["stats"]["decoder"]["pkts"])
+        if event["event_type"] != "alert" or event["alert"]["signature_id"] == SID:
+            continue
+        key = event["src_port"], event["alert"]["signature_id"]
+        if (key in actual or event["src_ip"] != "192.0.2.2" or event["dest_ip"] != "198.51.100.2"
+                or event["dest_port"] != 8080 or event["alert"]["action"] != "allowed"):
+            raise ValueError("duplicate or misdirected web alert")
+        actual[key] = event["pcap_cnt"]
+    if actual != expected or not decoded or decoded[-1] != frames:
+        raise ValueError(f"HTTP request mismatch {expected=} {actual=} {decoded=}")
+
+
+def run(pcap, program, web=None):
     with pcap.open("rb") as stream:
         payload = stream.read(24 + (16+1514)*2048 + 1)
     frames, ends = terminal_frames(payload)
+    extra = b""
+    if web:
+        controls, snapshot, uri = web
+        ref = runpy.run_path(str(Path(__file__).with_name("uri-reference.py")))
+        rows, skipped = ref["inventory"](uri.read_bytes(), b"GFU8")
+        with controls.open("rb") as first, gzip.open(snapshot, "rb") as other:
+            extra = ref["dns"]["select"](itertools.chain(first, other), rows, skipped, b"http")
     with tempfile.TemporaryDirectory(prefix="gfw-file-") as work:
         base = Path(work)
         dump = base / "lan.pcap"
         dump.write_bytes(payload)
         config = base / "offline.yaml"
-        config.write_text("""%YAML 1.1
+        yaml = """%YAML 1.1
 ---
 outputs:
   - eve-log:
@@ -121,26 +188,47 @@ app-layer:
       libhtp:
         default-config:
           response-body-limit: 1mb
-""")
+"""
+        if web:
+            yaml = (yaml.replace("outputs:", """vars:
+  address-groups:
+    HOME_NET: "[192.0.2.0/24]"
+    HTTP_SERVERS: "$HOME_NET"
+    EXTERNAL_NET: "!$HOME_NET"
+stream:
+  inline: yes
+outputs:""").replace("        - alert", "        - stats\n        - alert"))
+        config.write_text(yaml)
         (base/"hashes.txt").write_text("".join(fixture(p)[1]+"\n" for p in (8060,8061)))
         rules = base/"http.rules"
         rules.write_text('alert http any any -> any any (msg:"GFW HTTP reference"; '
                          'flow:established,to_client; filesha256:hashes.txt; sid:%d; rev:1;)\n' % SID)
+        if web:
+            with rules.open("ab") as out:
+                out.write(extra)
         subprocess.run([program, "-c", config, "-r", dump, "--runmode", "single",
                         "--init-errors-fatal", "-S", rules, "-l", base], cwd=base,
                        timeout=60, check=True)
         with (base/"eve.json").open() as stream:
-            delta = compare((json.loads(row) for row in stream), ends)
+            events = [json.loads(row) for row in stream]
+            if web:
+                compare_web(events, web_frames(payload), frames)
+                events = [e for e in events if e["event_type"] != "alert" or e["alert"]["signature_id"] == SID]
+            delta = compare(events, ends)
         if not all(1 <= ends[p]+shift <= frames for p, shift in delta.items()):
             raise ValueError("alert outside capture")
     print(f"HTTP reference pcap={hashlib.sha256(payload).hexdigest()} frames={frames} "
           "flows=4 objects=4 sha256_hits=3 clean=1")
     print("HTTP alert frame delta " + " ".join(f"{p}={n}" for p, n in delta.items()))
+    if web:
+        print(f"URI reference pcap={hashlib.sha256(payload).hexdigest()} frames={frames} "
+              f"indexed={len(rows)} uri=5 host=5 differences=0")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pcap", type=Path)
     parser.add_argument("--suricata", default="suricata")
+    parser.add_argument("--web", nargs=3, type=Path, metavar=("CONTROLS", "RULES_GZ", "GFU8"))
     args = parser.parse_args()
-    run(args.pcap, args.suricata)
+    run(args.pcap, args.suricata, args.web)

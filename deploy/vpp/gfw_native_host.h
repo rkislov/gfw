@@ -118,6 +118,18 @@ gfw_host_feed(unsigned version,gfw_tls_stream *s,const uint8_t *p,unsigned n,uin
   unsigned at=s->used;
   memcpy(s->payload+at,p,n);
   s->used+=n;
+  // libhtp 8.0.9 emits the URI on the request-line segment, except when
+  // the method plus a space was already seen and this read stops exactly
+  // at CRLF. That split needs a byte of lookahead from the next read.
+  // Only new contiguous payload can advance this state, never an ACK.
+  if (n && s->uri_wait) s->uri_wait=0;
+  else if (!s->line_end) {
+    const uint8_t *lf=memchr(s->payload+at,'\n',n);
+    if (lf) {
+      s->line_end=(unsigned)(lf-s->payload)+1;
+      s->uri_wait=s->line_end==s->used && at>(s->payload[0]=='G'?3u:4u);
+    }
+  }
   // Include delimiters split across multiple TCP segments without rescanning.
   for (unsigned i=at<3?3:at;i<s->used;i++) {
     if (s->payload[i]=='\n' && !memcmp(s->payload+i-3,"\r\n\r\n",4))

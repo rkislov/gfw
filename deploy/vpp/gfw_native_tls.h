@@ -11,9 +11,9 @@
 enum { GT_MORE, GT_OTHER, GT_NAME, GT_NO_NAME, GT_ECH, GT_BAD, GT_LIMIT };
 enum { GT_MAX=8192, GT_RECORDS=32 };
 typedef struct {
-  uint16_t used, remaining,first_size;
+  uint16_t used, remaining,first_size,line_end;
   uint8_t head[5], have, records, result;
-  uint8_t http, extra;
+  uint8_t http, extra,uri_wait;
   uint8_t payload[GT_MAX];
 } gfw_tls_stream;
 #include "gfw_native_host.h"
@@ -119,7 +119,7 @@ gfw_tls_feed(gfw_tls_stream *s,const uint8_t *p,unsigned n,uint8_t name[254],uns
 }
 
 typedef struct {
-  unsigned outcome,http,len,split;
+  unsigned outcome,http,len,split,line_end;
   // Zero means the TCP observer could not certify this packet. Preserve
   // lifecycle metadata for both directions even without new payload.
   unsigned slot_plus_one,created,closed;
@@ -151,7 +151,7 @@ gfw_host_scan_observed(gfw_tls_table *t,const gfw_dns_index *tls,const gfw_dns_i
               const uint8_t *ip,size_t n,unsigned side,uint64_t now,gfw_dns_hits *hits,
               unsigned *is_http,gfw_host_observation *observed)
 {
-  if (observed) { observed->outcome=GT_MORE; observed->slot_plus_one=0; }
+  if (observed) { observed->outcome=GT_MORE; observed->slot_plus_one=0; observed->line_end=0; }
   *is_http=0;
   hits->count=0;
   memset(hits->used,0,sizeof hits->used);
@@ -188,8 +188,10 @@ gfw_host_scan_observed(gfw_tls_table *t,const gfw_dns_index *tls,const gfw_dns_i
   unsigned len=0;
   uint8_t local[254];
   uint8_t *name=observed ? observed->name:local;
+  unsigned prior=s->line_end && !s->uri_wait;
   s->result=s->http ? gfw_host_feed(http->http_version,s,obs.data,obs.size,name,&len):
                       gfw_tls_feed(s,obs.data,obs.size,name,&len);
+  if (observed && !prior && !s->uri_wait) observed->line_end=s->line_end;
   if (s->result) stats->outcomes[s->result]++;
   if (observed && s->result)
     gfw_host_project(observed,s,len,http ? http->http_version:0);

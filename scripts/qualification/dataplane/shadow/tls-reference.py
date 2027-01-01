@@ -28,9 +28,12 @@ def hello(name, split=False):
     return b"".join(struct.pack("!BHH", 22, 769, len(x))+x for x in parts)
 
 
-def fixtures(rows, stream, http=False):
-    stream.write(dns["PCAP"])
-    checks, flows = [], 0
+def fixtures(rows, stream, http=False, prior=None):
+    if prior is None:
+        stream.write(dns["PCAP"])
+        checks, flows = [], 0
+    else:
+        checks, flows = prior
     for sid, spec in rows.items():
         name = dns["positive"](sid, *spec)
         if name.endswith(b"-"):

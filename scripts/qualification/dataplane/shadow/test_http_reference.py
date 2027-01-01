@@ -2,12 +2,14 @@ import runpy
 import struct
 import unittest
 from pathlib import Path
+import io
 
 
 ref = runpy.run_path(str(Path(__file__).with_name("http-reference.py")))
 frames = ref["terminal_frames"]
 compare = ref["compare"]
 ports = range(8060, 8064)
+uri = runpy.run_path(str(Path(__file__).with_name("uri-reference.py")))
 
 
 def frame(port, seq, body=b"", flags=16):
@@ -23,6 +25,43 @@ def frame(port, seq, body=b"", flags=16):
 
 
 class ReferenceTests(unittest.TestCase):
+    def test_uri_reference_requires_each_positive_and_matching_host_order(self):
+        image = struct.pack("!4sII4sI", b"GFU8", 2, 1, bytes((192,0,2,0)), 24 << 24)
+        image += struct.pack("!BIBBBH", 1, 21, 1, 4, 1, 0) + b"test"
+        image += struct.pack("!BI", 0, 19)
+        rows, _ = uri["inventory"](image, b"GFU8")
+        for bad in (image+b"!", image[:20], image[:-1], image[:-1]+bytes([21])):
+            with self.assertRaises((ValueError, struct.error)):
+                uri["inventory"](bad, b"GFU8")
+        with self.assertRaises(ValueError):
+            uri["fixtures"](rows, io.BytesIO(), {20: (b"example", 0, 0)})
+        corpus = uri["fixtures"](rows, io.BytesIO(), {19: (b"example", 0, 0)})
+        checks, flows = corpus
+        self.assertEqual(flows, 20)
+        native = b"".join((str(i)+(f" {sid}" if hit else "")+"\n").encode()
+                          for i,(sid,_,hit) in enumerate(checks,1))
+        events = [dict(event_type="alert", pcap_cnt=i, alert=dict(signature_id=sid, action="allowed"))
+                  for i,(sid,_,hit) in enumerate(checks,1) if hit]
+        events.append(dict(event_type="stats", stats={"decoder": {"pkts": len(checks)}}))
+        result = uri["verify"](rows, corpus, native, events)
+        self.assertEqual((result["host_positive"], result["uri_positive"]), (1,1))
+        with self.assertRaises(ValueError):
+            uri["verify"](rows, corpus, native, events[1:])
+        with self.assertRaises(ValueError):
+            uri["verify"](rows, corpus, native, [dict(events[0],pcap_cnt=1)]+events[1:])
+
+    def test_wrong_uri_packet_is_not_a_match(self):
+        engine = ref["compare_web"]
+        event = dict(event_type="alert", src_port=8061, dest_port=8080, src_ip="192.0.2.2",
+                     dest_ip="198.51.100.2", pcap_cnt=12, alert=dict(signature_id=4000000131, action="allowed"))
+        stats = dict(event_type="stats", stats=dict(decoder=dict(pkts=35)))
+        want = {(8061, 4000000131): 12}
+        engine([event, stats], want, 35)
+        for events in ([event], [stats], [dict(event, pcap_cnt=13), stats],
+                       [dict(event, src_port=8060), stats], [event, event, stats]):
+            with self.assertRaises(ValueError):
+                engine(events, want, 35)
+
     def test_terminal_frame_with_gap_and_duplicate(self):
         data = struct.pack("<IHHIIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1)
         for port in ports:

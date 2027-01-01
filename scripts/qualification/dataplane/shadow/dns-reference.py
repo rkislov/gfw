@@ -175,9 +175,9 @@ app-layer:
 
 
 def run(rules, image, replay, suricata, *, proto="dns", magic=b"GFD1", config=CONFIG,
-        generate=fixtures, verify=compare):
+        generate=fixtures, verify=compare, decode=inventory, companion=None):
     data = image.read_bytes()
-    rows, skipped = inventory(data, magic)
+    rows, skipped = decode(data, magic)
     with gzip.open(rules, "rb") as stream:
         chosen = select(stream, rows, skipped, proto.encode())
     with tempfile.TemporaryDirectory() as tmp:
@@ -188,7 +188,10 @@ def run(rules, image, replay, suricata, *, proto="dns", magic=b"GFD1", config=CO
         (base/f"{proto}.rules").write_bytes(chosen)
         (base/f"{proto}.yaml").write_text(config)
         with pcap.open("rb") as stream:
-            native = subprocess.run([replay.resolve(), image.resolve()], stdin=stream, cwd=base,
+            args = [replay.resolve(), image.resolve()]
+            if companion is not None:
+                args.insert(1, companion.resolve())
+            native = subprocess.run(args, stdin=stream, cwd=base,
                                     stdout=subprocess.PIPE, timeout=60, check=True).stdout
         subprocess.run([suricata, "-c", f"{proto}.yaml", "-S", f"{proto}.rules", "-l", ".",
                         "--init-errors-fatal", "--runmode", "single", "-r", pcap],

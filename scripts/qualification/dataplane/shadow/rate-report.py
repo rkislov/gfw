@@ -540,7 +540,7 @@ def tls_evidence(text, catalogs, profiles=False):
     return frames
 
 
-def host_evidence(text, catalogs, profiles=False):
+def host_evidence(text, catalogs, profiles=False, uri=False):
     names, missing = (11, 1) if profiles else (4, 0)
     extra = 20 if profiles and cached_profiles(text) else 0
     if profiles and mixed_profiles(text):
@@ -552,12 +552,31 @@ def host_evidence(text, catalogs, profiles=False):
         rf"alerts=(\d+) multiple=(\d+) omitted=0 incomplete=0 invalid=0 limited=0 no_name={missing} other=0 extra={extra}$", text))
     inv = catalogs[2]
     want = (2, 3, 1) if version == 7 else (3, 5, 2)
-    if not (inv["active"] == catalogs[0]["active"] == indexed+excluded and inv["indexed"] == indexed
+    if not (inv["active"] == catalogs[0]["active"]+2*uri == indexed+excluded and inv["indexed"] == indexed
             and inv["unsupported"] == excluded and 2 < indexed <= inv["http"] <= inv["active"]
             and (matched, alerts, multiple) == want):
         raise ValueError("расхождение состава или срабатываний HTTP Host")
     print(f"Теневой индекс HTTP Host {indexed}, профиль {version}, срабатываний {alerts}.")
+    if uri:
+        if version != 8:
+            raise ValueError("неверный профиль для HTTP URI")
+        uri_evidence(text, inv, catalogs[3], names+missing)
     return version
+
+
+def uri_evidence(text, host, inv, requests):
+    indexed, excluded = map(int, single(
+        rf"^GFW URI indexed=(\d+) unsupported=(\d+) checked={requests} skipped=0 matched=3 alerts=5 overlap=1$", text))
+    if not (host["active"] == inv["active"] == excluded+indexed+inv["hosts"]
+            and host["http"] == inv["http"] and host["indexed"] == inv["hosts"]
+            and 2 < indexed == inv["uris"] <= inv["http"]-inv["hosts"] and inv["unsupported"] == excluded):
+        raise ValueError("расхождение состава индексов URI и Host")
+    observed = single(r"URI receipts pcap=([0-9a-f]{64}) frames=(\d+) flows=4 combined=1 separate=1 "
+                      r"uri_only=1 host_only=1 missing=0 unexpected=0$", text)
+    if observed != single(r"HTTP receipts pcap=([0-9a-f]{64}) frames=(\d+) flows=4 ", text):
+        raise ValueError("разные захваты HTTP и URI")
+    print(f"Теневой индекс HTTP URI {indexed}, запросов {requests}, срабатываний 5. "
+          "Сверены совместные и раздельные события URI и Host.")
 
 
 def pair_evidence(text, wan, lan, deny, tcp):
@@ -598,6 +617,14 @@ def http_evidence(text, reference, total, queries, host=0):
         return frames
     if single(r"^HTTP reference " + evidence + "$", reference) != (digest, count):
         raise ValueError("эталон проверял другой захват")
+    if "URI receipts " in text or "URI reference " in reference:
+        ref_hash, ref_count, rules = single(
+            r"^URI reference pcap=([0-9a-f]{64}) frames=(\d+) indexed=(\d+) uri=5 host=5 differences=0$", reference)
+        uri_catalog = [json.loads(row) for row in re.findall(r'^\{"active":.*"uris":.*\}$', text, re.M)]
+        if ((ref_hash, ref_count) != (digest, count) or len(uri_catalog) != 1
+                or int(rules) != uri_catalog[0]["hosts"]+uri_catalog[0]["uris"]):
+            raise ValueError("не совпали захваты или индексы HTTP URI")
+        print("Suricata и GFW сопоставили все десять срабатываний URI и Host с одними и теми же кадрами.")
     offsets = single(r"^HTTP alert frame delta 8060=(-?\d+) 8061=(-?\d+) 8063=(-?\d+)$", reference)
     if any(abs(int(v)) >= frames for v in offsets):
         raise ValueError("кадр срабатывания вне захвата")
@@ -703,7 +730,7 @@ def runtime_profile(text, queries, replies):
 
 
 def report(text, hour=False, measurements=False, require_windows=False, source=None, reference=None,
-           profile=False, l7_compare=False, l7_hosts=False, l7_apps=None, l7_cache=False, l7_defaults=False):
+           profile=False, l7_compare=False, l7_hosts=False, l7_apps=None, l7_cache=False, l7_defaults=False, uri=False):
     errors = []
 
     def check(ok, detail):
@@ -808,6 +835,9 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
         n, left, right, passed, deny = map(int, one(r"direct reconciled (\d+) unique VPP IDs, lan=(\d+) wan=(\d+) egress=(\d+) deny=(\d+)"))
         check((n, left, right) == (ch, lan, wan) and passed + deny == n, "не совпали решения VPP")
         native = "GFW engine=native DNS=GFW IPS=GFW NAT=VPP" in text.splitlines()
+        uri = uri or any(marker in text for marker in ('"uris":', 'GFW URI ', 'URI receipts '))
+        check(not uri or (native and 'GFW Host version=8 ' in text and 'HTTP receipts ' in text),
+              "нет подтверждения проверки URI в VPP")
         remote = native and ("Placement external=" in text or "relay_tx=" in text)
         l7_defaults = l7_defaults or default_profiles(text)
         profiles = l7_defaults or l7_cache or cached_profiles(text) or bool(l7_apps) or mixed_profiles(text) or l7_hosts or any(marker in text for marker in (
@@ -880,7 +910,7 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
             check(not tls or captured, "нет парной проверки TLS и HTTP")
             if captured or re.search(r'^(?:GFW (?:MPM|IOC|regex|HTTP) |\{"active":)', text, re.M):
                 catalogs = [json.loads(row) for row in re.findall(r'^\{"active":.*\}$',text,re.M)]
-                if len(catalogs) != 1+tls+host or "dns" not in catalogs[0]:
+                if len(catalogs) != 1+tls+host+uri or "dns" not in catalogs[0]:
                     raise ValueError("нет однозначного состава индекса")
                 counts = catalogs[0]
                 inventory = re.findall(r"^GFW MPM .*", text, re.M)
@@ -905,7 +935,7 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
                 if captured:
                     extra = host_profile_evidence(text, l7_apps, l7_cache, l7_defaults) if profiles else 0
                     frames_tls = tls_evidence(text, catalogs, profiles) if tls else 0
-                    version = host_evidence(text, catalogs, profiles) if host else 0
+                    version = host_evidence(text, catalogs, profiles, uri) if host else 0
                     frames_http = http_evidence(text, reference, n-frames_tls-extra, queries, version)
                     if pair:
                         pair_evidence(text, wan, lan, deny, frames_tls+frames_http+extra)
@@ -956,7 +986,7 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
                           and 0 < stored < z["send_bytes"], "не подтверждено сжатие WAL")
                     print(f"LZ4 применён к {blocks} блокам. На диск передано {stored} байт данных "
                           f"без заголовков, {100*stored/z['send_bytes']:.2f}% от исходного объёма.")
-                if "GFW WAL mapped" in text:
+                if "GFW WAL mapped" in text or "GFW WAL time" in text or uri:
                     size, encode, sync = map(int, one(
                         r"^GFW WAL mapped row_bytes=(\d+) encode_us=(\d+) sync_us=(\d+)$"))
                     freeze, upload, readback = map(int, one(
@@ -974,6 +1004,10 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
                     print(f"{formats[0]} {size} байт. Суммарно по потокам в секундах "
                           f"кодирование {encode/1e6:.3f}, синхронизация {sync/1e6:.3f}, "
                           f"вставка {upload/1e6:.3f}, чтение {readback/1e6:.3f}.")
+                    scale = z["blocks"] * 1000
+                    print(f"Среднее время на блок без ожидания в очереди, мс. "
+                          f"Запись WAL {freeze/scale:.3f}, INSERT {upload/scale:.3f}, "
+                          f"контрольное чтение {readback/scale:.3f}.")
             if buffers or "native VPP buffer" in text or direct:
                 check(len(re.findall(r"^GFW buffer worker ", text, re.M)) == 3 and
                       [x[0] for x in buffers] == ["0","1","2"] and
@@ -1033,6 +1067,7 @@ if __name__ == "__main__":
     parser.add_argument("--l7-apps", choices=["services", "categories"], help="проверить смешанные группы L7 и их порядок")
     parser.add_argument("--l7-cache", action="store_true", help="проверить кэш L7 в обе стороны и смену политики")
     parser.add_argument("--l7-defaults", action="store_true", help="требовать сверку действий без группы, ECH и лимита пакетов")
+    parser.add_argument("--uri", action="store_true", help="требовать сверку решений HTTP URI вместе с Host и журналом")
     parser.add_argument("--l7-hosts", action="store_true", help="требовать сверку групп HTTP Host и TLS SNI с Linux и ClickHouse")
     parser.add_argument("--source", type=Path, help="протокол внешней ВМ с метками тех же прогонов")
     parser.add_argument("--reference", type=Path, help="протокол http-reference.py для того же захвата")
@@ -1041,6 +1076,6 @@ if __name__ == "__main__":
         sys.exit(report(args.log.read_text(), args.hour, args.telemetry, args.windows,
                         args.source.read_text() if args.source else None,
                         args.reference.read_text() if args.reference else None, args.profile, args.l7_compare,
-                        args.l7_hosts, args.l7_apps, args.l7_cache, args.l7_defaults))
+                        args.l7_hosts, args.l7_apps, args.l7_cache, args.l7_defaults, args.uri))
     except (OSError, UnicodeError) as exc:
         sys.exit(str(exc))

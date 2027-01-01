@@ -34,7 +34,7 @@ type webStream struct {
 	first            uint32
 	payload, seen    [70 << 10]byte
 	high, contiguous int
-	final            string
+	final, lineEnd   string
 }
 
 // Parse only the private LAN Ethernet capture written by direct.py. Rebuild
@@ -140,6 +140,9 @@ func tcpReceipts(pcap []byte, tls bool) (map[string]int, int, error) {
 		}
 		if s.contiguous > old {
 			s.final = key
+			if hostTest && outbound && s.lineEnd == "" && bytes.Contains(s.payload[:s.contiguous], []byte("\r\n")) {
+				s.lineEnd = key
+			}
 		}
 	}
 	for i := range streams {
@@ -161,12 +164,27 @@ func tcpReceipts(pcap []byte, tls bool) (map[string]int, int, error) {
 			req, err := http.ReadRequest(input)
 			expected := []string{"WEB.audit.EXAMPLE", "api.web.audit.example:8080",
 				"notweb.audit.example", "WEB.audit.EXAMPLE:8080"}
-			if err != nil || req.Method != "GET" || req.RequestURI != "/audit" ||
+			target := "/audit"
+			uri := os.Getenv("GFW_LAB_URI") == "1"
+			if uri {
+				target = "/GFW-portal?mode=" + []string{"left~right", "left~right", "leftright", "right~left"}[i-4]
+			}
+			if err != nil || req.Method != "GET" || req.RequestURI != target ||
 				req.Host != expected[i-4] || req.ContentLength != 0 || input.Buffered() > 0 ||
 				!bytes.HasSuffix(s.payload[:s.high], []byte("\r\n\r\n")) {
 				return nil, 0, fmt.Errorf("unexpected HTTP request for port %d", client+i-4)
 			}
-			if i < 6 || (i == 7 && profile == "8") {
+			if uri && (s.lineEnd == "" || (s.lineEnd == s.final) != (i == 4)) {
+				return nil, 0, fmt.Errorf("wrong URI segment at port %d", client+i-4)
+			}
+			if uri && i == 6 {
+				// This split ends exactly after CRLF with the method already
+				// recognized. The next payload releases the URI event.
+				markFinal(ledger, s.final, "3")
+			} else if uri && i < 6 {
+				markFinal(ledger, s.lineEnd, "3")
+			}
+			if (i == 4 && !uri) || i == 5 || (i == 7 && profile == "8") {
 				markFinal(ledger, s.final, "2")
 			}
 			continue
@@ -235,7 +253,7 @@ func verifyTCP(t *testing.T, ctx context.Context, d traffic.Destination, run str
 		t.Fatal(err)
 	}
 	rows := directQuery(t, ctx, d, fmt.Sprintf(`WITH splitByChar('|',flow_id) AS f
- SELECT sport,dport,f[7],multiIf(f[3]='%s',1,f[3]='GFW-HTTP',2,0)
+ SELECT sport,dport,f[7],multiIf(f[3]='%s',1,f[3]='GFW-HTTP' AND startsWith(f[5],'SID 4000000131'),3,f[3]='GFW-HTTP',2,0)
  FROM gfw_traffic_v1 WHERE kind='vpp' AND startsWith(event_id,'%s-v-') AND proto=6 AND (sport=%d OR dport=%d) FORMAT TabSeparated`, label, run, server, server))
 	defer rows.Close()
 	lines := bufio.NewScanner(rows)
@@ -256,4 +274,7 @@ func verifyTCP(t *testing.T, ctx context.Context, d traffic.Destination, run str
 		return
 	}
 	t.Logf("HTTP receipts pcap=%x frames=%d flows=4 objects=4 sha256_hits=3 clean=1 host_profile=%s missing=0 unexpected=0", sha256.Sum256(pcap), count, os.Getenv("GFW_LAB_HOST"))
+	if os.Getenv("GFW_LAB_URI") == "1" {
+		t.Logf("URI receipts pcap=%x frames=%d flows=4 combined=1 separate=1 uri_only=1 host_only=1 missing=0 unexpected=0", sha256.Sum256(pcap), count)
+	}
 }

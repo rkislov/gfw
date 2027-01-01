@@ -53,6 +53,8 @@ index=${GFW_LAB_INDEX:-0}
 capture=${GFW_LAB_HTTP_CAPTURE:-0}
 tls=${GFW_LAB_TLS:-0}
 host_index=${GFW_LAB_HOST:-0}
+uri_index=${GFW_LAB_URI:-0}
+[[ $uri_index == 0 || ( $uri_index == 1 && $host_index == 8 ) ]]
 pair=${GFW_LAB_PAIR:-0}
 compare=${GFW_LAB_L7_COMPARE:-0}
 profiles=${GFW_LAB_L7_HOSTS:-0}
@@ -110,6 +112,7 @@ else
  extra=(suricata memif.so ring.so memif.yaml all.rules.gz)
  engine_args=(-e ET_OPEN=1 -v "$stage/suricata:/usr/bin/suricata:ro")
 fi
+if [[ $uri_index == 1 ]];then extra+=(web-controls.rules);fi
 for f in audit.test gfw_audit_plugin.so vpp-memif.sh rate.c direct.py "${extra[@]}";do
  [[ -s "$stage/$f" ]] || { echo "Missing $stage/$f" >&2;exit 1; }
 done
@@ -180,7 +183,7 @@ if [[ ${GFW_LAB_REMOTE:-0} == 1 ]];then lab_name=(--name gfw-hp25);fi
 if [[ $capture == 1 ]];then
  pcap=$(mktemp "$stage/http.XXXXXXXX.pcap")
  echo "GFW HTTP evidence=${pcap##*/}"
- engine_args+=(-e GFW_LAB_HTTP_CAPTURE=1 -e GFW_LAB_HOST="$host_index" -v "$pcap:/tmp/gfw-http.pcap:rw")
+ engine_args+=(-e GFW_LAB_HTTP_CAPTURE=1 -e GFW_LAB_HOST="$host_index" -e GFW_LAB_URI="$uri_index" -v "$pcap:/tmp/gfw-http.pcap:rw")
 fi
 memlock=$((1024*1024*1024))
 if [[ ${GFW_LAB_BURST:-0} == 1 ]];then
