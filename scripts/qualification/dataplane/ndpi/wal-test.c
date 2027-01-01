@@ -340,6 +340,36 @@ static void mode_file(const char *path,const char *value) {
   assert(fd>=0 && write(fd,value,n)==(ssize_t)n && !close(fd));
 }
 
+static void latency_fixture(void) {
+  gw_latency both[2]={0};
+  u64 t=8000000000ull, a[100];
+  for (int i=0;i<100;i++) a[i]=t-i*1000000ull;
+  gw_latency_add(both,a,40,t);
+  gw_latency_add(both+1,a+40,60,t);
+  gw_percentiles p=gw_latency_read(both,2);
+  assert(p.rows==100 && !p.invalid && !p.tail && p.p50==49 && p.p95==94 &&
+         p.p99==98 && p.maximum_us==99000);
+  u64 late[]={0,t+1,t-4096000000ull,t-5000000000ull};
+  gw_latency_add(both,late,4,t);
+  p=gw_latency_read(both,2);
+  assert(p.rows==102 && p.invalid==2 && p.tail==2 && p.p99==4096 && p.maximum_us==5000000);
+  assert(!gw_wait_ms(0,t,1,100,0,0) && !gw_wait_ms(t+1,t,1,100,0,0));
+  assert(!gw_wait_ms(t,t,1,1,0,0) && !gw_wait_ms(t,t,16384,65536,0,0));
+  assert(gw_wait_ms(t,t,16384,65536,1,0)==2 && !gw_wait_ms(t,t,32768,65536,1,0));
+  assert(gw_wait_ms(t,t+95000000,10,65536,0,0)==1 && !gw_wait_ms(t,t+96000000,10,65536,0,0));
+  assert(gw_wait_ms(t,t+159000000,10,65536,1,0)==1 && !gw_wait_ms(t,t+160000000,10,65536,1,0));
+  assert(gw_wait_ms(t,t+127000000,18000,65536,0,1)==1);
+  assert(!gw_wait_ms(t,t+128000000,18000,65536,0,1));
+  assert(!gw_wait_ms(t,t,24576,65536,0,1) && gw_wait_ms(t,t,24576,65536,1,1));
+  unsigned remaining=0;
+  assert(!gw_pressure(0,0,1,&remaining) && !gw_pressure(1,0,1,&remaining));
+  assert(gw_pressure(2,0,1,&remaining) && remaining==7);
+  for (int i=0;i<7;i++) assert(gw_pressure(3,2,3,&remaining));
+  assert(!gw_pressure(3,2,3,&remaining));
+  assert(gw_pressure(3,4,1,&remaining) && remaining==7);
+  puts("WAL latency bins, invalid stamps, two writers, deadlines and ring boundary verified");
+}
+
 // Exercise the real disk thread and both uploaders. While block one is
 // stalled, continue to publish two directions into the bounded RAM ring.
 static void slow_sync(const u8 *rows,u64 at) {
@@ -347,15 +377,26 @@ static void slow_sync(const u8 *rows,u64 at) {
   assert(!close(gw.dir) && !mkdir("/run/gfw-fast",0700));
   mode_file("/run/gfw-fast/native-format","");
   mode_file("/run/gfw-fast/pack-wal","");
-  mode_file("/run/gfw-fast/group-wal","");
+  int bounded=getenv("GFW_TEST_BOUNDED")!=NULL;
+  if (bounded) {
+    if (!strcmp(getenv("GFW_TEST_BOUNDED"),"adaptive"))
+      mode_file("/run/gfw-fast/adaptive-wal","");
+    mode_file("/run/gfw-fast/bounded-wal","");
+    assert(!gw_start(2,524288,0));
+    mode_file("/run/gfw-fast/measure-wal","");
+  } else mode_file("/run/gfw-fast/group-wal","");
   mode_file("/run/gfw-fast/wal-run","11111111111111111111111111111111");
-  assert(gw_start(2,524288,0) && gw.native_format && gw.pack && gw.grouping);
+  assert(gw_start(2,524288,0) && gw.native_format && gw.pack && (gw.grouping==!bounded));
+  assert((gw.clock!=NULL)==bounded && gw.bounded==bounded);
+  assert(gw.adaptive==(bounded && !strcmp(getenv("GFW_TEST_BOUNDED"),"adaptive")));
   gfw_async_lane *q=gw.lane;
   assert(TOTAL<=q->capacity);
   GFW_WRITE(delay_enabled,1);
   u64 start=0;
   for (unsigned end=FIRST;end<=TOTAL;end+=CHUNK) {
+    u64 tick=gw_time_ns();
     for (unsigned i=GFW_READ(q->head);i<end;i++) {
+      if (gw.clock) gw.clock->stamp[i]=tick;
       memcpy(q->data+256*i,rows+256*(i%2),256);
       gw.at[i]=at+i/175;
     }
@@ -375,6 +416,13 @@ static void slow_sync(const u8 *rows,u64 at) {
   GFW_WRITE(q->stopping,1);
   assert(!pthread_join(q->sender,NULL));
   for (unsigned i=0;i<2;i++) assert(!pthread_join(gw.http[i],NULL));
+  if (bounded) {
+    gw_percentiles wal=gw_latency_read(&gw.clock->durable,1), ch=gw_latency_read(gw.clock->confirmed,2);
+    assert(wal.rows==TOTAL && ch.rows==TOTAL && !wal.invalid && !ch.invalid);
+    assert(wal.maximum_us>=(resume-start)/1000 && ch.maximum_us>=wal.maximum_us &&
+           ch.p50>=wal.p50 && ch.p95>=wal.p95 && ch.p99>=wal.p99);
+    printf("WAL latency durable_p99_ms=%u confirmed_p99_ms=%u rows=%u\n",wal.p99,ch.p99,TOTAL);
+  }
   assert(!gw.scratch && gw.allocated_bytes<GW_ROW_LIMIT*TOTAL/4);
   assert(q->head==TOTAL && q->tail==TOTAL && q->acked==TOTAL && gw.inserted==TOTAL);
   assert(gw.written==3 && q->batches==3 && gw.packed==3 &&
@@ -412,6 +460,7 @@ int main(void) {
   rows[8]=192; rows[11]=2; rows[24]=198; rows[27]=1;
   memcpy(rows+48,"test",4);
   memcpy(rows+256,rows,256); rows[257]=1; rows[262]=2;
+  latency_fixture();
   stage_receipts();
   gw_stamp_stages(rows,217,0,0,1,0);
   gw_stamp_stages(rows+256,218,0,0,0,2);

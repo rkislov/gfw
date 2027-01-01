@@ -125,6 +125,36 @@ sender_exit 0 relay_exit 0
                     source_evidence(sender.replace(old, new), {"00000abc": trial})
 
 
+class DeliveryTests(unittest.TestCase):
+    def test_histograms(self):
+        verify = module["delivery_evidence"]
+        self.assertIsNone(verify("", 100))
+        sample = ("GFW requested delivery bounded\n"
+                  "GFW delivery mode=bounded target=16384 budget_ms=96 backoffs=3 wait_us=2222\n"
+                  "GFW latency stage=durable rows=100 invalid=0 p50_ms=50 p95_ms=88 p99_ms=92 max_us=99000 ge4096=0\n"
+                  "GFW latency stage=confirmed rows=100 invalid=0 p50_ms=81 p95_ms=117 p99_ms=133 max_us=154001 ge4096=0\n")
+        result = verify(sample, 100, "bounded")
+        self.assertEqual(result["durable"], (50, 88, 92, 99000, 0))
+        self.assertEqual(result["confirmed"], (81, 117, 133, 154001, 0))
+        control = sample.replace("bounded", "measure").replace("16384", "32768").replace("96 ", "160 ")
+        control = control.replace("backoffs=3 wait_us=2222", "backoffs=0 wait_us=0")
+        self.assertEqual(verify(control, 100, "measure"), result)
+        adaptive = sample.replace("bounded", "adaptive").replace("16384", "24576").replace("96 ", "128 ")
+        self.assertEqual(verify(adaptive, 100, "adaptive"), result)
+        with self.assertRaises(ValueError):
+            verify(adaptive.replace("24576","16384"), 100, "adaptive")
+        slow = sample.replace("133 max_us=154001 ge4096=0", "4096 max_us=6000000 ge4096=2")
+        self.assertEqual(verify(slow, 100)["confirmed"][2], 4096)
+        for bad in ("", sample+sample, control, slow.replace("ge4096=2","ge4096=1"),
+                    sample.replace("durable", "confirmed"), sample.replace("96 ", "95 "),
+                    sample.replace("invalid=0", "invalid=1"), sample.replace("rows=100", "rows=99", 1),
+                    sample.replace("81 ", "42 "), sample.replace("117 ", "140 "),
+                    sample.replace("154001", "127000"), sample.replace("ge4096=0", "ge4096=1"),
+                    sample.replace("requested delivery bounded", "requested delivery measure")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                verify(bad, 100, "bounded")
+
+
 class StallTests(unittest.TestCase):
     log = """GFW WAL test-stall tag=d2d3e197 hold_us=500079 tail=139070 written=29 head_before=179345 head_after=267788 ack_before=139070 ack_after=139070 wan=43933 lan=44510 bad=0 advanced=0 sync_error=0
     native_wal_linux_test.go:143: direct hold tag=d2d3e197 first=179346 last=267788 unique=88443 wan=43933 lan=44510 mismatches=0

@@ -279,6 +279,19 @@ show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
     if (gw.grouping)
       vlib_cli_output(vm,"GFW WAL grouping target=32768 extend_min=8192 extended=%llu wait_us=%llu",
         (unsigned long long)GFW_READ(gw.extended_groups),(unsigned long long)(GFW_READ(gw.group_wait_ns)/1000));
+    if (gw.clock) {
+      vlib_cli_output(vm,"GFW delivery mode=%s target=%u budget_ms=%u backoffs=%llu wait_us=%llu",
+         gw.adaptive?"adaptive":(gw.bounded?"bounded":"measure"),
+         gw.adaptive?GW_MID_ROWS:(gw.bounded?GW_SHORT_ROWS:32768u),
+         gw.adaptive?GW_MID_MS:(gw.bounded?GW_SHORT_MS:160u),
+         (unsigned long long)GFW_READ(gw.backoffs),(unsigned long long)(GFW_READ(gw.group_wait_ns)/1000));
+      for (unsigned j=0;j<2;j++) {
+        gw_percentiles p=j ? gw_latency_read(gw.clock->confirmed,2) : gw_latency_read(&gw.clock->durable,1);
+        vlib_cli_output(vm,"GFW latency stage=%s rows=%llu invalid=%llu p50_ms=%u p95_ms=%u p99_ms=%u max_us=%llu ge4096=%llu",
+          j?"confirmed":"durable",(unsigned long long)p.rows,(unsigned long long)p.invalid,
+          p.p50,p.p95,p.p99,(unsigned long long)p.maximum_us,(unsigned long long)p.tail);
+      }
+    }
     vlib_cli_output(vm,"GFW WAL time freeze_us=%llu insert_us=%llu verify_us=%llu",
        (unsigned long long)(GFW_READ(gw.freeze_ns)/1000),
        (unsigned long long)(GFW_READ(gw.insert_ns)/1000),
@@ -1347,7 +1360,12 @@ invalid:
       n=0;
     } else {
       u64 ms=(u64)stamp.tv_sec*1000+stamp.tv_nsec/1000000;
-      for (int j=0;j<n;j++) gw.at[(start+j)&(lane->capacity-1)]=ms;
+      u64 tick=gw.clock ? gw_time_ns():0;
+      for (int j=0;j<n;j++) {
+        u32 slot=(start+j)&(lane->capacity-1);
+        gw.at[slot]=ms;
+        if (gw.clock) gw.clock->stamp[slot]=tick;
+      }
     }
   } else {
     __atomic_fetch_add(&lane->lost,n,__ATOMIC_RELAXED);

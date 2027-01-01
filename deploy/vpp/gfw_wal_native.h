@@ -35,8 +35,99 @@ typedef struct {
   char run[33];
   u8 digest[32];
 } gw_header;
+// Latency is measured from publication in the RAM ring. Use monotonic
+// timestamps, independently of the real-time event timestamp. Only the
+// optional laboratory measurement modes allocate the extra arrays.
+enum { GW_LAT_MAX=4096, GW_SHORT_ROWS=16384, GW_SHORT_MS=96, GW_MID_ROWS=24576, GW_MID_MS=128 };
+typedef struct {
+  u64 bins[GW_LAT_MAX+1], maximum_us, invalid;
+} gw_latency;
+typedef struct {
+  gw_latency durable, confirmed[2];
+  u64 segment[GW_FILES][GW_MAX_ROWS];
+  u64 stamp[];
+} gw_clock;
+typedef struct {
+  u64 rows, invalid, tail, maximum_us;
+  unsigned p50,p95,p99;
+} gw_percentiles;
+
+// Each distribution has one writer. Aggregate consecutive equal bins
+// before publishing, so monitoring does not need a lock or a paused VPP.
+static void
+gw_latency_add(gw_latency *lat,const u64 *at,unsigned n,u64 now)
+{
+  u64 peak=0;
+  unsigned invalid=0,count=0,last=0;
+  for (unsigned i=0;i<n;i++) {
+    if (!at[i] || at[i]>now) { invalid++;continue; }
+    u64 ns=now-at[i];
+    if (ns>peak) peak=ns;
+    unsigned bin=clib_min(ns/1000000ull,GW_LAT_MAX);
+    if (count && bin!=last) {
+      __atomic_fetch_add(lat->bins+last,count,__ATOMIC_RELAXED);
+      count=0;
+    }
+    last=bin;
+    count++;
+  }
+  if (count) __atomic_fetch_add(lat->bins+last,count,__ATOMIC_RELAXED);
+  if (invalid) __atomic_fetch_add(&lat->invalid,invalid,__ATOMIC_RELAXED);
+  if (peak/1000>GFW_READ(lat->maximum_us)) GFW_WRITE(lat->maximum_us,peak/1000);
+}
+
+// Called after the writers have drained for a qualification result.
+// Millisecond bins are lower bounds. The last bin includes the long tail.
+static gw_percentiles
+gw_latency_read(const gw_latency *lat,unsigned writers)
+{
+  gw_percentiles out={0};
+  for (unsigned j=0;j<writers;j++) {
+    for (unsigned i=0;i<=GW_LAT_MAX;i++) out.rows+=GFW_READ(lat[j].bins[i]);
+    out.invalid+=GFW_READ(lat[j].invalid);
+    out.tail+=GFW_READ(lat[j].bins[GW_LAT_MAX]);
+    u64 peak=GFW_READ(lat[j].maximum_us);
+    if (peak>out.maximum_us) out.maximum_us=peak;
+  }
+  u64 seen=0;
+  for (unsigned i=0;i<=GW_LAT_MAX && seen<out.rows;i++) {
+    if (seen*100<out.rows*50) out.p50=i;
+    if (seen*100<out.rows*95) out.p95=i;
+    if (seen*100<out.rows*99) out.p99=i;
+    for (unsigned j=0;j<writers;j++) seen+=GFW_READ(lat[j].bins[i]);
+  }
+  return out;
+}
+
+static inline unsigned
+gw_pressure(u64 idx,u64 even,u64 odd,unsigned *cooldown)
+{
+  // Stream 0 owns even segments and stream 1 owns odd segments. If
+  // either stream still owes the penultimate segment, increase the batch
+  // size now. Keep it for another seven segments to avoid oscillation.
+  if (idx>even+1 || idx>odd+1) *cooldown=8;
+  if (!*cooldown) return 0;
+  --*cooldown;
+  return 1;
+}
+
+static inline unsigned
+gw_wait_ms(u64 first,u64 now,u64 avail,unsigned limit,int pressure,int adaptive)
+{
+  // Charge time spent waiting for a previous segment to the oldest
+  // pending row. Do not start a new timeout on each visit or retry.
+  unsigned goal=pressure ? 32768u:(adaptive ? GW_MID_ROWS:GW_SHORT_ROWS);
+  if (!first || now<first || avail>=clib_min(limit,goal)) return 0;
+  u64 age=(now-first)/1000000ull, budget=pressure ? 160u:(adaptive ? GW_MID_MS:GW_SHORT_MS);
+  if (age>=budget) return 0;
+  return clib_min(budget-age,2u);
+}
+
 typedef struct {
   gfw_async_lane *lane;
+  gw_clock *clock;
+  unsigned bounded,adaptive;
+  u64 backoffs;
   int dir;
   unsigned native_format,grouping,pack;
   u64 packed,stored_bytes,allocated_bytes,grows,sync_retries;
@@ -704,6 +795,9 @@ gw_upload (void *arg)
       continue;
     }
     retry=0;
+    // The disk thread cannot recycle this slot before next[stream] advances.
+    if (gw.clock) gw_latency_add(gw.clock->confirmed+stream,
+                                 gw.clock->segment[idx%GW_FILES],n,gw_time_ns());
     __atomic_fetch_add(&q->acked,n,__ATOMIC_RELEASE);
     GFW_WRITE(gw.next[stream],idx+2);
   }
@@ -727,6 +821,7 @@ gw_disk (void *arg)
 {
   gfw_async_lane *q=arg;
   gw_pin(6);
+  unsigned cooldown=0;
   prctl(PR_SET_NAME,"gfw-wal",0L,0L,0L);
   if (gw.pack) {
     // Reuse already faulted anonymous pages across batches. Do not retain
@@ -743,7 +838,21 @@ gw_disk (void *arg)
     unsigned off=tail&(q->capacity-1);
     unsigned limit=clib_min(GW_MAX_ROWS,q->capacity-off);
     unsigned target=clib_min(limit,32768u);
-    if (gw.grouping && avail<target) {
+    if (gw.bounded) {
+      u64 begin=gw_time_ns(), first=gw.clock->stamp[off];
+      // Never wait once a boundary is reached or the oldest row is due.
+      u64 even=GFW_READ(gw.next[0]), odd=GFW_READ(gw.next[1]);
+      int pressure=gw.adaptive ? gw_pressure(idx,even,odd,&cooldown) :
+                   (idx>even+2 && idx>odd+2);
+      if (pressure) __atomic_fetch_add(&gw.backoffs,1,__ATOMIC_RELAXED);
+      for (unsigned j=0;j<80 && !GFW_READ(q->stopping);j++) {
+        unsigned delay=gw_wait_ms(first,gw_time_ns(),avail,limit,pressure,gw.adaptive);
+        if (!delay) break;
+        gw_sleep(delay);
+        avail=GFW_READ(q->head)-tail;
+      }
+      __atomic_fetch_add(&gw.group_wait_ns,gw_time_ns()-begin,__ATOMIC_RELAXED);
+    } else if (gw.grouping && avail<target) {
       u64 begin=gw_time_ns(),last=avail;
       int growing=0,extended=0;
       for (unsigned j=0;j<64;j++) {
@@ -771,7 +880,15 @@ gw_disk (void *arg)
       gw_sleep(100);
       continue;
     }
-    __atomic_fetch_add(&gw.freeze_ns,gw_time_ns()-start,__ATOMIC_RELAXED);
+    u64 durable=gw_time_ns();
+    __atomic_fetch_add(&gw.freeze_ns,durable-start,__ATOMIC_RELAXED);
+    if (gw.clock) {
+      // Copy timestamps before releasing the ring. A slow or retrying HTTP
+      // lane must not read the stamps of the next generation of packets.
+      u64 *saved=gw.clock->segment[idx%GW_FILES];
+      clib_memcpy(saved,gw.clock->stamp+off,n*sizeof(*saved));
+      gw_latency_add(&gw.clock->durable,saved,n,durable);
+    }
     GFW_WRITE(q->tail,tail+n);
     GFW_WRITE(q->batches,idx+1);
     GFW_WRITE(gw.written,idx+1);
@@ -837,6 +954,12 @@ gw_start (unsigned workers,unsigned capacity,int huge)
   gw.pack=gw.native_format && !access("/run/gfw-fast/pack-wal",F_OK);
   if (!gw_codec() && gw.pack) return 0;
   gw.grouping=gw.native_format && capacity==524288 && !access("/run/gfw-fast/group-wal",F_OK);
+  gw.bounded=!access("/run/gfw-fast/bounded-wal",F_OK);
+  gw.adaptive=!access("/run/gfw-fast/adaptive-wal",F_OK);
+  if (gw.adaptive && !gw.bounded) return 0;
+  int measure=!access("/run/gfw-fast/measure-wal",F_OK);
+  if ((gw.bounded && !measure) || (measure && (!gw.native_format || gw.grouping || capacity!=524288)))
+    return 0;
   int run=open("/run/gfw-fast/wal-run",O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
   if (run<0) return 0;
   ssize_t n=read(run,gw.run,33);
@@ -869,6 +992,10 @@ gw_start (unsigned workers,unsigned capacity,int huge)
   gw.lane=async_lanes[2];
   if (!huge) gw.at=calloc(capacity,sizeof *gw.at);
   if (!gw.at) goto fail;
+  if (measure) {
+    gw.clock=calloc(1,sizeof(gw_clock)+capacity*sizeof(u64));
+    if (!gw.clock) { if (!huge) free(gw.at); goto fail; }
+  }
   gw.next[1]=1;
   unsigned active=0;
   while (active<2 && !pthread_create(&gw.http[active],NULL,gw_upload,(void *)(uintptr_t)active))
@@ -876,6 +1003,7 @@ gw_start (unsigned workers,unsigned capacity,int huge)
   if (active!=2 || pthread_create(&gw.lane->sender,NULL,gw_disk,gw.lane)) {
     GFW_WRITE(gw.lane->stopping,1);
     while (active) pthread_join(gw.http[--active],NULL);
+    free(gw.clock);gw.clock=NULL;
     if (!huge) free(gw.at);
     goto fail;
   }

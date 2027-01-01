@@ -51,6 +51,9 @@ pack=${GFW_LAB_PACK_WAL:-0}
 [[ $pack == 0 || ( $pack == 1 && $columns == 1 && ( ${GFW_LAB_REMOTE:-0} == 0 || ${GFW_LAB_PAIR:-0} == 1 ) ) ]]
 grouping=${GFW_LAB_GROUP_WAL:-0}
 [[ $grouping == 0 || ( $grouping == 1 && $columns == 1 && ${GFW_LAB_BURST:-0} == 1 && ${GFW_LAB_REMOTE:-0} == 1 ) ]]
+delivery=${GFW_LAB_DELIVERY:-off}
+[[ $delivery == off || ( $delivery =~ ^(measure|bounded|adaptive)$ && $columns == 1 && $grouping == 0 &&
+   ${GFW_LAB_BURST:-0} == 1 && ${GFW_LAB_REMOTE:-0} == 1 ) ]]
 elastic=${GFW_LAB_RELAY_SPREAD:-0}
 [[ $elastic == 0 || ( $native == 1 && ${GFW_LAB_REMOTE:-0} == 1 &&
    ( $elastic == 1 || ( $elastic == irq6 && $spread == 1 ) ) ) ]]
@@ -222,7 +225,7 @@ timeout "$timeout_seconds" podman run --rm --pull=never "${lab_name[@]}" --cidfi
  -e GFW_TEST_NATIVE_PORT=9000 -e GFW_LAB_QUEUE_MODE="${GFW_LAB_QUEUE_MODE:-economy}" -e GFW_RATE_FLOWS=64 \
  -e GFW_LAB_SHARE="${GFW_LAB_SHARE:-0}" -e GFW_LAB_UDP_GSO="$gso" -e GFW_LAB_RELAY_SPREAD="$elastic" \
  -e GFW_IPS_QUEUES=2 -e GFW_LAB_INDEX="$index" -e GFW_LAB_TLS="$tls" -e GFW_RATE_MAPS=1 "${engine_args[@]}" \
- -e GFW_LAB_XSK_QUEUES="$xsk" -e GFW_LAB_TX_WORKER="$tx_worker" -e GFW_LAB_TX_RING="$tx_ring" -e GFW_LAB_WAL_SPREAD="$spread" -e GFW_LAB_NATIVE_WAL="$columns" -e GFW_LAB_GROUP_WAL="$grouping" -e GFW_LAB_PACK_WAL="$pack" \
+ -e GFW_LAB_XSK_QUEUES="$xsk" -e GFW_LAB_TX_WORKER="$tx_worker" -e GFW_LAB_TX_RING="$tx_ring" -e GFW_LAB_WAL_SPREAD="$spread" -e GFW_LAB_NATIVE_WAL="$columns" -e GFW_LAB_DELIVERY="$delivery" -e GFW_LAB_GROUP_WAL="$grouping" -e GFW_LAB_PACK_WAL="$pack" \
  -e GFW_LAB_BURST="${GFW_LAB_BURST:-0}" -e GFW_LAB_TX_CPU="${GFW_LAB_TX_CPU:-2}" \
  -e GFW_LAB_IDENTITY="${GFW_LAB_IDENTITY:-0}" -e GFW_LAB_REMOTE="${GFW_LAB_REMOTE:-0}" -e GFW_LAB_SHADOW="${GFW_LAB_SHADOW:-0}" \
  -e GFW_LAB_ACL_EXTRA="$acl_extra" -e RATES="$rates" -v "$stage:/lab:ro" --entrypoint /bin/bash \
@@ -233,6 +236,11 @@ if [[ $(sql 'EXISTS TABLE gfw_traffic_v1') == 1 ]]; then
 fi
 if [[ $native == 1 ]];then
  sql 'SYSTEM FLUSH LOGS'
+ if [[ $delivery != off && $(sql "EXISTS TABLE system.part_log") == 1 ]];then
+   sql "SELECT 'ClickHouse parts',toString(event_type),count(),sum(rows),sum(duration_ms),max(duration_ms)
+     FROM system.part_log WHERE database='default' AND table='gfw_traffic_v1'
+     AND event_type IN ('NewPart','MergeParts') GROUP BY event_type ORDER BY event_type"
+ fi
  sql "SELECT 'ClickHouse query', multiIf(query_kind='Insert','insert',position(query,'vpp_ids')!=0,'sparse',position(query,'startsWith(event_id,')!=0,'range','other') stage,
  count(), sum(read_rows),sum(written_rows),sum(query_duration_ms),max(query_duration_ms)
  FROM system.query_log WHERE type='QueryFinish' AND is_initial_query AND position(query,'gfw_traffic_v1')!=0 GROUP BY stage ORDER BY stage"

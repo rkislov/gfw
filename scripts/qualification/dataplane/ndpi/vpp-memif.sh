@@ -101,6 +101,14 @@ if [[ $native == 1 && ${GFW_LAB_WAL:-collector} == sendfile ]];then
      touch /run/gfw-fast/pack-wal
      echo 'GFW requested WAL LZ4'
    fi
+   if [[ ${GFW_LAB_DELIVERY:-off} != off ]];then
+     [[ $GFW_LAB_DELIVERY =~ ^(measure|bounded|adaptive)$ && ${GFW_LAB_GROUP_WAL:-0} == 0 &&
+        ${GFW_LAB_BURST:-0} == 1 && ${GFW_LAB_REMOTE:-0} == 1 ]]
+     touch /run/gfw-fast/measure-wal
+     if [[ $GFW_LAB_DELIVERY != measure ]];then touch /run/gfw-fast/bounded-wal;fi
+     if [[ $GFW_LAB_DELIVERY == adaptive ]];then touch /run/gfw-fast/adaptive-wal;fi
+     echo "GFW requested delivery $GFW_LAB_DELIVERY"
+   fi
    if [[ ${GFW_LAB_GROUP_WAL:-0} == 1 ]];then
      touch /run/gfw-fast/group-wal
      echo 'GFW requested WAL grouping'

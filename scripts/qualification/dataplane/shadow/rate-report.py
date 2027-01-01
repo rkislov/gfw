@@ -1049,6 +1049,38 @@ def acl_evidence(text, extra, native, tls, profiles):
         raise ValueError("не совпало число загруженных правил VPP")
 
 
+def delivery_evidence(text, total, expected=None):
+    """Check all measured rows, including rejected external runs with partial traffic."""
+    if not expected and not any(k in text for k in ("GFW latency ", "GFW delivery ", "GFW requested delivery ")):
+        return None
+    if (text.count("GFW delivery ") != 1 or text.count("GFW requested delivery ") != 1 or
+            text.count("GFW latency ") != 2 or "WAL grouping" in text or total <= 0):
+        raise ValueError("неоднозначный режим измерения WAL")
+    requested = single(r"^GFW requested delivery (measure|bounded|adaptive)$", text)
+    mode, target, budget, backoffs, wait = single(
+        r"^GFW delivery mode=(measure|bounded|adaptive) target=(\d+) budget_ms=(\d+) backoffs=(\d+) wait_us=(\d+)$", text)
+    if (requested != mode or expected and mode != expected or
+            (target, budget) != {"measure": ("32768", "160"), "bounded": ("16384", "96"),
+                                "adaptive": ("24576", "128")}[mode] or
+            int(backoffs) > total or mode == "measure" and (int(backoffs) or int(wait))):
+        raise ValueError("не совпали параметры ожидания WAL")
+    result = {}
+    previous = None
+    for stage in ("durable", "confirmed"):
+        rows, mid, high, tail, peak, clipped = map(int, single(
+            rf"^GFW latency stage={stage} rows=(\d+) invalid=0 p50_ms=(\d+) p95_ms=(\d+) "
+            r"p99_ms=(\d+) max_us=(\d+) ge4096=(\d+)$", text))
+        stats = mid, high, tail, peak, clipped
+        if (rows != total or not 0 <= mid <= high <= tail <= min(4096, peak//1000) or
+                not peak or not 0 <= clipped <= rows or bool(clipped) != (peak >= 4096000) or
+                any((value == 4096) != (100*(rows-clipped) < pct*rows)
+                    for value, pct in zip(stats, (50, 95, 99))) or
+                previous and any(a > b for a, b in zip(previous, stats))):
+            raise ValueError(f"не подтверждено распределение задержки {stage}")
+        previous = result[stage] = stats
+    return result
+
+
 def stall_evidence(text, tags, total):
     line = fields(single(r"^(GFW WAL test-stall .+)$", text))
     # Earlier runners printed this same readback both explicitly and via
@@ -1087,7 +1119,7 @@ def stall_evidence(text, tags, total):
 def report(text, hour=False, measurements=False, require_windows=False, source=None, reference=None,
            profile=False, l7_compare=False, l7_hosts=False, l7_apps=None, l7_cache=False, l7_defaults=False, uri=False,
            feed_local=None, feed_sha=None, acl_extra=0, wal_allocation=False, decisions=False, ports=None,
-           wal_stall=False, source_native=False, dispatch=None, tx_ring=False):
+           wal_stall=False, source_native=False, dispatch=None, tx_ring=False, delivery=None):
     errors = []
 
     def check(ok, detail):
@@ -1202,6 +1234,14 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
         print(f"Весь аудит VPP={vpp} ClickHouse={ch} разница={vpp-ch}")
         check(vpp == ch == lan+wan and lan >= int(f["lan_logged"]) and wan >= int(f["wan_logged"]),
               "расхождение VPP и ClickHouse")
+        delays = delivery_evidence(text, vpp, delivery)
+        if delays:
+            single(r"^GFW WAL backend=VPP encoding=Native upload=sendfile$", text)
+            for phase, values in delays.items():
+                label = "Запись WAL" if phase == "durable" else "Подтверждение ClickHouse"
+                mid, high, tail, peak, clipped = values
+                print(f"{label} от постановки в очередь, мс. p50 {mid}, p95 {high}, p99 {tail}, "
+                      f"максимум {peak/1000:.3f}. От 4096 мс {clipped} из {vpp}.")
         n, left, right, passed, deny = map(int, one(r"direct reconciled (\d+) unique VPP IDs, lan=(\d+) wan=(\d+) egress=(\d+) deny=(\d+)"))
         check((n, left, right) == (ch, lan, wan) and passed + deny == n, "не совпали решения VPP")
         native = "GFW engine=native DNS=GFW IPS=GFW NAT=VPP" in text.splitlines()
@@ -1479,6 +1519,7 @@ if __name__ == "__main__":
     sources.add_argument("--external-logs", type=Path, nargs=3, metavar=("SENDER", "RELAY", "EXIT"),
                          help="исходные протоколы одной ступени и коды завершения процессов")
     sources.add_argument("--source", type=Path, help="протокол внешней ВМ с метками тех же прогонов")
+    parser.add_argument("--delivery", choices=("measure", "bounded", "adaptive"), help="сверить ожидание WAL и задержки всех записей")
     parser.add_argument("--dispatch", choices=("wan", "both"), help="проверить вывод через поток совместной проверки")
     parser.add_argument("--tx-ring", action="store_true", help="требовать подтверждения обоих счётчиков кольца TX")
     parser.add_argument("--source-native", action="store_true", help="требовать подтверждения sendmmsg и recvmmsg")
@@ -1504,6 +1545,6 @@ if __name__ == "__main__":
                         args.feed_local.read_text() if args.feed_local else None,
                         hashlib.sha256(args.feed_zip.read_bytes()).hexdigest() if args.feed_zip else None,
                         args.acl_extra, args.wal_allocation, args.decisions, ports, args.wal_stall, args.source_native,
-                        args.dispatch, args.tx_ring))
+                        args.dispatch, args.tx_ring, args.delivery))
     except (OSError, ValueError, KeyError) as exc:
         sys.exit(str(exc))
