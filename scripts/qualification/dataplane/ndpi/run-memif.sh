@@ -55,6 +55,8 @@ tls=${GFW_LAB_TLS:-0}
 host_index=${GFW_LAB_HOST:-0}
 pair=${GFW_LAB_PAIR:-0}
 compare=${GFW_LAB_L7_COMPARE:-0}
+profiles=${GFW_LAB_L7_HOSTS:-0}
+[[ $profiles == 0 || ( $profiles == 1 && $compare == 1 && $host_index == 8 ) ]]
 [[ $compare == 0 || ( $compare == 1 && $native == 1 && $pair == 1 && $columns == 1 &&
     ( $lcp == 1 || ${#stages[@]} == 1 ) ) ]]
 [[ $pair == 0 || ( $pair =~ ^(1|control)$ && $tx_worker == off &&
@@ -89,6 +91,10 @@ if [[ $native == 1 ]];then
  if [[ $compare == 1 ]];then
    extra+=(l7-controls.py l7-replay.c src/gfw_l7.h src/gfw_ndpi.h)
    engine_args+=(-e GFW_LAB_L7_COMPARE=1)
+ fi
+ if [[ $profiles == 1 ]];then
+   extra+=(l7.test ndpi-profiles.json)
+   engine_args+=(-e GFW_LAB_L7_HOSTS=1)
  fi
  if [[ $lcp == 1 ]];then
    extra+=(routed.sh)

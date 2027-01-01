@@ -1,6 +1,7 @@
 package bench
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/netip"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/rkislov/gfw/internal/dataplane"
+	"github.com/rkislov/gfw/internal/feed"
 	"github.com/rkislov/gfw/internal/l7"
 	"github.com/rkislov/gfw/internal/policy"
 )
@@ -53,6 +55,9 @@ func TestDirectPolicy(t *testing.T) {
 			add("ips-request", "udp", 9002, "accept", "")
 			add("ips-response", "udp", 9003, "accept", "")
 			add("web", "tcp", 8080, "accept", "")
+			if os.Getenv("GFW_LAB_L7_HOSTS") == "1" {
+				add("profiles", "tcp", 8444, "accept", "")
+			}
 			if os.Getenv("GFW_LAB_TLS") == "1" {
 				add("tls", "tcp", 443, "accept", "")
 			}
@@ -155,6 +160,37 @@ func TestDirectPolicy(t *testing.T) {
 	images := map[string][]byte{
 		"l7": p.L7, "startup": []byte(p.Startup),
 		"prepare": lines(p.Prepare), "inspect": lines(p.Inspect), "placement": lines(p.Place), "activate": lines(p.Activate),
+	}
+	if os.Getenv("GFW_LAB_L7_HOSTS") == "1" {
+		raw, err := os.ReadFile("/lab/ndpi-profiles.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		profiles, err := feed.ParseProfiles(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		actions := map[string]string{"max": "drop", "rutube": "allow", "yandex": "log", "mailru": "drop", "vk": "allow"}
+		policy := l7.Policy{Unknown: "drop"}
+		for _, p := range profiles {
+			if len(p.HostSuffixes) == 0 {
+				continue
+			}
+			policy.Groups = append(policy.Groups, l7.Group{Name: p.ID, Apps: p.Apps, HostSuffixes: p.HostSuffixes, Categories: p.Categories, Action: actions[p.ID]})
+		}
+		if len(policy.Groups) != 5 {
+			t.Fatal("missing host profiles")
+		}
+		// A later, more specific suffix must not override MAX.
+		policy.Groups = append(policy.Groups, l7.Group{Name: "later", Apps: []string{"Override"}, HostSuffixes: []string{"api.max.ru"}, Action: "allow"})
+		images["profiles"], err = dataplane.CompileVPPHostShadow(dataplane.VPPBinding{Side: "wan", Rule: "profiles", Policy: policy}, 215)
+		if err != nil {
+			t.Fatal(err)
+		}
+		images["linux-profiles"], err = json.Marshal(policy)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	if lcp {
 		images["mirrors"] = lines(routed.Mirrors)

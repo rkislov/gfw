@@ -16,6 +16,7 @@ cd /run/gfw-fast
 native=${GFW_LAB_NATIVE:-0}
 tx_worker=${GFW_LAB_TX_WORKER:-off}
 pair=${GFW_LAB_PAIR:-0}
+profiles=${GFW_LAB_L7_HOSTS:-0}
 xsk=${GFW_LAB_XSK_QUEUES:-}
 sample=${GFW_LAB_SHADOW:-0}
 if [[ $native == 1 ]];then
@@ -233,7 +234,11 @@ IOC
        native_args=()
        if [[ ${GFW_LAB_TLS:-0} == 1 ]];then native_args+=(tls);fi
        if [[ ${GFW_LAB_HOST:-0} != 0 ]];then native_args+=(host);fi
-       ctl gfw native-index "${native_args[@]}" |grep '^GFW MPM literals=2 dns_shadow='
+       if [[ $profiles == 1 ]];then native_args+=(profiles);fi
+       ctl gfw native-index "${native_args[@]}" |tee index-loaded |grep '^GFW MPM literals=2 dns_shadow='
+       if [[ $profiles == 1 ]];then
+         grep -Fx "GFW L7 host shadow $(sha256sum policy-profiles |cut -d' ' -f1)" index-loaded
+       fi
      fi
    else
    ctl gfw shadow-load hs
@@ -245,7 +250,7 @@ IOC
  fi
  ctl "${args[@]}"
 done <policy-inspect
-ctl show gfw audit | grep -Fx "GFW audit wan $((10005+${GFW_LAB_TLS:-0})) lan 4"
+ctl show gfw audit | grep -Fx "GFW audit wan $((10005+profiles+${GFW_LAB_TLS:-0})) lan 4"
 ctl show gfw audit return-only | grep -Fx 'GFW return lan'
 ctl show gfw wal | grep -Fx 'GFW WAL async'
 capacity=32768
@@ -419,6 +424,10 @@ if [[ $sample == 1 ]];then
  load_pid=$!
 fi
 python3 -I /lab/direct.py || result=1
+if [[ $profiles == 1 && $result == 0 ]];then
+ ctl show gfw l7-hosts >host-shadow
+ /lab/l7.test -test.run '^TestVPPHostReference$' -test.v -test.timeout=30s || result=1
+fi
 if [[ $lcp == 1 ]];then routed_verify || result=1;fi
 if [[ ${GFW_LAB_L7_COMPARE:-0} == 1 ]];then
  # The comparison process exits before load starts. No nDPI in the VPP graph.
@@ -507,13 +516,16 @@ fi
 if [[ $native == 1 ]];then
  if [[ ${GFW_LAB_INDEX:-0} == 1 ]];then
    ctl show gfw native-index |tee index-stats
+   names=$((4+7*profiles))
+   ech=$((1+profiles))
+   other=$((4+8*profiles))
    if [[ ${GFW_LAB_HOST:-0} != 0 ]];then
      host_counts='matched=2 alerts=3 multiple=1'
      if [[ $GFW_LAB_HOST == 8 ]];then host_counts='matched=3 alerts=5 multiple=2';fi
-     grep -Eq "^GFW Host version=$GFW_LAB_HOST indexed=[1-9][0-9]* unsupported=[0-9]+ names=4 $host_counts omitted=0 incomplete=0 invalid=0 limited=0 no_name=0 other=0 extra=0$" index-stats
+     grep -Eq "^GFW Host version=$GFW_LAB_HOST indexed=[1-9][0-9]* unsupported=[0-9]+ names=$names $host_counts omitted=0 incomplete=0 invalid=0 limited=0 no_name=$profiles other=0 extra=0$" index-stats
    fi
    if [[ ${GFW_LAB_TLS:-0} == 1 ]];then
-     grep -Eq '^GFW TLS indexed=[1-9][0-9]* unsupported=[0-9]+ names=4 matched=2 alerts=3 multiple=1 omitted=0 tcp_errors=0 incomplete=0 invalid=0 limited=0 ech=1 no_name=1 other=4$' index-stats
+     grep -Eq "^GFW TLS indexed=[1-9][0-9]* unsupported=[0-9]+ names=$names matched=2 alerts=3 multiple=1 omitted=0 tcp_errors=0 incomplete=0 invalid=0 limited=0 ech=$ech no_name=1 other=$other$" index-stats
    fi
    rate_hits='[1-9][0-9]*'
    if [[ $lcp == 1 ]];then rate_hits=0;fi
@@ -580,6 +592,7 @@ awk '/direct rows=/ {for (i=1;i<=NF;i++) if ($i ~ /^wal=/) {
 grep -E 'TLS receipts|HTTP receipts|GFW direct rows=|direct committed|direct reconciled|direct identity|direct DNS|direct rate|direct shadow|direct unexpected|direct missing|paired inspection|mismatch' /tmp/audit | cut -c1-720 || result=1
 if [[ ${GFW_LAB_L7_COMPARE:-0} == 1 ]];then
  grep 'direct L7 receipts serials=1..5' /tmp/audit || result=1
+ if [[ $profiles == 1 ]];then grep 'host shadow receipts revision=215' /tmp/audit || result=1;fi
  if [[ $lcp == 0 ]];then grep 'direct L7 rate flows=64 matched=128' /tmp/audit || result=1;fi
 fi
 if [[ ${GFW_LAB_HTTP_CAPTURE:-0} == 1 ]];then

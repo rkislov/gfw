@@ -193,7 +193,49 @@ def tls():
     return "sessions=6 source=ok"
 
 
-def capture_tcp(is_tls=False):
+def host_profiles():
+    # Traffic stays between the two private namespaces. No DNS resolution.
+    for mode in ("http", "tls"):
+        names = (b"api.MaX.Ru", b"Rutube.ru", b"cdn.YaStatic.NET", b"mail.ru",
+                 b"vkvideo.ru", b"notmax.ru", b"max.ru.example", b"max.ru")
+        for i, name in enumerate(names):
+            port = (8100 if mode == "http" else 8110) + i
+            if mode == "http":
+                header = b"hOsT: " + name + b":8444\r\n" if i != 7 else b""
+                data = b"GET / HTTP/1.1\r\n" + header + b"Connection: close\r\n\r\n"
+                pivot = 25
+            else:
+                n = len(name)
+                ext = struct.pack("!HHHBH", 0, n+5, n+3, 0, n)+name
+                if i == 7:
+                    ext += bytes.fromhex("fe0d 0001 00")
+                body = (bytes.fromhex("0303")+bytes(range(32))+bytes.fromhex("00 0002 c02f 0100")
+                        + struct.pack("!H", len(ext))+ext)
+                msg = bytes([1])+len(body).to_bytes(3, "big")+body
+                data = struct.pack("!BHH", 22, 769, len(msg))+msg
+                pivot = 63
+            enter("wan")
+            with bound(WAN, 8444, socket.SOCK_STREAM) as listener:
+                listener.listen(1)
+                enter("lan")
+                with bound(LAN, port, socket.SOCK_STREAM) as client:
+                    client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    client.connect((WAN, 8444))
+                    peer, addr = listener.accept()
+                    with peer:
+                        peer.settimeout(2)
+                        check(valid_source(addr, port), "profiles_source")
+                        for part in (data[:2], data[2:pivot], data[pivot:]):
+                            client.sendall(part)
+                            check(read_exact(peer, len(part)) == part, "profiles_segment")
+                        client.shutdown(socket.SHUT_WR)
+                        check(peer.recv(1) == b"", "profiles_client_fin")
+                        peer.shutdown(socket.SHUT_WR)
+                        check(client.recv(1) == b"", "profiles_peer_fin")
+    return "sessions=16 source=ok"
+
+
+def capture_tcp(is_tls=False, profiles=False):
     # Restricted to this lab's LAN namespace, only the synthetic TCP
     # exchanges. No packet socket is left open for the UDP rate trials.
     enter("vpn" if ROUTED else "lan")
@@ -201,7 +243,9 @@ def capture_tcp(is_tls=False):
         capture.bind(("eth0", 3))
         capture.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
         capture.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_TIMESTAMPNS", 35), 1)
-        if is_tls:
+        if profiles:
+            result = host_profiles()
+        elif is_tls:
             result = tls()
         else:
             for port in range(8060, 8064):
@@ -209,7 +253,8 @@ def capture_tcp(is_tls=False):
             result = "flows=4 bytes=200704"
         capture.settimeout(.1)
         packets = 0
-        with open("/tmp/gfw-tls.pcap" if is_tls else "/tmp/gfw-http.pcap", "wb") as stream:
+        path = "profiles" if profiles else "tls" if is_tls else "http"
+        with open(f"/tmp/gfw-{path}.pcap", "wb") as stream:
             stream.write(struct.pack("<IHHIIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))
             while True:
                 try:
@@ -313,6 +358,8 @@ def main():
         tests["no-state"] = unsolicited
     if os.getenv("GFW_LAB_TLS") == "1":
         tests["tls"] = lambda: capture_tcp(True)
+    if os.getenv("GFW_LAB_L7_HOSTS") == "1":
+        tests["profiles"] = lambda: capture_tcp(profiles=True)
     failed = 0
     for name, run in tests.items():
         try:

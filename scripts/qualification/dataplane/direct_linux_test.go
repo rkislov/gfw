@@ -186,6 +186,9 @@ func verifyDirectRows(t *testing.T, ctx context.Context, d traffic.Destination, 
 		return
 	}
 	specials := 10
+	if os.Getenv("GFW_LAB_L7_HOSTS") == "1" {
+		specials++
+	}
 	if os.Getenv("GFW_LAB_TLS") == "1" {
 		specials++
 	}
@@ -338,6 +341,16 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 	add("ips-request", "wan", 17, 8052, 9002, "egress", "", true)
 	add("ips-response", "wan", 17, 8054, 9003, "egress", "", true)
 	add("ips-return", "lan", 17, 9003, 8054, "egress", "", true)
+	if os.Getenv("GFW_LAB_L7_HOSTS") == "1" {
+		for port := 8100; port <= 8117; port++ {
+			if port%10 > 7 {
+				continue
+			}
+			add("profiles", "wan", 6, port, 8444, "egress", "", false)
+			add("web-reply", "lan", 6, 8444, port, "egress", "", false)
+		}
+		verifyHostProfiles(t, ctx, d, st.Run)
+	}
 	add("@default", "wan", 17, 8055, 9004, "drop", "", true)
 	if routed {
 		add("@state", "lan", 17, 9003, 8057, "drop", "", true)

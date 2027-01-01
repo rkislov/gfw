@@ -11,6 +11,14 @@ static gfw_mp native_literals;
 static gfw_dns_index native_dns, native_tls, native_host;
 static gfw_ioc_index native_ioc;
 static gfw_rx native_rx;
+#ifdef GFW_L7_COMPARE
+#include "gfw_l7_host_shadow.h"
+static gfw_l7h_index *native_l7h;
+typedef struct {
+  uint64_t serial;
+  unsigned port,http,outcome,ordinal;
+} native_host_receipt;
+#endif
 typedef struct {
   uint64_t dns, candidates, domains, ips, files, invalid;
   uint64_t signatures, multiple;
@@ -24,11 +32,52 @@ typedef struct {
   gfw_tls_table *sni;
   gfw_http_table http;
   clib_sha2_ctx_t hash[GFW_HTTP_SLOTS];
+#ifdef GFW_L7_COMPARE
+  unsigned recorded,overflow;
+  native_host_receipt records[256];
+#endif
 } native_shard;
 
 // The two sides of each connection use one logical shard, even if a
 // pending batch is reclaimed by the NAT owner. Share immutable indexes.
 static native_shard native_primary, *native_second;
+#ifdef GFW_L7_COMPARE
+// Copy only the proposed decision. It must not change the ACL, IPS, IOC
+// outcome or WAL row. The barrier protects the CLI reader from both workers.
+static void
+native_host_record(native_shard *s,uint64_t serial,const uint8_t *ip,const gfw_host_observation *o)
+{
+  if (!o->outcome) return;
+  if (!serial || s->recorded>=ARRAY_LEN(s->records)) { s->overflow++;return; }
+  unsigned ordinal=o->outcome==GT_NAME && o->len>1 ?
+    gfw_l7h_lookup(native_l7h,o->name+1,o->len-1):0;
+  s->records[s->recorded++]=(native_host_receipt){
+    serial,gfw_shadow_u16(ip+20),o->http,o->outcome,ordinal
+  };
+}
+static clib_error_t *
+native_host_report(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
+{
+  if (!native_l7h || !native_second || native_primary.overflow || native_second->overflow)
+    return clib_error_return(0,"host shadow unavailable or overflow");
+  for (unsigned j=0;j<2;j++) {
+    native_shard *s=j?native_second:&native_primary;
+    for (unsigned k=0;k<s->recorded;k++) {
+      const native_host_receipt *r=s->records+k;
+      unsigned id=r->ordinal;
+      vlib_cli_output(vm,"%llu|%llu|%s|%u|%u|%u|%u|%u|%s|%s",
+        (unsigned long long)r->serial,(unsigned long long)native_l7h->revision,
+        native_l7h->rule,r->port,r->http,r->outcome,id,
+        id?native_l7h->groups[id-1].action:0,id?native_l7h->groups[id-1].app:"-",
+        id?native_l7h->groups[id-1].name:"-");
+    }
+  }
+  return 0;
+}
+VLIB_CLI_COMMAND(native_host_evidence,static)={
+ .path="show gfw l7-hosts",.short_help="show gfw l7-hosts",.function=native_host_report,
+};
+#endif
 static _Thread_local clib_sha2_ctx_t *native_hash;
 static void native_file_data(unsigned slot,unsigned offset,const uint8_t *p,unsigned n)
 {
@@ -187,6 +236,9 @@ native_load(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
 {
   int tls=unformat(input,"tls");
   int host=tls && unformat(input,"host");
+#ifdef GFW_L7_COMPARE
+  int profiles=host && unformat(input,"profiles");
+#endif
   if (!native_literals.ready || native_dns.rules || async_enabled || vlib_num_workers()!=2 ||
       unformat_check_input(input)!=UNFORMAT_END_OF_INPUT)
     return clib_error_return(0,"load once after UDP and before WAL");
@@ -212,12 +264,32 @@ native_load(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
       native_host.home==native_dns.home && native_host.mask==native_dns.mask;
     free(h);
   }
+#ifdef GFW_L7_COMPARE
+  if (profiles && ok) {
+    size_t size=0;
+    uint8_t *image=native_image("/run/gfw-fast/policy-profiles",1u<<20,&size);
+    native_l7h=calloc(1,sizeof *native_l7h);
+    ok=native_l7h && image && gfw_l7h_build(native_l7h,image,size) &&
+       l7_transport_exists(0,native_l7h->rule,6);
+    if (ok) {
+      uint8_t digest[32];
+      char hex[65];
+      clib_sha256(image,size,digest);
+      for (unsigned j=0;j<32;j++) snprintf(hex+2*j,3,"%02x",digest[j]);
+      vlib_cli_output(vm,"GFW L7 host shadow %s",hex);
+    }
+    free(image);
+  }
+#endif
   free(rx);
 #ifndef GFW_VPP_WAL
   ok=0;
 #endif
   free(d);
   if (!ok || (native_ioc.files && (native_ioc.files!=1 || native_ioc.mode!=2))) {
+#ifdef GFW_L7_COMPARE
+    free(native_l7h);native_l7h=NULL;
+#endif
     free(native_primary.sni);native_primary.sni=NULL;gfw_dns_index_free(&native_tls);gfw_dns_index_free(&native_host);
     gfw_dns_index_free(&native_dns);gfw_ioc_free(&native_ioc);gfw_rx_free(&native_rx);free(i);
     return clib_error_return(0,"invalid index or unsupported file policy (requires SHA256 log)");
@@ -319,8 +391,17 @@ native_check(const uint8_t *ip,unsigned n,uint64_t now,uint8_t *r,native_shard *
   if (native_sni && ip[9]==6) {
     static _Thread_local gfw_dns_hits hits;
     unsigned http;
-    if (gfw_host_scan(native_sni,&native_tls,native_host.rules?&native_host:NULL,
-                      ip,n,r[1],now,&hits,&http)) {
+    gfw_host_observation *out=NULL;
+#ifdef GFW_L7_COMPARE
+    gfw_host_observation obs;
+    if (native_l7h && !r[1] && !memcmp(r+48,native_l7h->rule,64)) out=&obs;
+#endif
+    uint32_t sid=gfw_host_scan_observed(native_sni,&native_tls,native_host.rules?&native_host:NULL,
+                                        ip,n,r[1],now,&hits,&http,out);
+#ifdef GFW_L7_COMPARE
+    if (out) native_host_record(shard,seq,ip,out);
+#endif
+    if (sid) {
       gfw_host_stats *stats=http ? &native_sni->http:&native_sni->tls;
       if (match || r[128]) stats->omitted+=hits.count;
       else native_name_label(r,&hits,http?&native_host:&native_tls,stats);

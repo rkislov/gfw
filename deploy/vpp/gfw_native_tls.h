@@ -32,7 +32,7 @@ _Static_assert(sizeof(gfw_tls_table)<(12u<<20),"TLS table budget");
 // Validate the entire extension vector before reporting any name. Reject
 // repeated extensions, multiple names, and ambiguous or non-DNS host bytes.
 static inline int
-gfw_tls_hello(const uint8_t *p,unsigned n,uint8_t name[254],unsigned *len)
+gfw_tls_hello_mode(const uint8_t *p,unsigned n,uint8_t name[254],unsigned *len,int strip_root)
 {
   *len=0;
   if (n<35 || p[0]!=3 || p[1]<1 || p[1]>3 || p[34]>32) return GT_BAD;
@@ -61,7 +61,7 @@ gfw_tls_hello(const uint8_t *p,unsigned n,uint8_t name[254],unsigned *len)
     if (kind==0xfe0d) ech=1;
     if (kind==0) {
       if (bytes<6 || gfw_shadow_u16(p+i)!=bytes-2 || p[i+2]!=0 ||
-          gfw_shadow_u16(p+i+3)!=bytes-5 || bytes>258) return GT_BAD;
+          gfw_shadow_u16(p+i+3)!=bytes-5 || bytes>258u+(unsigned)strip_root) return GT_BAD;
       host=p+i+5;
       size=bytes-5;
     }
@@ -69,7 +69,14 @@ gfw_tls_hello(const uint8_t *p,unsigned n,uint8_t name[254],unsigned *len)
   }
   if (ech) return GT_ECH;
   if (!host) return GT_NO_NAME;
+  if (strip_root && size && host[size-1]=='.') size--;
   return gfw_visible_name(host,size,0,name,len);
+}
+
+static inline int
+gfw_tls_hello(const uint8_t *p,unsigned n,uint8_t name[254],unsigned *len)
+{
+  return gfw_tls_hello_mode(p,n,name,len,0);
 }
 
 // Consume split record headers and handshake bodies in one pass. No packet
@@ -104,13 +111,37 @@ gfw_tls_feed(gfw_tls_stream *s,const uint8_t *p,unsigned n,uint8_t name[254],uns
   return GT_MORE;
 }
 
+typedef struct {
+  unsigned outcome,http,len;
+  uint8_t name[254];
+} gfw_host_observation;
+
+// Keep the ET buffer and counters intact. Linux accepts a final DNS root
+// dot, but only one complete ClientHello in the first record.
+static inline void
+gfw_host_project(gfw_host_observation *o,const gfw_tls_stream *s,unsigned len,unsigned version)
+{
+  o->http=s->http;
+  o->outcome=s->result;
+  if (!s->http && s->result!=GT_OTHER && s->result!=GT_MORE &&
+      (s->records!=1 || s->remaining || s->used<4 || s->payload[0]!=1 ||
+       s->payload[1] || gfw_shadow_u16(s->payload+2)+4!=s->used)) {
+    o->outcome=GT_LIMIT;
+  } else if (s->result==GT_BAD) {
+    o->outcome=s->http ? gfw_host_request(version,s->payload,s->used,o->name,&len,1):
+                         gfw_tls_hello_mode(s->payload+4,s->used-4,o->name,&len,1);
+  }
+  o->len=o->outcome==GT_NAME ? len:0;
+}
+
 // The caller owns this table and hit set. The TCP key includes both
 // endpoints. Reusing an expired or closed slot never reuses SNI bytes.
 static inline uint32_t
-gfw_host_scan(gfw_tls_table *t,const gfw_dns_index *tls,const gfw_dns_index *http,
+gfw_host_scan_observed(gfw_tls_table *t,const gfw_dns_index *tls,const gfw_dns_index *http,
               const uint8_t *ip,size_t n,unsigned side,uint64_t now,gfw_dns_hits *hits,
-              unsigned *is_http)
+              unsigned *is_http,gfw_host_observation *observed)
 {
+  if (observed) observed->outcome=GT_MORE;
   *is_http=0;
   hits->count=0;
   memset(hits->used,0,sizeof hits->used);
@@ -138,10 +169,13 @@ gfw_host_scan(gfw_tls_table *t,const gfw_dns_index *tls,const gfw_dns_index *htt
   }
   gfw_host_stats *stats=s->http ? &t->http:&t->tls;
   unsigned len;
-  uint8_t name[254];
+  uint8_t local[254];
+  uint8_t *name=observed ? observed->name:local;
   s->result=s->http ? gfw_host_feed(http->http_version,s,obs.data,obs.size,name,&len):
                       gfw_tls_feed(s,obs.data,obs.size,name,&len);
   if (s->result) stats->outcomes[s->result]++;
+  if (observed && s->result)
+    gfw_host_project(observed,s,len,http ? http->http_version:0);
   if (s->result!=GT_NAME) return 0;
   *is_http=s->http;
   const gfw_dns_index *db=s->http ? http:tls;
@@ -151,5 +185,12 @@ gfw_host_scan(gfw_tls_table *t,const gfw_dns_index *tls,const gfw_dns_index *htt
   stats->matches+=!!sid;
   stats->multiple+=hits->count>1;
   return sid;
+}
+static inline uint32_t
+gfw_host_scan(gfw_tls_table *t,const gfw_dns_index *tls,const gfw_dns_index *http,
+              const uint8_t *ip,size_t n,unsigned side,uint64_t now,gfw_dns_hits *hits,
+              unsigned *is_http)
+{
+  return gfw_host_scan_observed(t,tls,http,ip,n,side,now,hits,is_http,NULL);
 }
 #endif

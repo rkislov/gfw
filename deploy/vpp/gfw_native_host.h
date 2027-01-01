@@ -40,7 +40,8 @@ gfw_visible_name(const uint8_t *p,unsigned n,int lower,uint8_t name[254],unsigne
 }
 
 static inline int
-gfw_host_request(unsigned version,const uint8_t *p,unsigned n,uint8_t name[254],unsigned *len)
+gfw_host_request(unsigned version,const uint8_t *p,unsigned n,uint8_t name[254],unsigned *len,
+                 int strip_root)
 {
   *len=0;
   if (version!=7 && version!=8) return GT_BAD;
@@ -72,6 +73,7 @@ gfw_host_request(unsigned version,const uint8_t *p,unsigned n,uint8_t name[254],
       if (!host) return GT_NO_NAME;
       // libhtp in the isolated 7.0.3 reference preserves case when an
       // explicit port is parsed. Keep this version-specific path observable.
+      if (strip_root && bytes && host[bytes-1]=='.') bytes--;
       return gfw_visible_name(host,bytes,version==8 || !port_present,name,len);
     }
     unsigned colon=start;
@@ -119,7 +121,7 @@ gfw_host_feed(unsigned version,gfw_tls_stream *s,const uint8_t *p,unsigned n,uin
   // Include delimiters split across multiple TCP segments without rescanning.
   for (unsigned i=at<3?3:at;i<s->used;i++) {
     if (s->payload[i]=='\n' && !memcmp(s->payload+i-3,"\r\n\r\n",4))
-      return gfw_host_request(version,s->payload,s->used,name,len);
+      return gfw_host_request(version,s->payload,s->used,name,len,0);
   }
   return s->used==GT_MAX ? GT_LIMIT:GT_MORE;
 }

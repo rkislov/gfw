@@ -184,6 +184,18 @@ static void test_client_hello(void)
     assert(gfw_tls_feed(&s,buf+5+cut,67-cut,host,&len)==GT_NAME);
   }
   uint8_t *hello=buf+9;
+  gfw_host_observation observed={0};
+  gfw_tls_stream root={0};
+  buf[4]=67;
+  memcpy(buf+61,"sub.max.ru.",11);
+  root.result=gfw_tls_feed(&root,buf,72,observed.name,&len);
+  assert(root.result==GT_BAD);
+  gfw_host_project(&observed,&root,len,8);
+  assert(observed.outcome==GT_NAME && observed.len==11 && !memcmp(observed.name,".sub.max.ru",11));
+  root.records=2;
+  gfw_host_project(&observed,&root,len,8);
+  assert(observed.outcome==GT_LIMIT && !observed.len);
+  memcpy(buf+61,"Bad.example",11);
   for (unsigned i=0;i<63;i++) assert(gfw_tls_hello(hello,i,host,&len)!=GT_NAME);
   for (unsigned i=51;i<=60;i++) {
     buf[i]^=1;
@@ -226,6 +238,13 @@ static void test_http_host(void)
     assert(!gfw_name_match(&d,away,home,host,len,&hits) && !hits.count);
   }
   assert(d.http_version==8);
+  const char rooted[]="GET / HTTP/1.1\r\nHost: API.Max.Ru.:8080\r\n\r\n";
+  gfw_tls_stream rooted_http={.http=1};
+  gfw_host_observation observation={0};
+  rooted_http.result=gfw_host_feed(8,&rooted_http,(const uint8_t *)rooted,sizeof rooted-1,observation.name,&len);
+  assert(rooted_http.result==GT_BAD);
+  gfw_host_project(&observation,&rooted_http,len,8);
+  assert(observation.outcome==GT_NAME && observation.len==11 && !memcmp(observation.name,".api.max.ru",11));
   const char *requests[]={
     "HEAD / HTTP/1.0\r\nHost: sub.bad.example:80\r\n\r\n",
     "GET / HTTP/1.1\r\nHost: notbad.example\r\n\r\n",

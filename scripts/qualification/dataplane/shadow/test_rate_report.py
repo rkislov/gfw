@@ -42,6 +42,26 @@ checked input={n} deny=9691 ips={n-9691} blocked=2 returned={n-9693}
 
 
 class RateTests(unittest.TestCase):
+    def test_domain_policy_shadow(self):
+        controls = f"""GFW L7 host shadow {'e'*64}
+test=profiles status=ok sessions=16 source=ok frames=192 capture_loss=0
+    reference.go:104: Linux nDPI host reference frames=192 flows=16 matched=10
+    direct.go:90: host shadow receipts revision=215 frames=192 flows=16 http=5 tls=5 negative=6 differences=0
+"""
+        check = module["host_profile_evidence"]
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(check(controls), 192)
+            for line in controls.splitlines(keepends=True):
+                for replacement in ("", line + line):
+                    with self.assertRaises(ValueError):
+                        check(controls.replace(line, replacement))
+            for old, new in (("matched=10", "matched=9"), ("frames=192", "frames=191"),
+                             ("revision=215", "revision=214"), ("negative=6", "negative=5"),
+                             ("differences=0", "differences=1"), ("capture_loss=0", "capture_loss=1")):
+                with self.assertRaises(ValueError):
+                    check(controls.replace(old, new, 1))
+            self.assertEqual(report(fixture(), l7_hosts=True), 1)
+
     def test_l7_replay_evidence(self):
         controls = """L7 serial=1 rule=dns-wan native=DNS/2/1/DNS wan ndpi=DNS/2/1/DNS wan match=1
 L7 serial=2 rule=dns-lan native=DNS/1/1/DNS lan ndpi=DNS/1/1/DNS lan match=1

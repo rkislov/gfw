@@ -408,10 +408,24 @@ def l7_evidence(text):
         raise ValueError("отсутствуют или повторяются подтверждения L7 из ClickHouse")
 
 
-def tls_evidence(text, catalogs):
+def host_profile_evidence(text):
+    single(r"^GFW L7 host shadow [0-9a-f]{64}$", text)
+    frames = int(single(r"^test=profiles status=ok sessions=16 source=ok frames=(\d+) capture_loss=0$", text))
+    reference = int(single(r"Linux nDPI host reference frames=(\d+) flows=16 matched=10$", text))
+    receipts = int(single(r"host shadow receipts revision=215 frames=(\d+) flows=16 http=5 tls=5 "
+                          r"negative=6 differences=0$", text))
+    if not 16*6 <= frames == reference == receipts <= 2048:
+        raise ValueError("не совпали захват, nDPI и журнал для доменных групп")
+    print(f"Теневые доменные группы L7. Проверено {frames} кадров, 5 пар HTTP и TLS, "
+          "6 отрицательных сценариев.")
+    return frames
+
+
+def tls_evidence(text, catalogs, profiles=False):
+    names, ech, other = (11, 2, 12) if profiles else (4, 1, 4)
     total, excluded = map(int, single(
-        r"^GFW TLS indexed=(\d+) unsupported=(\d+) names=4 matched=2 alerts=3 multiple=1 "
-        r"omitted=0 tcp_errors=0 incomplete=0 invalid=0 limited=0 ech=1 no_name=1 other=4$", text))
+        rf"^GFW TLS indexed=(\d+) unsupported=(\d+) names={names} matched=2 alerts=3 multiple=1 "
+        rf"omitted=0 tcp_errors=0 incomplete=0 invalid=0 limited=0 ech={ech} no_name=1 other={other}$", text))
     inv = catalogs[1]
     if not (inv["active"] == catalogs[0]["active"] == total+excluded and inv["indexed"] == total
             and inv["unsupported"] == excluded and 2 < total <= inv["tls"] <= inv["active"]):
@@ -424,10 +438,11 @@ def tls_evidence(text, catalogs):
     return frames
 
 
-def host_evidence(text, catalogs):
+def host_evidence(text, catalogs, profiles=False):
+    names, missing = (11, 1) if profiles else (4, 0)
     version, indexed, excluded, matched, alerts, multiple = map(int, single(
-        r"^GFW Host version=([78]) indexed=(\d+) unsupported=(\d+) names=4 matched=(\d+) "
-        r"alerts=(\d+) multiple=(\d+) omitted=0 incomplete=0 invalid=0 limited=0 no_name=0 other=0 extra=0$", text))
+        rf"^GFW Host version=([78]) indexed=(\d+) unsupported=(\d+) names={names} matched=(\d+) "
+        rf"alerts=(\d+) multiple=(\d+) omitted=0 incomplete=0 invalid=0 limited=0 no_name={missing} other=0 extra=0$", text))
     inv = catalogs[2]
     want = (2, 3, 1) if version == 7 else (3, 5, 2)
     if not (inv["active"] == catalogs[0]["active"] == indexed+excluded and inv["indexed"] == indexed
@@ -581,7 +596,7 @@ def runtime_profile(text, queries, replies):
 
 
 def report(text, hour=False, measurements=False, require_windows=False, source=None, reference=None,
-           profile=False, l7_compare=False):
+           profile=False, l7_compare=False, l7_hosts=False):
     errors = []
 
     def check(ok, detail):
@@ -687,11 +702,15 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
         check((n, left, right) == (ch, lan, wan) and passed + deny == n, "не совпали решения VPP")
         native = "GFW engine=native DNS=GFW IPS=GFW NAT=VPP" in text.splitlines()
         remote = native and ("Placement external=" in text or "relay_tx=" in text)
-        if l7_compare or re.search(r"^L7 (?:serial|rejected|missing)|\bdirect L7 ", text, re.M):
+        profiles = l7_hosts or any(marker in text for marker in (
+            "GFW L7 host shadow", "test=profiles ", "Linux nDPI host reference", "host shadow receipts"))
+        if profiles or l7_compare or re.search(r"^L7 (?:serial|rejected|missing)|\bdirect L7 ", text, re.M):
             if not (native and not remote and len(lines) == len(tags) == 1
                     and f["flows"] == "64" and "paired inspection verified " in text):
                 raise ValueError("неверный режим сравнения L7")
             l7_evidence(text)
+            if profiles and "GFW Host version=8 " not in text:
+                raise ValueError("нет индекса HTTP Host для теневых групп")
             print("Выборка L7 и nDPI 4.2 совпала с журналом. 5 контрольных решений, "
                   "64 пары под нагрузкой, 12 отрицательных проверок.")
         if remote:
@@ -776,11 +795,12 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
                     check(summary == ([("4","2","200704")] if captured else [("1","0","4096")]),
                           "не совпали счётчики сборки файлов")
                 if captured:
-                    frames_tls = tls_evidence(text, catalogs) if tls else 0
-                    version = host_evidence(text, catalogs) if host else 0
-                    frames_http = http_evidence(text, reference, n-frames_tls, queries, version)
+                    extra = host_profile_evidence(text) if profiles else 0
+                    frames_tls = tls_evidence(text, catalogs, profiles) if tls else 0
+                    version = host_evidence(text, catalogs, profiles) if host else 0
+                    frames_http = http_evidence(text, reference, n-frames_tls-extra, queries, version)
                     if pair:
-                        pair_evidence(text, wan, lan, deny, frames_tls+frames_http)
+                        pair_evidence(text, wan, lan, deny, frames_tls+frames_http+extra)
                 expr = re.findall(r"^GFW regex sid=(\d+) hits=(\d+) states=(\d+) classes=(\d+)$", text, re.M)
                 check(len(expr) == 3 and len({(s, a) for _, _, s, a in expr}) == 1 and
                       [(int(sid), int(hits)) for sid, hits, _, _ in expr] ==
@@ -796,7 +816,7 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
             check(deny == 9693 and tags and "congestion drop" not in text and
                   f"native checked input={n} deny={deny} egress={passed} ips_drop=2" in text.splitlines(),
                   "нет финальной проверки GFW или потеря при передаче NAT")
-            check(f"tests={8+tls} failures=0" in text.splitlines() and f"ACL=10000 specials={10+tls}" in text,
+            check(f"tests={8+tls+profiles} failures=0" in text.splitlines() and f"ACL=10000 specials={10+tls+profiles}" in text,
                   "нет результатов проверки правил")
             for i, side in enumerate(("wan", "lan")):
                 for j, sid in enumerate((1002001, 1002002)):
@@ -900,12 +920,13 @@ if __name__ == "__main__":
     parser.add_argument("--profile", action="store_true", help="сверить show runtime с нагрузкой AF_PACKET")
     parser.add_argument("--windows", action="store_true", help="требовать секундные счётчики генератора")
     parser.add_argument("--l7-compare", action="store_true", help="требовать сверку выборки DNS с nDPI и ClickHouse")
+    parser.add_argument("--l7-hosts", action="store_true", help="требовать сверку групп HTTP Host и TLS SNI с Linux и ClickHouse")
     parser.add_argument("--source", type=Path, help="протокол внешней ВМ с метками тех же прогонов")
     parser.add_argument("--reference", type=Path, help="протокол http-reference.py для того же захвата")
     args = parser.parse_args()
     try:
         sys.exit(report(args.log.read_text(), args.hour, args.telemetry, args.windows,
                         args.source.read_text() if args.source else None,
-                        args.reference.read_text() if args.reference else None, args.profile, args.l7_compare))
+                        args.reference.read_text() if args.reference else None, args.profile, args.l7_compare, args.l7_hosts))
     except (OSError, UnicodeError) as exc:
         sys.exit(str(exc))

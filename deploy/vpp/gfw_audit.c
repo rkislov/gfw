@@ -66,7 +66,7 @@ static u32 wan = ~0, lan = ~0;
 // silently skip an unknown or non-transport L7 binding. A single rule
 // can expand to several prefixes, ports and IP families under the same ID.
 static int
-l7_rule_exists (unsigned side, const u8 *id)
+l7_transport_exists (unsigned side, const u8 *id, unsigned proto)
 {
   if (side > 1) return 0;
   const gfw_acl_t *a = &egress[side];
@@ -74,13 +74,21 @@ l7_rule_exists (unsigned side, const u8 *id)
   for (u32 i = 0; i < a->count; i++) {
     const u8 *r = a->rules + a->width*i;
     if (memcmp(r+40,id,64)) continue;
-#ifdef GFW_NATIVE_LAB
-    if (r[0] != 4 || r[1] != 17) return 0;
-#endif
+    if (proto && (r[0]!=4 || r[1]!=proto)) return 0;
     if (!r[4] || (r[1]!=6 && r[1]!=17)) return 0;
     found = 1;
   }
   return found;
+}
+
+static int
+l7_rule_exists (unsigned side,const u8 *id)
+{
+#ifdef GFW_NATIVE_LAB
+  return l7_transport_exists(side,id,17);
+#else
+  return l7_transport_exists(side,id,0);
+#endif
 }
 
 static char l7_digest[65];
