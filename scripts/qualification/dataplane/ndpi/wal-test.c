@@ -64,14 +64,31 @@ static int lab_allocate(int fd,off_t pos,off_t len) {
 }
 // Hold both HTTP lanes inside this process only. Neither lane can issue
 // its INSERT until the writer has filled all reusable segment slots.
+// Terminate only the disposable writer, including the case where
+// ClickHouse has sent its reply but the application never saw it.
+enum { STOP_BEFORE=1, STOP_REPLY, STOP_REMOVE };
+static int crash;
+static ssize_t lab_recv(int fd,void *buf,size_t len,int flags) {
+  ssize_t n=recv(fd,buf,len,flags);
+  if (n>0 && crash==STOP_REPLY) kill(getpid(),SIGKILL);
+  return n;
+}
+static int lab_unlinkat(int dir,const char *name,int flags) {
+  int rc=unlinkat(dir,name,flags);
+  if (!rc && crash==STOP_REMOVE && strchr(name,'+')) kill(getpid(),SIGKILL);
+  return rc;
+}
 static unsigned hold_db,waiting_db;
 static int lab_connect(int fd,const struct sockaddr *addr,socklen_t len) {
+  if (crash==STOP_BEFORE) kill(getpid(),SIGKILL);
   if (GFW_READ(hold_db)) {
     __atomic_fetch_add(&waiting_db,1,__ATOMIC_RELEASE);
     while (GFW_READ(hold_db)) usleep(1000);
   }
   return connect(fd,addr,len);
 }
+#define recv lab_recv
+#define unlinkat lab_unlinkat
 #define connect lab_connect
 #define posix_fallocate lab_allocate
 #define fsync lab_fsync
@@ -83,6 +100,8 @@ static int lab_connect(int fd,const struct sockaddr *addr,socklen_t len) {
 #undef fsync
 #undef posix_fallocate
 #undef connect
+#undef recv
+#undef unlinkat
 
 static void open_dir(void) {
   gw.dir=open(GW_DIR,O_DIRECTORY|O_RDONLY|O_NOFOLLOW);
@@ -409,6 +428,116 @@ static void latency_fixture(void) {
   puts("WAL latency bins, invalid stamps, two writers, deadlines and ring boundary verified");
 }
 
+// Occupy a real ClickHouse query ID in this private container. The
+// reconciliation read must fail closed until the holder is finished.
+static int lab_query(const char *id,const char *sql) {
+  int s=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);
+  struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons(8123),.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
+  char req[512];
+  int n=snprintf(req,sizeof req,"POST /?wait_end_of_query=1%s HTTP/1.0\r\nHost: 127.0.0.1\r\n"
+                 "Connection: close\r\nContent-Length: %zu\r\n\r\n%s",id,strlen(sql),sql);
+  assert(s>=0 && n>0 && n<sizeof req && !connect(s,(struct sockaddr *)&addr,sizeof addr));
+  assert(gw_send(s,req,n,0));
+  return s;
+}
+
+static int lab_scalar(int s) {
+  char buf[4096];
+  size_t used=0;
+  for (;;) {
+    assert(used<sizeof buf-1);
+    ssize_t n=recv(s,buf+used,sizeof buf-1-used,0);
+    assert(n>=0);
+    if (!n) break;
+    used+=n;
+  }
+  close(s);
+  buf[used]=0;
+  char *body=strstr(buf,"\r\n\r\n");
+  assert(body && strstr(buf," 200 ") && (!strcmp(body+4,"0\n") || !strcmp(body+4,"1\n")));
+  return body[4]-'0';
+}
+
+static void join_guard(const u8 *rows,const u64 *at) {
+  char a[64],b[64],id[128],query[240];
+  assert(gw_freeze(rows,at,2,60,a) && gw_freeze(rows,at,2,64,b));
+  gw_block p,q;
+  assert(gw_block_open(&p,a,a) && gw_block_open(&q,b,b));
+  snprintf(id,sizeof id,"&query_id=gfw-%.32s-60-64",gw.run);
+  snprintf(query,sizeof query,"SELECT count() FROM system.processes WHERE query_id='gfw-%.32s-60-64'",gw.run);
+  int s=lab_query(id,"SELECT sleep(2)");
+  unsigned active=0;
+  for (int i=0;i<60 && !active;i++) {
+    active=lab_scalar(lab_query("",query));
+    if (!active) gw_sleep(10);
+  }
+  assert(active && gw_presence(&p,q.h)==GW_FAILED);
+  assert(!lab_scalar(s));
+  assert(gw_presence(&p,q.h)==GW_EMPTY);
+  gw_block_close(&q);
+  gw_block_close(&p);
+  assert(!unlinkat(gw.dir,a,0) && !unlinkat(gw.dir,b,0));
+  puts("WAL joined active_request=held after_finish=empty");
+}
+
+// Same parity blocks are not adjacent in the serial space. In addition
+// to SIGKILL, arrange for either member to exist before recovery. Never
+// replay the matching half, even with grouping off on restart.
+static void join_recovery(const u8 *rows,const u64 *at) {
+  strcpy(gw.run,"22222222222222222222222222222222");
+  gw.native_format=1;
+  join_guard(rows,at);
+  char a[64],b[64],path[GW_JOIN_LEN+1];
+  for (int test=1;test<=5;test++) {
+    unsigned base=10*test;
+    assert(gw_freeze(rows,at,2,base,a) && gw_freeze(rows,at,2,base+4,b));
+    pid_t pid=fork();
+    assert(pid>=0);
+    if (!pid) {
+      if (test>3) {
+        const char *name=test==4?a:b;
+        gw_block pre;
+        assert(gw_block_open(&pre,name,name));
+        assert(gw_http(pre.wire,pre.h,NULL,GW_INSERT)==GW_MATCH);
+        gw_block_close(&pre);
+      }
+      crash=test>3?STOP_BEFORE:test;
+      gw_transfer x={.name={a,b}};
+      gw_transfer_blocks(&x,0);
+      _exit(1);
+    }
+    int status;
+    assert(waitpid(pid,&status,0)==pid && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+    u64 sent=gw.inserted,recovered=gw.recovered;
+    assert(gw_recover());
+    assert(gw.recovered==recovered+(test==STOP_REMOVE?2:4));
+    assert(gw.inserted==sent+(test==STOP_BEFORE?4:test>3?2:0));
+    assert(gw_recover() && gw.inserted==sent+(test==STOP_BEFORE?4:test>3?2:0));
+  }
+  // An absent first block must not be sent when the second conflicts.
+  u64 sent=gw.inserted;
+  u8 mismatch[512];
+  memcpy(mismatch,rows,512);
+  mismatch[6]=2;
+  assert(gw_freeze(rows,at,2,6,a) && gw_freeze(mismatch,at,2,10,b));
+  assert(snprintf(path,sizeof path,"%s+%s",a,b)==GW_JOIN_LEN && gw_bind(a,path));
+  assert(!gw_recover() && gw.inserted==sent && !faccessat(gw.dir,b,F_OK,0));
+  assert(!unlinkat(gw.dir,path,0) && !unlinkat(gw.dir,b,0));
+  // A correct prefix (10..11) but no serial 12 is not "absent". Both
+  // files must survive, even when the first member has no rows at all.
+  u8 partial[768];
+  u64 stamps[3]={at[0],at[1],at[1]};
+  memcpy(partial,rows,512);
+  memcpy(partial+512,rows,256);
+  assert(gw_freeze(rows,at,2,6,a) && gw_freeze(partial,stamps,3,10,b));
+  assert(snprintf(path,sizeof path,"%s+%s",a,b)==GW_JOIN_LEN && gw_bind(a,path));
+  assert(!gw_recover() && gw.inserted==sent && !faccessat(gw.dir,b,F_OK,0));
+  assert(!unlinkat(gw.dir,b,0));
+  assert(!gw_recover() && gw.inserted==sent && !faccessat(gw.dir,path,F_OK,0));
+  assert(!unlinkat(gw.dir,path,0));
+  puts("WAL joined SIGKILL before=4 lost_reply=0 between_unlinks=0 missing_first=2 missing_second=2 mismatch=held partial=held missing_file=held");
+}
+
 // Simulate failure in either half of a pair spanning the ring boundary.
 // Neither failed nor speculative segments may be visible after a crash.
 static void pair_failure(const u8 *rows,u64 at) {
@@ -465,6 +594,9 @@ static void slow_sync(const u8 *rows,u64 at) {
   if (volume) mode_file("/run/gfw-fast/volume-wal","");
   int bounded=getenv("GFW_TEST_BOUNDED")!=NULL;
   int pair=getenv("GFW_LAB_WAL_PAIR")!=NULL;
+  const char *mode=getenv("GFW_LAB_WAL_JOIN");
+  unsigned join=mode ? (!strcmp(mode,"small") ? 2:1):0;
+  if (join) mode_file(join==2?"/run/gfw-fast/join-small-wal":"/run/gfw-fast/join-wal","");
   if (pair) mode_file("/run/gfw-fast/pair-wal","");
   if (bounded) {
     if (!strcmp(getenv("GFW_TEST_BOUNDED"),"adaptive"))
@@ -475,7 +607,7 @@ static void slow_sync(const u8 *rows,u64 at) {
   } else mode_file("/run/gfw-fast/group-wal","");
   mode_file("/run/gfw-fast/wal-run","11111111111111111111111111111111");
   assert(gw_start(2,524288,0) && gw.native_format && gw.pack && (gw.grouping==!bounded));
-  assert(gw.paired==pair);
+  assert(gw.paired==pair && gw.join==join);
   assert((gw.clock!=NULL)==bounded && gw.bounded==bounded);
   assert(gw.adaptive==(bounded && !strcmp(getenv("GFW_TEST_BOUNDED"),"adaptive")));
   gfw_async_lane *q=gw.lane;
@@ -517,6 +649,7 @@ static void slow_sync(const u8 *rows,u64 at) {
     assert(expected);
     memcpy(expected,gw.clock->stamp,TOTAL*sizeof(u64));
   }
+  u64 release_ns=0,pairs_before=GFW_READ(gw.joined);
   if (backlog) GFW_WRITE(hold_db,1);
   for (unsigned j=0;j<extra;j++) {
     unsigned base=TOTAL+size*j;
@@ -544,6 +677,7 @@ static void slow_sync(const u8 *rows,u64 at) {
       }
       printf("WAL blocked lanes=2 segments=%u file_bytes=%llu durable_pending=%u ram_pending=%u early_ack=0\n",
              slots,(unsigned long long)bytes,base-TOTAL,size);
+      release_ns=gw_time_ns();
       GFW_WRITE(hold_db,0);
     }
     for (unsigned k=0;k<2000 && GFW_READ(q->tail)!=base+size;k++) gw_sleep(2);
@@ -579,6 +713,19 @@ static void slow_sync(const u8 *rows,u64 at) {
   }
   free(expected);
   assert(!backlog || gw.peak_slot==slots);
+  if (backlog) {
+    u64 ack=clib_max(gw.clock->last_ack[0],gw.clock->last_ack[1]);
+    assert(release_ns && ack>release_ns && q->acked==total);
+    printf("WAL resume rows=%u blocks=%u pairs=%llu ack_us=%llu early_ack=0\n",
+           total-TOTAL,extra,(unsigned long long)(gw.joined-pairs_before),
+           (unsigned long long)((ack-release_ns)/1000));
+  }
+  if (join && backlog) {
+    assert(gw.joined>0 && gw.joined_rows && gw.joined*2<=gw.written);
+    if (join==2) assert(gw.joined_rows==gw.joined*GW_SHORT_ROWS);
+    printf("WAL joined pairs=%llu rows=%llu blocks=%llu\n",
+           (unsigned long long)gw.joined,(unsigned long long)gw.joined_rows,(unsigned long long)gw.written);
+  }
   if (pair) {
     assert(gw.pairs==1 && gw.pair_rows==32768 && gw.pair_cpu_ns>0);
     assert(gw.clock->trace[1].start==gw.clock->trace[2].start &&
@@ -594,6 +741,21 @@ static void slow_sync(const u8 *rows,u64 at) {
          "acked=%u streams=2 packed=3 errors=0 retries=0\n",
          (resume-start)/1e6,TOTAL-FIRST,TOTAL,(done-resume)/1e6,TOTAL);
   assert(!close(gw.dir));
+}
+
+static void join_width(void) {
+  // The second block belongs to this lane even when its index wraps.
+  gw.order[14]=2; gw.order[0]=4;
+  gw.slot_rows[2]=8191; gw.slot_rows[4]=8193;
+  gw.join=2;
+  assert(gw_upload_width(14,16)==1 && gw_upload_width(14,17)==2);
+  gw.slot_rows[2]++;
+  assert(gw_upload_width(14,17)==1);
+  gw.join=1;
+  assert(gw_upload_width(14,17)==2);
+  gw.join=0;
+  assert(gw_upload_width(14,17)==1);
+  memset(&gw,0,sizeof gw);
 }
 
 static void stage_receipts(void) {
@@ -626,6 +788,7 @@ int main(void) {
     while ((entry=readdir(dir))) assert(!strcmp(entry->d_name,".") || !strcmp(entry->d_name,".."));
     assert(!errno && !closedir(dir));
   } else assert(!mkdir(GW_DIR,0700));
+  join_width();
   strcpy(gw.run,"0123456789abcdef0123456789abcdef");
   u8 rows[512]={7,0,4,17,0,60,1,2};
   rows[8]=192; rows[11]=2; rows[24]=198; rows[27]=1;
@@ -736,6 +899,7 @@ int main(void) {
   assert(gw_freeze(bulk,at,BULK,1000,name) && gw_deliver(name,1)==BULK);
   free(at);free(bulk);
   puts("Native bulk rows=65536 long labels cross-checked against RowBinary");
+  if (getenv("GFW_LAB_WAL_JOIN")) join_recovery(rows,times);
   if (getenv("GFW_LAB_WAL_PAIR")) pair_failure(rows,times[0]);
   slow_sync(rows,times[0]);
   return 0;

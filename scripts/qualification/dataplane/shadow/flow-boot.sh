@@ -57,6 +57,8 @@ else
   mkdir -m 700 "$wal"
 fi
 touch native-format pack-wal bounded-wal measure-wal
+if [[ ${GFW_LAB_WAL_JOIN:-0} == 1 ]]; then touch join-wal; fi
+if [[ ${GFW_LAB_WAL_JOIN:-0} == small ]]; then touch join-small-wal; fi
 if [[ ${GFW_LAB_WAL_PAIR:-0} == 1 ]]; then touch pair-wal; fi
 printf '%032d' 238 >wal-run
 ctl gfw wal-async backlog 524288 | grep '^GFW WAL async'

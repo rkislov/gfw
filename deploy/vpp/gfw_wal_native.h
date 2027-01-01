@@ -162,9 +162,10 @@ typedef struct {
   u64 freeze_ns, insert_ns, verify_ns, encode_ns, sync_ns, row_bytes;
   u64 prefault_ns, prefault_bytes, prefault_fallback;
   size_t huge_bytes;
-  unsigned volume,paired,retry_solo;
+  unsigned volume,paired,retry_solo,join;
+  u64 joined,joined_rows;
   u64 pairs,pair_rows,pair_wait_ns,pair_cpu_ns,disk_cpu_ns;
-  unsigned order[GW_VOLUME_FILES], peak_slot;
+  unsigned order[GW_VOLUME_FILES], slot_rows[GW_VOLUME_FILES], peak_slot;
   u64 reuse_after[GW_VOLUME_FILES];
   char names[GW_VOLUME_FILES][64];
 } gw_journal;
@@ -488,12 +489,15 @@ gw_send (int s, const char *p, size_t n, int more)
 enum { GW_FAILED, GW_MATCH, GW_EMPTY, GW_MISMATCH };
 enum { GW_READBACK, GW_INSERT, GW_COUNT, GW_REPLAY };
 static int
-gw_http (int file, const gw_header *h, const u8 *data, int operation)
+gw_request(int file,const gw_header *h,const u8 *data,int operation,
+           int next_file,const gw_header *next)
 {
   u64 start=gw_time_ns();
   char query[1536], head[512], buf[32768];
   int qlen, insert=operation==GW_INSERT, count_only=operation==GW_COUNT;
   int native=(h->flags&GW_NATIVE_BLOCK)!=0;
+  if (next && ((!insert && operation!=GW_REPLAY) || !native || !(next->flags&GW_NATIVE_BLOCK) ||
+               strcmp(h->run,next->run) || h->first+h->count>next->first)) return GW_FAILED;
   gw_compare check;
   int columns=native && !insert && !count_only;
   if (columns && !gw_native_open(&check,h,data)) return GW_FAILED;
@@ -513,6 +517,14 @@ gw_http (int file, const gw_header *h, const u8 *data, int operation)
       h->run,
       (unsigned long long)h->first,(unsigned long long)(h->first+h->count-1));
     data=(const u8 *)"0\n";
+  } else if (next && insert) {
+    // One HTTP request, two immutable Native blocks. Keep both identities
+    // in the token; the individual replay tokens remain disjoint.
+    qlen=snprintf(query,sizeof query,
+      "INSERT INTO gfw_traffic_v1 SETTINGS async_insert=0,input_format_parallel_parsing=0,"
+      "input_format_native_allow_types_conversion=1,min_insert_block_size_rows=131072,"
+      "min_insert_block_size_bytes=134217728,insert_deduplication_token='%.32s-%llu-%llu' FORMAT Native\n",
+      h->run,(unsigned long long)h->first,(unsigned long long)next->first);
   } else if (insert)
     qlen=snprintf(query,sizeof query,
       "INSERT INTO gfw_traffic_v1 SETTINGS async_insert=0,input_format_parallel_parsing=0,"
@@ -534,9 +546,17 @@ gw_http (int file, const gw_header *h, const u8 *data, int operation)
       (h->flags&GW_TABLE_ORDER) ? "at_ms,event_id":"toUInt64OrZero(substring(event_id,36))",
       native?"Native":"RowBinary");
   if (qlen<=0 || qlen>=(int)sizeof query) return GW_FAILED;
-  int n=snprintf(head,sizeof head,"POST /?wait_end_of_query=1&buffer_size=%u&max_threads=1 HTTP/1.0\r\n"
+  // A replay of the first member must not see a partially committed
+  // group and send its sibling while the original request is running.
+  // Never replace another query on a collision. Retry after it completes.
+  char guard[160]="";
+  if (next)
+    snprintf(guard,sizeof guard,"&replace_running_query=0&query_id=gfw-%.32s-%llu-%llu",
+             h->run,(unsigned long long)h->first,(unsigned long long)next->first);
+  int n=snprintf(head,sizeof head,"POST /?wait_end_of_query=1&buffer_size=%u&max_threads=1%s HTTP/1.0\r\n"
     "Host: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/octet-stream\r\n"
-    "Content-Length: %u\r\n\r\n",GW_MAX_ROWS*GW_ROW_LIMIT,qlen+(insert?h->bytes:0));
+    "Content-Length: %u\r\n\r\n",GW_MAX_ROWS*GW_ROW_LIMIT,guard,qlen+(insert?h->bytes:0)+(next && insert?next->bytes:0));
+  if (n<=0 || n>=(int)sizeof head) return GW_FAILED;
   int s=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);
   if (s<0) return GW_FAILED;
   int result=GW_FAILED;
@@ -546,18 +566,18 @@ gw_http (int file, const gw_header *h, const u8 *data, int operation)
       setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof tv) ||
       connect(s,(struct sockaddr *)&addr,sizeof addr) ||
       !gw_send(s,head,n,1) || !gw_send(s,query,qlen,insert)) goto done;
-  if (insert) {
+  for (int i=0;insert && i<1+(next!=NULL);i++) {
     off_t pos=GW_DATA;
-    size_t remaining=h->bytes;
+    size_t remaining=i ? next->bytes:h->bytes;
     while (remaining) {
-      ssize_t k=sendfile(s,file,&pos,remaining);
+      ssize_t k=sendfile(s,i?next_file:file,&pos,remaining);
       if (k<0 && errno==EINTR) continue;
       if (k<=0) goto done;
       remaining-=k;
       __atomic_fetch_add(&gw.calls,1,__ATOMIC_RELAXED);
       __atomic_fetch_add(&gw.send_bytes,k,__ATOMIC_RELAXED);
     }
-    __atomic_fetch_add(&gw.inserted,h->count,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&gw.inserted,i?next->count:h->count,__ATOMIC_RELAXED);
   }
   size_t used=0, compared=0, expect=count_only ? 2 : h->bytes;
   int header=1;
@@ -598,6 +618,12 @@ done:
   close(s);
   __atomic_fetch_add(insert?&gw.insert_ns:&gw.verify_ns,gw_time_ns()-start,__ATOMIC_RELAXED);
   return result;
+}
+
+static int
+gw_http(int file,const gw_header *h,const u8 *data,int operation)
+{
+  return gw_request(file,h,data,operation,-1,NULL);
 }
 
 static int
@@ -805,14 +831,30 @@ gw_freeze(const u8 *rows,const u64 *times,unsigned count,u64 first,char *name)
 
 // Do not release space or advance the durable frontier on a short read,
 // mismatch or ambiguous INSERT. Before replay, verify with the same SELECT.
+typedef struct {
+  int fd,wire;
+  size_t size;
+  gw_header *h;
+  const u8 *data;
+  u8 *decoded;
+} gw_block;
+
+static void
+gw_block_close(gw_block *b)
+{
+  if (b->decoded) munmap(b->decoded,b->h->bytes);
+  if (b->wire!=b->fd) close(b->wire);
+  munmap(b->h,b->size);
+  close(b->fd);
+}
+
 static int
-gw_deliver_timed (const char *name, int replay, gw_trace *trace)
+gw_block_open(gw_block *b,const char *path,const char *name)
 {
   if (GFW_READ(gw.fence_error)) return 0;
-  int f=openat(gw.dir,name,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+  int f=openat(gw.dir,path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
   if (f<0) return 0;
   struct stat st;
-  int ok=0;
   if (fstat(f,&st) || !S_ISREG(st.st_mode) || st.st_size<=GW_DATA ||
       st.st_size>GW_DATA+GW_MAX_ROWS*GW_ROW_LIMIT+GW_SCHEMA_LIMIT) goto done;
   u8 *map=mmap(NULL,st.st_size,PROT_READ|PROT_WRITE,MAP_PRIVATE,f,0);
@@ -849,35 +891,123 @@ gw_deliver_timed (const char *name, int replay, gw_trace *trace)
     if (memcmp(hash,map+sizeof *h,32)) goto unmap;
     data=decoded;
   }
-  __atomic_fetch_add(&gw.flight,h->count,__ATOMIC_RELAXED);
-  int answer=replay ? gw_http(wire,h,data,GW_REPLAY) : GW_EMPTY;
-  if (answer==GW_EMPTY && replay) answer=gw_http(wire,h,NULL,GW_COUNT);
-  if (answer==GW_EMPTY) {
-    if (trace) trace->insert=gw_time_ns();
-    answer=gw_http(wire,h,data,GW_INSERT);
-    if (answer==GW_MATCH) {
-      if (trace) trace->verify=gw_time_ns();
-      answer=gw_http(wire,h,data,GW_READBACK);
-    } else answer=GW_FAILED;
-  }
-  if (trace) trace->remove=gw_time_ns();
-  __atomic_fetch_sub(&gw.flight,h->count,__ATOMIC_RELAXED);
-  if (answer!=GW_MATCH) goto unmap;
-  if (GFW_READ(gw.fence_error) || unlinkat(gw.dir,name,0) || !gw_directory_fence()) goto unmap;
-  ok=h->count;
+  *b=(gw_block){.fd=f,.wire=wire,.size=st.st_size,.h=h,.data=data,.decoded=decoded};
+  return 1;
 unmap:
   if (decoded && decoded!=MAP_FAILED) munmap(decoded,h->bytes);
   if (wire>=0 && wire!=f) close(wire);
   munmap(map,st.st_size);
 done:
   close(f);
+  return 0;
+}
+
+// A lost HTTP response does not imply an absent block. Check every
+// column without a timestamp filter, and separately confirm emptiness.
+static int
+gw_presence(gw_block *b,const gw_header *next)
+{
+  int answer=gw_request(b->wire,b->h,b->data,GW_REPLAY,-1,next);
+  if (answer==GW_EMPTY) answer=gw_http(b->wire,b->h,NULL,GW_COUNT);
+  return answer;
+}
+
+enum { GW_NAME_LEN=57, GW_JOIN_LEN=2*GW_NAME_LEN+1 };
+typedef struct {
+  const char *name[2];
+  gw_trace *trace[2];
+  unsigned rows[2];
+  int bound;
+} gw_transfer;
+
+// Before an INSERT may reach ClickHouse, atomically rename the first
+// member to A.wal+B.wal. This is the durable retry identity. The two
+// payloads are never rewritten. A failed fence stops the journal.
+static int
+gw_bind(const char *first,const char *path)
+{
+  if (GFW_READ(gw.fence_error) ||
+      renameat2(gw.dir,first,gw.dir,path,RENAME_NOREPLACE)) return 0;
+  return gw_directory_fence();
+}
+
+static int
+gw_transfer_blocks(gw_transfer *x,int replay)
+{
+  unsigned k=x->name[1]?2:1,opened=0,missing=0;
+  char joined[GW_JOIN_LEN+1];
+  if ((k==1 && x->bound) ||
+      (k==2 && snprintf(joined,sizeof joined,"%s+%s",x->name[0],x->name[1])!=GW_JOIN_LEN))
+    return 0;
+  gw_block b[2];
+  int ok=0;
+  unsigned total=0;
+  for (unsigned i=0;i<k;i++) {
+    if (!gw_block_open(&b[i],!i && x->bound ? joined:x->name[i],x->name[i])) goto out;
+    opened++;
+    x->rows[i]=b[i].h->count;
+    total+=x->rows[i];
+  }
+  if (k==2) {
+    if (!(b[0].h->flags & b[1].h->flags & GW_NATIVE_BLOCK) ||
+        strcmp(b[0].h->run,b[1].h->run) || b[0].h->first+b[0].h->count>b[1].h->first)
+      goto out;
+    if (!x->bound) {
+      if (!gw_bind(x->name[0],joined)) goto out;
+      x->bound=1;
+    }
+  }
+  __atomic_fetch_add(&gw.flight,total,__ATOMIC_RELAXED);
+  for (unsigned i=0;i<k;i++) {
+    int answer=replay ? gw_presence(&b[i],!i && k==2 ? b[1].h:NULL):GW_EMPTY;
+    if (answer==GW_EMPTY) missing|=1u<<i;
+    else if (answer!=GW_MATCH) goto finish;
+  }
+  if (missing) {
+    u64 t=gw_time_ns();
+    for (unsigned i=0;i<k;i++) if (x->trace[i]) x->trace[i]->insert=t;
+    unsigned first=missing==2;
+    if (gw_request(b[first].wire,b[first].h,b[first].data,GW_INSERT,
+                   missing==3?b[1].wire:-1,missing==3?b[1].h:NULL)!=GW_MATCH)
+      goto finish;
+    t=gw_time_ns();
+    for (unsigned i=0;i<k;i++) if (x->trace[i]) x->trace[i]->verify=t;
+    for (unsigned i=0;i<k;i++)
+      if ((missing&(1u<<i)) && gw_http(b[i].wire,b[i].h,b[i].data,GW_READBACK)!=GW_MATCH)
+        goto finish;
+  }
+  ok=1;
+finish:
+  __atomic_fetch_sub(&gw.flight,total,__ATOMIC_RELAXED);
+  if (!ok || GFW_READ(gw.fence_error)) { ok=0; goto out; }
+  u64 now=gw_time_ns();
+  for (unsigned i=0;i<k;i++) {
+    gw_trace *trace=x->trace[i];
+    if (!trace) continue;
+    if (!trace->insert) trace->insert=now;
+    if (trace->verify<trace->insert) trace->verify=now;
+    trace->remove=now;
+  }
+  // Remove the binding first. A crash between unlinks leaves B as
+  // an ordinary WAL that must be reconciled, never blindly resubmitted.
+  if (unlinkat(gw.dir,x->bound?joined:x->name[0],0)) { ok=0; goto out; }
+  if (k==2 && unlinkat(gw.dir,x->name[1],0)) {
+    GFW_WRITE(gw.fence_error,(unsigned)errno);
+    __atomic_fetch_add(&gw.disk_errors,1,__ATOMIC_RELAXED);
+    ok=0;
+    goto out;
+  }
+  ok=gw_directory_fence();
+out:
+  while (opened) gw_block_close(&b[--opened]);
   return ok;
 }
 
 static int
-gw_deliver (const char *name, int replay)
+gw_deliver(const char *name,int replay)
 {
-  return gw_deliver_timed(name,replay,NULL);
+  gw_transfer x={.name={name,NULL}};
+  return gw_transfer_blocks(&x,replay)?x.rows[0]:0;
 }
 
 static void
@@ -886,6 +1016,18 @@ gw_pin (unsigned cpu)
   // CPU 0 is reserved for management. Only used on the 8-vCPU isolated VM.
   unsigned long mask=1ul<<cpu;
   (void)syscall(SYS_sched_setaffinity,0,sizeof mask,&mask);
+}
+
+// Only combine already durable blocks. With the small-block policy cap
+// the whole INSERT at the normal short-queue target. Each slot is stable
+// until its own sender advances next[].
+static unsigned
+gw_upload_width(u64 idx,u64 ready)
+{
+  if (!gw.join || idx+2>=ready) return 1;
+  if (gw.join==1) return 2;
+  unsigned a=gw.order[idx%gw_slots()],b=gw.order[(idx+2)%gw_slots()];
+  return gw.slot_rows[a]+gw.slot_rows[b]<=GW_SHORT_ROWS ? 2:1;
 }
 
 static void *
@@ -898,35 +1040,52 @@ gw_upload (void *arg)
   pthread_sigmask(SIG_BLOCK,&signals,NULL);
   gw_pin(7);
   prctl(PR_SET_NAME,stream?"gfw-insert-1":"gfw-insert-0",0L,0L,0L);
-  unsigned retry=0;
+  unsigned retry=0,count=0,slot[2]={0};
+  gw_transfer x={0};
   while (!GFW_READ(q->stopping) && !GFW_READ(gw.fence_error)) {
     u64 idx=GFW_READ(gw.next[stream]);
-    if (idx>=GFW_READ(gw.written)) { gw_sleep(5); continue; }
-    gw_trace *trace=gw_trace_at(idx);
-    if (trace && !retry) trace->taken=gw_time_ns();
-    unsigned slot=gw.order[idx%gw_slots()];
-    int n=gw_deliver_timed(gw.names[slot],retry!=0,trace);
-    if (!n) {
+    if (!retry) {
+      u64 ready=GFW_READ(gw.written);
+      if (idx>=ready) { gw_sleep(5); continue; }
+      // Never wait for a partner. Stay on this lane: idx+1 is owned
+      // by the other sender. A retry retains its original membership.
+      count=gw_upload_width(idx,ready);
+      x=(gw_transfer){0};
+      u64 taken=gw_time_ns();
+      for (unsigned i=0;i<count;i++) {
+        slot[i]=gw.order[(idx+2*i)%gw_slots()];
+        x.name[i]=gw.names[slot[i]];
+        x.trace[i]=gw_trace_at(idx+2*i);
+        if (x.trace[i]) x.trace[i]->taken=taken;
+      }
+    }
+    if (!gw_transfer_blocks(&x,retry!=0)) {
       __atomic_fetch_add(&gw.retries,1,__ATOMIC_RELAXED);
       if (retry<5) retry++;
       gw_sleep(50u<<retry);
       continue;
     }
     retry=0;
-    // The disk thread cannot recycle this slot before next[stream] advances.
-    if (gw.clock) {
-      u64 now=gw_time_ns();
-      if (trace) GFW_WRITE(trace->acknowledged,now);
-      GFW_WRITE(gw.clock->last_ack[stream],now);
-      u64 *stamps=slot<GW_FILES ? gw.clock->segment[slot] : gw.clock->overflow[slot-GW_FILES];
-      gw_latency_add(gw.clock->confirmed+stream,stamps,n,now);
-      if (slot>=GW_FILES) {
-        free(stamps);
-        gw.clock->overflow[slot-GW_FILES]=NULL;
-      }
+    u64 now=gw_time_ns(),n=x.rows[0]+x.rows[1];
+    if (count==2) {
+      __atomic_fetch_add(&gw.joined,1,__ATOMIC_RELAXED);
+      __atomic_fetch_add(&gw.joined_rows,n,__ATOMIC_RELAXED);
     }
+    if (gw.clock) {
+      for (unsigned i=0;i<count;i++) {
+        if (x.trace[i]) GFW_WRITE(x.trace[i]->acknowledged,now);
+        u64 *stamps=slot[i]<GW_FILES ? gw.clock->segment[slot[i]] : gw.clock->overflow[slot[i]-GW_FILES];
+        gw_latency_add(gw.clock->confirmed+stream,stamps,x.rows[i],now);
+        if (slot[i]>=GW_FILES) {
+          free(stamps);
+          gw.clock->overflow[slot[i]-GW_FILES]=NULL;
+        }
+      }
+      GFW_WRITE(gw.clock->last_ack[stream],now);
+    }
+    // Both files are gone, both timestamp sets consumed before recycling.
+    GFW_WRITE(gw.next[stream],idx+2*count);
     __atomic_fetch_add(&q->acked,n,__ATOMIC_RELEASE);
-    GFW_WRITE(gw.next[stream],idx+2);
   }
   return NULL;
 }
@@ -1038,6 +1197,7 @@ gw_commit_job(gfw_async_lane *q,gw_job *j,u64 start)
   if (!gw_publish(&j->file,gw.names[slot])) return 0;
   u64 durable=gw_time_ns();
   gw.reuse_after[slot]=idx+2;
+  gw.slot_rows[slot]=n;
   gw.order[idx%gw_slots()]=slot;
   if (slot+1>GFW_READ(gw.peak_slot)) GFW_WRITE(gw.peak_slot,slot+1);
   // Sum work intervals, including both intervals of a pair. This is
@@ -1193,15 +1353,33 @@ gw_recover_files (void)
   DIR *files=fdopendir(d);
   if (!files) {close(d); return 0;}
   int ok=1;
-  for (;;) {
-    errno=0;
-    struct dirent *entry=readdir(files);
-    if (!entry) { if (errno) ok=0; break; }
-    const char *name=entry->d_name;
-    if (!strcmp(name,".") || !strcmp(name,"..")) continue;
-    int n=gw_deliver(name,1);
-    if (!n) {ok=0;break;}
-    gw.recovered+=n;
+  // Resolve bindings before scanning singletons. readdir may return the
+  // second member first. Never send that member under a new token.
+  for (int groups=1;groups>=0 && ok;groups--) {
+    rewinddir(files);
+    for (;;) {
+      errno=0;
+      struct dirent *entry=readdir(files);
+      if (!entry) { if (errno) ok=0; break; }
+      const char *name=entry->d_name;
+      if (!strcmp(name,".") || !strcmp(name,"..")) continue;
+      const char *plus=strchr(name,'+');
+      if (groups) {
+        if (!plus) continue;
+        if (plus-name!=GW_NAME_LEN || strlen(name)!=GW_JOIN_LEN) {ok=0;break;}
+        char a[GW_NAME_LEN+1];
+        clib_memcpy(a,name,GW_NAME_LEN);
+        a[GW_NAME_LEN]=0;
+        gw_transfer x={.name={a,plus+1},.bound=1};
+        if (!gw_transfer_blocks(&x,1)) {ok=0;break;}
+        gw.recovered+=x.rows[0]+x.rows[1];
+        rewinddir(files);
+      } else {
+        int n=plus ? 0:gw_deliver(name,1);
+        if (!n) {ok=0;break;}
+        gw.recovered+=n;
+      }
+    }
   }
   closedir(files);
   gw.flight=0;
@@ -1246,7 +1424,12 @@ gw_start (unsigned workers,unsigned capacity,int huge)
   gw.volume=!access("/run/gfw-fast/volume-wal",F_OK);
   if (gw.volume && (!gw.native_format || capacity!=524288)) return 0;
   gw.paired=!access("/run/gfw-fast/pair-wal",F_OK);
-  if (gw.paired && (!gw.bounded || !gw.pack)) return 0;
+  gw.join=!access("/run/gfw-fast/join-wal",F_OK);
+  if (!access("/run/gfw-fast/join-small-wal",F_OK)) {
+    if (gw.join) return 0;
+    gw.join=2;
+  }
+  if ((gw.paired || gw.join) && (!gw.bounded || !gw.pack)) return 0;
   int measure=!access("/run/gfw-fast/measure-wal",F_OK);
   if ((gw.bounded && !measure) || (measure && (!gw.native_format || gw.grouping || capacity!=524288)))
     return 0;

@@ -1247,6 +1247,13 @@ def wal_timeline(text, total, expected_slots=None):
     last, durable, confirmed, blocks, limit = map(int, single(
         r"^GFW drain last=(\d+) durable=(\d+) confirmed=(\d+) segments=(\d+) limit=(512|65536)$", text))
     paged = limit == 65536
+    claimed = claimed_rows = join_limit = 0
+    if "GFW WAL joined=" in text:
+        groups, paired_count, cap = single(
+            r"^GFW WAL joined=(\d+) joined_rows=(\d+)(?: limit_rows=(16384|131072))?$", text)
+        claimed, claimed_rows, join_limit = int(groups), int(paired_count), int(cap or 131072)
+        if text.count("GFW WAL joined=") != 1 or not paged or claimed*2 > blocks:
+            raise ValueError("неверное число совместных вставок WAL")
     workers, paired, helper_rows = 1, 0, 0
     if "GFW WAL encoders=" in text:
         workers, paired, helper_rows, wait, cpu, helper_cpu = map(int, single(
@@ -1277,7 +1284,8 @@ def wal_timeline(text, total, expected_slots=None):
               "ожидание выгрузки", "распаковка и проверка", "INSERT", "сверка", "удаление")
     series = {key: [] for key in phases}
     rows = previous = newest = 0
-    joined = assisted = 0
+    joined = assisted = combined = combined_rows = 0
+    last_request = [None, None]
     pair_start = None
     lanes = [0, 0]
     pending, older, residence = [], [], []
@@ -1299,10 +1307,23 @@ def wal_timeline(text, total, expected_slots=None):
             pair_start = None
         else:
             pair_start = times[0]
+        # A combined request consumes two successive blocks of the same
+        # parity. They must share all five timestamps from claim to ACK.
+        lane = i % 2
+        if times[5] < lanes[lane]:
+            if not claimed or not last_request[lane] or last_request[lane][0] != times[5:]:
+                raise ValueError("перекрытие отправок WAL")
+            if last_request[lane][1]+count > join_limit:
+                raise ValueError("превышен размер совместной вставки WAL")
+            combined += 1
+            combined_rows += last_request[lane][1]+count
+            last_request[lane] = None
+        else:
+            last_request[lane] = (times[5:], count)
         if (idx != i or not 1 <= count <= 65536 or not 0 < first <= final <= last
                 or first < newest or times[0] < final or not previous <= times[4] <= durable
                 or (not concurrent and times[0] < previous)
-                or times[5] < lanes[i % 2] or times[-1] > confirmed or times != sorted(times)):
+                or times[-1] > confirmed or times != sorted(times)):
             raise ValueError("нарушена последовательность этапов WAL")
         if paged:
             width = final-first
@@ -1323,6 +1344,8 @@ def wal_timeline(text, total, expected_slots=None):
         residence.append((count, first, final, times[4], times[-1]))
         for key, begin, end in zip(phases, [first, final]+times, [final]+times):
             series[key].append((end-begin)/1e6)
+    if (combined, combined_rows) != (claimed, claimed_rows):
+        raise ValueError("расхождение совместных вставок WAL")
     if (joined, assisted) != (paired, helper_rows):
         raise ValueError("расхождение параллельных блоков WAL")
     if blocks <= limit:
@@ -1332,7 +1355,8 @@ def wal_timeline(text, total, expected_slots=None):
         raise ValueError("неверный остаток за пределами выборки WAL")
     if touched and touched > blocks:
         raise ValueError("слотов использовано больше, чем блоков WAL")
-    return dict(blocks=blocks, sampled=len(lines), slots=slots, touched=touched, wal_ms=(durable-last)/1e6,
+    return dict(blocks=blocks, joined=combined, joined_rows=combined_rows, join_limit=join_limit,
+                sampled=len(lines), slots=slots, touched=touched, wal_ms=(durable-last)/1e6,
                 ack_ms=(confirmed-last)/1e6, phases=series, older=older, ext4=disk, residence=residence, ram_ns=areas)
 
 

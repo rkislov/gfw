@@ -31,7 +31,7 @@ def occupancy(stats):
     return {name: ns/(samples*1e6) for name, ns in times.items()}
 
 
-def database_costs(lines, blocks, rows):
+def database_costs(lines, blocks, rows, joined=0):
     """Only synchronous inserts and their byte-for-byte readbacks from a private DB."""
     keys = ("requests", "rows", "elapsed_ms", "user_us", "system_us", "cpu_wait_us", "io_wait_us",
             "delayed_ms", "file_syncs", "file_sync_us", "dir_syncs", "dir_sync_us", "parts")
@@ -44,7 +44,8 @@ def database_costs(lines, blocks, rows):
                 row[1] in ("insert", "verify") and row[1] not in out and
                 all(re.fullmatch(r"[0-9]+", v) for v in row[2:]), "invalid database counters")
         item = dict(zip(keys, map(int, row[2:])))
-        require(item["requests"] == blocks and item["rows"] == rows, "database query count mismatch")
+        expected = blocks-joined if row[1] == "insert" else blocks
+        require(item["requests"] == expected and item["rows"] == rows, "database query count mismatch")
         out[row[1]] = item
     require(not out or set(out) == {"insert", "verify"}, "missing database stage")
     return out
@@ -97,8 +98,9 @@ def result(log, audit, reference, encoders, full):
     windows = rate["queue_history"](stats, 0)
     mean = occupancy(stats)
     require(mean["total"] <= (max(b[4] for b in blocks)-blocks[0][1])/1e6, "invalid mean delay")
-    costs = database_costs(lines, r["blocks"], n)
-    return dict(db=costs, replay=r, work=work, cpu=cpu, full=full, spread=spread, latency=latency, mean_ms=mean,
+    costs = database_costs(lines, r["blocks"], n, stats["joined"])
+    upload = dict(limit=stats["join_limit"], pairs=stats["joined"], rows=stats["joined_rows"])
+    return dict(db=costs, upload=upload, replay=r, work=work, cpu=cpu, full=full, spread=spread, latency=latency, mean_ms=mean,
                 wal=counters("GFW WAL mapped "), stages=counters("GFW WAL time "),
                 slots=stats["touched"], ram=pending_ram, disk=pending_disk,
                 wal_ms=stats["wal_ms"], ack_ms=stats["ack_ms"], windows=windows,
@@ -114,8 +116,11 @@ if __name__ == "__main__":
     parser.add_argument("--encoders", required=True, choices=(1, 2), type=int)
     parser.add_argument("--full", action="store_true")
     parser.add_argument("--costs", action="store_true")
+    parser.add_argument("--join", choices=("all", "small"))
     args = parser.parse_args()
     proof = result(args.log.read_text(), json.loads(args.audit.read_text()),
                    json.loads(args.reference.read_text().splitlines()[-1]), args.encoders, args.full)
     require(bool(proof["db"]) == args.costs, "unexpected or missing database profile")
+    require(proof["upload"]["limit"] == {None: 0, "all": 131072, "small": 16384}[args.join],
+            "unexpected or missing combined upload mode")
     print(json.dumps(proof, sort_keys=True))

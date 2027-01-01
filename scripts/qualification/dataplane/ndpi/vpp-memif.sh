@@ -118,6 +118,11 @@ if [[ $native == 1 && ${GFW_LAB_WAL:-collector} == sendfile ]];then
        touch /run/gfw-fast/volume-wal
      fi
      if [[ $GFW_LAB_DELIVERY != measure ]];then touch /run/gfw-fast/bounded-wal;fi
+     if [[ ${GFW_LAB_WAL_JOIN:-0} =~ ^(1|small)$ ]]; then
+       [[ $GFW_LAB_DELIVERY != measure && $GFW_LAB_PACK_WAL == 1 ]]
+       if [[ $GFW_LAB_WAL_JOIN == small ]];then touch /run/gfw-fast/join-small-wal
+       else touch /run/gfw-fast/join-wal;fi
+     fi
      if [[ ${GFW_LAB_WAL_PAIR:-0} == 1 ]]; then
        [[ $GFW_LAB_DELIVERY != measure && $GFW_LAB_WAL_SPREAD == storage && $GFW_LAB_PACK_WAL == 1 ]]
        touch /run/gfw-fast/pair-wal

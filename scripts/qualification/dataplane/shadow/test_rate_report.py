@@ -220,6 +220,43 @@ class TimelineTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 costs(invalid, 2, 19)
 
+    def test_joint_upload_requires_exact_lane_and_receipts(self):
+        verify = module["wal_timeline"]
+        log = ("GFW WAL joined=1 joined_rows=3\n"
+               "GFW drain last=11 durable=19 confirmed=29 segments=3 limit=65536\n"
+               "GFW page begin=0 end=3\n"
+               "GFW segment 0 2 1 4 9 10 11 13 14 20 21 22 24 29 ram_ns=23\n"
+               "GFW segment 1 2 6 8 14 14 15 15 16 17 18 19 20 21 ram_ns=18\n"
+               "GFW segment 2 1 11 11 16 17 18 19 19 20 21 22 24 29 ram_ns=8\n")
+        stats = verify(log, 5)
+        self.assertEqual((stats["joined"],stats["joined_rows"],stats["join_limit"]), (1,3,131072))
+        # Two uploads can share an ACK only when their combined row count
+        # fits the measured mode. The larger variant uses a zero-width
+        # input interval, so its area is exactly (durable-final)*count.
+        edge = log.replace("joined_rows=3", "joined_rows=16384 limit_rows=16384").replace(
+            "2 1 11 11 16", "2 16382 11 11 16").replace("ram_ns=8", "ram_ns=131056")
+        self.assertEqual(verify(edge, 16386)["join_limit"], 16384)
+        too_many = edge.replace("joined_rows=16384", "joined_rows=16385").replace(
+            "2 16382 11", "2 16383 11").replace("ram_ns=131056", "ram_ns=131064")
+        with self.assertRaisesRegex(ValueError, "размер совместной вставки"):
+            verify(too_many, 16387)
+        self.assertEqual(verify(too_many.replace("limit_rows=16384", "limit_rows=131072"),
+                                16387)["joined_rows"],16385)
+        for bad in (log.split("\n",1)[1], log.replace("joined=1", "joined=0"),
+                    log.replace("joined_rows=3","joined_rows=4"), log.replace("19 20 21 22","19 20 22 22"),
+                    log.replace("24 29 ram_ns=8","24 28 ram_ns=8"),
+                    log.replace("19 20 21 22","19 19 21 22")):
+            with self.assertRaises(ValueError):
+                verify(bad,5)
+        costs = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["database_costs"]
+        write = "GFW file db_cost\tinsert\t2\t5" + "\t1"*11
+        read = "GFW file db_cost\tverify\t3\t5" + "\t1"*11
+        self.assertEqual(costs([write,read], 3, 5, 1)["verify"]["requests"], 3)
+        with self.assertRaises(ValueError):
+            costs([write,read], 3, 5, 0)
+        with self.assertRaises(ValueError):
+            costs([write,read.replace("3","2")], 3, 5, 1)
+
     def test_paired_preparation_requires_ordered_publication(self):
         verify = module["wal_timeline"]
         log = ("GFW WAL encoders=2 pairs=1 helper_rows=2 wait_us=1 disk_cpu_us=4 helper_cpu_us=3\n"

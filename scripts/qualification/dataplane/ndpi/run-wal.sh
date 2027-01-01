@@ -18,6 +18,11 @@ case ${GFW_TEST_BOUNDED:-0} in
   *) exit 2 ;;
 esac
 cpus=1,6,7
+[[ ${GFW_LAB_WAL_JOIN:-0} =~ ^(0|1|small)$ ]]
+if [[ ${GFW_LAB_WAL_JOIN:-0} != 0 ]]; then
+  [[ ${GFW_TEST_BOUNDED:-0} != 0 ]]
+  profile+=(-e GFW_LAB_WAL_JOIN="$GFW_LAB_WAL_JOIN")
+fi
 if [[ ${GFW_LAB_WAL_PAIR:-0} == 1 ]]; then
   [[ ${GFW_TEST_BOUNDED:-0} != 0 ]]
   cpus=1,3,6,7
@@ -47,7 +52,21 @@ for i in {1..100}; do
   if sql 'SELECT 1' >/dev/null 2>&1; then break; fi
   sleep .3
 done
-sql "$(<"$stage/ddl.sql")"
+if [[ ${GFW_LAB_DB_FULL:-0} == 1 ]]; then
+  [[ ${GFW_TEST_BOUNDED:-0} == volume || ${GFW_TEST_BOUNDED:-0} == backlog ]]
+  sql "$(<"$stage/ddl.sql"), merge_selector_base=12,min_bytes_for_wide_part=67108864,
+       fsync_after_insert=1,fsync_part_directory=1,min_rows_to_fsync_after_merge=1"
+  schema=$(sql "SHOW CREATE TABLE gfw_traffic_v1 FORMAT TSVRaw")
+  for option in merge_selector_base=12 min_bytes_for_wide_part=67108864 fsync_after_insert=1 fsync_part_directory=1 min_rows_to_fsync_after_merge=1; do
+    [[ ${schema// /} == *"$option"* ]]
+  done
+  echo 'WAL database full=1'
+else
+  sql "$(<"$stage/ddl.sql")"
+fi
+if [[ ( ${GFW_LAB_WAL_JOIN:-0} != 0 || ${GFW_LAB_DB_FULL:-0} == 1 ) && ${GFW_TEST_BOUNDED:-0} != pages ]]; then
+  sql "SYSTEM STOP MERGES gfw_traffic_v1"
+fi
 podman run --rm --network "container:$db" --pull=never --memory=1g --cpuset-cpus="$cpus" \
   "${profile[@]}" -e GFW_AUDIT_LAB=isolated -v "$stage:/lab:ro" -w /lab --entrypoint bash \
   localhost/gfw-vpp:202nft -euc '
@@ -55,8 +74,15 @@ podman run --rm --network "container:$db" --pull=never --memory=1g --cpuset-cpus
     timeout 150 stdbuf -oL /tmp/wal-test
   '
 slow="startsWith(event_id,'11111111111111111111111111111111-v-')"
+joined="startsWith(event_id,'22222222222222222222222222222222-v-')"
+if [[ ${GFW_LAB_WAL_JOIN:-0} != 0 ]]; then
+  checked=$(sql "SELECT count(),uniqExact(event_id),countIf(direction='wan' AND action='egress'),countIf(direction='lan' AND action='drop')
+    FROM gfw_traffic_v1 WHERE $joined")
+  printf 'WAL joined recovery rows, unique, wan, lan\t%s\n' "$checked"
+  [[ $checked == $'20\t20\t10\t10' ]]
+fi
 rows=$(sql "SELECT count(),uniqExact(event_id),countIf(action='drop'),countIf(direction='wan')
- FROM gfw_traffic_v1 WHERE NOT $slow")
+ FROM gfw_traffic_v1 WHERE NOT $slow AND NOT $joined")
 printf 'WAL rows, unique, drop, wan\t%s\n' "$rows"
 [[ $rows == $'65552\t65552\t8\t65544' ]]
 held=$(sql "SELECT count(),uniqExact(event_id),min(seq),max(seq),
