@@ -42,6 +42,32 @@ checked input={n} deny=9691 ips={n-9691} blocked=2 returned={n-9693}
 
 
 class RateTests(unittest.TestCase):
+    def test_l7_replay_evidence(self):
+        controls = """L7 serial=1 rule=dns-wan native=DNS/2/1/DNS wan ndpi=DNS/2/1/DNS wan match=1
+L7 serial=2 rule=dns-lan native=DNS/1/1/DNS lan ndpi=DNS/1/1/DNS lan match=1
+L7 serial=3 rule=dns-deny-wan native=DNS/3/1/DNS wan ndpi=DNS/3/1/DNS wan match=1
+L7 serial=4 rule=dns-wan native=DNS/2/1/DNS wan ndpi=DNS/2/1/DNS wan match=1
+L7 serial=5 rule=dns-deny-lan native=DNS/3/1/DNS lan ndpi=DNS/3/1/DNS lan match=1
+L7 rejected=missing,extra,duplicate,order,side,rule,action,ordinal,app,reason,address,port
+    verify.go:90: direct L7 receipts serials=1..5 ioc=3 dns_deny=2
+    verify.go:90: direct L7 rate flows=64 matched=128
+"""
+        check = module["l7_evidence"]
+        check(controls)
+        lines = controls.splitlines(keepends=True)
+        for line in lines:
+            for changed in ("", line + line):
+                with self.assertRaises(ValueError):
+                    check(controls.replace(line, changed))
+        for original, altered in (("ndpi=DNS/2", "ndpi=DNS/3"), ("match=1", "match=0"),
+                                  ("DNS/3/1", "DNS/3/2"), ("128", "127"), ("ioc=3", "ioc=4"),
+                                  ("duplicate,", ""), ("DNS lan", "DNS wan")):
+            with self.assertRaises(ValueError):
+                check(controls.replace(original, altered))
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(report(fixture(), l7_compare=True), 1)
+            self.assertEqual(report(fixture() + controls), 1)
+
     def test_load_intervals(self):
         samples = [dict(monotonic_s=i, vpp=dict(cpu_pct=125+i),
                         audit=dict(rows=rows, confirmed=ack, elapsed_ms=i*1000))

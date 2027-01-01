@@ -389,6 +389,25 @@ def single(pattern, data):
     return found[0]
 
 
+def l7_evidence(text):
+    rows = re.findall(r"^L7 serial=.*$", text, re.M)
+    expected = []
+    for serial, (rule, action) in enumerate((
+            ("dns-wan", 2), ("dns-lan", 1), ("dns-deny-wan", 3),
+            ("dns-wan", 2), ("dns-deny-lan", 3)), 1):
+        label = f"DNS/{action}/1/DNS {rule[-3:]}"
+        expected.append(f"L7 serial={serial} rule={rule} native={label} ndpi={label} match=1")
+    if rows != expected or "L7 missing" in text or "L7 negative control" in text:
+        raise ValueError("расхождение контрольных пакетов L7 и nDPI")
+    if re.findall(r"^L7 rejected=.*$", text, re.M) != [
+            "L7 rejected=missing,extra,duplicate,order,side,rule,action,ordinal,app,reason,address,port"]:
+        raise ValueError("неполная отрицательная проверка L7")
+    if re.findall(r"\bdirect L7 .*", text) != [
+            "direct L7 receipts serials=1..5 ioc=3 dns_deny=2",
+            "direct L7 rate flows=64 matched=128"]:
+        raise ValueError("отсутствуют или повторяются подтверждения L7 из ClickHouse")
+
+
 def tls_evidence(text, catalogs):
     total, excluded = map(int, single(
         r"^GFW TLS indexed=(\d+) unsupported=(\d+) names=4 matched=2 alerts=3 multiple=1 "
@@ -562,7 +581,7 @@ def runtime_profile(text, queries, replies):
 
 
 def report(text, hour=False, measurements=False, require_windows=False, source=None, reference=None,
-           profile=False):
+           profile=False, l7_compare=False):
     errors = []
 
     def check(ok, detail):
@@ -668,6 +687,13 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
         check((n, left, right) == (ch, lan, wan) and passed + deny == n, "не совпали решения VPP")
         native = "GFW engine=native DNS=GFW IPS=GFW NAT=VPP" in text.splitlines()
         remote = native and ("Placement external=" in text or "relay_tx=" in text)
+        if l7_compare or re.search(r"^L7 (?:serial|rejected|missing)|\bdirect L7 ", text, re.M):
+            if not (native and not remote and len(lines) == len(tags) == 1
+                    and f["flows"] == "64" and "paired inspection verified " in text):
+                raise ValueError("неверный режим сравнения L7")
+            l7_evidence(text)
+            print("Выборка L7 и nDPI 4.2 совпала с журналом. 5 контрольных решений, "
+                  "64 пары под нагрузкой, 12 отрицательных проверок.")
         if remote:
             check("External relay ready" in text.splitlines() and "Placement external=1 " in text
                   and "GFW TX owner=" in text
@@ -873,12 +899,13 @@ if __name__ == "__main__":
     parser.add_argument("--telemetry", action="store_true", help="проверить возврат IPS, RTT и секундные замеры")
     parser.add_argument("--profile", action="store_true", help="сверить show runtime с нагрузкой AF_PACKET")
     parser.add_argument("--windows", action="store_true", help="требовать секундные счётчики генератора")
+    parser.add_argument("--l7-compare", action="store_true", help="требовать сверку выборки DNS с nDPI и ClickHouse")
     parser.add_argument("--source", type=Path, help="протокол внешней ВМ с метками тех же прогонов")
     parser.add_argument("--reference", type=Path, help="протокол http-reference.py для того же захвата")
     args = parser.parse_args()
     try:
         sys.exit(report(args.log.read_text(), args.hour, args.telemetry, args.windows,
                         args.source.read_text() if args.source else None,
-                        args.reference.read_text() if args.reference else None, args.profile))
+                        args.reference.read_text() if args.reference else None, args.profile, args.l7_compare))
     except (OSError, UnicodeError) as exc:
         sys.exit(str(exc))

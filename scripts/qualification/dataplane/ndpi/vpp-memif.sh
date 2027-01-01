@@ -420,6 +420,12 @@ if [[ $sample == 1 ]];then
 fi
 python3 -I /lab/direct.py || result=1
 if [[ $lcp == 1 ]];then routed_verify || result=1;fi
+if [[ ${GFW_LAB_L7_COMPARE:-0} == 1 ]];then
+ # The comparison process exits before load starts. No nDPI in the VPP graph.
+ cc -Wall -Wextra -Werror -std=gnu11 -O2 -I/lab/src /lab/l7-replay.c -ldl -o /tmp/l7-replay
+ ctl show gfw l7-controls | python3 -I /lab/l7-controls.py /tmp/l7-replay policy-l7 "$lcp" || result=1
+ if grep -q libndpi "/proc/$vpp/maps";then exit 1;fi
+fi
 rate_trial() {
  local rc=0 helper
  if [[ $tx == 1 && $native == 0 ]];then
@@ -490,6 +496,9 @@ du -h /tmp/ips/*|head -10
 fi
 ctl show gfw audit contention
 ctl show gfw l7 waits
+if [[ ${GFW_LAB_L7_COMPARE:-0} == 1 && $lcp == 0 && $result == 0 ]];then
+ ctl show gfw l7-controls | LC_ALL=C sort -n | /tmp/l7-replay policy-l7 rate >l7-rate.tsv || result=1
+fi
 if [[ $tx_worker != off ]];then
  ctl show gfw tx-worker |tee tx-stats
  awk -F '[ =]' -v mode="$tx_worker" '/^GFW TX ports=/ {if ($4==mode && $6>0 && $6==$8 && $10=="0") ok++}
@@ -569,6 +578,10 @@ awk '/direct rows=/ {for (i=1;i<=NF;i++) if ($i ~ /^wal=/) {
     split($i,f,"="); if(f[2]+0>peak) peak=f[2]+0
 }} END{printf "Collector sampled_peak_wal_rows=%d\n",peak}' /tmp/audit
 grep -E 'TLS receipts|HTTP receipts|GFW direct rows=|direct committed|direct reconciled|direct identity|direct DNS|direct rate|direct shadow|direct unexpected|direct missing|paired inspection|mismatch' /tmp/audit | cut -c1-720 || result=1
+if [[ ${GFW_LAB_L7_COMPARE:-0} == 1 ]];then
+ grep 'direct L7 receipts serials=1..5' /tmp/audit || result=1
+ if [[ $lcp == 0 ]];then grep 'direct L7 rate flows=64 matched=128' /tmp/audit || result=1;fi
+fi
 if [[ ${GFW_LAB_HTTP_CAPTURE:-0} == 1 ]];then
  [[ $(grep -c 'HTTP receipts .*missing=0 unexpected=0' /tmp/audit) == 1 ]] || result=1
 fi

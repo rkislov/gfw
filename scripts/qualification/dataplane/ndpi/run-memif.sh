@@ -54,6 +54,9 @@ capture=${GFW_LAB_HTTP_CAPTURE:-0}
 tls=${GFW_LAB_TLS:-0}
 host_index=${GFW_LAB_HOST:-0}
 pair=${GFW_LAB_PAIR:-0}
+compare=${GFW_LAB_L7_COMPARE:-0}
+[[ $compare == 0 || ( $compare == 1 && $native == 1 && $pair == 1 && $columns == 1 &&
+    ( $lcp == 1 || ${#stages[@]} == 1 ) ) ]]
 [[ $pair == 0 || ( $pair =~ ^(1|control)$ && $tx_worker == off &&
     $host_index =~ ^[78]$ && ${GFW_LAB_SHARE:-0} == local && ${GFW_LAB_REMOTE:-0} == 0 ) ]]
 [[ $host_index == 0 || ( $host_index =~ ^[78]$ && $tls == 1 ) ]]
@@ -83,6 +86,10 @@ if [[ $native == 1 ]];then
  extra=(linux-compiler load.py)
  if [[ $index == 1 ]];then extra+=(all.rules.gz);fi
  engine_args=(-e GFW_LAB_NATIVE=1 -e GFW_LAB_PAIR="$pair" -e GFW_LAB_WAL=sendfile)
+ if [[ $compare == 1 ]];then
+   extra+=(l7-controls.py l7-replay.c src/gfw_l7.h src/gfw_ndpi.h)
+   engine_args+=(-e GFW_LAB_L7_COMPARE=1)
+ fi
  if [[ $lcp == 1 ]];then
    extra+=(routed.sh)
    engine_args+=(-e GFW_LAB_LCP=1 --device=/dev/net/tun --device=/dev/vhost-net)

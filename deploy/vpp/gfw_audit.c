@@ -930,12 +930,79 @@ gfw_decide_l7(u8 *r,const u8 *ip,unsigned avail,u64 now_ms,int timed)
   return 0;
 }
 
+#ifdef GFW_L7_COMPARE
+#if !defined(GFW_NATIVE_LAB) || !defined(GFW_VPP_WAL) || !defined(GFW_TEST_IDENTITY)
+#error "L7 comparison restricted to the isolated native WAL qualification build"
+#endif
+// Five direct.py controls and the first DNS exchange on each rate.c flow.
+// Never use completion order across inspection workers as a packet ID.
+typedef struct {
+  u64 seq,ms;
+  u8 data[1+64+128+1428]; // side, rule ID, pre-IPS decision, IPv4 packet
+  unsigned len;
+} gfw_l7_sample;
+static gfw_l7_sample l7_samples[5+2*64];
+
+static inline void
+l7_sample_save(const u8 *r,const u8 *ip,unsigned avail,u64 ms,u64 seq)
+{
+  if (!seq || !r[128] || r[2]!=4 || r[3]!=17 || r[1]>1) return;
+  unsigned len=((unsigned)r[4]<<8) | r[5];
+  if (len<28 || len>avail || len>1428 || gfw_ndpi_be16(ip+22-2*r[1])!=53) return;
+  unsigned slot;
+  if (seq<=5) slot=seq-1;
+  else {
+    // seq / 64 is the 16-bit DNS transaction ID. Exclude its later wraps.
+    if (len!=1428 || ip[28] || ip[29] || memcmp(ip+41,"000000",6)) return;
+    unsigned flow=gfw_ndpi_be16(ip+20+2*r[1])-20000u;
+    if (flow>=64) return;
+    slot=5+flow*2+r[1];
+  }
+  gfw_l7_sample *s=&l7_samples[slot];
+  unsigned empty=0;
+  if (!__atomic_compare_exchange_n(&s->len,&empty,len,0,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) return;
+  s->ms=ms;
+  s->seq=seq;
+  s->data[0]=r[1];
+  clib_memcpy(s->data+1,r+48,64);
+  clib_memcpy(s->data+65,r+128,128);
+  clib_memcpy(s->data+193,ip,len);
+}
+
+// VPP holds the worker barrier. Consume once and clear the synthetic bytes.
+static clib_error_t *
+l7_samples_read(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
+{
+  for (unsigned i=0;i<ARRAY_LEN(l7_samples);i++) {
+    gfw_l7_sample *s=&l7_samples[i];
+    if (!s->len) continue;
+    char hex[2*sizeof(s->data)+1];
+    static const char digits[]="0123456789abcdef";
+    unsigned n=0;
+    for (const u8 *p=s->data;p<s->data+193+s->len;p++) {
+      hex[n++]=digits[*p>>4];
+      hex[n++]=digits[*p&15];
+    }
+    hex[n]=0;
+    vlib_cli_output(vm,"%llu %llu %s",(unsigned long long)s->seq,(unsigned long long)s->ms,hex);
+    clib_memset(s,0,sizeof(*s));
+  }
+  return 0;
+}
+VLIB_CLI_COMMAND (gfw_samples_read,static) = {
+  .path="show gfw l7-controls", .short_help="show gfw l7-controls", .function=l7_samples_read,
+};
+#endif
+
 #ifdef GFW_NATIVE_LAB
 static inline unsigned
 gfw_native_decide(u8 *r,const u8 *ip,unsigned avail,u64 now_ms,int timed,unsigned worker,
                   int forward,native_shard *shard,u64 seq)
 {
   unsigned error=gfw_decide_l7(r,ip,avail,now_ms,timed);
+#ifdef GFW_L7_COMPARE
+  l7_sample_save(r,ip,avail,now_ms,seq);
+#endif
   if (forward && !error && r[3]==17) {
     gfw_shadow_stats *st=&shadow_stats[worker][r[1]];
     u64 skipped=st->skipped;

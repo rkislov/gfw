@@ -178,6 +178,9 @@ func verifyDirectRows(t *testing.T, ctx context.Context, d traffic.Destination, 
 	}
 	t.Logf("direct committed VPP=%d ClickHouse=%d lan=%d wan=%d unique serials verified", n, n, lan, wan)
 	verifyDirectDNS(t, ctx, d, st.Run)
+	if os.Getenv("GFW_LAB_L7_COMPARE") == "1" {
+		verifyDirectL7Receipts(t, ctx, d, st.Run)
+	}
 	verifyDirectRules(t, ctx, d, st)
 	if t.Failed() {
 		return
@@ -187,6 +190,59 @@ func verifyDirectRows(t *testing.T, ctx context.Context, d traffic.Destination, 
 		specials++
 	}
 	t.Logf("direct reconciled %d unique VPP IDs, lan=%d wan=%d egress=%d deny=%d, ACL=10000 specials=%d", n, lan, wan, st.Audit.VPPEgress, denied, specials)
+}
+
+// Compare the exact serials replayed by l7-replay.c. The IOC stage can replace
+// the L7 reason on permitted packets. An L7 denial must keep its own reason.
+func verifyDirectL7Receipts(t *testing.T, ctx context.Context, d traffic.Destination, run string) {
+	t.Helper()
+	query := fmt.Sprintf(`WITH splitByChar('|', flow_id) AS f, '%s-v-' AS prefix,
+ toUInt64OrZero(substring(event_id, length(prefix)+1)) AS serial
+ SELECT serial, rule, direction, src, dst, sport, dport, action, f[3], f[5], f[11], f[12]
+ FROM gfw_traffic_v1 WHERE kind='vpp' AND startsWith(event_id,prefix) AND serial BETWEEN 1 AND 5
+ ORDER BY serial FORMAT TabSeparated`, run)
+	body := directQuery(t, ctx, d, query)
+	defer body.Close()
+	data, err := io.ReadAll(io.LimitReader(body, 4096))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lan, wan, denied := "192.0.2.2", "198.51.100.2", "198.51.100.3"
+	if os.Getenv("GFW_LAB_LCP") == "1" {
+		lan, wan, denied = "10.50.0.2", "10.2.0.15", "10.2.0.16"
+	}
+	want := fmt.Sprintf("1\tdns-wan\twan\t%s\t%s\t8044\t53\tegress\tGFW-IOC\tDNS audit.example\tlog\t1\n"+
+		"2\tdns-lan\tlan\t%s\t%s\t53\t8044\tegress\tGFW-IOC\tIP 192.0.2.43/32\tlog\t1\n"+
+		"3\tdns-deny-wan\twan\t%s\t%s\t8045\t53\tdrop\tDNS\tDNS wan\tdrop\t1\n"+
+		"4\tdns-wan\twan\t%s\t%s\t8053\t53\tegress\tGFW-IOC\tDNS audit.example\tlog\t1\n"+
+		"5\tdns-deny-lan\tlan\t%s\t%s\t53\t8053\tdrop\tDNS\tDNS lan\tdrop\t1\n",
+		lan, wan, wan, lan, lan, denied, lan, wan, wan, lan)
+	if string(data) != want {
+		t.Fatalf("direct L7 receipt mismatch got %q want %q", data, want)
+	}
+	t.Log("direct L7 receipts serials=1..5 ioc=3 dns_deny=2")
+	if os.Getenv("GFW_LAB_LCP") == "1" {
+		return
+	}
+	// Each row from the independent replay carries a WAL serial, both ports,
+	// the decision and the DNS trial tag and sequence from the packet bytes.
+	replay, err := os.ReadFile("/run/gfw-fast/l7-rate.tsv")
+	if err != nil || len(replay) > 32768 || bytes.Count(replay, []byte("\n")) != 128 {
+		t.Fatalf("direct L7 rate evidence missing or incomplete: %v", err)
+	}
+	query = fmt.Sprintf(`WITH splitByChar('|', flow_id) AS f, '%s-v-' AS prefix,
+ toUInt64OrZero(substring(event_id, length(prefix)+1)) AS serial
+ SELECT serial, rule, direction, sport, dport, action, f[3], f[5], f[11], f[12], f[13]
+ FROM gfw_traffic_v1 WHERE kind='vpp' AND startsWith(event_id,prefix)
+ AND length(f[13])=16 AND substring(f[13],9) BETWEEN '00000000' AND '0000003f'
+ ORDER BY serial FORMAT TabSeparated`, run)
+	rate := directQuery(t, ctx, d, query)
+	defer rate.Close()
+	got, err := io.ReadAll(io.LimitReader(rate, int64(len(replay)+1)))
+	if err != nil || !bytes.Equal(got, replay) {
+		t.Fatalf("direct L7 rate receipt mismatch got %.180q want %.180q: %v", got, replay, err)
+	}
+	t.Log("direct L7 rate flows=64 matched=128")
 }
 
 func directQuery(t *testing.T, ctx context.Context, d traffic.Destination, query string) io.ReadCloser {
