@@ -70,7 +70,12 @@ fi
 podman run --rm --network "container:$db" --pull=never --memory=1g --cpuset-cpus="$cpus" \
   "${profile[@]}" -e GFW_AUDIT_LAB=isolated -v "$stage:/lab:ro" -w /lab --entrypoint bash \
   localhost/gfw-vpp:202nft -euc '
-    cc -std=gnu11 -O3 -Wall -o /tmp/wal-test wal-test.c -pthread -ldl -lvppinfra
+    tag=()
+    if [[ -f gfw_wal_tag.c && $(uname -m) == x86_64 ]]; then
+      cc -O3 -march=x86-64 -msha -mssse3 -msse4.2 -mno-popcnt -fPIC -c gfw_wal_tag.c -o /tmp/wal-tag.o
+      tag=(/tmp/wal-tag.o)
+    fi
+    cc -std=gnu11 -O3 -Wall -o /tmp/wal-test wal-test.c "${tag[@]}" -pthread -ldl -lvppinfra
     timeout 150 stdbuf -oL /tmp/wal-test
   '
 slow="startsWith(event_id,'11111111111111111111111111111111-v-')"

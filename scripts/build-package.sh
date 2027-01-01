@@ -94,7 +94,7 @@ for integration in dpdk vpp qemu-guest-agent open-vm-tools nut ndpi frr sd-wan; 
         # Ship source, never silently load a node built for a different VPP ABI.
         for src in gfw_audit.c gfw_policy.h gfw_acl_index.h gfw_async.h gfw_pair.h \
             gfw_l7.h gfw_l7_flow.h gfw_l7_host_shadow.h gfw_l7_services.h \
-            gfw_wal_native.h gfw_wal_columns.h gfw_mpm.h gfw_regex.h \
+            gfw_wal_native.h gfw_wal_columns.h gfw_wal_tag.c gfw_mpm.h gfw_regex.h \
             gfw_native_index.h gfw_native_host.h gfw_native_uri.h gfw_native_tls.h \
             gfw_native_file.h gfw_native_match.h gfw_memif.h gfw_shadow.h \
             gfw_shadow_hs.h gfw_shadow_dns.h gfw_shadow_tcp.h gfw_ndpi.h; do

@@ -158,17 +158,26 @@ typedef struct {
   unsigned phase,total,done,take,shift,column;
 } gw_compare;
 
-static int
-gw_native_open(gw_compare *v,const gw_header *h,const u8 *data)
+static const u8 *
+gw_native_prefix(const gw_header *h,const u8 *data)
 {
   const u8 *p=data,*end=data+h->bytes;
-  clib_memset(v,0,sizeof *v);
-  v->total=h->count;
+  if (!h->count || h->count>GW_MAX_ROWS) return NULL;
   if (p==end || *p++!=GW_COLUMNS) return 0;
   for (unsigned n=h->count;;n>>=7) {
     if (p==end || *p++!=((n&127)|(n>=128?128:0))) return 0;
     if (n<128) break;
   }
+  return p;
+}
+
+static int
+gw_native_open(gw_compare *v,const gw_header *h,const u8 *data)
+{
+  const u8 *p=gw_native_prefix(h,data),*end=data+h->bytes;
+  if (!p) return 0;
+  clib_memset(v,0,sizeof *v);
+  v->total=h->count;
   for (unsigned c=0;c<GW_COLUMNS;c++) {
     u8 header[64];
     size_t size=gw_column_header(header,c)-header;
@@ -244,5 +253,61 @@ gw_native_feed(gw_compare *v,const u8 *buf,size_t len)
     }
   }
   return 1;
+}
+
+// A fresh Native segment and a single SELECT block have identical wire
+// layout. Compare every byte, including schema, without walking millions
+// of string lengths first. Recovery always validates the local structure
+// before trusting a presence check, even when the response is empty.
+typedef struct {
+  gw_compare parsed;
+  const gw_header *h;
+  const u8 *data;
+  size_t prefix,matched;
+  int direct;
+} gw_reply;
+
+static int
+gw_reply_open(gw_reply *r,const gw_header *h,const u8 *data,int live)
+{
+  r->h=h;
+  r->data=data;
+  r->matched=0;
+  r->direct=live;
+  if (!live) return gw_native_open(&r->parsed,h,data);
+  const u8 *p=gw_native_prefix(h,data);
+  if (!p || p==data+h->bytes) return 0;
+  r->prefix=p-data;
+  return 1;
+}
+
+static int
+gw_reply_feed(gw_reply *r,const u8 *buf,size_t len)
+{
+  if (!r->direct) return gw_native_feed(&r->parsed,buf,len);
+  if (r->matched<r->prefix) {
+    size_t take=clib_min(len,r->prefix-r->matched);
+    if (memcmp(r->data+r->matched,buf,take)) {
+      // Only a different block length can change the layout. Feed the
+      // already matched prefix (at most three bytes) to the split reader.
+      r->direct=0;
+      return gw_native_open(&r->parsed,r->h,r->data) &&
+             gw_native_feed(&r->parsed,r->data,r->matched) &&
+             gw_native_feed(&r->parsed,buf,len);
+    }
+    r->matched+=take;
+    buf+=take;
+    len-=take;
+  }
+  if (len>r->h->bytes-r->matched || memcmp(r->data+r->matched,buf,len)) return 0;
+  r->matched+=len;
+  return 1;
+}
+
+static int
+gw_reply_complete(const gw_reply *r)
+{
+  return r->direct ? r->matched==r->h->bytes :
+    r->parsed.done==r->parsed.total && r->parsed.phase==GW_COLS;
 }
 #endif

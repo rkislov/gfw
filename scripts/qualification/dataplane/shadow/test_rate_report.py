@@ -210,6 +210,17 @@ class DeliveryTests(unittest.TestCase):
 
 
 class TimelineTests(unittest.TestCase):
+    def test_native_readback_accounts_for_each_block_and_row(self):
+        check = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["native_checks"]
+        line = "GFW WAL native accelerated=1 exact_blocks=1 exact_rows=5 split_blocks=2 split_rows=45"
+        self.assertIsNone(check([], 3, 50))
+        self.assertEqual(check([line], 3, 50)["exact_rows"], 5)
+        for invalid in ([line, line], [line+" unexpected"], [line.replace("=1 ", "=3 ", 1)],
+                        [line.replace("=45", "=44")], [line.replace("blocks=2", "blocks=0")],
+                        [line.replace("=5 ", "=47 ").replace("=45", "=3")]):
+            with self.assertRaises(ValueError):
+                check(invalid, 3, 50)
+
     def test_isolated_database_profile_checks_both_stages(self):
         costs = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["database_costs"]
         write = "GFW file db_cost\tinsert\t2\t19" + "\t1"*11

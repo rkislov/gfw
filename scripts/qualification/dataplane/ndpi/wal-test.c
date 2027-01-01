@@ -188,6 +188,78 @@ static void disk_stall(const u8 rows[512],u64 *times) {
   free(q);gw.at=NULL;
   puts("WAL blocked disk retained=2 durable_after_resume=2 duplicate_insert=0");
 }
+static void verify_response(const gw_header *h,const u8 *wal,u8 *body,size_t n,int split)
+{
+  gw_reply r;
+  for (int live=0;live<=1;live++) {
+    assert(gw_reply_open(&r,h,wal,live));
+    for (size_t i=0;i<n;i++) {
+      assert(!gw_reply_complete(&r));
+      assert(gw_reply_feed(&r,body+i,1));
+    }
+    assert(gw_reply_complete(&r) && r.direct==(live && !split));
+    assert(!gw_reply_feed(&r,body,1));
+    for (size_t i=0;i<n;i++) {
+      body[i]^=1;
+      assert(gw_reply_open(&r,h,wal,live));
+      assert(!gw_reply_feed(&r,body,n) || !gw_reply_complete(&r));
+      body[i]^=1;
+    }
+  }
+}
+
+// A different block size can share a prefix longer than one byte.
+// Compare 257 rows to 129+128 with matching low varint bits and
+// one-byte reads all the way through the changed length.
+static void split_prefix(void)
+{
+  enum { N=257, A=129 };
+  static u8 rows[256*N], wal[GW_SCHEMA_LIMIT+N*GW_ROW_LIMIT], wire[sizeof wal+GW_SCHEMA_LIMIT];
+  u64 at[N];
+  for (unsigned i=0;i<N;i++) {
+    u8 *row=rows+256*i;
+    row[0]=7;row[1]=i%2;row[2]=4;row[3]=17;row[6]=1;
+    at[i]=1700000000000ull+i;
+  }
+  u8 *end=gw_native_write(wal,rows,at,N,1,gw.run);
+  assert(end);
+  gw_header h={.bytes=end-wal,.count=N};
+  u8 *part=gw_native_write(wire,rows,at,A,1,gw.run);
+  assert(part);
+  end=gw_native_write(part,rows+256*A,at+A,N-A,A+1,gw.run);
+  assert(end && !memcmp(wal,wire,2) && wal[2]!=wire[2]);
+  for (size_t offset=0;offset<=3;offset++) {
+    gw_reply r;
+    assert(gw_reply_open(&r,&h,wal,1));
+    assert(gw_reply_feed(&r,wire,offset));
+    assert(gw_reply_feed(&r,wire+offset,end-wire-offset));
+    assert(!r.direct && gw_reply_complete(&r));
+  }
+  gw_reply r;
+  assert(gw_reply_open(&r,&h,wal,1) && gw_reply_feed(&r,wire,2));
+  assert(gw_reply_feed(&r,wire+2,1) && !r.direct);
+  assert(gw_reply_feed(&r,wire+3,part-wire-3) && !gw_reply_complete(&r));
+  assert(!gw_reply_feed(&r,wire,part-wire)); // repeated first fragment
+  h.bytes--;
+  assert(!gw_reply_open(&r,&h,wal,0)); // recovery validates local values even on EOF
+  assert(gw_reply_open(&r,&h,wal,1) && !gw_reply_feed(&r,wire,end-wire));
+  h.bytes=2;
+  assert(!gw_reply_open(&r,&h,wal,1));
+}
+
+static void tag_equivalence(void)
+{
+  u8 src[17],digest[32],reference[32];
+  for (unsigned i=0;i<4096;i++) {
+    for (unsigned j=1;j<=16;j++) src[j]=(i>>(j%5))+19*j;
+    clib_sha256(src+1,16,reference);
+    if (gw_tag) gw_tag(src+1,digest);
+    else clib_sha256(src+1,16,digest);
+    assert(!memcmp(reference,digest,32));
+  }
+  printf("WAL Native tag accelerated=%u digests=4096 equal=1\n",gw_tag!=NULL);
+}
+
 // Build two independent SELECT blocks, split the wire into single bytes
 // and exercise both null-map and numeric portions of each Nullable field.
 static void fragmented(const u8 *rows,const u64 *at) {
@@ -200,6 +272,12 @@ static void fragmented(const u8 *rows,const u64 *at) {
   size_t first=p-wire;
   p=gw_native_write(p,rows+256,at+1,1,10,gw.run);
   assert(p);
+  u8 same[sizeof wal];
+  memcpy(same,wal,h.bytes);
+  verify_response(&h,wal,same,h.bytes,0);
+  verify_response(&h,wal,wire,p-wire,1);
+  split_prefix();
+  puts("WAL Native direct and split mutations=held truncated=held duplicate=held shared_prefix=ok");
   gw_compare v;
   assert(gw_native_open(&v,&h,wal));
   for (size_t i=0;i<(size_t)(p-wire);i++) {
@@ -821,6 +899,7 @@ int main(void) {
   assert(waitpid(child,&status,0)==child && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
   // Recover the writer's VPP digests with the runtime-selected implementation.
   gw_init_hash();
+  tag_equivalence();
   printf("WAL SHA256 reader=%s writer=clib\n",gw_sha?"libcrypto":"clib");
   open_dir();
   assert(gw_recover() && gw.recovered==4 && gw.inserted==2 && gw.calls==1);

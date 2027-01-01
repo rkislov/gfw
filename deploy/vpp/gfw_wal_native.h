@@ -159,6 +159,7 @@ typedef struct {
   u64 *at;
   u64 lan, denied, inserted, calls, retries, recovered, written, next[2];
   u64 flight, send_bytes, disk_errors;
+  u64 exact_blocks,exact_rows,split_blocks,split_rows;
   u64 freeze_ns, insert_ns, verify_ns, encode_ns, sync_ns, row_bytes;
   u64 prefault_ns, prefault_bytes, prefault_fallback;
   size_t huge_bytes;
@@ -221,11 +222,35 @@ gw_codec(void)
 typedef unsigned char *(*gw_sha_fn)(const unsigned char *,size_t,unsigned char *);
 static gw_sha_fn gw_sha;
 
+// Keep the baseline plugin portable. The optional target-specific object
+// is never called on a machine without the requisite instructions.
+typedef void (*gw_tag_fn)(const u8 *,u8 *);
+static gw_tag_fn gw_tag;
+#ifdef __x86_64__
+#include <cpuid.h>
+extern void gfw_wal_tag_sha256(const u8 *,u8 *) __attribute__((weak,visibility("hidden")));
+static int
+gw_has_tag_cpu(void)
+{
+  unsigned a,b,c,d,need=bit_SSSE3|bit_SSE4_1|bit_SSE4_2;
+  return __get_cpuid(1,&a,&b,&c,&d) && (c&need)==need &&
+         __get_cpuid_count(7,0,&a,&b,&c,&d) && (b&bit_SHA);
+}
+#endif
+
 static void
 gw_init_hash(void)
 {
   static const u8 sample[]="GFW WAL SHA256";
   u8 reference[32], out[32];
+#ifdef __x86_64__
+  if (!gw_tag && gfw_wal_tag_sha256 && gw_has_tag_cpu()) {
+    u8 probe[16]={4,17,0,1,0,2,0,3,10,1,2,3,10,4,5,6};
+    clib_sha256(probe,sizeof probe,reference);
+    gfw_wal_tag_sha256(probe,out);
+    if (!memcmp(out,reference,32)) gw_tag=gfw_wal_tag_sha256;
+  }
+#endif
   if (gw_sha) return;
   void *lib=dlopen("libcrypto.so.3",RTLD_NOW|RTLD_LOCAL);
   if (!lib) return;
@@ -400,7 +425,8 @@ gw_flow_id(u8 *p,const u8 *r)
     clib_memcpy(f,r+196,group); f+=group;
     *f++='|'; *f++='|';
     if (r[112]) {
-      clib_sha256((u8 *)r+112,16,digest);
+      if (gw_tag) gw_tag(r+112,digest);
+      else clib_sha256((u8 *)r+112,16,digest);
       f=gw_hex(f,digest,16);
     }
     if (action || stages || identity) {
@@ -498,9 +524,9 @@ gw_request(int file,const gw_header *h,const u8 *data,int operation,
   int native=(h->flags&GW_NATIVE_BLOCK)!=0;
   if (next && ((!insert && operation!=GW_REPLAY) || !native || !(next->flags&GW_NATIVE_BLOCK) ||
                strcmp(h->run,next->run) || h->first+h->count>next->first)) return GW_FAILED;
-  gw_compare check;
+  gw_reply check;
   int columns=native && !insert && !count_only;
-  if (columns && !gw_native_open(&check,h,data)) return GW_FAILED;
+  if (columns && !gw_reply_open(&check,h,data,operation==GW_READBACK)) return GW_FAILED;
   // Recovery must also catch a serial already present with a different
   // timestamp. Bound live readback to this flight, never the replay scan.
   char time_range[112]="";
@@ -553,9 +579,11 @@ gw_request(int file,const gw_header *h,const u8 *data,int operation,
   if (next)
     snprintf(guard,sizeof guard,"&replace_running_query=0&query_id=gfw-%.32s-%llu-%llu",
              h->run,(unsigned long long)h->first,(unsigned long long)next->first);
-  int n=snprintf(head,sizeof head,"POST /?wait_end_of_query=1&buffer_size=%u&max_threads=1%s HTTP/1.0\r\n"
+  int n=snprintf(head,sizeof head,"POST /?wait_end_of_query=1&buffer_size=%u&max_threads=1%s%s HTTP/1.0\r\n"
     "Host: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/octet-stream\r\n"
-    "Content-Length: %u\r\n\r\n",GW_MAX_ROWS*GW_ROW_LIMIT,guard,qlen+(insert?h->bytes:0)+(next && insert?next->bytes:0));
+    "Content-Length: %u\r\n\r\n",GW_MAX_ROWS*GW_ROW_LIMIT,
+    columns && operation==GW_READBACK ? "&max_block_size=65536&preferred_block_size_bytes=0":"",
+    guard,qlen+(insert?h->bytes:0)+(next && insert?next->bytes:0));
   if (n<=0 || n>=(int)sizeof head) return GW_FAILED;
   int s=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);
   if (s<0) return GW_FAILED;
@@ -589,7 +617,7 @@ gw_request(int file,const gw_header *h,const u8 *data,int operation,
       if (header) goto done;
       if (count_only) result=compared==2 ? GW_EMPTY : GW_FAILED;
       else if (columns) result=!compared ? GW_EMPTY :
-        (check.done==check.total && check.phase==GW_COLS) ? GW_MATCH : GW_MISMATCH;
+        gw_reply_complete(&check) ? GW_MATCH : GW_MISMATCH;
       else result=insert ? GW_MATCH : compared==expect ? GW_MATCH : compared ? GW_MISMATCH : GW_EMPTY;
       break;
     }
@@ -607,7 +635,7 @@ gw_request(int file,const gw_header *h,const u8 *data,int operation,
       used-=body-buf;
       header=0;
     }
-    if (used && (insert || (columns ? !gw_native_feed(&check,(const u8 *)body,used)
+    if (used && (insert || (columns ? !gw_reply_feed(&check,(const u8 *)body,used)
                                     : used>expect-compared || memcmp(body,data+compared,used)))) {
       result=GW_MISMATCH;
       break;
@@ -616,6 +644,10 @@ gw_request(int file,const gw_header *h,const u8 *data,int operation,
   }
 done:
   close(s);
+  if (columns && operation==GW_READBACK && result==GW_MATCH) {
+    __atomic_fetch_add(check.direct?&gw.exact_blocks:&gw.split_blocks,1,__ATOMIC_RELAXED);
+    __atomic_fetch_add(check.direct?&gw.exact_rows:&gw.split_rows,h->count,__ATOMIC_RELAXED);
+  }
   __atomic_fetch_add(insert?&gw.insert_ns:&gw.verify_ns,gw_time_ns()-start,__ATOMIC_RELAXED);
   return result;
 }

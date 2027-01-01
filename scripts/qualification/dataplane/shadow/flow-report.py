@@ -51,6 +51,23 @@ def database_costs(lines, blocks, rows, joined=0):
     return out
 
 
+def native_checks(lines, blocks, rows):
+    """Older builds did not report the SELECT layout."""
+    matches = [line for line in lines if line.startswith("GFW WAL native")]
+    if not matches:
+        return None
+    pattern = (r"GFW WAL native accelerated=([01]) exact_blocks=(\d+) exact_rows=(\d+)"
+               r" split_blocks=(\d+) split_rows=(\d+)")
+    m = re.fullmatch(pattern, matches[0])
+    require(len(matches) == 1 and m, "ambiguous Native counters")
+    accelerated, exact, single, split, fragmented = map(int, m.groups())
+    require(exact+split == blocks and single+fragmented == rows and
+            exact <= single <= 65536*exact and 2*split <= fragmented <= 65536*split,
+            "incomplete Native verification")
+    return dict(accelerated=accelerated, exact_blocks=exact, exact_rows=single,
+                split_blocks=split, split_rows=fragmented)
+
+
 def result(log, audit, reference, encoders, full):
     def counters(prefix):
         lines = [line for line in log.splitlines() if line.startswith(prefix)]
@@ -100,7 +117,7 @@ def result(log, audit, reference, encoders, full):
     require(mean["total"] <= (max(b[4] for b in blocks)-blocks[0][1])/1e6, "invalid mean delay")
     costs = database_costs(lines, r["blocks"], n, stats["joined"])
     upload = dict(limit=stats["join_limit"], pairs=stats["joined"], rows=stats["joined_rows"])
-    return dict(db=costs, upload=upload, replay=r, work=work, cpu=cpu, full=full, spread=spread, latency=latency, mean_ms=mean,
+    return dict(native=native_checks(lines, r["blocks"], n), db=costs, upload=upload, replay=r, work=work, cpu=cpu, full=full, spread=spread, latency=latency, mean_ms=mean,
                 wal=counters("GFW WAL mapped "), stages=counters("GFW WAL time "),
                 slots=stats["touched"], ram=pending_ram, disk=pending_disk,
                 wal_ms=stats["wal_ms"], ack_ms=stats["ack_ms"], windows=windows,
@@ -116,10 +133,14 @@ if __name__ == "__main__":
     parser.add_argument("--encoders", required=True, choices=(1, 2), type=int)
     parser.add_argument("--full", action="store_true")
     parser.add_argument("--costs", action="store_true")
+    parser.add_argument("--tag", choices=("baseline", "sha"), help="require Native counters and check the tag encoder")
     parser.add_argument("--join", choices=("all", "small"))
     args = parser.parse_args()
     proof = result(args.log.read_text(), json.loads(args.audit.read_text()),
                    json.loads(args.reference.read_text().splitlines()[-1]), args.encoders, args.full)
+    if args.tag:
+        require(proof["native"] and proof["native"]["accelerated"] == int(args.tag == "sha"),
+                "unexpected or missing tag encoder")
     require(bool(proof["db"]) == args.costs, "unexpected or missing database profile")
     require(proof["upload"]["limit"] == {None: 0, "all": 131072, "small": 16384}[args.join],
             "unexpected or missing combined upload mode")
