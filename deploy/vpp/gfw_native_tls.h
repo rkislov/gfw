@@ -13,11 +13,18 @@ enum { GT_MAX=8192, GT_RECORDS=32 };
 typedef struct {
   uint16_t used, remaining;
   uint8_t head[5], have, records, result;
-  uint8_t hello[GT_MAX];
+  uint8_t http, extra;
+  uint8_t payload[GT_MAX];
 } gfw_tls_stream;
+#include "gfw_native_host.h"
+
+typedef struct {
+  uint64_t outcomes[GT_LIMIT+1], matches, alerts, multiple, incomplete, extra, omitted;
+} gfw_host_stats;
+
 typedef struct {
   gfw_shadow_tcp_table tcp;
-  uint64_t outcomes[GT_LIMIT+1], matches, alerts, multiple, incomplete;
+  gfw_host_stats tls,http;
   gfw_tls_stream stream[GFW_TCP_BUCKETS*GFW_TCP_WAYS];
 } gfw_tls_table;
 _Static_assert(sizeof(gfw_tls_table)<(12u<<20),"TLS table budget");
@@ -62,23 +69,7 @@ gfw_tls_hello(const uint8_t *p,unsigned n,uint8_t name[254],unsigned *len)
   }
   if (ech) return GT_ECH;
   if (!host) return GT_NO_NAME;
-  unsigned label=0;
-  for (i=0;i<size;i++) {
-    unsigned c=host[i];
-    if (c=='.') {
-      if (!label || host[i-1]=='-') return GT_BAD;
-      label=0;
-    } else {
-      if (!(('a'<=c && c<='z') || ('A'<=c && c<='Z') ||
-            ('0'<=c && c<='9') || (label && c=='-')) || ++label>63) return GT_BAD;
-    }
-  }
-  if (!label || host[size-1]=='-') return GT_BAD;
-  // Preserve case for rules without nocase. dotprefix is synthetic.
-  name[0]='.';
-  memcpy(name+1,host,size);
-  *len=size+1;
-  return GT_NAME;
+  return gfw_visible_name(host,size,0,name,len);
 }
 
 // Consume split record headers and handshake bodies in one pass. No packet
@@ -100,15 +91,15 @@ gfw_tls_feed(gfw_tls_stream *s,const uint8_t *p,unsigned n,uint8_t name[254],uns
       if (s->remaining>GT_MAX-s->used) return GT_LIMIT;
     }
     unsigned take=n<s->remaining ? n:s->remaining;
-    memcpy(s->hello+s->used,p,take);
+    memcpy(s->payload+s->used,p,take);
     s->used+=take; s->remaining-=take;
     p+=take; n-=take;
-    if (s->used && s->hello[0]!=1) return GT_BAD;
+    if (s->used && s->payload[0]!=1) return GT_BAD;
     if (s->used<4) continue;
-    unsigned size=(unsigned)s->hello[1]<<16 | gfw_shadow_u16(s->hello+2);
+    unsigned size=(unsigned)s->payload[1]<<16 | gfw_shadow_u16(s->payload+2);
     if (size>GT_MAX-4) return GT_LIMIT;
     if (!s->remaining && size+4<=s->used)
-      return gfw_tls_hello(s->hello+4,size,name,len);
+      return gfw_tls_hello(s->payload+4,size,name,len);
   }
   return GT_MORE;
 }
@@ -116,9 +107,11 @@ gfw_tls_feed(gfw_tls_stream *s,const uint8_t *p,unsigned n,uint8_t name[254],uns
 // The caller owns this table and hit set. The TCP key includes both
 // endpoints. Reusing an expired or closed slot never reuses SNI bytes.
 static inline uint32_t
-gfw_tls_scan(gfw_tls_table *t,const gfw_dns_index *db,const uint8_t *ip,
-             size_t n,unsigned side,uint64_t now,gfw_dns_hits *hits)
+gfw_host_scan(gfw_tls_table *t,const gfw_dns_index *tls,const gfw_dns_index *http,
+              const uint8_t *ip,size_t n,unsigned side,uint64_t now,gfw_dns_hits *hits,
+              unsigned *is_http)
 {
+  *is_http=0;
   hits->count=0;
   memset(hits->used,0,sizeof hits->used);
   gfw_tcp_observation obs;
@@ -126,19 +119,37 @@ gfw_tls_scan(gfw_tls_table *t,const gfw_dns_index *db,const uint8_t *ip,
   if (!gfw_shadow_tcp_observe(&t->tcp,NULL,ip,n,side,now,0,NULL,NULL,&ignored,&obs)) return 0;
   gfw_tls_stream *s=t->stream+obs.slot;
   if (obs.created || obs.closed) {
-    if (!s->result && (s->used || s->have || s->remaining)) t->incomplete++;
-    memset(s,0,offsetof(gfw_tls_stream,hello));
+    if (!s->result && (s->used || s->have || s->remaining)) {
+      if (s->http) t->http.incomplete++;
+      else t->tls.incomplete++;
+    }
+    memset(s,0,offsetof(gfw_tls_stream,payload));
   }
-  if (!obs.size || s->result) return 0;
+  if (!obs.size) return 0;
+  if (s->result) {
+    if (s->http && !s->extra) { t->http.extra++; s->extra=1; }
+    return 0;
+  }
+  // HTTP and TLS share the very same TCP observation and 8 KiB slot.
+  // Choose only on the first byte. Never rescan opaque data for Host.
+  if (!s->used && !s->have && !s->records && http && (*obs.data=='G' || *obs.data=='H')) {
+    s->http=1;
+    t->tls.outcomes[GT_OTHER]++;
+  }
+  gfw_host_stats *stats=s->http ? &t->http:&t->tls;
   unsigned len;
   uint8_t name[254];
-  s->result=gfw_tls_feed(s,obs.data,obs.size,name,&len);
-  if (s->result) t->outcomes[s->result]++;
+  s->result=s->http ? gfw_host_feed(http->http_version,s,obs.data,obs.size,name,&len):
+                      gfw_tls_feed(s,obs.data,obs.size,name,&len);
+  if (s->result) stats->outcomes[s->result]++;
   if (s->result!=GT_NAME) return 0;
+  *is_http=s->http;
+  const gfw_dns_index *db=s->http ? http:tls;
+  if (!db) return 0;
   uint32_t sid=gfw_name_match(db,ip+12,ip+16,name,len,hits);
-  t->alerts+=hits->count;
-  t->matches+=!!sid;
-  t->multiple+=hits->count>1;
+  stats->alerts+=hits->count;
+  stats->matches+=!!sid;
+  stats->multiple+=hits->count>1;
   return sid;
 }
 #endif

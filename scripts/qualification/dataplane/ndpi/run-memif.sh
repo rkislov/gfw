@@ -50,6 +50,8 @@ fi
 index=${GFW_LAB_INDEX:-0}
 capture=${GFW_LAB_HTTP_CAPTURE:-0}
 tls=${GFW_LAB_TLS:-0}
+host_index=${GFW_LAB_HOST:-0}
+[[ $host_index == 0 || ( $host_index =~ ^[78]$ && $tls == 1 ) ]]
 [[ $tls == 0 || ( $tls == 1 && $capture == 1 && $native == 1 && $index == 1 ) ]]
 [[ $capture == 0 || ( $capture == 1 && $index == 1 && $native == 1 ) ]]
 xsk=${GFW_LAB_XSK_QUEUES:-}
@@ -154,7 +156,7 @@ if [[ ${GFW_LAB_REMOTE:-0} == 1 ]];then lab_name=(--name gfw-hp25);fi
 if [[ $capture == 1 ]];then
  pcap=$(mktemp "$stage/http.XXXXXXXX.pcap")
  echo "GFW HTTP evidence=${pcap##*/}"
- engine_args+=(-e GFW_LAB_HTTP_CAPTURE=1 -v "$pcap:/tmp/gfw-http.pcap:rw")
+ engine_args+=(-e GFW_LAB_HTTP_CAPTURE=1 -e GFW_LAB_HOST="$host_index" -v "$pcap:/tmp/gfw-http.pcap:rw")
 fi
 memlock=$((1024*1024*1024))
 if [[ ${GFW_LAB_BURST:-0} == 1 ]];then

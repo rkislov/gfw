@@ -204,9 +204,73 @@ static void test_client_hello(void)
   assert(gfw_tls_feed(&s,buf,5,host,&len)==GT_LIMIT);
 }
 
+static void test_http_host(void)
+{
+  uint8_t b[4097], *p=b+1;
+  size_t n=read_image("host",p);
+  gfw_dns_index d={0};
+  assert(!gfw_dns_build(&d,p,n) && !gfw_name_build(&d,p,n,GFW_NAME_TLS));
+  for (size_t j=0;j<n;j++) assert(!gfw_name_build(&d,p,j,GFW_NAME_HTTP));
+  assert(gfw_name_build(&d,p,n,GFW_NAME_HTTP));
+  uint8_t home[]={192,0,2,3}, away[]={198,51,100,2}, host[254];
+  unsigned len;
+  gfw_dns_hits hits;
+  const uint8_t get[]="GET /a HTTP/1.1\r\nhOsT:\tBad.EXAMPLE  \r\nConnection: close\r\n\r\n";
+  for (unsigned cut=0;cut<sizeof get-1;cut++) {
+    gfw_tls_stream s={0};
+    assert(gfw_host_feed(d.http_version,&s,get,cut,host,&len)==GT_MORE && !len);
+    assert(gfw_host_feed(d.http_version,&s,get+cut,sizeof get-1-cut,host,&len)==GT_NAME);
+    assert(len==12 && !memcmp(host,".bad.example",12));
+    assert(gfw_name_match(&d,home,away,host,len,&hits)==17 && hits.count==2);
+    assert(gfw_name_match(&d,home,home,host,len,&hits)==16 && hits.count==1);
+    assert(!gfw_name_match(&d,away,home,host,len,&hits) && !hits.count);
+  }
+  assert(d.http_version==8);
+  const char *requests[]={
+    "HEAD / HTTP/1.0\r\nHost: sub.bad.example:80\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: notbad.example\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: bad.example.invalid\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: Bad.Example:8080\r\n\r\n"
+  };
+  for (unsigned i=0;i<4;i++) {
+    gfw_tls_stream s={0};
+    for (unsigned j=0;requests[i][j];j++)
+      assert(gfw_host_feed(d.http_version,&s,(const uint8_t *)requests[i]+j,1,host,&len)==
+             (requests[i][j+1] ? GT_MORE:GT_NAME));
+    assert(gfw_name_match(&d,home,away,host,len,&hits)==(i==0 || i==3 ? 17u:0u));
+    if (i==3) {
+      gfw_tls_stream old={0};
+      assert(gfw_host_feed(7,&old,(const uint8_t *)requests[i],strlen(requests[i]),host,&len)==GT_NAME);
+      assert(!gfw_name_match(&d,home,away,host,len,&hits));
+    }
+  }
+  const char *invalid[]={
+    "GET / HTTP/1.1\r\nHost: bad.example\r\nHost: other\r\n\r\n",
+    "GET / HTTP/1.1\r\nX-Host: bad.example\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: bad.example:65536\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: bad.example:\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: bad.example \r\n another\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: bad..example\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: bad.example\r\nContent-Length: 1\r\n\r\n",
+    "GET http://other/ HTTP/1.1\r\nHost: bad.example\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: bad.example\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+    "HTTP/1.1 200 OK\r\nHost: bad.example\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: bad.example\r\n"
+  };
+  for (unsigned i=0;i<sizeof invalid/sizeof *invalid;i++) {
+    gfw_tls_stream s={0};
+    assert(gfw_host_feed(d.http_version,&s,(const uint8_t *)invalid[i],strlen(invalid[i]),host,&len)!=GT_NAME && !len);
+  }
+  gfw_tls_stream full={0};
+  full.used=GT_MAX-1;
+  assert(gfw_host_feed(d.http_version,&full,get,2,host,&len)==GT_LIMIT && !len);
+  gfw_dns_index_free(&d);
+}
+
 int main(void)
 {
   test_client_hello();
+  test_http_host();
   uint8_t b[4097], *p=b+1;
   size_t n=read_image("dns",p);
   gfw_dns_index d={0};

@@ -1,0 +1,126 @@
+#ifndef GFW_NATIVE_HOST_H
+#define GFW_NATIVE_HOST_H
+
+// A bounded projection of the first origin-form HTTP/1.x request. Reject
+// ambiguous framing before examining the normalized Host. Never consume a
+// response, encrypted data or an arbitrary occurrence of "Host:" as a name.
+static inline unsigned gfw_host_lower(unsigned c)
+{
+  return c>='A' && c<='Z' ? c+32:c;
+}
+
+static inline int gfw_header_is(const uint8_t *p,unsigned n,const char *lower)
+{
+  if (strlen(lower)!=n) return 0;
+  for (unsigned i=0;i<n;i++) if (gfw_host_lower(p[i])!=(unsigned)lower[i]) return 0;
+  return 1;
+}
+
+// The generated leading period belongs only to dotprefix.
+static inline int
+gfw_visible_name(const uint8_t *p,unsigned n,int lower,uint8_t name[254],unsigned *len)
+{
+  if (!n || n>253) return GT_BAD;
+  unsigned label=0;
+  name[0]='.';
+  for (unsigned i=0;i<n;i++) {
+    unsigned c=p[i];
+    if (c=='.') {
+      if (!label || p[i-1]=='-') return GT_BAD;
+      label=0;
+    } else {
+      if (!(('a'<=c && c<='z') || ('A'<=c && c<='Z') ||
+            ('0'<=c && c<='9') || (label && c=='-')) || ++label>63) return GT_BAD;
+    }
+    name[i+1]=lower ? gfw_host_lower(c):c;
+  }
+  if (!label || p[n-1]=='-') return GT_BAD;
+  *len=n+1;
+  return GT_NAME;
+}
+
+static inline int
+gfw_host_request(unsigned version,const uint8_t *p,unsigned n,uint8_t name[254],unsigned *len)
+{
+  *len=0;
+  if (version!=7 && version!=8) return GT_BAD;
+  unsigned line=0,bytes=0,port_present=0;
+  const uint8_t *host=NULL;
+  for (unsigned i=0;i<n;) {
+    unsigned start=i;
+    while (i<n && p[i]!='\r') {
+      if ((p[i]<32 && p[i]!='\t') || p[i]>126) return GT_BAD;
+      i++;
+    }
+    unsigned end=i;
+    if (n-i<2 || p[i+1]!='\n') return GT_BAD;
+    i+=2;
+    if (++line>128) return GT_LIMIT;
+    if (line==1) {
+      unsigned path=0;
+      if (end>=5 && !memcmp(p,"GET /",5)) path=4;
+      else if (end>=6 && !memcmp(p,"HEAD /",6)) path=5;
+      else return GT_OTHER;
+      if (end<path+10 || (memcmp(p+end-9," HTTP/1.1",9) && memcmp(p+end-9," HTTP/1.0",9)))
+        return GT_BAD;
+      for (unsigned j=path;j<end-9;j++)
+        if (p[j]<=32 || p[j]=='#' || p[j]=='\\') return GT_BAD;
+      continue;
+    }
+    if (start==end) {
+      if (i!=n) return GT_LIMIT;
+      if (!host) return GT_NO_NAME;
+      // libhtp in the isolated 7.0.3 reference preserves case when an
+      // explicit port is parsed. Keep this version-specific path observable.
+      return gfw_visible_name(host,bytes,version==8 || !port_present,name,len);
+    }
+    unsigned colon=start;
+    while (colon<end && p[colon]!=':') {
+      unsigned c=gfw_host_lower(p[colon]);
+      if (!(('a'<=c && c<='z') || ('0'<=c && c<='9') || c=='-')) return GT_BAD;
+      colon++;
+    }
+    if (colon==start || colon==end) return GT_BAD;
+    const uint8_t *key=p+start;
+    unsigned k=colon-start;
+    if (gfw_header_is(key,k,"transfer-encoding") || gfw_header_is(key,k,"content-length") ||
+        gfw_header_is(key,k,"upgrade")) return GT_LIMIT;
+    if (!gfw_header_is(key,k,"host")) continue;
+    if (host) return GT_BAD;
+    start=colon+1;
+    while (start<end && (p[start]==' ' || p[start]=='\t')) start++;
+    while (end>start && (p[end-1]==' ' || p[end-1]=='\t')) end--;
+    host=p+start;
+    bytes=end-start;
+    for (unsigned j=start;j<end;j++) if (p[j]==':') {
+      bytes=j-start;
+      if (end-j>6) return GT_BAD;
+      unsigned port=0;
+      while (++j<end) {
+        if (p[j]<'0' || p[j]>'9') return GT_BAD;
+        port=port*10+(p[j]-'0');
+      }
+      if (!port || port>65535) return GT_BAD;
+      port_present=1;
+      break;
+    }
+  }
+  return GT_BAD;
+}
+
+static inline int
+gfw_host_feed(unsigned version,gfw_tls_stream *s,const uint8_t *p,unsigned n,uint8_t name[254],unsigned *len)
+{
+  *len=0;
+  if (n>(unsigned)GT_MAX-s->used) return GT_LIMIT;
+  unsigned at=s->used;
+  memcpy(s->payload+at,p,n);
+  s->used+=n;
+  // Include delimiters split across multiple TCP segments without rescanning.
+  for (unsigned i=at<3?3:at;i<s->used;i++) {
+    if (s->payload[i]=='\n' && !memcmp(s->payload+i-3,"\r\n\r\n",4))
+      return gfw_host_request(version,s->payload,s->used,name,len);
+  }
+  return s->used==GT_MAX ? GT_LIMIT:GT_MORE;
+}
+#endif

@@ -235,6 +235,12 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 					sids += ",4000000112"
 				}
 				fields = "GFW-TLS\tSID " + sids + "\tlog\t1"
+			case rule == "web" && l7 == "host":
+				sids := "4000000121"
+				if sport == 8060 || sport == 8063 {
+					sids += ",4000000122"
+				}
+				fields = "GFW-HTTP\tSID " + sids + "\tlog\t1"
 			case rule == "web-reply" && l7 == "file":
 				h := sha256.Sum256(bytes.Repeat([]byte("gfw-test"), 512))
 				if dport != 8060 {
@@ -312,6 +318,14 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 				add("web-reply", "lan", 6, 8080, port, "egress", "", false)
 				if port != 8062 {
 					add("web-reply", "lan", 6, 8080, port, "egress", "file", true)
+				}
+			}
+			if host := os.Getenv("GFW_LAB_HOST"); host == "7" || host == "8" {
+				if host == "8" {
+					add("web", "wan", 6, 8063, 8080, "egress", "host", true)
+				}
+				for port := 8060; port <= 8061; port++ {
+					add("web", "wan", 6, port, 8080, "egress", "host", true)
 				}
 			}
 			verifyTCP(t, ctx, d, st.Run, false)

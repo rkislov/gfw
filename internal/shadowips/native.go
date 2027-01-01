@@ -37,6 +37,17 @@ type TLSInventory struct {
 
 var tlsHeader = regexp.MustCompile(`^alert[ \t]+tls[ \t]+\$HOME_NET[ \t]+any[ \t]+->[ \t]+(\$EXTERNAL_NET|any)[ \t]+any[ \t]*\((.*)\)$`)
 
+// HTTPInventory is restricted to the normalized http.host buffer. A rule
+// indexed here is not evidence of coverage for every HTTP transaction.
+type HTTPInventory struct {
+	Active      int `json:"active"`
+	HTTP        int `json:"http"`
+	Indexed     int `json:"indexed"`
+	Unsupported int `json:"unsupported"`
+}
+
+var httpHeader = regexp.MustCompile(`^alert[ \t]+http[ \t]+\$HOME_NET[ \t]+any[ \t]+->[ \t]+(\$EXTERNAL_NET|any)[ \t]+any[ \t]*\((.*)\)$`)
+
 func positive(s string, bits int) (uint64, bool) {
 	n, err := strconv.ParseUint(s, 10, bits)
 	return n, err == nil && n > 0 && s[0] != '0'
@@ -54,10 +65,18 @@ func dnsLiteral(line string) (uint32, []byte) {
 
 // Only visible DNS labels are covered. A content may also be a fragment
 // of a label, e.g. a prefix ending with a hyphen.
-var tlsPattern = regexp.MustCompile(`^[A-Za-z0-9.-]+$`)
+var hostPattern = regexp.MustCompile(`^[A-Za-z0-9.-]+$`)
 
 func tlsLiteral(line string) (uint32, []byte) {
-	h := tlsHeader.FindStringSubmatch(line)
+	return tcpHostLiteral(line, tlsHeader, "tls.sni")
+}
+
+func httpLiteral(line string) (uint32, []byte) {
+	return tcpHostLiteral(line, httpHeader, "http.host")
+}
+
+func tcpHostLiteral(line string, header *regexp.Regexp, buffer string) (uint32, []byte) {
+	h := header.FindStringSubmatch(line)
 	if h == nil {
 		return 0, nil
 	}
@@ -65,7 +84,7 @@ func tlsLiteral(line string) (uint32, []byte) {
 	if h[1] == "$EXTERNAL_NET" {
 		flags = 16
 	}
-	return hostLiteral(h[2], "tls.sni", flags)
+	return hostLiteral(h[2], buffer, flags)
 }
 
 func hostLiteral(options, buffer string, flags byte) (uint32, []byte) {
@@ -116,11 +135,11 @@ func hostLiteral(options, buffer string, flags byte) (uint32, []byte) {
 				return 0, nil
 			}
 		case "flow":
-			if buffer != "tls.sni" || v != "established,to_server" || seen[buffer] {
+			if buffer == "dns.query" || v != "established,to_server" || seen[buffer] {
 				return 0, nil
 			}
 		case buffer:
-			if has || (buffer == "tls.sni" && !seen["flow"]) {
+			if has || (buffer != "dns.query" && !seen["flow"]) {
 				return 0, nil
 			}
 		case "dotprefix":
@@ -154,8 +173,11 @@ func hostLiteral(options, buffer string, flags byte) (uint32, []byte) {
 	if !seen["msg"] || !seen["rev"] || sid == 0 || content == "" || (size != 0 && int(size) < len(content)) {
 		return 0, nil
 	}
-	if buffer == "tls.sni" {
-		if !tlsPattern.MatchString(content) || strings.Contains(content, ".-") ||
+	if buffer == "http.host" && (seen["nocase"] || strings.ToLower(content) != content) {
+		return 0, nil
+	}
+	if buffer != "dns.query" {
+		if !hostPattern.MatchString(content) || strings.Contains(content, ".-") ||
 			strings.Contains(content, "-.") || strings.HasSuffix(content, "-") && flags&8 != 0 ||
 			strings.HasPrefix(content, "-") && flags&4 != 0 ||
 			(flags&2 == 0 && (size > 253 || len(content) > 253)) {
@@ -184,6 +206,16 @@ func DNSCandidates(src io.Reader, home netip.Prefix) ([]byte, DNSInventory, erro
 func TLSCandidates(src io.Reader, home netip.Prefix) ([]byte, TLSInventory, error) {
 	b, r, err := hostCandidates(src, home, "tls", "GFT1", tlsLiteral)
 	return b, TLSInventory{Active: r.Active, TLS: r.Protocol, Indexed: r.Indexed, Unsupported: r.Unsupported}, err
+}
+
+// The last magic byte identifies the tested HTTP parser semantics. Require
+// an explicit choice: a mixed-case Host with a port differs between 7 and 8.
+func HTTPCandidates(src io.Reader, home netip.Prefix, version int) ([]byte, HTTPInventory, error) {
+	if version != 7 && version != 8 {
+		return nil, HTTPInventory{}, errors.New("HTTP shadow requires reference version 7 or 8")
+	}
+	b, r, err := hostCandidates(src, home, "http", "GFH"+strconv.Itoa(version), httpLiteral)
+	return b, HTTPInventory{Active: r.Active, HTTP: r.Protocol, Indexed: r.Indexed, Unsupported: r.Unsupported}, err
 }
 
 type hostInventory struct{ Active, Protocol, Indexed, Unsupported int }

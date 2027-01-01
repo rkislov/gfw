@@ -3,7 +3,7 @@
 #include "gfw_mpm.h"
 #include "gfw_shadow.h"
 
-// Decoder for the observation-only DNS and TLS indexes. Store SID and predicates
+// Decoder for the observation-only DNS, TLS and HTTP indexes. Store SID and predicates
 // alongside each output, including different SIDs for the same literal.
 typedef struct {
   uint32_t sid;
@@ -14,6 +14,7 @@ typedef struct {
   gfw_mp mp;
   gfw_dns_predicate *rules;
   uint32_t home, mask, unsupported;
+  unsigned http_version;
 } gfw_dns_index;
 
 static inline void gfw_dns_index_free(gfw_dns_index *d)
@@ -21,11 +22,17 @@ static inline void gfw_dns_index_free(gfw_dns_index *d)
   free(d->rules); gfw_mp_free(&d->mp); memset(d,0,sizeof *d);
 }
 
+enum { GFW_NAME_DNS, GFW_NAME_TLS, GFW_NAME_HTTP };
+
 static inline int
-gfw_name_build(gfw_dns_index *d,const uint8_t *p,size_t n,int tls)
+gfw_name_build(gfw_dns_index *d,const uint8_t *p,size_t n,unsigned kind)
 {
-  if (!d || d->rules || !p || n<20 || memcmp(p,tls?"GFT1":"GFD1",4) ||
+  if (!d || d->rules || !p || n<20 || kind>GFW_NAME_HTTP ||
       !p[16] || p[16]>32 || p[17] || p[18] || p[19]) return 0;
+  if (kind==GFW_NAME_HTTP) {
+    if (memcmp(p,"GFH7",4) && memcmp(p,"GFH8",4)) return 0;
+    d->http_version=p[3]-'0';
+  } else if (memcmp(p,kind==GFW_NAME_TLS?"GFT1":"GFD1",4)) return 0;
   unsigned count=gfw_shadow_u32(p+4);
   d->home=gfw_shadow_u32(p+12);
   d->mask=UINT32_MAX<<(32-p[16]);
@@ -35,7 +42,8 @@ gfw_name_build(gfw_dns_index *d,const uint8_t *p,size_t n,int tls)
   if (!d->rules) goto fail;
   p+=20;n-=20;
   for (uint32_t i=0;i<count;i++) {
-    if (n<8 || !p[4] || p[4]>254 || n-8<p[4] || p[5]>(tls?31:15)) goto fail;
+    if (n<8 || !p[4] || p[4]>254 || n-8<p[4] || p[5]>(kind==GFW_NAME_DNS?15:31) ||
+        (kind==GFW_NAME_HTTP && (p[5]&1))) goto fail;
     gfw_dns_predicate *r=d->rules+i;
     r->sid=gfw_shadow_u32(p); r->length=p[4]; r->flags=p[5];
     r->size=gfw_shadow_u16(p+6);
@@ -52,7 +60,7 @@ fail:
 static inline int
 gfw_dns_build(gfw_dns_index *d,const uint8_t *p,size_t n)
 {
-  return gfw_name_build(d,p,n,0);
+  return gfw_name_build(d,p,n,GFW_NAME_DNS);
 }
 
 // One scratch area per reader, indexed in policy order. Clear only the

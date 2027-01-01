@@ -71,6 +71,35 @@ func TestIOCPolicy(t *testing.T) {
 	}
 }
 
+func TestHTTPCandidates(t *testing.T) {
+	home := netip.MustParsePrefix("192.0.2.0/24")
+	valid := `alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"control"; flow:established,to_server; http.host; dotprefix; content:".example"; endswith; fast_pattern; sid:27; rev:1;)`
+	lines := []string{valid, strings.NewReplacer("$EXTERNAL_NET", "any", "sid:27", "sid:28").Replace(valid)}
+	for _, change := range [][2]string{
+		{"alert", "drop"}, {"http.host", "http.host.raw"}, {"http.host", "http.uri"},
+		{"to_server", "to_client"}, {"flow:established,to_server;", ""}, {"EXTERNAL_NET any", "EXTERNAL_NET 80"},
+		{"fast_pattern;", "nocase;"}, {"example", "EXAMPLE"}, {"example", "ex ample"},
+		{"endswith;", "distance:0;"}, {"endswith;", `content:"other";`}, {"endswith;", "flowbits:isset,x;"},
+		{"content:", "content:!"}, {"dotprefix;", "bsize:4;"}, {"example", "a..b"},
+	} {
+		lines = append(lines, strings.Replace(valid, change[0], change[1], 1))
+	}
+	b, s, err := HTTPCandidates(strings.NewReader(strings.Join(lines, "\n")), home, 8)
+	if err != nil || len(b) != 52 || string(b[:4]) != "GFH8" || b[25] != 26 || b[41] != 10 ||
+		s.HTTP != len(lines) || s.Active != len(lines) || s.Indexed != 2 || s.Unsupported != len(lines)-2 {
+		t.Fatalf("HTTP index %x inventory %+v err=%v", b, s, err)
+	}
+	if data, _, err := HTTPCandidates(strings.NewReader(valid), home, 7); err != nil || string(data[:4]) != "GFH7" {
+		t.Fatal("missing HTTP 7 profile")
+	}
+	if data, _, err := HTTPCandidates(strings.NewReader(valid), home, 0); err == nil || data != nil {
+		t.Fatal("accepted unspecified HTTP profile")
+	}
+	if data, _, err := HTTPCandidates(strings.NewReader(valid+"\n"+valid), home, 8); err == nil || data != nil {
+		t.Fatal("duplicate HTTP SID accepted")
+	}
+}
+
 func TestTLSCandidates(t *testing.T) {
 	home := netip.MustParsePrefix("192.0.2.0/24")
 	base := `alert tls $HOME_NET any -> $EXTERNAL_NET any (msg:"control"; flow:established,to_server; tls.sni; dotprefix; bsize:8; content:".ExAmple"; startswith; endswith; nocase; sid:42; rev:1;)`

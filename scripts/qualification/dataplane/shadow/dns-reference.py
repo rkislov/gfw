@@ -26,7 +26,8 @@ def inventory(image, magic_expected=b"GFD1"):
         sid, length, flags, size = struct.unpack_from("!IBBH", image, offset)
         offset += 8
         literal = image[offset:offset+length]
-        if (not sid or sid in rows or not length or len(literal) != length or flags > (31 if magic_expected == b"GFT1" else 15)
+        if (not sid or sid in rows or not length or len(literal) != length or flags > (15 if magic_expected == b"GFD1" else 31)
+                or magic_expected in (b"GFH7", b"GFH8") and (flags & 1 or literal.lower() != literal)
                 or (size and not length <= size <= 254)):
             raise ValueError("ambiguous or invalid index")
         rows[sid] = literal, flags, size

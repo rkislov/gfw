@@ -201,6 +201,13 @@ while read -r -a args;do
             gzip -dc /lab/all.rules.gz
           } | /lab/linux-compiler --tls-shadow "$home_net" >policy-tls
         fi
+        if [[ ${GFW_LAB_HOST:-0} != 0 ]];then
+          {
+            echo 'alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"GFW Host suffix"; flow:established,to_server; http.host; dotprefix; content:".web.audit.example"; endswith; sid:4000000121; rev:1;)'
+            echo 'alert http $HOME_NET any -> any any (msg:"GFW Host exact"; flow:established,to_server; http.host; content:"web.audit.example"; startswith; endswith; sid:4000000122; rev:1;)'
+            gzip -dc /lab/all.rules.gz
+          } | /lab/linux-compiler "--http-shadow-$GFW_LAB_HOST" "$home_net" >policy-host
+        fi
         /lab/linux-compiler --expressions >policy-rx <<'RX'
 [{"sid":4000000102,"pattern":"^([0-9a-f]{8}[.]){2}audit[.]example$"},
  {"sid":4000000103,"pattern":"^(audit|sample)[.]example$"},
@@ -220,6 +227,7 @@ IOC
        )
        native_args=()
        if [[ ${GFW_LAB_TLS:-0} == 1 ]];then native_args+=(tls);fi
+       if [[ ${GFW_LAB_HOST:-0} != 0 ]];then native_args+=(host);fi
        ctl gfw native-index "${native_args[@]}" |grep '^GFW MPM literals=2 dns_shadow='
      fi
    else
@@ -481,6 +489,11 @@ fi
 if [[ $native == 1 ]];then
  if [[ ${GFW_LAB_INDEX:-0} == 1 ]];then
    ctl show gfw native-index |tee index-stats
+   if [[ ${GFW_LAB_HOST:-0} != 0 ]];then
+     host_counts='matched=2 alerts=3 multiple=1'
+     if [[ $GFW_LAB_HOST == 8 ]];then host_counts='matched=3 alerts=5 multiple=2';fi
+     grep -Eq "^GFW Host version=$GFW_LAB_HOST indexed=[1-9][0-9]* unsupported=[0-9]+ names=4 $host_counts omitted=0 incomplete=0 invalid=0 limited=0 no_name=0 other=0 extra=0$" index-stats
+   fi
    if [[ ${GFW_LAB_TLS:-0} == 1 ]];then
      grep -Eq '^GFW TLS indexed=[1-9][0-9]* unsupported=[0-9]+ names=4 matched=2 alerts=3 multiple=1 omitted=0 tcp_errors=0 incomplete=0 invalid=0 limited=0 ech=1 no_name=1 other=4$' index-stats
    fi

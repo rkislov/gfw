@@ -40,6 +40,13 @@ alert tls $HOME_NET any -> any any (msg:"two"; flow:established,to_server; tls.s
 	if err != nil || ts.Indexed != 2 {
 		t.Fatal(ts, err)
 	}
+	host, hs, err := shadowips.HTTPCandidates(strings.NewReader(
+		`alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"one"; flow:established,to_server; http.host; dotprefix; content:".bad.example"; endswith; sid:17; rev:1;)
+alert http $HOME_NET any -> any any (msg:"two"; flow:established,to_server; http.host; content:"bad.example"; bsize:11; sid:16; rev:1;)`),
+		netip.MustParsePrefix("192.0.2.0/24"), 8)
+	if err != nil || hs.Indexed != 2 {
+		t.Fatal(hs, err)
+	}
 	sha := strings.Repeat("ab", 32)
 	ioc, err := shadowips.CompileIOC(shadowips.Indicators{
 		Action:  "log",
@@ -60,7 +67,7 @@ alert tls $HOME_NET any -> any any (msg:"two"; flow:established,to_server; tls.s
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, b := range map[string][]byte{"dns": dns, "tls": tls, "ioc": ioc, "rx": rx} {
+	for name, b := range map[string][]byte{"dns": dns, "tls": tls, "host": host, "ioc": ioc, "rx": rx} {
 		if err := os.WriteFile(filepath.Join(dir, name), b, 0600); err != nil {
 			t.Fatal(err)
 		}

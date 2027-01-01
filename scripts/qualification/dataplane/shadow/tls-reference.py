@@ -1,4 +1,4 @@
-"""Offline TLS comparison. No sockets or DNS. Run in a private network namespace."""
+"""Offline TLS SNI and HTTP Host comparison. No sockets or DNS. Run in a private network namespace."""
 import argparse
 from pathlib import Path
 import runpy
@@ -28,7 +28,7 @@ def hello(name, split=False):
     return b"".join(struct.pack("!BHH", 22, 769, len(x))+x for x in parts)
 
 
-def fixtures(rows, stream):
+def fixtures(rows, stream, http=False):
     stream.write(dns["PCAP"])
     checks, flows = [], 0
     for sid, spec in rows.items():
@@ -37,8 +37,10 @@ def fixtures(rows, stream):
             name += b"x"
         if name.startswith(b"-"):
             name = b"x"+name
-        for case, value in enumerate((name, name, name, name.swapcase(), b"x."+name,
-                                      name+b".invalid", name)):
+        cases = (name, name, name, name.swapcase(), b"x."+name, name+b".invalid", name)
+        if http:
+            cases += (name.swapcase(),)
+        for case, value in enumerate(cases):
             if not dns["valid"](value):
                 continue
             client = 10000+flows % 54000
@@ -48,7 +50,7 @@ def fixtures(rows, stream):
             lan = lan[:3]+bytes([lan[3]+flows//54000])
             flows += 1
             seq = [100000+client, 800000+client]
-            ports = (client, 443)
+            ports = (client, 80 if http else 443)
 
             def send(side, flags, data=b"", repeat=False, complete=False):
                 number = len(checks)+1
@@ -60,14 +62,19 @@ def fixtures(rows, stream):
                 stream.write(struct.pack("<4I", 1700000000+number//1000, number % 1000*1000,
                                          len(wire), len(wire))+wire)
                 # No alerts on handshake, replies, repeated or incomplete bytes.
-                checks.append((sid, not complete or case == 1, complete and case in (0, 6)))
+                checks.append((sid, not complete or case == 1,
+                               complete and (case in (0, 6) or http and case == 3 or http == "8" and case == 7)))
 
             send(0, 2)
             send(1, 18)
             send(0, 16)
-            data = hello(value, split=case == 6)
+            if http:
+                host = value+b":8080" if case in (6, 7) else value
+                data = (b"GET /audit HTTP/1.1\r\nhOsT: "+host+b"\r\nConnection: close\r\n\r\n")
+            else:
+                data = hello(value, split=case == 6)
             if case == 0:
-                cut = len(data)-max(1, len(value)//2)
+                cut = (data.index(b"hOsT: ")+6+len(value)//2 if http else len(data)-max(1, len(value)//2))
                 send(0, 24, data[:cut])
                 send(0, 24, data[:cut], repeat=True)
                 send(1, 16)
@@ -96,6 +103,10 @@ if __name__ == "__main__":
     parser.add_argument("image", type=Path)
     parser.add_argument("replay", type=Path)
     parser.add_argument("--suricata", default="suricata")
+    parser.add_argument("--http-host", choices=["7", "8"])
     args = parser.parse_args()
-    dns["run"](args.rules, args.image, args.replay, args.suricata, proto="tls", magic=b"GFT1",
-               config=CONFIG, generate=fixtures, verify=verify)
+    http = args.http_host
+    dns["run"](args.rules, args.image, args.replay, args.suricata,
+               proto="http" if http else "tls", magic=("GFH"+http).encode() if http else b"GFT1",
+               config=CONFIG.replace("tls:", "http:") if http else CONFIG,
+               generate=lambda rows, stream: fixtures(rows, stream, http), verify=verify)

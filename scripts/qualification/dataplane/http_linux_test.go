@@ -48,6 +48,11 @@ func tcpReceipts(pcap []byte, tls bool) (map[string]int, int, error) {
 	frames := 0
 	ledger := map[string]int{}
 	streams := make([]webStream, 4)
+	profile := os.Getenv("GFW_LAB_HOST")
+	hostTest := !tls && (profile == "7" || profile == "8")
+	if hostTest {
+		streams = make([]webStream, 8) // responses followed by requests
+	}
 	client, server := 8060, 8080
 	request, reply := uint64(0xc0000202c6336402), uint64(0xc6336402c0000202)
 	if os.Getenv("GFW_LAB_LCP") == "1" {
@@ -79,27 +84,34 @@ func tcpReceipts(pcap []byte, tls bool) (map[string]int, int, error) {
 		}
 		src, dst := int(be.Uint16(tcp)), int(be.Uint16(tcp[2:]))
 		addr := be.Uint64(ip[12:])
-		inbound := src == server && dst >= client && dst < client+len(streams) && addr == reply
-		outbound := dst == server && src >= client && src < client+len(streams) && addr == request
+		limit := 4
+		if tls {
+			limit = 6
+		}
+		inbound := src == server && dst >= client && dst < client+limit && addr == reply
+		outbound := dst == server && src >= client && src < client+limit && addr == request
 		if !inbound && !outbound {
 			return nil, 0, fmt.Errorf("unexpected TCP tuple")
 		}
 		key := fmt.Sprintf("%d\t%d\t%s", src, dst, trace)
 		ledger[key+"\t0"]++
 		frames++
-		// Track the response body for HTTP and the client handshake for TLS.
-		if inbound == tls {
+		if inbound == tls && !hostTest {
 			continue
 		}
 		port := dst
-		if tls {
+		if outbound {
 			port = src
 		}
-		s := &streams[port-client]
+		index := port - client
+		if hostTest && outbound {
+			index += 4
+		}
+		s := &streams[index]
 		seq := be.Uint32(tcp[4:])
 		data := tcp[hdr:]
 		if tcp[13]&2 != 0 {
-			if (tcp[13]&16 == 0) != tls || len(data) != 0 || s.started && s.first != seq+1 {
+			if (tcp[13]&16 == 0) != outbound || len(data) != 0 || s.started && s.first != seq+1 {
 				return nil, 0, fmt.Errorf("invalid initial SYN")
 			}
 			s.first, s.started = seq+1, true
@@ -140,7 +152,22 @@ func tcpReceipts(pcap []byte, tls bool) (map[string]int, int, error) {
 				return nil, 0, fmt.Errorf("unexpected ClientHello for port %d", client+i)
 			}
 			if i < 2 {
-				markFinal(ledger, s.final)
+				markFinal(ledger, s.final, "1")
+			}
+			continue
+		}
+		if hostTest && i >= 4 {
+			input := bufio.NewReader(bytes.NewReader(s.payload[:s.high]))
+			req, err := http.ReadRequest(input)
+			expected := []string{"WEB.audit.EXAMPLE", "api.web.audit.example:8080",
+				"notweb.audit.example", "WEB.audit.EXAMPLE:8080"}
+			if err != nil || req.Method != "GET" || req.RequestURI != "/audit" ||
+				req.Host != expected[i-4] || req.ContentLength != 0 || input.Buffered() > 0 ||
+				!bytes.HasSuffix(s.payload[:s.high], []byte("\r\n\r\n")) {
+				return nil, 0, fmt.Errorf("unexpected HTTP request for port %d", client+i-4)
+			}
+			if i < 6 || (i == 7 && profile == "8") {
+				markFinal(ledger, s.final, "2")
 			}
 			continue
 		}
@@ -159,18 +186,18 @@ func tcpReceipts(pcap []byte, tls bool) (map[string]int, int, error) {
 		// The last gap-filling segment must own the single indicator. Port
 		// 8062 has the same length and prefix but a different final byte.
 		if i != 2 {
-			markFinal(ledger, s.final)
+			markFinal(ledger, s.final, "1")
 		}
 	}
 	return ledger, frames, nil
 }
 
-func markFinal(ledger map[string]int, final string) {
+func markFinal(ledger map[string]int, final, marker string) {
 	normal := final + "\t0"
 	if ledger[normal]--; ledger[normal] == 0 {
 		delete(ledger, normal)
 	}
-	ledger[final+"\t1"]++
+	ledger[final+"\t"+marker]++
 }
 
 // Independent expected bytes for the six isolated TCP controls in direct.py.
@@ -208,7 +235,7 @@ func verifyTCP(t *testing.T, ctx context.Context, d traffic.Destination, run str
 		t.Fatal(err)
 	}
 	rows := directQuery(t, ctx, d, fmt.Sprintf(`WITH splitByChar('|',flow_id) AS f
- SELECT sport,dport,f[7],toUInt8(f[3]='%s')
+ SELECT sport,dport,f[7],multiIf(f[3]='%s',1,f[3]='GFW-HTTP',2,0)
  FROM gfw_traffic_v1 WHERE kind='vpp' AND startsWith(event_id,'%s-v-') AND proto=6 AND (sport=%d OR dport=%d) FORMAT TabSeparated`, label, run, server, server))
 	defer rows.Close()
 	lines := bufio.NewScanner(rows)
@@ -228,5 +255,5 @@ func verifyTCP(t *testing.T, ctx context.Context, d traffic.Destination, run str
 		t.Logf("TLS receipts pcap=%x frames=%d flows=6 matches=2 missing=0 unexpected=0", sha256.Sum256(pcap), count)
 		return
 	}
-	t.Logf("HTTP receipts pcap=%x frames=%d flows=4 objects=4 sha256_hits=3 clean=1 missing=0 unexpected=0", sha256.Sum256(pcap), count)
+	t.Logf("HTTP receipts pcap=%x frames=%d flows=4 objects=4 sha256_hits=3 clean=1 host_profile=%s missing=0 unexpected=0", sha256.Sum256(pcap), count, os.Getenv("GFW_LAB_HOST"))
 }

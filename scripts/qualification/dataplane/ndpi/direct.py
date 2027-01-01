@@ -118,6 +118,11 @@ def read_exact(sock, size):
 
 def web(port=8060):
     request = b"GET /audit HTTP/1.1\r\nHost: audit.example\r\nConnection: close\r\n\r\n"
+    host_test = os.getenv("GFW_LAB_HOST") in ("7", "8")
+    if host_test:
+        host = (b"WEB.audit.EXAMPLE", b"api.web.audit.example:8080",
+                b"notweb.audit.example", b"WEB.audit.EXAMPLE:8080")[port-8060]
+        request = b"GET /audit HTTP/1.1\r\nhOsT: "+host+b"\r\nConnection: close\r\n\r\n"
     body = b"gfw-test" * 512 if port == 8060 else bytes(range(256))*256
     if port == 8062:
         body = body[:-1]+b"\x00"  # identical prefix, clean object
@@ -140,8 +145,10 @@ def web(port=8060):
             with peer:
                 peer.settimeout(2)
                 check(valid_source(addr, port), f"invalid_source_{addr}")
-                client.sendall(request)
-                check(read_exact(peer, len(request)) == request, "invalid_get")
+                parts = (request[:31], request[31:-1], request[-1:]) if host_test else (request,)
+                for part in parts:
+                    client.sendall(part)
+                    check(read_exact(peer, len(part)) == part, "invalid_get")
                 peer.sendall(response)
                 peer.shutdown(socket.SHUT_WR)
                 check(read_exact(client, len(response)) == response, "invalid_download")
