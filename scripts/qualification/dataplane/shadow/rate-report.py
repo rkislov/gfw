@@ -1254,6 +1254,11 @@ def wal_timeline(text, total, expected_slots=None):
         claimed, claimed_rows, join_limit = int(groups), int(paired_count), int(cap or 131072)
         if text.count("GFW WAL joined=") != 1 or not paged or claimed*2 > blocks:
             raise ValueError("неверное число совместных вставок WAL")
+    adjacent = "GFW WAL adjacent=" in text
+    if adjacent:
+        single(r"^GFW WAL adjacent=1$", text)
+        if text.count("GFW WAL adjacent=") != 1 or join_limit != 131072:
+            raise ValueError("неверный режим соседних блоков WAL")
     workers, paired, helper_rows = 1, 0, 0
     if "GFW WAL encoders=" in text:
         workers, paired, helper_rows, wait, cpu, helper_cpu = map(int, single(
@@ -1307,19 +1312,22 @@ def wal_timeline(text, total, expected_slots=None):
             pair_start = None
         else:
             pair_start = times[0]
-        # A combined request consumes two successive blocks of the same
-        # parity. They must share all five timestamps from claim to ACK.
-        lane = i % 2
+        # A joint request shares all five timestamps from claim to ACK.
+        # Adjacent senders own aligned pairs. A trailing single cannot
+        # join the next pair, even if it belongs to the same sender.
+        lane = (i // 2 if adjacent else i) % 2
         if times[5] < lanes[lane]:
             if not claimed or not last_request[lane] or last_request[lane][0] != times[5:]:
                 raise ValueError("перекрытие отправок WAL")
+            if adjacent and (i % 2 == 0 or last_request[lane][2] != i-1):
+                raise ValueError("нарушена граница пары WAL")
             if last_request[lane][1]+count > join_limit:
                 raise ValueError("превышен размер совместной вставки WAL")
             combined += 1
             combined_rows += last_request[lane][1]+count
             last_request[lane] = None
         else:
-            last_request[lane] = (times[5:], count)
+            last_request[lane] = (times[5:], count, i)
         if (idx != i or not 1 <= count <= 65536 or not 0 < first <= final <= last
                 or first < newest or times[0] < final or not previous <= times[4] <= durable
                 or (not concurrent and times[0] < previous)
@@ -1331,7 +1339,7 @@ def wal_timeline(text, total, expected_slots=None):
             if not low <= areas[-1] <= high or areas[-1] >= 2**64:
                 raise ValueError("интеграл очереди расходится со временем блока")
         rows += count
-        newest, previous, lanes[i % 2] = final, times[4], times[-1]
+        newest, previous, lanes[lane] = final, times[4], times[-1]
         # Always sample at the same phase, immediately before counting
         # this newly durable segment. Exclude the open batch and avoid
         # counting concurrent HTTP requests twice.
@@ -1355,7 +1363,7 @@ def wal_timeline(text, total, expected_slots=None):
         raise ValueError("неверный остаток за пределами выборки WAL")
     if touched and touched > blocks:
         raise ValueError("слотов использовано больше, чем блоков WAL")
-    return dict(blocks=blocks, joined=combined, joined_rows=combined_rows, join_limit=join_limit,
+    return dict(blocks=blocks, joined=combined, joined_rows=combined_rows, join_limit=join_limit, adjacent=adjacent,
                 sampled=len(lines), slots=slots, touched=touched, wal_ms=(durable-last)/1e6,
                 ack_ms=(confirmed-last)/1e6, phases=series, older=older, ext4=disk, residence=residence, ram_ns=areas)
 
@@ -1396,8 +1404,12 @@ def queue_history(stats, controls):
     cuts.append((len(blocks), stop))
     windows = []
     pending = 0
+    # Carry pending controls forward. At each cut, include receipts at
+    # that timestamp but admit the next input block in the next window.
+    ram_start = sum(n for n, _, _, durable, _ in blocks[:pos] if durable > start)
+    disk_start = sum(n for n, _, _, durable, ack in blocks[:pos] if durable <= start < ack)
     for (begin, lo), (end, hi) in zip(cuts, cuts[1:]):
-        ram = disk = 0
+        ram = disk = ram_end = disk_end = 0
         while pending < begin and blocks[pending][4] <= lo:
             pending += 1
         for i in range(pending, end):
@@ -1407,8 +1419,19 @@ def queue_history(stats, controls):
             else:
                 ram += areas[i]-n*max(0, durable-hi)
             disk += n*max(0, min(ack, hi)-max(durable, lo))
-        windows.append(dict(begin_ns=lo-start, end_ns=hi-start, rows=sum(b[0] for b in blocks[begin:end]),
+            if durable > hi:
+                ram_end += n
+            elif ack > hi:
+                disk_end += n
+        arrivals = sum(b[0] for b in blocks[begin:end])
+        wal_rows = ram_start + arrivals - ram_end
+        ack_rows = disk_start + wal_rows - disk_end
+        if min(wal_rows, ack_rows) < 0:
+            raise ValueError("нарушен баланс очередей WAL")
+        windows.append(dict(begin_ns=lo-start, end_ns=hi-start, rows=arrivals,
+                            wal_rows=wal_rows, ack_rows=ack_rows, ram_end=ram_end, disk_end=disk_end,
                             ram_ns=ram, disk_ns=disk, ram=ram/(hi-lo), disk=disk/(hi-lo)))
+        ram_start, disk_start = ram_end, disk_end
     return windows
 
 
@@ -1615,6 +1638,10 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
                 print(f"Очередь {w['begin_ns']/1e9:.3f}–{w['end_ns']/1e9:.3f} с, среднее по времени "
                       f"в памяти {w['ram']:.0f}, записано в WAL до подтверждения {w['disk']:.0f}, "
                       f"всего {w['ram']+w['disk']:.0f} строк")
+                seconds = (w["end_ns"]-w["begin_ns"])/1e9
+                print(f"Поступило {w['rows']/seconds:.0f}, записано в WAL {w['wal_rows']/seconds:.0f}, "
+                      f"подтверждено {w['ack_rows']/seconds:.0f} строк/с. "
+                      f"Остаток в RAM {w['ram_end']}, в WAL {w['disk_end']} строк.")
         if db_layout:
             disk = storage_evidence(text, vpp, db_layout, wal_volume)
             mean = durable_occupancy(timeline, vpp-totals["q"][0]-totals["r"][0])

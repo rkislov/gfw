@@ -263,6 +263,40 @@ class TimelineTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 costs(invalid, 2, 19)
 
+    def test_adjacent_upload_preserves_lane_boundaries(self):
+        verify = module["wal_timeline"]
+        log = ("GFW WAL adjacent=1\nGFW WAL joined=1 joined_rows=2 limit_rows=131072\n"
+               "GFW drain last=5 durable=18 confirmed=32 segments=5 limit=65536\n"
+               "GFW page begin=0 end=5\n"
+               "GFW segment 0 1 1 1 5 5 5 5 6 12 13 14 15 16 ram_ns=5\n"
+               "GFW segment 1 1 2 2 6 6 6 6 7 12 13 14 15 16 ram_ns=5\n"
+               "GFW segment 2 1 3 3 7 7 7 7 8 9 10 11 12 13 ram_ns=5\n"
+               "GFW segment 3 1 4 4 8 8 8 8 9 14 15 16 17 18 ram_ns=5\n"
+               "GFW segment 4 1 5 5 9 9 9 9 18 20 21 22 23 32 ram_ns=13\n")
+        stats = verify(log, 5)
+        self.assertTrue(stats["adjacent"])
+        self.assertEqual((stats["joined"], stats["joined_rows"]), (1, 2))
+        for bad in (log.split("\n", 1)[1], log.replace("adjacent=1", "adjacent=0"),
+                    "GFW WAL adjacent=1\n"+log, log.replace("131072", "16384"),
+                    log.replace("7 12 13", "7 12 12"),
+                    log.replace("9 14 15 16 17 18", "9 12 13 14 15 16")):
+            with self.assertRaises(ValueError):
+                verify(bad, 5)
+        # Blocks 1 and 4 share a lane but can never belong to one INSERT.
+        crossed = log.replace("6 12 13 14 15 16", "6 7 8 9 10 11").replace(
+            "7 12 13 14 15 16", "7 20 21 22 23 32")
+        with self.assertRaisesRegex(ValueError, "граница пары"):
+            verify(crossed, 5)
+
+    def test_database_scan_counters(self):
+        costs = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["database_costs"]
+        write = "GFW file db_cost\tinsert\t2\t5" + "\t1"*11 + "\t0\t0\t0"
+        read = "GFW file db_cost\tverify\t3\t5" + "\t1"*11
+        self.assertEqual(costs([write, read+"\t4\t8\t512"], 3, 5, 1)["verify"]["read_rows"], 8)
+        for suffix in ("", "\t0\t5\t512", "\t1\t4\t512", "\t1\t6\t0", "\t1\t6\t5\t4"):
+            with self.assertRaises(ValueError):
+                costs([write, read+suffix], 3, 5, 1)
+
     def test_joint_upload_requires_exact_lane_and_receipts(self):
         verify = module["wal_timeline"]
         log = ("GFW WAL joined=1 joined_rows=3\n"
@@ -374,6 +408,12 @@ class TimelineTests(unittest.TestCase):
                 ram = sum(x <= t < s for x, s, a in rows for t in ticks)
                 disk = sum(s <= t < a for x, s, a in rows for t in ticks)
                 self.assertEqual((w["ram_ns"], w["disk_ns"]), (ram, disk))
+                self.assertEqual(w["wal_rows"], sum(ticks.start < s <= ticks.stop for _, s, _ in rows))
+                self.assertEqual(w["ack_rows"], sum(ticks.start < a <= ticks.stop for _, _, a in rows))
+                # Exclude the next block if its first stamp equals the cut.
+                admitted = [r for r in rows if r[0] < ticks.stop or ticks.stop == 18]
+                self.assertEqual(w["ram_end"], sum(ticks.stop < s for _, s, _ in admitted))
+                self.assertEqual(w["disk_end"], sum(s <= ticks.stop < a for _, s, a in admitted))
         for bad in (log.replace("ram_ns=11", "ram_ns=10", 1), log.replace("ram_ns=11", "ram_ns=12", 1),
                     log.replace("ram_ns=", "ns="), log.replace("end=6", "end=7"),
                     log.replace("limit=65536", "limit=512"), log.replace("segments=6", "segments=65537"),

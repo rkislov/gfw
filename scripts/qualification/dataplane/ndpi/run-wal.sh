@@ -23,7 +23,7 @@ if [[ ${GFW_LAB_WAL_LARGE:-0} == 1 ]]; then
   [[ ${GFW_TEST_BOUNDED:-0} =~ ^(1|backlog|volume|pages)$ ]]
   profile+=(-e GFW_LAB_WAL_LARGE=1)
 fi
-[[ ${GFW_LAB_WAL_JOIN:-0} =~ ^(0|1|small)$ ]]
+[[ ${GFW_LAB_WAL_JOIN:-0} =~ ^(0|1|small|adjacent)$ ]]
 if [[ ${GFW_LAB_WAL_JOIN:-0} != 0 ]]; then
   [[ ${GFW_TEST_BOUNDED:-0} != 0 ]]
   profile+=(-e GFW_LAB_WAL_JOIN="$GFW_LAB_WAL_JOIN")

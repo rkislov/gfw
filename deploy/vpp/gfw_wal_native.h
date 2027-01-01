@@ -121,8 +121,8 @@ gw_latency_read(const gw_latency *lat,unsigned writers)
 static inline unsigned
 gw_pressure(u64 idx,u64 even,u64 odd,unsigned *cooldown)
 {
-  // Stream 0 owns even segments and stream 1 owns odd segments. If
-  // either stream still owes the penultimate segment, increase the batch
+  // The smaller cursor is the oldest unconfirmed segment. If either
+  // stream still owes the penultimate segment, increase the batch
   // size now. Keep it for another seven segments to avoid oscillation.
   if (idx>even+1 || idx>odd+1) *cooldown=8;
   if (!*cooldown) return 0;
@@ -163,7 +163,7 @@ typedef struct {
   u64 freeze_ns, insert_ns, verify_ns, encode_ns, sync_ns, row_bytes;
   u64 prefault_ns, prefault_bytes, prefault_fallback;
   size_t huge_bytes;
-  unsigned volume,paired,retry_solo,join;
+  unsigned volume,paired,retry_solo,join,adjacent;
   u64 joined,joined_rows;
   u64 pairs,pair_rows,pair_wait_ns,pair_cpu_ns,disk_cpu_ns;
   unsigned order[GW_VOLUME_FILES], slot_rows[GW_VOLUME_FILES], peak_slot;
@@ -178,16 +178,32 @@ gw_slots(void)
   return gw.volume ? GW_VOLUME_FILES : GW_FILES;
 }
 
-// Single writer. Keep the low pages of the stamp pool hot, only touch
-// extra slots if the database actually falls behind. Each uploader owns
-// one parity. Its release of next[] also frees the associated stamps.
+// Each sender owns either alternating segments or alternating pairs.
+// If the first half leaves alone, the same sender still owns the second.
+static inline unsigned
+gw_owner(u64 idx)
+{
+  return (idx >> gw.adjacent) & 1;
+}
+
+static inline u64
+gw_advance(u64 idx,unsigned count)
+{
+  if (!gw.adjacent) return idx+2*count;
+  return (idx&1) ? idx+3 : idx+(count==2 ? 4:1);
+}
+
+// Single writer. A slot never changes owner. Each residue has its own
+// stamp pool so a concurrent encode cannot claim its partner's slot.
+// The order ring has the same owner after wrap as before wrap.
+_Static_assert(!(GW_FILES%4) && !(GW_VOLUME_FILES%4),"WAL order must preserve both lanes");
 static inline unsigned
 gw_available_slot(u64 idx)
 {
-  unsigned lane=idx%2, slots=gw_slots();
-  u64 next=GFW_READ(gw.next[lane]);
+  unsigned stride=gw.adjacent ? 4:2, slots=gw_slots();
+  u64 next=GFW_READ(gw.next[gw_owner(idx)]);
   if (idx>=next+slots) return slots;
-  for (unsigned i=lane;i<slots;i+=2)
+  for (unsigned i=idx%stride;i<slots;i+=stride)
     if (gw.reuse_after[i]<=next) return i;
   return slots;
 }
@@ -1056,6 +1072,7 @@ gw_pin (unsigned cpu)
 static unsigned
 gw_upload_width(u64 idx,u64 ready)
 {
+  if (gw.adjacent) return !(idx&1) && idx+1<ready ? 2:1;
   if (!gw.join || idx+2>=ready) return 1;
   if (gw.join==1) return 2;
   unsigned a=gw.order[idx%gw_slots()],b=gw.order[(idx+2)%gw_slots()];
@@ -1079,15 +1096,15 @@ gw_upload (void *arg)
     if (!retry) {
       u64 ready=GFW_READ(gw.written);
       if (idx>=ready) { gw_sleep(5); continue; }
-      // Never wait for a partner. Stay on this lane: idx+1 is owned
-      // by the other sender. A retry retains its original membership.
+      // Never wait for a partner or change membership on retry.
       count=gw_upload_width(idx,ready);
       x=(gw_transfer){0};
       u64 taken=gw_time_ns();
       for (unsigned i=0;i<count;i++) {
-        slot[i]=gw.order[(idx+2*i)%gw_slots()];
+        u64 member=idx+(gw.adjacent ? i:2*i);
+        slot[i]=gw.order[member%gw_slots()];
         x.name[i]=gw.names[slot[i]];
-        x.trace[i]=gw_trace_at(idx+2*i);
+        x.trace[i]=gw_trace_at(member);
         if (x.trace[i]) x.trace[i]->taken=taken;
       }
     }
@@ -1116,7 +1133,7 @@ gw_upload (void *arg)
       GFW_WRITE(gw.clock->last_ack[stream],now);
     }
     // Both files are gone, both timestamp sets consumed before recycling.
-    GFW_WRITE(gw.next[stream],idx+2*count);
+    GFW_WRITE(gw.next[stream],gw_advance(idx,count));
     __atomic_fetch_add(&q->acked,n,__ATOMIC_RELEASE);
   }
   return NULL;
@@ -1228,7 +1245,7 @@ gw_commit_job(gfw_async_lane *q,gw_job *j,u64 start)
   snprintf(gw.names[slot],64,"%.32s-%020llu.wal",gw.run,(unsigned long long)(j->tail+1));
   if (!gw_publish(&j->file,gw.names[slot])) return 0;
   u64 durable=gw_time_ns();
-  gw.reuse_after[slot]=idx+2;
+  gw.reuse_after[slot]=idx+1;
   gw.slot_rows[slot]=n;
   gw.order[idx%gw_slots()]=slot;
   if (slot+1>GFW_READ(gw.peak_slot)) GFW_WRITE(gw.peak_slot,slot+1);
@@ -1259,7 +1276,7 @@ gw_commit_job(gfw_async_lane *q,gw_job *j,u64 start)
 }
 
 // Do not wait for a second block. Both ranges must already be published
-// by VPP and have distinct available slots (the two parity lanes).
+// by VPP and have distinct available slots.
 static int
 gw_batch(gfw_async_lane *q,u64 idx,u64 tail,u64 avail,unsigned slot,unsigned n)
 {
@@ -1465,6 +1482,11 @@ gw_start (unsigned workers,unsigned capacity,int huge)
     if (gw.join) return 0;
     gw.join=2;
   }
+  gw.adjacent=!access("/run/gfw-fast/join-adjacent-wal",F_OK);
+  if (gw.adjacent) {
+    if (gw.join) return 0;
+    gw.join=1;
+  }
   if ((gw.paired || gw.join) && (!gw.bounded || !gw.pack)) return 0;
   int measure=!access("/run/gfw-fast/measure-wal",F_OK);
   if ((gw.bounded && !measure) || (measure && (!gw.native_format || gw.grouping || capacity!=524288)))
@@ -1505,7 +1527,7 @@ gw_start (unsigned workers,unsigned capacity,int huge)
     gw.clock=calloc(1,sizeof(gw_clock)+capacity*sizeof(u64));
     if (!gw.clock) { if (!huge) free(gw.at); goto fail; }
   }
-  gw.next[1]=1;
+  gw.next[1]=gw.adjacent ? 2:1;
   unsigned active=0;
   while (active<2 && !pthread_create(&gw.http[active],NULL,gw_upload,(void *)(uintptr_t)active))
     active++;

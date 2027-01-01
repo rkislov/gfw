@@ -40,14 +40,21 @@ def database_costs(lines, blocks, rows, joined=0):
         if not line.startswith("GFW file db_cost"):
             continue
         row = line.split("\t")
-        require(len(row) == len(keys)+2 and row[0] == "GFW file db_cost" and
+        fields = keys + (("marks", "read_rows", "read_bytes") if len(row) == len(keys)+5 else ())
+        require(len(row) == len(fields)+2 and row[0] == "GFW file db_cost" and
                 row[1] in ("insert", "verify") and row[1] not in out and
                 all(re.fullmatch(r"[0-9]+", v) for v in row[2:]), "invalid database counters")
-        item = dict(zip(keys, map(int, row[2:])))
+        item = dict(zip(fields, map(int, row[2:])))
         expected = blocks-joined if row[1] == "insert" else blocks
         require(item["requests"] == expected and item["rows"] == rows, "database query count mismatch")
         out[row[1]] = item
     require(not out or set(out) == {"insert", "verify"}, "missing database stage")
+    if out:
+        verify = out["verify"]
+        require(out["insert"].keys() == verify.keys(), "partial database counters")
+        if "marks" in verify:
+            require(verify["marks"] and verify["read_rows"] >= rows and verify["read_bytes"],
+                    "invalid readback counters")
     return out
 
 
@@ -182,10 +189,14 @@ def result(log, audit, reference, encoders, full):
     pending_disk = sum(size for size, _, _, durable, ack in blocks if durable <= last < ack)
     require(pending_ram <= r["peak"] and pending_ram + pending_disk <= n, "invalid backlog")
     windows = rate["queue_history"](stats, 0)
+    require(windows[-1]["ram_end"] == pending_ram and windows[-1]["disk_end"] == pending_disk
+            and sum(w["wal_rows"] for w in windows)+pending_ram == n
+            and sum(w["ack_rows"] for w in windows)+pending_ram+pending_disk == n,
+            "inconsistent pre-drain throughput")
     mean = occupancy(stats)
     require(mean["total"] <= (max(b[4] for b in blocks)-blocks[0][1])/1e6, "invalid mean delay")
     costs = database_costs(lines, r["blocks"], n, stats["joined"])
-    upload = dict(limit=stats["join_limit"], pairs=stats["joined"], rows=stats["joined_rows"])
+    upload = dict(adjacent=stats["adjacent"], limit=stats["join_limit"], pairs=stats["joined"], rows=stats["joined_rows"])
     parts = part_counts(lines, n, r["blocks"]-stats["joined"])
     require(not parts or costs, "missing query log for physical counters")
     if "passes" in audit and costs:
@@ -226,7 +237,7 @@ if __name__ == "__main__":
     parser.add_argument("--full", action="store_true")
     parser.add_argument("--costs", action="store_true")
     parser.add_argument("--tag", choices=("baseline", "sha"), help="require Native counters and check the tag encoder")
-    parser.add_argument("--join", choices=("all", "small"))
+    parser.add_argument("--join", choices=("all", "small", "adjacent"))
     args = parser.parse_args()
     proof = result(args.log.read_text(), json.loads(args.audit.read_text()),
                    json.loads(args.reference.read_text().splitlines()[-1]), args.encoders, args.full)
@@ -245,6 +256,7 @@ if __name__ == "__main__":
         require(proof["native"] and proof["native"]["accelerated"] == int(args.tag == "sha"),
                 "unexpected or missing tag encoder")
     require(bool(proof["db"]) == args.costs, "unexpected or missing database profile")
-    require(proof["upload"]["limit"] == {None: 0, "all": 131072, "small": 16384}[args.join],
+    require(proof["upload"]["adjacent"] == (args.join == "adjacent") and
+            proof["upload"]["limit"] == {None: 0, "all": 131072, "small": 16384, "adjacent": 131072}[args.join],
             "unexpected or missing combined upload mode")
     print(json.dumps(proof, sort_keys=True))

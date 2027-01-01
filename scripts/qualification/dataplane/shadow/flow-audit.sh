@@ -5,7 +5,7 @@ set -euo pipefail
 umask 077
 [[ ${GFW_AUDIT_LAB:-} == isolated && -s test.pcap && -s smoke/hashes && -s ddl.sql ]]
 [[ ${GFW_LAB_WAL_DISK:-0} =~ ^[01]$ ]]
-[[ ${GFW_LAB_WAL_PAIR:-0} =~ ^[01]$ && ${GFW_LAB_WAL_JOIN:-0} =~ ^(0|1|small)$ ]]
+[[ ${GFW_LAB_WAL_PAIR:-0} =~ ^[01]$ && ${GFW_LAB_WAL_JOIN:-0} =~ ^(0|1|small|adjacent)$ ]]
 [[ ${GFW_LAB_DB_FULL:-0} =~ ^[01]$ ]]
 passes=${GFW_FILE_PASSES:-1}
 merges=${GFW_LAB_DB_MERGES:-0}
@@ -106,9 +106,10 @@ if [[ ${GFW_LAB_DB_COSTS:-0} == 1 ]]; then
     sum(ProfileEvents['OSCPUWaitMicroseconds']),sum(ProfileEvents['OSIOWaitMicroseconds']),
     sum(ProfileEvents['DelayedInsertsMilliseconds']), sum(ProfileEvents['FileSync']),
     sum(ProfileEvents['FileSyncElapsedMicroseconds']),sum(ProfileEvents['DirectorySync']),
-    sum(ProfileEvents['DirectorySyncElapsedMicroseconds']),sum(ProfileEvents['SelectedParts'])
+    sum(ProfileEvents['DirectorySyncElapsedMicroseconds']),sum(ProfileEvents['SelectedParts']),
+    sum(ProfileEvents['SelectedMarks']),sum(read_rows),sum(read_bytes)
     FROM system.query_log WHERE type='QueryFinish' AND is_initial_query AND position(query,'gfw_traffic_v1')!=0
-    AND (query_kind='Insert' OR (query_kind='Select' AND position(query,'PREWHERE at_ms BETWEEN')!=0
+    AND (query_kind='Insert' OR (query_kind='Select' AND startsWith(query,'SELECT * REPLACE') AND position(query,'PREWHERE at_ms BETWEEN')!=0
       AND position(query,'FORMAT Native')!=0))
     GROUP BY stage ORDER BY stage FORMAT TSVRaw" >&2
 fi

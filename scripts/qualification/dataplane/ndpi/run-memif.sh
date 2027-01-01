@@ -54,7 +54,7 @@ grouping=${GFW_LAB_GROUP_WAL:-0}
 delivery=${GFW_LAB_DELIVERY:-off}
 wal_pair=${GFW_LAB_WAL_PAIR:-0}
 wal_join=${GFW_LAB_WAL_JOIN:-0}
-[[ $wal_join == 0 || ( $wal_join =~ ^(1|small)$ && $pack == 1 && $delivery =~ ^(bounded|adaptive)$ && $native == 1 ) ]]
+[[ $wal_join == 0 || ( $wal_join =~ ^(1|small|adjacent)$ && $pack == 1 && $delivery =~ ^(bounded|adaptive)$ && $native == 1 ) ]]
 # Keep both encoders off the NIC workers. The storage profile reassigns
 # the helper before the first packet. It requires the larger measured ring.
 [[ $wal_pair == 0 || ( $wal_pair == 1 && $pack == 1 && $spread == storage &&

@@ -565,17 +565,20 @@ static void join_guard(const u8 *rows,const u64 *at) {
   puts("WAL joined active_request=held after_finish=empty");
 }
 
-// Same parity blocks are not adjacent in the serial space. In addition
-// to SIGKILL, arrange for either member to exist before recovery. Never
-// replay the matching half, even with grouping off on restart.
+// Test the crash windows with the serial spacing of the selected sender.
+// Preinsert either member before recovery. Never replay a matching half,
+// even with grouping off on restart.
 static void join_recovery(const u8 *rows,const u64 *at) {
   strcpy(gw.run,"22222222222222222222222222222222");
   gw.native_format=1;
   join_guard(rows,at);
+  unsigned step=!strcmp(getenv("GFW_LAB_WAL_JOIN"),"adjacent") ? 2:4;
+  printf("WAL joined serial_step=%u rows_per_block=2\n",step);
   char a[64],b[64],path[GW_JOIN_LEN+1];
   for (int test=1;test<=5;test++) {
-    unsigned base=10*test;
-    assert(gw_freeze(rows,at,2,base,a) && gw_freeze(rows,at,2,base+4,b));
+    // Keep 10..11 present and 12 absent for the partial range below.
+    unsigned base=10*test-(step==2 ? 2:0);
+    assert(gw_freeze(rows,at,2,base,a) && gw_freeze(rows,at,2,base+step,b));
     pid_t pid=fork();
     assert(pid>=0);
     if (!pid) {
@@ -683,7 +686,9 @@ static void slow_sync(const u8 *rows,u64 at) {
   if (large) mode_file("/run/gfw-fast/large-pressure-wal","");
   const char *mode=getenv("GFW_LAB_WAL_JOIN");
   unsigned join=mode ? (!strcmp(mode,"small") ? 2:1):0;
-  if (join) mode_file(join==2?"/run/gfw-fast/join-small-wal":"/run/gfw-fast/join-wal","");
+  unsigned adjacent=mode && !strcmp(mode,"adjacent");
+  if (adjacent) mode_file("/run/gfw-fast/join-adjacent-wal","");
+  else if (join) mode_file(join==2?"/run/gfw-fast/join-small-wal":"/run/gfw-fast/join-wal","");
   if (pair) mode_file("/run/gfw-fast/pair-wal","");
   if (bounded) {
     if (!strcmp(getenv("GFW_TEST_BOUNDED"),"adaptive"))
@@ -694,7 +699,7 @@ static void slow_sync(const u8 *rows,u64 at) {
   } else mode_file("/run/gfw-fast/group-wal","");
   mode_file("/run/gfw-fast/wal-run","11111111111111111111111111111111");
   assert(gw_start(2,524288,0) && gw.native_format && gw.pack && (gw.grouping==!bounded));
-  assert(gw.paired==pair && gw.join==join && gw.large==large);
+  assert(gw.paired==pair && gw.join==join && gw.adjacent==adjacent && gw.large==large);
   assert((gw.clock!=NULL)==bounded && gw.bounded==bounded);
   assert(gw.adaptive==(bounded && !strcmp(getenv("GFW_TEST_BOUNDED"),"adaptive")));
   gfw_async_lane *q=gw.lane;
@@ -822,7 +827,12 @@ static void slow_sync(const u8 *rows,u64 at) {
   assert(!gw.scratch && (extra || gw.allocated_bytes<GW_ROW_LIMIT*TOTAL/4));
   assert(q->head==total && q->tail==total && q->acked==total && gw.inserted==total);
   assert(gw.written==blocks && q->batches==blocks && gw.packed==blocks &&
-         gw.next[0]==blocks+blocks%2 && gw.next[1]==blocks+1-blocks%2 && !gw.disk_errors && !gw.retries && !gw.flight);
+         !gw.disk_errors && !gw.retries && !gw.flight);
+  for (unsigned lane=0;lane<2;lane++) {
+    unsigned next=blocks;
+    while ((adjacent ? next/2:next)%2!=lane) next++;
+    assert(gw.next[lane]==next);
+  }
   if (large && backlog) {
     assert(gw.backoffs>0 && gw.exact_rows+gw.split_rows==total);
     printf("WAL pressure goal=65536 charged=%llu confirmed=%u early_ack=0\n",
@@ -847,6 +857,26 @@ static void join_width(void) {
   assert(gw_upload_width(14,17)==2);
   gw.join=0;
   assert(gw_upload_width(14,17)==1);
+  gw.adjacent=gw.join=1;
+  for (unsigned vol=0;vol<=1;vol++) {
+    gw.volume=vol;
+    unsigned slots=gw_slots();
+    assert(gw_upload_width(0,1)==1 && gw_upload_width(0,2)==2);
+    assert(gw_upload_width(1,slots)==1 && gw_upload_width(slots,slots+2)==2);
+    for (u64 i=0;i<slots*3;i+=2) {
+      assert(gw_owner(i)==(i/2)%2 && gw_owner(i+1)==gw_owner(i));
+      assert(gw_advance(i,2)==i+4 && gw_advance(i,1)==i+1 && gw_advance(i+1,1)==i+4);
+    }
+    // Sender 1 has finished, sender 0 is waiting on its first ACK.
+    gw.next[0]=0; gw.next[1]=slots+2;
+    for (unsigned i=0;i<slots;i++) gw.reuse_after[i]=i+1;
+    assert(gw_available_slot(slots)==slots && gw_available_slot(slots+1)==slots);
+    assert(gw_available_slot(slots+2)==2 && gw_available_slot(slots+3)==3);
+    gw.next[0]=1;
+    assert(gw_available_slot(slots)==0 && gw_available_slot(slots+1)==slots);
+    gw.next[0]=4;
+    assert(gw_available_slot(slots+1)==1 && gw_available_slot(slots+4)==slots);
+  }
   memset(&gw,0,sizeof gw);
 }
 
