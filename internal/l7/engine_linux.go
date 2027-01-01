@@ -242,13 +242,7 @@ func (s *shard) run() {
 		}
 	}()
 	for f := range s.input {
-		table := s.table.Load()
-		ok := false
-		if table == nil || (*table)[f.label] == nil {
-			s.faults.Add(1)
-		} else {
-			ok = s.handle(f, (*table)[f.label], time.Now())
-		}
+		ok := s.handleLabel(f, time.Now(), nil)
 		f.release()
 		if !ok {
 			s.denied.Add(1)
@@ -260,6 +254,19 @@ func (s *shard) run() {
 		}
 	}
 }
+
+// Share the actual binding lookup and fail-closed verdict with the replay.
+// A retired label must never inherit the mark from the preceding packet.
+func (s *shard) handleLabel(f frame, now time.Time, observed *Class) bool {
+	table := s.table.Load()
+	if table == nil || (*table)[f.label] == nil {
+		s.mark = 0
+		s.faults.Add(1)
+		return false
+	}
+	return s.handleObserved(f, (*table)[f.label], now, observed)
+}
+
 func (s *shard) handle(f frame, d *dispatch, now time.Time) bool {
 	return s.handleObserved(f, d, now, nil)
 }

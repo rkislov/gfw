@@ -100,6 +100,39 @@ test=profiles status=ok sessions=40 source=ok frames=512 capture_loss=0
                 with self.assertRaises(ValueError, msg=old):
                     check(controls.replace(old, new, 1))
 
+    def test_default_actions_shadow(self):
+        controls = f"""GFW L7 host shadow {'e'*64}
+GFW L7 service selectors=21 unmapped=3
+GFW L7 priority=services
+GFW L7 cache old=217 rejected=1 new=218 sha256={'f'*64}
+test=profiles status=ok sessions=48 source=ok frames=644 capture_loss=0
+    Linux replay order=wal frames=644 moved=6
+    Linux nDPI host reference frames=644 flows=48 matched=32
+    cache receipts frames=644 syn=48 closed=48 first=48 wait=240 no_group=0 expired=4 hits_out=199 hits_in=153 payload_out=58 payload_in=47 differences=0
+    default receipts frames=644 http=3 tls=6 unknown=4 budget=3 drop=6 log=10 hits_out=74 hits_in=58 retired_drop=4 ech=2 differences=0
+    host shadow receipts revision=217 frames=644 flows=48 http=15 tls=17 negative=16 deferred=0 differences=0 order=services
+"""
+        check = module["host_profile_evidence"]
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(check(controls), 644)
+            self.assertEqual(report(fixture(), l7_defaults=True), 1)
+            reversed_order = controls.replace("services", "categories")
+            with self.assertRaises(ValueError):
+                check(reversed_order)
+            self.assertEqual(check(reversed_order.replace("drop=6 log=10", "drop=1 log=15"), "categories", True, True), 644)
+            for line in controls.splitlines(keepends=True):
+                for replacement in ("", line + line):
+                    with self.assertRaises(ValueError, msg=line):
+                        check(controls.replace(line, replacement))
+            for old, new in (("default receipts frames=644", "default receipts frames=643"),
+                             ("ech=2", "ech=1"), ("unknown=4", "unknown=5"), ("budget=3", "budget=2"),
+                             ("first=48", "first=47"), ("retired_drop=4", "retired_drop=3"),
+                             ("hits_out=74", "hits_out=175"), ("hits_in=58", "hits_in=10"),
+                             ("log=10", "log=9"), ("negative=16", "negative=15"),
+                             ("no_group=0", "no_group=1"), ("payload_in=47", "payload_in=46")):
+                with self.assertRaises(ValueError, msg=old):
+                    check(controls.replace(old, new, 1))
+
     def test_ring_and_confirmation_are_distinct(self):
         def sample(acked, pending, high):
             return (f"GFW WAL async acked {acked} pending {pending} lost 0 uncertain 0 errors 0 "

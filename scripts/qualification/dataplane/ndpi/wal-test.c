@@ -27,7 +27,21 @@ typedef struct {
 } gfw_async_lane;
 static gfw_async_lane *async_lanes[3];
 static int async_enabled, l7_enabled=1;
+
+// Hold just one durability fence in this test process. Always perform the
+// underlying syscall, without changing the filesystem or the packet graph.
+static unsigned delay_enabled,delay_entered,delay_release;
+static int lab_fdatasync(int fd) {
+  if (GFW_READ(delay_enabled)) {
+    GFW_WRITE(delay_enabled,0);
+    GFW_WRITE(delay_entered,1);
+    while (!GFW_READ(delay_release)) usleep(1000);
+  }
+  return fdatasync(fd);
+}
+#define fdatasync lab_fdatasync
 #include "gfw_wal_native.h"
+#undef fdatasync
 
 static void open_dir(void) {
   gw.dir=open(GW_DIR,O_DIRECTORY|O_RDONLY|O_NOFOLLOW);
@@ -202,6 +216,56 @@ static void packed_replay(const u8 *rows,const u64 *at,unsigned n) {
   printf("WAL LZ4 SIGKILL recovered=%u replay_insert=0 missing_codec=held wrong_bytes=held corrupt=held fallback=ok\n",n);
 }
 
+static void mode_file(const char *path,const char *value) {
+  int fd=open(path,O_WRONLY|O_EXCL|O_CREAT,0600);
+  size_t n=strlen(value);
+  assert(fd>=0 && write(fd,value,n)==(ssize_t)n && !close(fd));
+}
+
+// Exercise the real disk thread and both uploaders. While block one is
+// stalled, continue to publish two directions into the bounded RAM ring.
+static void slow_sync(const u8 *rows,u64 at) {
+  enum { FIRST=32768, CHUNK=4096, TOTAL=131072 };
+  assert(!close(gw.dir) && !mkdir("/run/gfw-fast",0700));
+  mode_file("/run/gfw-fast/native-format","");
+  mode_file("/run/gfw-fast/pack-wal","");
+  mode_file("/run/gfw-fast/group-wal","");
+  mode_file("/run/gfw-fast/wal-run","11111111111111111111111111111111");
+  assert(gw_start(2,524288,0) && gw.native_format && gw.pack && gw.grouping);
+  gfw_async_lane *q=gw.lane;
+  assert(TOTAL<=q->capacity);
+  GFW_WRITE(delay_enabled,1);
+  u64 start=0;
+  for (unsigned end=FIRST;end<=TOTAL;end+=CHUNK) {
+    for (unsigned i=GFW_READ(q->head);i<end;i++) {
+      memcpy(q->data+256*i,rows+256*(i%2),256);
+      gw.at[i]=at+i/175;
+    }
+    GFW_WRITE(q->head,end);
+    if (end==FIRST) {
+      for (unsigned i=0;i<1000 && !GFW_READ(delay_entered);i++) gw_sleep(5);
+      assert(GFW_READ(delay_entered));
+      start=gw_time_ns();
+    } else gw_sleep(20);
+    assert(!GFW_READ(q->tail) && !GFW_READ(q->acked) &&
+           !GFW_READ(gw.written) && !GFW_READ(gw.inserted));
+  }
+  u64 resume=gw_time_ns();
+  GFW_WRITE(delay_release,1);
+  for (unsigned i=0;i<6000 && GFW_READ(q->acked)!=TOTAL;i++) gw_sleep(5);
+  u64 done=gw_time_ns();
+  GFW_WRITE(q->stopping,1);
+  assert(!pthread_join(q->sender,NULL));
+  for (unsigned i=0;i<2;i++) assert(!pthread_join(gw.http[i],NULL));
+  assert(q->head==TOTAL && q->tail==TOTAL && q->acked==TOTAL && gw.inserted==TOTAL);
+  assert(gw.written==3 && q->batches==3 && gw.packed==3 &&
+         gw.next[0]==4 && gw.next[1]==3 && !gw.disk_errors && !gw.retries && !gw.flight);
+  printf("WAL slow sync hold_ms=%.2f incoming=%u pending=%u early_ack=0 drain_ms=%.2f "
+         "acked=%u streams=2 packed=3 errors=0 retries=0\n",
+         (resume-start)/1e6,TOTAL-FIRST,TOTAL,(done-resume)/1e6,TOTAL);
+  assert(!close(gw.dir));
+}
+
 int main(void) {
   assert(getenv("GFW_AUDIT_LAB") && !strcmp(getenv("GFW_AUDIT_LAB"),"isolated"));
   assert(!mkdir(GW_DIR,0700));
@@ -308,5 +372,6 @@ int main(void) {
   assert(gw_freeze(bulk,at,BULK,1000,name) && gw_deliver(name,1)==BULK);
   free(at);free(bulk);
   puts("Native bulk rows=65536 long labels cross-checked against RowBinary");
+  slow_sync(rows,times[0]);
   return 0;
 }

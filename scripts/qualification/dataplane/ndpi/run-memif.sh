@@ -58,6 +58,8 @@ compare=${GFW_LAB_L7_COMPARE:-0}
 profiles=${GFW_LAB_L7_HOSTS:-0}
 apps=${GFW_LAB_L7_APPS:-}
 cache=${GFW_LAB_L7_CACHE:-0}
+defaults=${GFW_LAB_L7_DEFAULTS:-0}
+[[ $defaults == 0 || ( $defaults == 1 && $cache == 1 ) ]]
 [[ $cache == 0 || ( $cache == 1 && -n $apps ) ]]
 [[ -z $apps || ( $profiles == 1 && ( $apps == services || $apps == categories ) ) ]]
 [[ $profiles == 0 || ( $profiles == 1 && $compare == 1 && $host_index == 8 ) ]]
@@ -98,7 +100,7 @@ if [[ $native == 1 ]];then
  fi
  if [[ $profiles == 1 ]];then
    extra+=(l7.test ndpi-profiles.json)
-   engine_args+=(-e GFW_LAB_L7_HOSTS=1 -e "GFW_LAB_L7_APPS=$apps" -e "GFW_LAB_L7_CACHE=$cache")
+   engine_args+=(-e GFW_LAB_L7_HOSTS=1 -e "GFW_LAB_L7_APPS=$apps" -e "GFW_LAB_L7_CACHE=$cache" -e "GFW_LAB_L7_DEFAULTS=$defaults")
  fi
  if [[ $lcp == 1 ]];then
    extra+=(routed.sh)

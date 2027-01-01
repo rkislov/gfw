@@ -38,13 +38,15 @@ static const gfw_l7_service gfw_l7_services[]={
   {"spotify.com","Spotify","Music"}
 };
 enum { GFW_SERVICE_COUNT=sizeof gfw_l7_services/sizeof *gfw_l7_services };
-enum { GFW_NO_MATCH, GFW_SUFFIX, GFW_APP, GFW_CATEGORY, GFW_MASTER, GFW_SPLIT };
+enum { GFW_NO_MATCH, GFW_SUFFIX, GFW_APP, GFW_CATEGORY, GFW_MASTER, GFW_SPLIT,
+       GFW_DEFAULT_HTTP, GFW_DEFAULT_TLS, GFW_UNKNOWN_HOST, GFW_UNKNOWN_BUDGET, GFW_RETIRED };
 typedef struct {
   uint8_t ordinal,reason;
 } gfw_l7_choice;
 typedef struct {
   // 0 is TLS, 1 is HTTP. Avoid scanning groups on the packet path.
   gfw_l7_choice choice[GFW_SERVICE_COUNT][2];
+  gfw_l7_choice generic[2];
   uint16_t heads[128],next[GFW_SERVICE_COUNT],tokens,unmapped;
 } gfw_l7_catalog;
 
@@ -95,6 +97,14 @@ gfw_l7_service_group(gfw_l7_catalog *c,const uint8_t **p,const uint8_t *end,unsi
       if (!gfw_l7_service_token(p,end,label)) return 0;
       c->tokens++;
       unsigned seen=0;
+      // When no service was identified, HTTP/TLS is the application and
+      // Web is its category. There is no separate master in that case.
+      for (unsigned http=0;http<2;http++) {
+        if (!gfw_l7_service_equal(label,kind?"Web":(http?"HTTP":"TLS"))) continue;
+        gfw_l7_choice *x=&c->generic[http];
+        if (!x->ordinal) *x=(gfw_l7_choice){ordinal,kind?GFW_CATEGORY:GFW_APP};
+        seen=1;
+      }
       for (unsigned j=0;j<GFW_SERVICE_COUNT;j++) {
         const gfw_l7_service *v=gfw_l7_services+j;
         int direct=gfw_l7_service_equal(label,kind?v->category:v->app);

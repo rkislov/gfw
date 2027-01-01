@@ -352,8 +352,12 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 			add("web-reply", "lan", 6, 8444, port, "egress", "", false)
 		}
 		if os.Getenv("GFW_LAB_L7_APPS") != "" {
+			perProtocol := 12
+			if os.Getenv("GFW_LAB_L7_DEFAULTS") == "1" {
+				perProtocol = 16
+			}
 			for _, base := range []int{8120, 8140} {
-				for port := base; port < base+12; port++ {
+				for port := base; port < base+perProtocol; port++ {
 					add("profiles", "wan", 6, port, 8444, "egress", "", false)
 					if profileTLSAlert(port) != "" {
 						add("profiles", "wan", 6, port, 8444, "egress", "sni", true)

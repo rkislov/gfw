@@ -34,7 +34,7 @@ static gfw_l7_flow_result step(unsigned side,unsigned flags,unsigned seq,unsigne
   gfw_l7h_result match={0};
   if (o.size) match=gfw_l7h_decide(&index_data,o.data,o.size,1,0);
   assert(gfw_l7_flow_observe(flows+o.slot,&index_data,bound,side,o.created,o.closed,
-         ++serial,o.size,match,&result)==(expect!=99));
+         ++serial,o.size,match,0,&result)==(expect!=99));
   if (expect!=99) assert(result.phase==expect);
   return result;
 }
@@ -89,11 +89,75 @@ static void flow_cases(void)
   index_data.revision--;
 }
 
+static void default_cases(void)
+{
+  gfw_tls_stream s={0};
+  gfw_host_observation o={.outcome=GT_NAME,.http=1,.len=12};
+  memcpy(o.name,".youtube.com",12);
+  gfw_l7h_result match=gfw_l7_projection(&index_data,&s,&o);
+  assert(match.ordinal==2 && match.reason==GFW_APP);
+  // The incomplete method hid the named app, but a later suffix still
+  // wins when the HTTP parser recovers the full host.
+  o.split=1;
+  s.first_size=2;
+  memcpy(s.payload,"GET / HTTP/1.1\r\nHost: youtube.com\r\n\r\n",37);
+  match=gfw_l7_projection(&index_data,&s,&o);
+  assert(match.ordinal==6 && match.reason==GFW_SUFFIX);
+  // When the line arrived intact, the generic HTTP group wins by order.
+  s.first_size=21;
+  match=gfw_l7_projection(&index_data,&s,&o);
+  assert(match.ordinal==5 && match.reason==GFW_APP && !match.service);
+  s.first_size=6;
+  match=gfw_l7_projection(&index_data,&s,&o);
+  assert(!match.ordinal && !match.reason);
+  o.outcome=GT_BAD;
+  assert(!gfw_l7_projection(&index_data,&s,&o).reason);
+  // The outer name also matches a domain selector. It can only supply
+  // application evidence and must not reach the earlier domain rule.
+  uint8_t hello[]={22,3,1,0,74,1,0,0,70,3,3,
+      [43]=0,0,2,192,47,1,0,0,27,0,0,0,19,0,17,0,0,14,
+      [75]=0xfe,0x0d,0,0};
+  memcpy(hello+61,"api.github.com",14);
+  s=(gfw_tls_stream){0};o=(gfw_host_observation){0};
+  unsigned len;
+  s.result=gfw_tls_feed(&s,hello,sizeof hello,o.name,&len);
+  gfw_host_project(&o,&s,len,8);
+  assert(s.result==GT_ECH && !o.len && !len);
+  match=gfw_l7_projection(&index_data,&s,&o);
+  assert(match.ordinal==4 && match.reason==GFW_CATEGORY && !o.len);
+  o.outcome=GT_LIMIT;
+  assert(!gfw_l7_projection(&index_data,&s,&o).reason);
+
+  for (unsigned action=2;action<=3;action++) {
+    gfw_l7_flow f={0};
+    gfw_l7_flow_result x;
+    gfw_l7h_result miss={0,GFW_UNKNOWN_BUDGET,0};
+    index_data.unknown=action;
+    for (unsigned i=1;i<=12;i++) {
+      int reply=!(i&1);
+      assert(gfw_l7_flow_observe(&f,&index_data,!reply,reply,i==1,0,i,i==5,miss,1,&x));
+      if (i<12) assert(!x.phase && !x.action && !x.origin);
+    }
+    assert(x.phase==GFW_L7_FIRST && x.origin==12 && x.reason==GFW_UNKNOWN_BUDGET && x.action==action);
+    match=(gfw_l7h_result){6,GFW_SUFFIX,0};
+    assert(gfw_l7_flow_observe(&f,&index_data,1,0,0,0,13,1,match,1,&x));
+    assert(x.phase==GFW_L7_HIT && x.origin==12 && !x.ordinal && x.action==action);
+    index_data.revision++;
+    assert(gfw_l7_flow_observe(&f,&index_data,0,1,0,1,14,0,miss,1,&x));
+    assert(x.phase==GFW_L7_STALE && x.action==3 && !x.origin && x.reason==GFW_RETIRED);
+    index_data.revision--;
+    // No implicit default for unsupported or malformed input.
+    assert(gfw_l7_flow_observe(&f,&index_data,1,0,1,0,15,1,(gfw_l7h_result){0},1,&x));
+    assert(x.phase==GFW_L7_MISS && !x.action && !x.origin);
+  }
+}
+
 static int mixed(size_t n)
 {
   assert(index_data.mixed && index_data.count==6 && index_data.services.tokens==6);
   assert(index_data.services.unmapped==1);
   flow_cases();
+  default_cases();
   static const struct { const char *name;unsigned http,split,ordinal,reason;const char *app; } cases[]={
     {"api.github.com",1,0,1,GFW_SUFFIX,NULL},
     {"API.GITHUB.COM.",0,0,1,GFW_SUFFIX,NULL},

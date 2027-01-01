@@ -11,7 +11,7 @@
 enum { GT_MORE, GT_OTHER, GT_NAME, GT_NO_NAME, GT_ECH, GT_BAD, GT_LIMIT };
 enum { GT_MAX=8192, GT_RECORDS=32 };
 typedef struct {
-  uint16_t used, remaining;
+  uint16_t used, remaining,first_size;
   uint8_t head[5], have, records, result;
   uint8_t http, extra;
   uint8_t payload[GT_MAX];
@@ -32,7 +32,7 @@ _Static_assert(sizeof(gfw_tls_table)<(12u<<20),"TLS table budget");
 // Validate the entire extension vector before reporting any name. Reject
 // repeated extensions, multiple names, and ambiguous or non-DNS host bytes.
 static inline int
-gfw_tls_hello_mode(const uint8_t *p,unsigned n,uint8_t name[254],unsigned *len,int strip_root)
+gfw_tls_hello_parse(const uint8_t *p,unsigned n,uint8_t name[254],unsigned *len,int strip_root,int outer_app)
 {
   *len=0;
   if (n<35 || p[0]!=3 || p[1]<1 || p[1]>3 || p[34]>32) return GT_BAD;
@@ -67,10 +67,17 @@ gfw_tls_hello_mode(const uint8_t *p,unsigned n,uint8_t name[254],unsigned *len,i
     }
     i+=bytes;
   }
-  if (ech) return GT_ECH;
+  if (ech && !outer_app) return GT_ECH;
+  if (outer_app && !ech) return GT_BAD;
   if (!host) return GT_NO_NAME;
   if (strip_root && size && host[size-1]=='.') size--;
   return gfw_visible_name(host,size,0,name,len);
+}
+
+static inline int
+gfw_tls_hello_mode(const uint8_t *p,unsigned n,uint8_t name[254],unsigned *len,int strip_root)
+{
+  return gfw_tls_hello_parse(p,n,name,len,strip_root,0);
 }
 
 static inline int
@@ -165,6 +172,7 @@ gfw_host_scan_observed(gfw_tls_table *t,const gfw_dns_index *tls,const gfw_dns_i
     memset(s,0,offsetof(gfw_tls_stream,payload));
   }
   if (!obs.size) return 0;
+  if (!s->first_size) s->first_size=obs.size;
   if (s->result) {
     if (s->http && !s->extra) { t->http.extra++; s->extra=1; }
     return 0;

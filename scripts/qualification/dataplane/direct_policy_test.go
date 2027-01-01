@@ -210,6 +210,10 @@ func TestDirectPolicy(t *testing.T) {
 			policy.Groups = append(policy.Groups, l7.Group{Name: "late-google", Apps: []string{"Late"}, HostSuffixes: []string{"www.google.com"}, Action: "drop"})
 		}
 		cache := os.Getenv("GFW_LAB_L7_CACHE") == "1"
+		defaults := os.Getenv("GFW_LAB_L7_DEFAULTS") == "1"
+		if defaults && os.Getenv("GFW_LAB_L7_APPS") == "categories" {
+			policy.Unknown = "log"
+		}
 		if cache {
 			revision = 217
 		}
@@ -222,6 +226,13 @@ func TestDirectPolicy(t *testing.T) {
 			t.Fatal(err)
 		}
 		if cache {
+			if defaults {
+				if policy.Unknown == "log" {
+					policy.Unknown = "drop"
+				} else {
+					policy.Unknown = "log"
+				}
+			}
 			for i := range policy.Groups {
 				if g := &policy.Groups[i]; g.Name == "youtube" || g.Name == "media" {
 					if g.Action == "allow" {

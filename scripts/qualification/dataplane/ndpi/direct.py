@@ -217,8 +217,9 @@ def rotate_profiles():
     print(f"GFW L7 cache old=217 rejected=1 new=218 sha256={digest}", flush=True)
 
 
-def host_profiles():
+def host_profiles(drain):
     # Traffic stays between the two private namespaces. No DNS resolution.
+    defaults = os.getenv("GFW_LAB_L7_DEFAULTS") == "1"
     for mode in ("http", "tls"):
         names = (b"api.MaX.Ru", b"Rutube.ru", b"cdn.YaStatic.NET", b"mail.ru",
                  b"vkvideo.ru", b"notmax.ru", b"max.ru.example", b"max.ru")
@@ -229,17 +230,23 @@ def host_profiles():
                 b"web.whatsapp.com", b"discord.com", b"github.com", b"signal.org",
                 b"upload.youtube.com", b"docs.google.com", b"api.github.com",
                 b"notgithub.com", b"www.youtube.com")))
+        if defaults:
+            sessions.append((8132, (b"www.youtube.com", b"", b"example.test", b"api.max.ru"))
+                            if mode == "http" else
+                            (8152, (b"", b"example.test", b"api.max.ru", b"www.youtube.com")))
         for port, name in ((base+i, n) for base, group in sessions for i, n in enumerate(group)):
+            # SO_RCVBUF may be clamped by the host. Drain between sessions.
+            drain()
             # Full service requests and the same YouTube request split over TCP.
             segmented = port < 8120 or port in (8131, 8151)
             if mode == "http":
-                header = b"hOsT: " + name + b":8444\r\n" if port != 8107 else b""
+                header = b"hOsT: " + name + b":8444\r\n" if name and port != 8107 else b""
                 data = b"GET / HTTP/1.1\r\n" + header + b"Connection: close\r\n\r\n"
                 pivot = 25
             else:
                 n = len(name)
-                ext = struct.pack("!HHHBH", 0, n+5, n+3, 0, n)+name
-                if port == 8117:
+                ext = struct.pack("!HHHBH", 0, n+5, n+3, 0, n)+name if name else b""
+                if port in (8117, 8155):
                     ext += bytes.fromhex("fe0d 0001 00")
                 body = (bytes.fromhex("0303")+bytes(range(32))+bytes.fromhex("00 0002 c02f 0100")
                         + struct.pack("!H", len(ext))+ext)
@@ -258,6 +265,13 @@ def host_profiles():
                         peer.settimeout(2)
                         check(valid_source(addr, port), "profiles_source")
                         parts = (data[:2], data[2:pivot], data[pivot:]) if segmented else (data,)
+                        if port == 8132:
+                            parts = (data[:28], data[28:])
+                        elif port == 8134:
+                            parts = (data[:3], data[3:])
+                        elif port in (8135, 8154):
+                            # The name arrives after the 12-frame Linux budget.
+                            parts = tuple(data[i:i+1] for i in range(10)) + (data[10:],)
                         for part in parts:
                             client.sendall(part)
                             check(read_exact(peer, len(part)) == part, "profiles_segment")
@@ -291,34 +305,40 @@ def capture_tcp(is_tls=False, profiles=False):
         capture.bind(("eth0", 3))
         capture.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
         capture.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_TIMESTAMPNS", 35), 1)
-        if profiles:
-            result = host_profiles()
-        elif is_tls:
-            result = tls()
-        else:
-            for port in range(8060, 8064):
-                web(port)
-            result = "flows=4 bytes=200704"
-        capture.settimeout(.1)
         packets = 0
         path = "profiles" if profiles else "tls" if is_tls else "http"
         with open(f"/tmp/gfw-{path}.pcap", "wb") as stream:
             stream.write(struct.pack("<IHHIIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))
-            while True:
-                try:
-                    frame, meta, flags, _ = capture.recvmsg(65535, 128)
-                except TimeoutError:
-                    break
-                check(not flags and len(frame) >= 54 and frame[12:15] == b"\x08\x00\x45"
-                      and frame[23] == 6 and packets < 2048, "unexpected_test_packet")
-                (ts,) = (data for level, kind, data in meta if level == socket.SOL_SOCKET
-                         and kind == getattr(socket, "SO_TIMESTAMPNS", 35))
-                sec, ns = struct.unpack("@ll", ts)
-                stream.write(struct.pack("<IIII", sec, ns//1000, len(frame), len(frame)))
-                stream.write(frame)
-                packets += 1
+
+            def drain():
+                nonlocal packets
+                while True:
+                    try:
+                        frame, meta, flags, _ = capture.recvmsg(65535, 128)
+                    except (TimeoutError, BlockingIOError):
+                        break
+                    check(not flags and len(frame) >= 54 and frame[12:15] == b"\x08\x00\x45"
+                          and frame[23] == 6 and packets < 2048, "unexpected_test_packet")
+                    (ts,) = (data for level, kind, data in meta if level == socket.SOL_SOCKET
+                             and kind == getattr(socket, "SO_TIMESTAMPNS", 35))
+                    sec, ns = struct.unpack("@ll", ts)
+                    stream.write(struct.pack("<IIII", sec, ns//1000, len(frame), len(frame)))
+                    stream.write(frame)
+                    packets += 1
+
+            capture.setblocking(False)
+            if profiles:
+                result = host_profiles(drain)
+            elif is_tls:
+                result = tls()
+            else:
+                for port in range(8060, 8064):
+                    web(port)
+                result = "flows=4 bytes=200704"
+            capture.settimeout(.1)
+            drain()
         seen, lost = struct.unpack("II", capture.getsockopt(263, 6, 8))  # SOL_PACKET, PACKET_STATISTICS
-        check(packets == seen and packets > 0 and not lost, "incomplete_tcp_capture")
+        check(packets == seen and packets > 0 and not lost, f"incomplete_tcp_capture_read={packets}_seen={seen}_lost={lost}")
     return f"{result} frames={packets} capture_loss=0"
 
 

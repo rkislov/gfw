@@ -23,7 +23,15 @@ podman run --rm --network "container:$db" --pull=never --memory=1g --cpuset-cpus
     cc -std=gnu11 -O3 -Wall -o /tmp/wal-test wal-test.c -pthread -ldl -lvppinfra
     timeout 90 stdbuf -oL /tmp/wal-test
   '
+slow="startsWith(event_id,'11111111111111111111111111111111-v-')"
 rows=$(sql "SELECT count(),uniqExact(event_id),countIf(action='drop'),countIf(direction='wan')
- FROM gfw_traffic_v1")
+ FROM gfw_traffic_v1 WHERE NOT $slow")
 printf 'WAL rows, unique, drop, wan\t%s\n' "$rows"
 [[ $rows == $'65552\t65552\t8\t65544' ]]
+held=$(sql "SELECT count(),uniqExact(event_id),min(seq),max(seq),
+ countIf(direction='wan' AND action='egress' AND seq%2=1),
+ countIf(direction='lan' AND action='drop' AND seq%2=0)
+ FROM (SELECT event_id,direction,action,toUInt64(substring(event_id,36)) AS seq
+ FROM gfw_traffic_v1 WHERE $slow)")
+printf 'WAL slow rows, unique, first, last, odd WAN egress, even LAN drop\t%s\n' "$held"
+[[ $held == $'131072\t131072\t1\t131072\t65536\t65536' ]]

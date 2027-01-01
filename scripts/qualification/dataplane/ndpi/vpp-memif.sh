@@ -19,6 +19,7 @@ pair=${GFW_LAB_PAIR:-0}
 profiles=${GFW_LAB_L7_HOSTS:-0}
 extra_names=0
 cache=${GFW_LAB_L7_CACHE:-0}
+defaults=${GFW_LAB_L7_DEFAULTS:-0}
 host_rev=215
 if [[ -n ${GFW_LAB_L7_APPS:-} ]];then
   extra_names=12
@@ -244,6 +245,7 @@ IOC
        if [[ ${GFW_LAB_HOST:-0} != 0 ]];then native_args+=(host);fi
        if [[ $profiles == 1 ]];then native_args+=(profiles);fi
        if [[ $cache == 1 ]];then native_args+=(cache);fi
+       if [[ $defaults == 1 ]];then native_args+=(defaults);fi
        ctl gfw native-index "${native_args[@]}" |tee index-loaded |grep '^GFW MPM literals=2 dns_shadow='
        if [[ $profiles == 1 ]];then
          grep -Fx "GFW L7 host shadow $(sha256sum policy-profiles |cut -d' ' -f1)" index-loaded
@@ -537,15 +539,15 @@ if [[ $native == 1 ]];then
    tls_counts='matched=2 alerts=3 multiple=1'
    if [[ $host_rev != 215 ]];then tls_counts='matched=4 alerts=6 multiple=2';fi
    names=$((4+7*profiles+extra_names))
-   ech=$((1+profiles))
-   other=$((4+8*profiles+extra_names))
+   ech=$((1+profiles+defaults))
+   other=$((4+8*profiles+extra_names+4*defaults))
    if [[ ${GFW_LAB_HOST:-0} != 0 ]];then
      host_counts='matched=2 alerts=3 multiple=1'
      if [[ $GFW_LAB_HOST == 8 ]];then host_counts='matched=3 alerts=5 multiple=2';fi
-     grep -Eq "^GFW Host version=$GFW_LAB_HOST indexed=[1-9][0-9]* unsupported=[0-9]+ names=$names $host_counts omitted=0 incomplete=0 invalid=0 limited=0 no_name=$profiles other=0 extra=$((20*cache))$" index-stats
+     grep -Eq "^GFW Host version=$GFW_LAB_HOST indexed=[1-9][0-9]* unsupported=[0-9]+ names=$((names+3*defaults)) $host_counts omitted=0 incomplete=0 invalid=0 limited=0 no_name=$((profiles+defaults)) other=0 extra=$((20*cache+4*defaults))$" index-stats
    fi
    if [[ ${GFW_LAB_TLS:-0} == 1 ]];then
-     grep -Eq "^GFW TLS indexed=[1-9][0-9]* unsupported=[0-9]+ names=$names $tls_counts omitted=0 tcp_errors=0 incomplete=0 invalid=0 limited=0 ech=$ech no_name=1 other=$other$" index-stats
+     grep -Eq "^GFW TLS indexed=[1-9][0-9]* unsupported=[0-9]+ names=$((names+2*defaults)) $tls_counts omitted=0 tcp_errors=0 incomplete=0 invalid=0 limited=0 ech=$ech no_name=$((1+defaults)) other=$other$" index-stats
    fi
    rate_hits='[1-9][0-9]*'
    if [[ $lcp == 1 ]];then rate_hits=0;fi
@@ -614,6 +616,7 @@ if [[ ${GFW_LAB_L7_COMPARE:-0} == 1 ]];then
  grep 'direct L7 receipts serials=1..5' /tmp/audit || result=1
  if [[ $cache == 1 ]];then
    grep -E 'cache receipts frames=|Linux nDPI host reference|Linux replay order=' /tmp/audit || result=1
+   if [[ $defaults == 1 ]];then grep 'default receipts frames=' /tmp/audit || result=1;fi
  fi
  if [[ $profiles == 1 ]];then grep "host shadow receipts revision=$host_rev " /tmp/audit || result=1;fi
  if [[ $lcp == 0 ]];then grep 'direct L7 rate flows=64 matched=128' /tmp/audit || result=1;fi

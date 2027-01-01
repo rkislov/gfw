@@ -86,6 +86,7 @@ func verifyHostProfiles(t *testing.T, ctx context.Context, d traffic.Destination
 		flowCount, revision = 40, 216
 	}
 	cacheMode := os.Getenv("GFW_LAB_L7_CACHE") == "1"
+	defaults := os.Getenv("GFW_LAB_L7_DEFAULTS") == "1"
 	wantDecisions := expectedHostDecisions(order)
 	if cacheMode {
 		revision = 217
@@ -100,6 +101,12 @@ func verifyHostProfiles(t *testing.T, ctx context.Context, d traffic.Destination
 			}
 			wantDecisions[port] = strings.Join(parts, "|")
 		}
+	}
+	if defaults {
+		flowCount = 48
+		// In the reference nDPI recognizes the outer application, never
+		// a domain group, on the second ECH control.
+		wantDecisions[8155] = wantDecisions[8151]
 	}
 	rows := directQuery(t, ctx, d, fmt.Sprintf(`WITH splitByChar('|',flow_id) AS f, '%s-v-' AS prefix
  SELECT substring(event_id,length(prefix)+1), sport, dport, f[7], f[5]
@@ -140,9 +147,10 @@ func verifyHostProfiles(t *testing.T, ctx context.Context, d traffic.Destination
 	}
 	checked := 0
 	var linux struct {
-		Frames []string
-		Last   map[int]string
-		Cache  [][4]int
+		Frames   []string
+		Last     map[int]string
+		Cache    [][4]int
+		Fallback map[int][3]int
 	}
 	raw, err := os.ReadFile("/run/gfw-fast/linux-hosts.json")
 	if err != nil || json.Unmarshal(raw, &linux) != nil || len(linux.Last) != flowCount || len(linux.Frames) > 2048 {
@@ -171,6 +179,9 @@ func verifyHostProfiles(t *testing.T, ctx context.Context, d traffic.Destination
 	var cache *profileCacheCheck
 	if cacheMode {
 		cache = readProfileCache(t, linux.Frames, linux.Cache, decisions)
+		if defaults {
+			cache.checkDefaults(t, linux.Fallback, order)
+		}
 	}
 	raw, err = os.ReadFile("/run/gfw-fast/host-shadow")
 	if err != nil {
@@ -204,24 +215,25 @@ func verifyHostProfiles(t *testing.T, ctx context.Context, d traffic.Destination
 		}
 		port, err := strconv.Atoi(part[1])
 		valid := port >= 8100 && port <= 8117 && port%10 <= 7 || order != "" && (port >= 8120 && port <= 8131 || port >= 8140 && port <= 8151)
+		valid = valid || defaults && (port >= 8132 && port <= 8135 || port >= 8152 && port <= 8155)
 		if err != nil || part[2] != "8444" || linux.Last[port] != part[3] || !valid {
 			t.Fatalf("wrong host packet %s", key)
 		}
 		http, outcome := 0, 2
-		if port < 8110 || port >= 8120 && port <= 8131 {
+		if port < 8110 || port >= 8120 && port <= 8135 {
 			http = 1
 		}
-		if port == 8107 {
+		if port == 8107 || port == 8133 || port == 8152 {
 			outcome = 3
 		} // no Host
-		if port == 8117 {
+		if port == 8117 || port == 8155 {
 			outcome = 4
 		} // ECH
 		result := decisions[port]
 		if result == "" {
 			result = "0|0|-|-"
 			if order != "" {
-				if port == 8131 {
+				if port == 8131 && !defaults {
 					result += "|5|-|-"
 				} else {
 					result += "|0|-|-"
@@ -248,6 +260,10 @@ func verifyHostProfiles(t *testing.T, ctx context.Context, d traffic.Destination
 	}
 	if cache != nil {
 		cache.verify(t)
+	}
+	if defaults {
+		t.Logf("host shadow receipts revision=217 frames=%d flows=48 http=15 tls=17 negative=16 deferred=0 differences=0 order=%s", len(linux.Frames), order)
+		return
 	}
 	if order != "" {
 		t.Logf("host shadow receipts revision=%d frames=%d flows=40 http=15 tls=16 negative=8 deferred=1 differences=0 order=%s", revision, len(linux.Frames), order)

@@ -449,42 +449,61 @@ def cached_profiles(text):
                                    "host shadow receipts revision=217"))
 
 
-def cache_evidence(text, frames, original):
+def default_profiles(text):
+    return any(s in text for s in ("default receipts ", "test=profiles status=ok sessions=48",
+                                   "flows=48 matched=32", "syn=48 closed=48"))
+
+
+def cache_evidence(text, frames, original, priority, defaults):
     for marker in ("GFW L7 cache ", "Linux replay order=", "cache receipts frames=", "host shadow receipts revision="):
         if text.count(marker) != 1:
             raise ValueError("нет единственного подтверждения " + marker)
     replacement = single(r"^GFW L7 cache old=217 rejected=1 new=218 sha256=([0-9a-f]{64})$", text)
     replay, moved = map(int, single(r"Linux replay order=wal frames=(\d+) moved=(\d+)$", text))
-    counts = single(r"cache receipts frames=(\d+) syn=40 closed=40 first=31 wait=(\d+) "
+    flows, first = (48, 48) if defaults else (40, 31)
+    counts = single(rf"cache receipts frames=(\d+) syn={flows} closed={flows} first={first} wait=(\d+) "
                     r"no_group=(\d+) expired=(\d+) hits_out=(\d+) hits_in=(\d+) "
                     r"payload_out=(\d+) payload_in=(\d+) differences=0$", text)
     total, wait, negative, expired, out, incoming, data_out, data_in = map(int, counts)
     if not (original != replacement and replay == frames == total and moved <= frames and moved != 1
-            and total == 31 + wait + negative + expired + out + incoming
-            and wait >= 120 and negative >= 9 and expired >= 2
-            and out >= data_out >= 30 and incoming >= data_in >= 31):
+            and total == first + wait + negative + expired + out + incoming
+            and wait >= 3*flows and (negative == 0 if defaults else negative >= 9) and expired >= 2
+            and out >= data_out >= (46 if defaults else 30) and incoming >= data_in >= (47 if defaults else 31)):
         raise ValueError("расхождение кэша L7, смены политики или последовательности журнала")
+    if defaults:
+        rows = single(r"default receipts frames=(\d+) http=3 tls=6 unknown=4 budget=3 drop=(\d+) log=(\d+) "
+                      r"hits_out=(\d+) hits_in=(\d+) retired_drop=(\d+) ech=2 differences=0$", text)
+        cnt, drops, logs, d_out, d_in, retired = map(int, rows)
+        if not (text.count("default receipts ") == 1 and cnt == frames and retired == expired
+                and drops == (6 if priority == "services" else 1) and logs == 16-drops
+                and 15 <= d_out <= out-31 and 15 <= d_in <= incoming-32):
+            raise ValueError("не совпали действия по умолчанию или отозванные привязки")
+        print(f"Без группы. Блокировок {drops}, записей без блокировки {logs}, "
+              f"отброшено по устаревшей метке {retired}. Теневые решения.")
     print(f"Кэш L7. Всего кадров {total}, повторных решений по исходящим {out}, по входящим {incoming}. "
           f"Кадров с устаревшей политикой {expired}. Изменили позицию при сверке по журналу {moved}.")
 
 
-def host_profile_evidence(text, order=None, require_cache=False):
+def host_profile_evidence(text, order=None, require_cache=False, require_defaults=False):
     original = single(r"^GFW L7 host shadow ([0-9a-f]{64})$", text)
-    cache = require_cache or cached_profiles(text)
+    defaults = require_defaults or default_profiles(text)
+    cache = defaults or require_cache or cached_profiles(text)
     if cache or order or mixed_profiles(text):
         single(r"^GFW L7 service selectors=21 unmapped=3$", text)
         priority = single(r"^GFW L7 priority=(services|categories)$", text)
-        frames = int(single(r"^test=profiles status=ok sessions=40 source=ok frames=(\d+) capture_loss=0$", text))
-        reference = int(single(r"Linux nDPI host reference frames=(\d+) flows=40 matched=31$", text))
+        flows, matched, misses, deferred = (48, 32, 16, 0) if defaults else (40, 31, 8, 1)
+        frames = int(single(rf"^test=profiles status=ok sessions={flows} source=ok frames=(\d+) capture_loss=0$", text))
+        reference = int(single(rf"Linux nDPI host reference frames=(\d+) flows={flows} matched={matched}$", text))
         revision = 217 if cache else 216
-        receipts, actual = single(rf"host shadow receipts revision={revision} frames=(\d+) flows=40 http=15 tls=16 "
-                                  r"negative=8 deferred=1 differences=0 order=(services|categories)$", text)
+        receipts, actual = single(rf"host shadow receipts revision={revision} frames=(\d+) flows={flows} "
+                                  rf"http=15 tls={matched-15} negative={misses} deferred={deferred} "
+                                  r"differences=0 order=(services|categories)$", text)
         if priority != actual or (order and priority != order) or not 240 <= frames == reference == int(receipts) <= 2048:
             raise ValueError("расхождение смешанных групп L7, порядка или журнала")
         if cache:
-            cache_evidence(text, frames, original)
-        print(f"Группы L7 ({priority}). Проверено {frames} кадров, 31 совпадение, 8 без совпадений, "
-              "1 отложенное решение. Три селектора без детектора.")
+            cache_evidence(text, frames, original, priority, defaults)
+        print(f"Группы L7 ({priority}). Проверено кадров {frames}, совпадений {matched}, "
+              f"без совпадений {misses}, отложено {deferred}. Три селектора без детектора.")
         return frames
     frames = int(single(r"^test=profiles status=ok sessions=16 source=ok frames=(\d+) capture_loss=0$", text))
     reference = int(single(r"Linux nDPI host reference frames=(\d+) flows=16 matched=10$", text))
@@ -503,9 +522,12 @@ def tls_evidence(text, catalogs, profiles=False):
     if profiles and mixed_profiles(text):
         names, other = 23, 24
         counts = "matched=4 alerts=6 multiple=2"
+    missing = 1
+    if profiles and default_profiles(text):
+        names, ech, missing, other = 25, 3, 2, 28
     total, excluded = map(int, single(
         rf"^GFW TLS indexed=(\d+) unsupported=(\d+) names={names} {counts} "
-        rf"omitted=0 tcp_errors=0 incomplete=0 invalid=0 limited=0 ech={ech} no_name=1 other={other}$", text))
+        rf"omitted=0 tcp_errors=0 incomplete=0 invalid=0 limited=0 ech={ech} no_name={missing} other={other}$", text))
     inv = catalogs[1]
     if not (inv["active"] == catalogs[0]["active"] == total+excluded and inv["indexed"] == total
             and inv["unsupported"] == excluded and 2 < total <= inv["tls"] <= inv["active"]):
@@ -523,6 +545,8 @@ def host_evidence(text, catalogs, profiles=False):
     extra = 20 if profiles and cached_profiles(text) else 0
     if profiles and mixed_profiles(text):
         names = 23
+    if profiles and default_profiles(text):
+        names, missing, extra = 26, 2, 24
     version, indexed, excluded, matched, alerts, multiple = map(int, single(
         rf"^GFW Host version=([78]) indexed=(\d+) unsupported=(\d+) names={names} matched=(\d+) "
         rf"alerts=(\d+) multiple=(\d+) omitted=0 incomplete=0 invalid=0 limited=0 no_name={missing} other=0 extra={extra}$", text))
@@ -679,7 +703,7 @@ def runtime_profile(text, queries, replies):
 
 
 def report(text, hour=False, measurements=False, require_windows=False, source=None, reference=None,
-           profile=False, l7_compare=False, l7_hosts=False, l7_apps=None, l7_cache=False):
+           profile=False, l7_compare=False, l7_hosts=False, l7_apps=None, l7_cache=False, l7_defaults=False):
     errors = []
 
     def check(ok, detail):
@@ -785,7 +809,8 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
         check((n, left, right) == (ch, lan, wan) and passed + deny == n, "не совпали решения VPP")
         native = "GFW engine=native DNS=GFW IPS=GFW NAT=VPP" in text.splitlines()
         remote = native and ("Placement external=" in text or "relay_tx=" in text)
-        profiles = l7_cache or cached_profiles(text) or bool(l7_apps) or mixed_profiles(text) or l7_hosts or any(marker in text for marker in (
+        l7_defaults = l7_defaults or default_profiles(text)
+        profiles = l7_defaults or l7_cache or cached_profiles(text) or bool(l7_apps) or mixed_profiles(text) or l7_hosts or any(marker in text for marker in (
             "GFW L7 host shadow", "test=profiles ", "Linux nDPI host reference", "host shadow receipts"))
         if profiles or l7_compare or re.search(r"^L7 (?:serial|rejected|missing)|\bdirect L7 ", text, re.M):
             if not (native and not remote and len(lines) == len(tags) == 1
@@ -878,7 +903,7 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
                     check(summary == ([("4","2","200704")] if captured else [("1","0","4096")]),
                           "не совпали счётчики сборки файлов")
                 if captured:
-                    extra = host_profile_evidence(text, l7_apps, l7_cache) if profiles else 0
+                    extra = host_profile_evidence(text, l7_apps, l7_cache, l7_defaults) if profiles else 0
                     frames_tls = tls_evidence(text, catalogs, profiles) if tls else 0
                     version = host_evidence(text, catalogs, profiles) if host else 0
                     frames_http = http_evidence(text, reference, n-frames_tls-extra, queries, version)
@@ -1007,6 +1032,7 @@ if __name__ == "__main__":
     parser.add_argument("--l7-compare", action="store_true", help="требовать сверку выборки DNS с nDPI и ClickHouse")
     parser.add_argument("--l7-apps", choices=["services", "categories"], help="проверить смешанные группы L7 и их порядок")
     parser.add_argument("--l7-cache", action="store_true", help="проверить кэш L7 в обе стороны и смену политики")
+    parser.add_argument("--l7-defaults", action="store_true", help="требовать сверку действий без группы, ECH и лимита пакетов")
     parser.add_argument("--l7-hosts", action="store_true", help="требовать сверку групп HTTP Host и TLS SNI с Linux и ClickHouse")
     parser.add_argument("--source", type=Path, help="протокол внешней ВМ с метками тех же прогонов")
     parser.add_argument("--reference", type=Path, help="протокол http-reference.py для того же захвата")
@@ -1015,6 +1041,6 @@ if __name__ == "__main__":
         sys.exit(report(args.log.read_text(), args.hour, args.telemetry, args.windows,
                         args.source.read_text() if args.source else None,
                         args.reference.read_text() if args.reference else None, args.profile, args.l7_compare,
-                        args.l7_hosts, args.l7_apps, args.l7_cache))
+                        args.l7_hosts, args.l7_apps, args.l7_cache, args.l7_defaults))
     except (OSError, UnicodeError) as exc:
         sys.exit(str(exc))

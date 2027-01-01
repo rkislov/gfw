@@ -107,27 +107,29 @@ typedef struct {
   unsigned ordinal,reason,service;
 } gfw_l7h_result;
 
+enum { GFW_L7_NAMED=1, GFW_L7_DOMAIN=2, GFW_L7_GENERIC=4 };
+
 static inline gfw_l7h_result
-gfw_l7h_decide(const gfw_l7h_index *db,const uint8_t *p,unsigned n,unsigned http,unsigned split)
+gfw_l7h_select(const gfw_l7h_index *db,const uint8_t *p,unsigned n,unsigned http,unsigned split,unsigned sources)
 {
   gfw_l7h_result result={0};
-  if (!p || n>254 || http>1) return result;
+  if ((!p && n) || n>254 || http>1) return result;
   if (n && p[n-1]=='.') n--;
-  if (!gfw_l7h_domain(p,n)) return result;
+  if (n && !gfw_l7h_domain(p,n)) return result;
   unsigned best=33,service=0;
   const gfw_l7_catalog *c=&db->services;
   uint32_t hash=2166136261u;
   for (unsigned i=n;i--;) {
     hash=(hash^gfw_l7_lower(p[i]))*16777619u;
     if (i && p[i-1]!='.') continue;
-    for (unsigned k=db->heads[gfw_l7h_bucket(hash)];k;k=db->suffixes[k-1].next) {
+    for (unsigned k=(sources&GFW_L7_DOMAIN)?db->heads[gfw_l7h_bucket(hash)]:0;k;k=db->suffixes[k-1].next) {
       const gfw_l7h_suffix *s=db->suffixes+k-1;
       if (s->ordinal>=best || s->len!=n-i) continue;
       unsigned j=0;
       while (j<s->len && s->text[j]==gfw_l7_lower(p[i+j])) j++;
       if (j==s->len) best=s->ordinal;
     }
-    if (db->mixed) {
+    if (db->mixed && (sources&GFW_L7_NAMED)) {
       for (unsigned k=c->heads[(hash^(hash>>16))&127];k;k=c->next[k-1]) {
         const char *name=gfw_l7_services[k-1].suffix;
         if (strlen(name)!=n-i) continue;
@@ -138,8 +140,8 @@ gfw_l7h_decide(const gfw_l7h_index *db,const uint8_t *p,unsigned n,unsigned http
     }
   }
   if (best<33) result=(gfw_l7h_result){best,GFW_SUFFIX,0};
-  if (service) {
-    gfw_l7_choice choice=c->choice[service-1][http];
+  if (service || (sources&GFW_L7_GENERIC)) {
+    gfw_l7_choice choice=service?c->choice[service-1][http]:c->generic[http];
     if (choice.ordinal && choice.ordinal<best) {
       // The reference HTTP classifier may not see a segmented request.
       // Keep that ambiguity explicit and never fall through to a later group.
@@ -148,6 +150,12 @@ gfw_l7h_decide(const gfw_l7h_index *db,const uint8_t *p,unsigned n,unsigned http
     }
   }
   return result;
+}
+
+static inline gfw_l7h_result
+gfw_l7h_decide(const gfw_l7h_index *db,const uint8_t *p,unsigned n,unsigned http,unsigned split)
+{
+  return gfw_l7h_select(db,p,n,http,split,GFW_L7_NAMED|GFW_L7_DOMAIN);
 }
 
 static inline unsigned

@@ -72,6 +72,19 @@ func TestGatewayOrder(t *testing.T) {
 	}
 }
 
+func TestRetiredVPPLabel(t *testing.T) {
+	s := shard{Engine: &Engine{}}
+	for i := range 2 {
+		if i == 1 {
+			s.Sync(map[uint64]Binding{})
+		}
+		s.mark = 0x4c370001
+		if s.handleLabel(frame{label: 217}, time.Now(), nil) || s.mark != 0 || s.faults.Load() != uint64(i+1) {
+			t.Fatal("retired label was not dropped cleanly")
+		}
+	}
+}
+
 // TestVPPHostReference is run only in the isolated lab by vpp-memif.sh.
 // Drive the real Linux shard and nDPI worker on the LAN capture. Preserve
 // repeated TCP frames and identify the first decision by its packet trace.
@@ -96,6 +109,13 @@ func TestVPPHostReference(t *testing.T) {
 		revision, flows, expected = 216, 40, 31
 	}
 	cacheMode := os.Getenv("GFW_LAB_L7_CACHE") == "1"
+	defaults := os.Getenv("GFW_LAB_L7_DEFAULTS") == "1"
+	if defaults {
+		flows, expected = 48, 32
+	}
+	// Action, decision reason and first classified sample for non-group flows.
+	fallback := map[int][3]int{}
+	var retired uint64
 	if cacheMode {
 		revision = 217
 	}
@@ -170,6 +190,7 @@ func TestVPPHostReference(t *testing.T) {
 		}
 		base := client >= 8100 && client <= 8117 && client%10 <= 7
 		service := mixed && (client >= 8120 && client <= 8131 || client >= 8140 && client <= 8151)
+		service = service || defaults && (client >= 8132 && client <= 8135 || client >= 8152 && client <= 8155)
 		if server != 8444 || !(base || service) || hdr < 20 || hdr > len(tcp) {
 			t.Fatal("bad profile tuple")
 		}
@@ -211,8 +232,11 @@ func TestVPPHostReference(t *testing.T) {
 			start = 1
 		}
 		d := (*s.table.Load())[f.label]
+		var class Class
+		pass := s.handleLabel(f, now, &class)
 		if d == nil {
-			if !cacheMode || client != 8142 || current != 218 || !matched[client] {
+			retired++
+			if !cacheMode || client != 8142 || current != 218 || !matched[client] || pass || s.mark != 0 || s.faults.Load() != retired {
 				t.Fatal("unexpected retired label")
 			}
 			cache = append(cache, [4]int{int(current), 4, data, start})
@@ -220,10 +244,8 @@ func TestVPPHostReference(t *testing.T) {
 			continue
 		}
 		wasMatched := matched[client]
-		var class Class
-		pass := s.handleObserved(f, d, now, &class)
 		v := s.cache[flowKey{f.label, f.event.FlowID}].Value.(*entry)
-		if v.done && pass != (v.result.action != "drop") || s.faults.Load() != 0 {
+		if pass != (!v.done || v.result.action != "drop") || s.faults.Load() != retired {
 			t.Fatal("classifier failure")
 		}
 		// The host-only projection has no default verdict. Preserve that distinction
@@ -264,6 +286,36 @@ func TestVPPHostReference(t *testing.T) {
 				phase = 2
 			case matched[client]:
 				phase = 1
+			case defaults && v.done:
+				action := map[string]int{"log": 2, "drop": 3}[v.result.action]
+				if v.result.name != "" || action == 0 {
+					t.Fatal("invalid default verdict")
+				}
+				if old, ok := fallback[client]; ok {
+					if old[0] != action || old[2] != int(v.samples) || class != (Class{}) {
+						t.Fatal("Linux default changed")
+					}
+					phase = 2
+					break
+				}
+				reason := 0
+				switch class {
+				case Class{App: "HTTP", Category: "Web"}:
+					reason = 6
+				case Class{App: "TLS", Category: "Web"}:
+					reason = 7
+				case Class{App: "Unknown"}:
+					reason = 8
+					if v.samples == budget {
+						reason = 9
+					}
+				default:
+					t.Fatalf("uncompared fallback class %+v on %d", class, client)
+				}
+				fallback[client] = [3]int{action, reason, int(v.samples)}
+				phase = 1
+			case defaults:
+				// Linux can continue classification after a nameless probe.
 			case v.probe.finished:
 				phase = 3 // only absence of a group is compared
 			}
@@ -271,17 +323,18 @@ func TestVPPHostReference(t *testing.T) {
 		}
 		frames = append(frames, fmt.Sprintf("%d|%d|%s|%s", src, dst, trace, proposal))
 	}
-	if len(last) != flows || len(matched) != expected || s.buffered != 0 {
+	if len(last) != flows || len(matched) != expected || s.buffered != 0 || defaults && len(fallback) != flows-expected {
 		t.Fatalf("host coverage streams=%d matches=%d buffered=%d", len(last), len(matched), s.buffered)
 	}
 	if cacheMode && (current != 218 || len(cache) != len(frames)) {
 		t.Fatal("missing policy switch or replay frames")
 	}
 	out, err := json.Marshal(struct {
-		Frames []string
-		Last   map[int]string
-		Cache  [][4]int
-	}{frames, last, cache})
+		Frames   []string
+		Last     map[int]string
+		Cache    [][4]int
+		Fallback map[int][3]int
+	}{frames, last, cache, fallback})
 	if err != nil {
 		t.Fatal(err)
 	}

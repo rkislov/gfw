@@ -14,7 +14,7 @@ static gfw_rx native_rx;
 #ifdef GFW_L7_COMPARE
 #include "gfw_l7_flow.h"
 static gfw_l7h_index *native_l7h,*native_l7h_previous;
-static unsigned native_cache_enabled;
+static unsigned native_cache_enabled,native_compare_defaults;
 typedef struct {
   uint64_t serial;
   gfw_l7_flow_result result;
@@ -61,15 +61,21 @@ native_host_record(native_shard *s,uint64_t serial,const uint8_t *ip,const gfw_h
 {
   if (!o->slot_plus_one) return;
   gfw_l7h_result choice={0};
-  if (bound && o->outcome==GT_NAME && o->len>1)
+  if (bound && native_compare_defaults && o->outcome)
+    choice=gfw_l7_projection(native_l7h,s->sni->stream+o->slot_plus_one-1,o);
+  else if (bound && o->outcome==GT_NAME && o->len>1)
     choice=gfw_l7h_decide(native_l7h,o->name+1,o->len-1,o->http,o->split);
   if (native_cache_enabled) {
     gfw_l7_flow_result entry;
     if (!gfw_l7_flow_observe(s->flows+o->slot_plus_one-1,native_l7h,bound,reply,
-                             o->created,o->closed,serial,o->outcome,choice,&entry)) return;
+                             o->created,o->closed,serial,o->outcome,choice,native_compare_defaults,&entry)) return;
     if (!serial || s->cache_count>=ARRAY_LEN(s->cache)) { s->overflow++;return; }
     s->cache[s->cache_count++]=(native_cache_receipt){serial,entry,reply,o->closed};
-    if (entry.phase!=GFW_L7_FIRST && entry.phase!=GFW_L7_MISS) return;
+    if (native_compare_defaults) {
+      // The parser still reports its one completed header after the
+      // verdict has frozen. A late name must not create another match.
+      if (entry.phase!=GFW_L7_FIRST || !entry.ordinal) choice=(gfw_l7h_result){0};
+    } else if (entry.phase!=GFW_L7_FIRST && entry.phase!=GFW_L7_MISS) return;
   }
   if (!bound || !o->outcome) return;
   if (!serial || s->recorded>=ARRAY_LEN(s->records)) { s->overflow++;return; }
@@ -112,13 +118,14 @@ native_host_report(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *c
       if (!db || r->revision!=db->revision) return clib_error_return(0,"missing host generation");
       unsigned id=r->choice.ordinal;
       const gfw_l7_service *v=r->choice.service ? gfw_l7_services+r->choice.service-1:NULL;
-      const char *app=v?v->app:(id?db->groups[id-1].app:"-");
+      int generic=id && !v && r->choice.reason!=GFW_SUFFIX;
+      const char *app=v?v->app:(generic?(r->http?"HTTP":"TLS"):(id?db->groups[id-1].app:"-"));
       if (db->mixed) {
         vlib_cli_output(vm,"%llu|%llu|%s|%u|%u|%u|%u|%u|%s|%s|%u|%s|%s",
           (unsigned long long)r->serial,(unsigned long long)db->revision,
           db->rule,r->port,r->http,r->outcome,id,
           id?db->groups[id-1].action:0,app,id?db->groups[id-1].name:"-",
-          r->choice.reason,v?(r->http?"HTTP":"TLS"):"-",v?v->category:"-");
+          r->choice.reason,v?(r->http?"HTTP":"TLS"):"-",v?v->category:(generic?"Web":"-"));
         continue;
       }
       vlib_cli_output(vm,"%llu|%llu|%s|%u|%u|%u|%u|%u|%s|%s",
@@ -328,6 +335,7 @@ native_load(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
 #ifdef GFW_L7_COMPARE
   int profiles=host && unformat(input,"profiles");
   int cache=profiles && unformat(input,"cache");
+  int defaults=cache && unformat(input,"defaults");
 #endif
   if (!native_literals.ready || native_dns.rules || async_enabled || vlib_num_workers()!=2 ||
       unformat_check_input(input)!=UNFORMAT_END_OF_INPUT)
@@ -362,6 +370,7 @@ native_load(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
     ok=native_l7h && image && gfw_l7h_build(native_l7h,image,size) &&
        l7_transport_exists(0,native_l7h->rule,6) && (!cache || native_l7h->mixed);
     native_cache_enabled=ok && cache;
+    native_compare_defaults=ok && defaults;
     if (ok) {
       uint8_t digest[32];
       char hex[65];
@@ -382,7 +391,7 @@ native_load(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
   free(d);
   if (!ok || (native_ioc.files && (native_ioc.files!=1 || native_ioc.mode!=2))) {
 #ifdef GFW_L7_COMPARE
-    free(native_l7h);native_l7h=NULL;native_cache_enabled=0;
+    free(native_l7h);native_l7h=NULL;native_cache_enabled=native_compare_defaults=0;
 #endif
     free(native_primary.sni);native_primary.sni=NULL;gfw_dns_index_free(&native_tls);gfw_dns_index_free(&native_host);
     gfw_dns_index_free(&native_dns);gfw_ioc_free(&native_ioc);gfw_rx_free(&native_rx);free(i);
