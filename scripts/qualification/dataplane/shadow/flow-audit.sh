@@ -11,9 +11,14 @@ passes=${GFW_FILE_PASSES:-1}
 merges=${GFW_LAB_DB_MERGES:-0}
 large=${GFW_LAB_WAL_LARGE:-0}
 reuse=${GFW_LAB_WAL_REUSE:-0}
-[[ $reuse =~ ^[01]$ ]]
+[[ $reuse =~ ^[01]$ && ${GFW_LAB_WAL_ZSTD:-0} =~ ^[01]$ ]]
 # Opt-in experiment, never set server-wide limits on an installed DB.
 merge_io=${GFW_LAB_DB_MERGE_IO:-}
+codec=${GFW_LAB_DB_CODEC:-}
+if [[ -n $codec ]]; then
+  [[ -n $merge_io && $codec =~ ^(stock|ids|event|flow)$ ]]
+  source "$(dirname "$0")/../ndpi/wal-codec.sh"
+fi
 bandwidth=0
 direct=0
 wide=67108864
@@ -80,7 +85,9 @@ if [[ ${GFW_LAB_DB_FULL:-0} == 1 ]]; then
     [[ $(sql "SELECT value FROM system.server_settings WHERE name='max_merges_bandwidth_for_server'") == "$bandwidth" ]]
     layout=",min_merge_bytes_to_use_direct_io=$direct,enable_vertical_merge_algorithm=$vertical"
   fi
-  sql "$(<ddl.sql), merge_selector_base=$merge_base,min_bytes_for_wide_part=$wide,
+  ddl=$(<ddl.sql)
+  if [[ -n $codec ]]; then ddl=$(gfw_codec_ddl "$codec" "$ddl"); fi
+  sql "$ddl, merge_selector_base=$merge_base,min_bytes_for_wide_part=$wide,
        fsync_after_insert=1,fsync_part_directory=1,min_rows_to_fsync_after_merge=1$layout"
   schema=$(sql "SHOW CREATE TABLE gfw_traffic_v1 FORMAT TSVRaw")
   for option in merge_selector_base="$merge_base" min_bytes_for_wide_part="$wide" fsync_after_insert=1 fsync_part_directory=1 min_rows_to_fsync_after_merge=1; do
@@ -91,6 +98,7 @@ if [[ ${GFW_LAB_DB_FULL:-0} == 1 ]]; then
     [[ "${schema// /}," == *"enable_vertical_merge_algorithm=$vertical,"* ]]
     echo "GFW file merge_io=$merge_io direct=$direct bandwidth=$bandwidth" >&2
   fi
+  if [[ -n $codec ]]; then gfw_codec_check "$codec" >&2; fi
   echo 'GFW file db_full=1' >&2
   echo "GFW file merge_base=$merge_base" >&2
 else
@@ -112,13 +120,26 @@ b = time.monotonic_ns()
 print("GFW file db_clock", a, now, b)' >&2
   fi
 }
+# The virtual disk also serves the OS. Capture its activity separately
+# from the WAL loop device before the independent post-run verification.
+storage_sample() {
+  [[ -n $codec ]] || return 0
+  local layer stat
+  for layer in disk wal; do
+    if [[ $layer == wal ]]; then stat=/sys/block/${wal_loop##*/}/stat
+    else stat=/sys/dev/block/$wal_backing/stat; fi
+    awk -v layer="$layer" -v point="$1" 'NF>=11 {print "GFW file storage",layer,point,$3,$5,$7,$8,$10,$11}' "$stat" >&2
+  done
+}
+storage_sample begin
 db_clock
 podman run --rm --network "container:$db" --pull=never --memory=2g --cpuset-cpus=1-7 \
-  -e GFW_LAB_WAL_REUSE="$reuse" -e GFW_LAB_WAL_LARGE="$large" -e GFW_FILE_PASSES="$passes" -e GFW_LAB_DB_SPREAD="${GFW_LAB_DB_SPREAD:-0}" \
+  -e GFW_LAB_WAL_ZSTD="${GFW_LAB_WAL_ZSTD:-0}" -e GFW_LAB_WAL_REUSE="$reuse" -e GFW_LAB_WAL_LARGE="$large" -e GFW_FILE_PASSES="$passes" -e GFW_LAB_DB_SPREAD="${GFW_LAB_DB_SPREAD:-0}" \
   -e GFW_LAB_WAL_PAIR="${GFW_LAB_WAL_PAIR:-0}" -e GFW_LAB_WAL_JOIN="${GFW_LAB_WAL_JOIN:-0}" \
   "${profile[@]}" -e GFW_AUDIT_LAB=isolated -e GFW_FILE_MBPS="${GFW_FILE_MBPS:-1000}" -v "$PWD:/tmp/gfwinput:ro" --entrypoint bash localhost/gfw-vpp:202nft \
   /tmp/gfwinput/flow-boot.sh >&2
 db_clock
+storage_sample drain
 if [[ ${GFW_LAB_DB_COSTS:-0} == 1 ]]; then
   # Read only this private container's completed requests after the timed
   # interval. Do not mix the separate external audit with VPP readback.
@@ -136,6 +157,7 @@ if [[ ${GFW_LAB_DB_COSTS:-0} == 1 ]]; then
       sleep .5
     done
     sql "SYSTEM STOP MERGES gfw_traffic_v1"
+    storage_sample frozen
     [[ $(sql "SELECT count() FROM system.merges WHERE database='default' AND table='gfw_traffic_v1'") == 0 ]]
   fi
   sql "SYSTEM FLUSH LOGS"
@@ -166,6 +188,11 @@ if [[ ${GFW_LAB_DB_COSTS:-0} == 1 ]]; then
            AND event_type IN ('MergePartsStart','MergeParts')
          GROUP BY part_name ORDER BY 4 FORMAT TSVRaw" >&2
     if [[ -n $merge_io ]]; then
+      if [[ -n $codec ]]; then
+        sql "SELECT 'GFW file db_volume',count(),sum(rows),sum(bytes_on_disk),
+            sum(data_compressed_bytes),sum(data_uncompressed_bytes)
+          FROM system.parts WHERE database='default' AND table='gfw_traffic_v1' AND active FORMAT TSVRaw" >&2
+      fi
       sql "SELECT 'GFW file db_algorithm', $vertical,
              countIf(merge_algorithm='Horizontal'), countIf(merge_algorithm='Vertical')
            FROM system.part_log WHERE database='default' AND table='gfw_traffic_v1'

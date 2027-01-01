@@ -40,7 +40,7 @@ flow_replay(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
   u64 ms=(u64)rt.tv_sec*1000+rt.tv_nsec/1000000;
   // A continuous run: never reset TCP state, the journal, serial numbers
   // or pacing at the capture boundary. Only rewind the immutable input.
-  u64 pass_rows=0,base=0;
+  u64 pass_rows=0,base=0,full_durable=0,full_ack=0;
   unsigned pass=1,saturated=0;
   for (;;) {
     size_t bytes=fread(hdr,1,16,fp);
@@ -72,6 +72,9 @@ flow_replay(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
     if (depth>=q->capacity) {
       // Never slow the source to match the writer. Reject this run, but
       // first give every previously accepted row the usual drain window.
+      full_durable=count-depth;
+      full_ack=GFW_READ(q->acked);
+      bits-=(n+24)*8; // The frame that found a full ring was never admitted.
       saturated=1;
       break;
     }
@@ -104,6 +107,8 @@ flow_replay(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
   if (!count || GFW_READ(q->acked)!=count || GFW_READ(q->tail)!=count ||
       gw.inserted!=count || gw.disk_errors || gw.retries || q->lost) goto failed;
   if (saturated) {
+    vlib_cli_output(vm,"GFW replay pressure target_mbps=%u wire_bits=%llu processing_us=%llu durable=%llu confirmed=%llu drain_us=%llu",
+                    mbps,bits,(loaded-start)/1000,full_durable,full_ack,(end-loaded)/1000);
     vlib_cli_output(vm,"GFW replay saturated capacity=%u accepted=%llu acked=%llu",
                     q->capacity,count,q->acked);
     goto failed;

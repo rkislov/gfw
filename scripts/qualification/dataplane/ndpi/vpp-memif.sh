@@ -106,7 +106,12 @@ if [[ $native == 1 && ${GFW_LAB_WAL:-collector} == sendfile ]];then
    touch /run/gfw-fast/native-format
    if [[ ${GFW_LAB_PACK_WAL:-0} == 1 ]];then
      touch /run/gfw-fast/pack-wal
-     echo 'GFW requested WAL LZ4'
+     if [[ ${GFW_LAB_WAL_ZSTD:-0} == 1 ]];then
+       touch /run/gfw-fast/zstd-wal
+       echo 'GFW requested WAL ZSTD'
+     else
+       echo 'GFW requested WAL LZ4'
+     fi
    fi
    if [[ ${GFW_LAB_DELIVERY:-off} != off ]];then
      [[ $GFW_LAB_DELIVERY =~ ^(measure|bounded|adaptive)$ && ${GFW_LAB_GROUP_WAL:-0} == 0 &&

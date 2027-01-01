@@ -57,6 +57,7 @@ else
   mkdir -m 700 "$wal"
 fi
 touch native-format pack-wal bounded-wal measure-wal
+if [[ ${GFW_LAB_WAL_ZSTD:-0} == 1 ]]; then touch zstd-wal; fi
 if [[ ${GFW_LAB_WAL_REUSE:-0} == 1 ]]; then touch reuse-wire-wal; fi
 if [[ ${GFW_LAB_WAL_JOIN:-0} == 1 ]]; then touch join-wal; fi
 if [[ ${GFW_LAB_WAL_JOIN:-0} == small ]]; then touch join-small-wal; fi

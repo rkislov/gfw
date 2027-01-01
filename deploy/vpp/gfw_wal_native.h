@@ -28,6 +28,7 @@ _Static_assert(GW_VOLUME_FILES*(4096ull+1024ull+GW_MAX_ROWS*GW_ROW_LIMIT) < (7ul
 #define GW_TABLE_ORDER 1u
 #define GW_NATIVE_BLOCK 2u
 #define GW_LZ4_BLOCK 4u
+#define GW_ZSTD_BLOCK 8u
 #define GW_SCHEMA_LIMIT 1024u
 #define GW_SCRATCH (GW_MAX_ROWS*GW_ROW_LIMIT+GW_SCHEMA_LIMIT)
 
@@ -151,7 +152,7 @@ typedef struct {
   unsigned bounded,adaptive,large;
   u64 backoffs;
   int dir;
-  unsigned native_format,grouping,pack;
+  unsigned native_format,grouping,pack,zstd;
   u64 packed,stored_bytes,allocated_bytes,grows,sync_retries;
   unsigned fence_error;
   u8 *scratch; // private to the primary encoder, never shared with the helper
@@ -234,6 +235,37 @@ gw_codec(void)
   gw_zip=gw_unzip=NULL;
   dlclose(lib);
   return 0;
+}
+
+// Keep each segment independently decodable, including a mixed queue
+// after a restart with different writer settings. Resolve both libraries
+// before any worker starts. The one-shot functions own separate contexts.
+static size_t (*gw_zpack)(void *,size_t,const void *,size_t,int);
+static size_t (*gw_zunpack)(void *,size_t,const void *,size_t);
+static int
+gw_zstd_codec(void)
+{
+  if (gw_zpack && gw_zunpack) return 1;
+  void *lib=dlopen("libzstd.so.1",RTLD_NOW|RTLD_LOCAL);
+  if (!lib) return 0;
+  gw_zpack=dlsym(lib,"ZSTD_compress");
+  gw_zunpack=dlsym(lib,"ZSTD_decompress");
+  if (gw_zpack && gw_zunpack) return 1;
+  gw_zpack=NULL;
+  gw_zunpack=NULL;
+  dlclose(lib);
+  return 0;
+}
+
+static inline int
+gw_compress(const u8 *data,size_t bytes,u8 *out,size_t cap)
+{
+  if (!gw.zstd) return gw_zip((const char *)data,(char *)out,bytes,cap);
+  // Errors are returned as large size_t values. Never truncate before
+  // checking the destination bound. The existing raw fallback still
+  // needs the entire output range allocated before copying.
+  size_t n=gw_zpack(out,cap,data,bytes,1);
+  return n<=cap ? (int)n:0;
 }
 
 // Keep the SHA-256 WAL format. Select the CPU-dispatched implementation
@@ -818,10 +850,10 @@ gw_prepare(gw_file *file,const u8 *rows,const u64 *times,unsigned count,u64 firs
         goto unmap;
       }
       encoded=end-plain;
-      // Give LZ4 only the reserved output range. On heterogeneous traffic
+      // Give the codec only the reserved output range. On heterogeneous traffic
       // grow the backing file before retrying or copying the raw block.
       size_t cap=clib_min(encoded-1,allocated-GW_DATA);
-      int size=gw_zip((const char *)plain,(char *)p,encoded,cap);
+      int size=gw_compress(plain,encoded,p,cap);
       if ((size<=0 || (size_t)size>cap) && allocated<GW_DATA+encoded) {
         size_t extra=GW_DATA+encoded-allocated;
         if (posix_fallocate(f,allocated,extra)) {
@@ -831,11 +863,11 @@ gw_prepare(gw_file *file,const u8 *rows,const u64 *times,unsigned count,u64 firs
         allocated+=extra;
         grew=1;
         cap=encoded-1;
-        size=gw_zip((const char *)plain,(char *)p,encoded,cap);
+        size=gw_compress(plain,encoded,p,cap);
       }
       if (size>0 && (size_t)size<=cap) {
         compressed=1;
-        h->flags|=GW_LZ4_BLOCK;
+        h->flags|=gw.zstd ? GW_ZSTD_BLOCK : GW_LZ4_BLOCK;
         // The WAL digest also covers this independent end-to-end digest.
         gw_hash(plain,encoded,base+sizeof *h);
         p+=size;
@@ -981,8 +1013,9 @@ gw_block_checkout(gw_block *b,const char *path,const char *name,gw_wire *cache)
   u8 *decoded=NULL;
   const u8 *data=map+GW_DATA;
   gw_header *h=(gw_header *)map;
-  int packed=h->flags&GW_LZ4_BLOCK;
-  if (h->magic!=GW_MAGIC || (h->flags&~(GW_TABLE_ORDER|GW_NATIVE_BLOCK|GW_LZ4_BLOCK)) || !gw_run_valid(h->run) || h->count==0 || h->count>GW_MAX_ROWS ||
+  unsigned packed=h->flags&(GW_LZ4_BLOCK|GW_ZSTD_BLOCK);
+  if (h->magic!=GW_MAGIC || (h->flags&~(GW_TABLE_ORDER|GW_NATIVE_BLOCK|GW_LZ4_BLOCK|GW_ZSTD_BLOCK)) ||
+      packed==(GW_LZ4_BLOCK|GW_ZSTD_BLOCK) || !gw_run_valid(h->run) || h->count==0 || h->count>GW_MAX_ROWS ||
       h->bytes>h->count*GW_ROW_LIMIT+GW_SCHEMA_LIMIT ||
       (packed ? (!(h->flags&GW_NATIVE_BLOCK) || h->bytes<=st.st_size-GW_DATA) :
                 h->bytes!=st.st_size-GW_DATA) || !h->first || h->first>UINT64_MAX-h->count ||
@@ -998,7 +1031,7 @@ gw_block_checkout(gw_block *b,const char *path,const char *name,gw_wire *cache)
   if (packed) {
     // Decompress directly into the descriptor used by sendfile, without
     // rewriting the segment or trusting a partial or altered expansion.
-    if (!gw_unzip) goto unmap;
+    if (packed==GW_ZSTD_BLOCK ? !gw_zunpack : !gw_unzip) goto unmap;
     if (cache && cache->data && cache->capacity>=h->bytes) {
       capacity=cache->capacity;
       wire=cache->fd;
@@ -1018,7 +1051,9 @@ gw_block_checkout(gw_block *b,const char *path,const char *name,gw_wire *cache)
       if (decoded==MAP_FAILED) goto unmap;
     }
     // Only the verified prefix is visible to sendfile and the comparator.
-    if (gw_unzip((const char *)data,(char *)decoded,st.st_size-GW_DATA,h->bytes)!=(int)h->bytes)
+    if (packed==GW_ZSTD_BLOCK) {
+      if (gw_zunpack(decoded,h->bytes,data,st.st_size-GW_DATA)!=h->bytes) goto unmap;
+    } else if (gw_unzip((const char *)data,(char *)decoded,st.st_size-GW_DATA,h->bytes)!=(int)h->bytes)
       goto unmap;
     gw_hash(decoded,h->bytes,hash);
     if (memcmp(hash,map+sizeof *h,32)) goto unmap;
@@ -1584,7 +1619,10 @@ gw_start (unsigned workers,unsigned capacity,int huge)
   clib_memset(&gw,0,sizeof gw);
   gw.native_format=!access("/run/gfw-fast/native-format",F_OK);
   gw.pack=gw.native_format && !access("/run/gfw-fast/pack-wal",F_OK);
-  if (!gw_codec() && gw.pack) return 0;
+  gw.zstd=!access("/run/gfw-fast/zstd-wal",F_OK);
+  if (gw.zstd && !gw.pack) return 0;
+  if (!gw_codec() && gw.pack && !gw.zstd) return 0;
+  if (!gw_zstd_codec() && gw.zstd) return 0;
   gw.grouping=gw.native_format && capacity==524288 && !access("/run/gfw-fast/group-wal",F_OK);
   gw.bounded=!access("/run/gfw-fast/bounded-wal",F_OK);
   gw.adaptive=!access("/run/gfw-fast/adaptive-wal",F_OK);

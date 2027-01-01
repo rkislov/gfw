@@ -343,6 +343,45 @@ class TimelineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             measure(lines, stats, dict(lane=0, unlink_ns=4))
 
+    def test_segment_compression_cannot_be_inferred_from_table_codec(self):
+        measure = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["wal_compression"]
+        one = "GFW WAL LZ4 blocks=10 stored_bytes=8000"
+        two = "GFW WAL ZSTD blocks=9 stored_bytes=4500"
+        self.assertEqual(measure([one], 10, 20000)["codec"], "LZ4")
+        self.assertEqual(measure([two], 10, 20000)["stored_bytes"], 4500)
+        for bad in ([], [one, two], [two.replace("9", "11")], [two.replace("4500", "0")],
+                    [one.replace("8000", "20000")], [two.replace("ZSTD", "unknown")]):
+            with self.assertRaises(ValueError):
+                measure(bad, 10, 20000)
+
+    def test_codec_checks_live_table_and_both_devices_before_external_audit(self):
+        measure = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["storage_evidence"]
+        parts = dict(active=2, active_rows=512)
+        rows = ["GFW file db_codec\tids\t28\t2\t1\t1", "GFW file db_volume\t2\t512\t640\t610\t2048"]
+        for stamp, counters in (("begin", "0 1 4 3 2 5"), ("drain", "0 2 8 4 5 6"),
+                                ("frozen", "1 5 10 5 5 6")):
+            for layer in ("disk", "wal"):
+                rows.append(f"GFW file storage {layer} {stamp} {counters}")
+        proof = measure(rows, parts, True)
+        self.assertEqual(proof["codec"], "ids")
+        self.assertEqual(proof["disk"]["drain"]["write_sectors"], 4)
+        self.assertEqual(proof["wal"]["frozen"]["write_sectors"], 2)
+        self.assertIsNone(measure([], parts, None))
+        for mode, fields in (("stock", "0\t0\t0"), ("event", "1\t1\t0"), ("flow", "1\t0\t1")):
+            variant = [f"GFW file db_codec\t{mode}\t28\t{fields}"]+rows[1:]
+            self.assertEqual(measure(variant, parts, True)["codec"], mode)
+        for i, old, new in ((0, "ids", "event"), (0, "28", "27"), (0, "ids", "unknown"),
+                            (1, "512", "51"), (1, "610", "641"), (1, "640", "0"),
+                            (2, "disk", "wal"), (4, " 8 ", " 4 "), (5, " 4 ", " 1 "),
+                            (7, "frozen", "drain"), (6, " 10 ", " 7 ")):
+            bad = rows.copy()
+            bad[i] = bad[i].replace(old, new)
+            with self.assertRaises(ValueError):
+                measure(bad, parts, True)
+        for bad in [rows[:-1], rows[1:], rows+rows[:1]]:
+            with self.assertRaises(ValueError):
+                measure(bad, parts, True)
+
     def test_merge_progress_excludes_drain_and_does_not_double_count_edges(self):
         measure = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["merge_progress"]
         blocks = [(1, 10, 11, 12, 14), (3, 12, 14, 15, 20), (4, 15, 16, 16, 22), (2, 17, 20, 23, 24)]
@@ -1202,6 +1241,9 @@ GFW buffer worker 1 queued 0 sent 0 acked 0 batches 0 high-water 0
                            ("GFW requested", "absent"), ("GFW WAL LZ4 blocks", "absent")):
             self.assertEqual(self.result(packed.replace(key, value)), 1, key)
         self.assertEqual(self.result(packed+packed.splitlines()[-1]), 1)
+        self.assertEqual(self.result(packed.replace("LZ4", "ZSTD")), 0)
+        self.assertEqual(self.result(packed.replace("LZ4", "ZSTD", 1)), 1)
+        self.assertEqual(self.result(packed+"GFW requested WAL ZSTD\n"), 1)
         for key in ("GFW requested", "extend_min=8192", "extended=1", "encoding=Native"):
             self.assertEqual(self.result(grouped.replace(key, "missing")), 1, key)
         self.assertEqual(self.result(grouped.replace("240000", "159999")), 1)

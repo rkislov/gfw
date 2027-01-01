@@ -1845,13 +1845,14 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
                 print(f"VPP записал {z['durable']} строк в WAL, подтвердил {z['confirmed']} в ClickHouse. "
                       f"Вызовов sendfile {z['calls']}, передано {z['send_bytes']} байт.")
                 stored = z["send_bytes"]
-                if "GFW WAL LZ4" in text or "GFW requested WAL LZ4" in text:
-                    blocks, stored = map(int, single(
-                        r"^GFW WAL LZ4 blocks=(\d+) stored_bytes=(\d+)$", text))
-                    single(r"^GFW requested WAL LZ4$", text)
+                if re.search(r"GFW (?:requested )?WAL (?:LZ4|ZSTD)", text):
+                    codec, count, size = single(r"^GFW WAL (LZ4|ZSTD) blocks=(\d+) stored_bytes=(\d+)$", text)
+                    blocks, stored = int(count), int(size)
+                    single(r"^GFW requested WAL (?:LZ4|ZSTD)$", text)
+                    single(r"^GFW requested WAL "+codec+"$", text)
                     check(formats == ["Native"] and 0 < blocks <= z["blocks"]
                           and 0 < stored < z["send_bytes"], "не подтверждено сжатие WAL")
-                    print(f"LZ4 применён к {blocks} блокам. На диск передано {stored} байт данных "
+                    print(f"{codec} применён к {blocks} блокам. На диск передано {stored} байт данных "
                           f"без заголовков, {100*stored/z['send_bytes']:.2f}% от исходного объёма.")
                 wal_allocation_evidence(text, z["blocks"], n, stored, wal_allocation)
                 if "GFW WAL mapped" in text or "GFW WAL time" in text or uri:

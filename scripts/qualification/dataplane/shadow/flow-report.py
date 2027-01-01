@@ -112,6 +112,57 @@ IO_MODES = {
 }
 
 
+CODECS = {"stock": (0, 0), "event": (1, 0), "flow": (0, 1), "ids": (1, 1)}
+
+
+def wal_compression(lines, blocks, raw):
+    markers = [s for s in lines if s.startswith(("GFW WAL LZ4", "GFW WAL ZSTD"))]
+    require(len(markers) == 1, "missing or ambiguous WAL codec")
+    match = re.fullmatch(r"GFW WAL (LZ4|ZSTD) blocks=(\d+) stored_bytes=(\d+)", markers[0])
+    require(match and 0 < int(match[2]) <= blocks and 0 < int(match[3]) < raw, "invalid WAL compression")
+    return dict(codec=match[1], compressed=int(match[2]), stored_bytes=int(match[3]))
+
+
+def storage_evidence(lines, parts, io):
+    """Keep actual disk activity separate from compressed column sizes."""
+    codec = [s for s in lines if s.startswith("GFW file db_codec")]
+    sizes = [s for s in lines if s.startswith("GFW file db_volume")]
+    samples = [s for s in lines if s.startswith("GFW file storage")]
+    if not (codec or sizes or samples):
+        return None
+    require(parts and io and len(codec) == len(sizes) == 1 and len(samples) == 6,
+            "incomplete storage evidence")
+    fields = codec[0].split("\t")
+    require(len(fields) == 6 and fields[0] == "GFW file db_codec" and fields[1] in CODECS,
+            "unexpected column profile")
+    name = fields[1]
+    expected = CODECS[name]
+    require(fields[2:] == list(map(str, (28, sum(expected), *expected))), "column codec mismatch")
+    require(re.fullmatch(r"GFW file db_volume(?:\t[0-9]{1,20}){5}", sizes[0]), "invalid storage metrics")
+    active, rows, total, packed, raw = map(int, sizes[0].split("\t")[1:])
+    require((active, rows) == (parts["active"], parts["active_rows"]) and
+            0 < packed <= total and raw > 0, "storage totals mismatch")
+    keys = ("read_sectors", "writes", "write_sectors", "write_ms", "busy_ms", "weighted_ms")
+    result = dict(codec=name, total_bytes=total, packed_bytes=packed, raw_bytes=raw)
+    previous = {}
+    for i, line in enumerate(samples):
+        point = ("begin", "drain", "frozen")[i//2]
+        layer = ("disk", "wal")[i%2]
+        require(re.fullmatch(f"GFW file storage {layer} {point}"+r"(?: [0-9]{1,20}){6}", line),
+                "invalid disk sample")
+        current = list(map(int, line.split()[5:]))
+        if point == "begin":
+            result[layer] = {}
+        else:
+            change = dict(zip(keys, (v-u for u, v in zip(previous[layer], current))))
+            require(min(change.values()) >= 0 and
+                    (point != "drain" or (change["writes"] and change["write_sectors"])),
+                    "reversed or missing disk writes")
+            result[layer][point] = change
+        previous[layer] = current
+    return result
+
+
 def merge_progress(history, blocks, windows):
     """Count block completions during input only. These are rates, not service times."""
     from bisect import bisect_right
@@ -507,10 +558,14 @@ def result(log, audit, reference, encoders, full):
     release = release_breakdown(lines, stats, drain, history)
     require(not history or release, "missing release timestamps")
     io = part_io(lines, parts, history, stats, windows, costs)
+    wal = counters("GFW WAL mapped ")
+    if io:
+        wal.update(wal_compression(lines, r["blocks"], wal["row_bytes"]))
     return dict(native=native_checks(lines, r["blocks"], n), db=costs, upload=upload, io=io,
+                storage=storage_evidence(lines, parts, io),
                 passes=passes, parts=parts, large=bool(large), pressure=pressure, replay=r, work=work, cpu=cpu, full=full,
                 spread=spread, merge_base=merge_base, latency=latency, mean_ms=mean,
-                wal=counters("GFW WAL mapped "), stages=counters("GFW WAL time "),
+                wal=wal, stages=counters("GFW WAL time "),
                 slots=stats["touched"], ram=pending_ram, disk=pending_disk, drain=drain, release=release,
                 wal_ms=stats["wal_ms"], ack_ms=stats["ack_ms"], windows=windows,
                 wan=wan, lan=lan, drops=deny*passes, alerts=audit["alerts"], pcap=audit["pcap"],
@@ -531,6 +586,8 @@ if __name__ == "__main__":
     parser.add_argument("--full", action="store_true")
     parser.add_argument("--costs", action="store_true")
     parser.add_argument("--tag", choices=("baseline", "sha"), help="require Native counters and check the tag encoder")
+    parser.add_argument("--wal-codec", choices=("LZ4", "ZSTD"))
+    parser.add_argument("--codec", choices=tuple(CODECS))
     parser.add_argument("--merge-io", choices=tuple(IO_MODES))
     parser.add_argument("--merge-timing", action="store_true")
     parser.add_argument("--release", choices=("fresh", "reuse"))
@@ -549,6 +606,10 @@ if __name__ == "__main__":
         require(parts and parts["enabled"] == int(args.merges != "paused"), "missing or wrong merge mode")
         if args.merges == "observed":
             require(parts["concurrent"] > 0, "no merge during write and readback")
+    if args.wal_codec:
+        require(proof["wal"].get("codec") == args.wal_codec, "missing requested WAL codec")
+    if args.codec:
+        require(proof["storage"] and proof["storage"]["codec"] == args.codec, "missing requested codec")
     if args.merge_io:
         require(proof["io"] and proof["io"]["mode"] == args.merge_io, "missing requested I/O profile")
     if args.merge_timing:

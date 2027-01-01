@@ -328,7 +328,7 @@ show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
        (unsigned long long)(GFW_READ(gw.encode_ns)/1000),
        (unsigned long long)(GFW_READ(gw.sync_ns)/1000));
     if (gw.pack)
-      vlib_cli_output(vm,"GFW WAL LZ4 blocks=%llu stored_bytes=%llu",
+      vlib_cli_output(vm,"GFW WAL %s blocks=%llu stored_bytes=%llu",gw.zstd ? "ZSTD":"LZ4",
          (unsigned long long)GFW_READ(gw.packed),(unsigned long long)GFW_READ(gw.stored_bytes));
     vlib_cli_output(vm,"GFW WAL allocation bytes=%llu grows=%llu fence_retries=%llu fence_errno=%u",
        (unsigned long long)GFW_READ(gw.allocated_bytes),(unsigned long long)GFW_READ(gw.grows),

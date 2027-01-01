@@ -626,6 +626,50 @@ static void packed_replay(const u8 *rows,const u64 *at,unsigned n) {
   printf("WAL LZ4 SIGKILL recovered=%u replay_insert=0 missing_codec=held wrong_bytes=held corrupt=held fallback=ok\n",n);
 }
 
+static size_t wrong_zstd(void *dst,size_t cap,const void *src,size_t bytes) {
+  memset(dst,0,cap);
+  return cap;
+}
+
+// The original 65536 rows have already been verified in ClickHouse.
+// Crash with a ZSTD flight, recover under another writer configuration,
+// and verify both decoders on a mixed queue without reinserting anything.
+static void zstd_replay(const u8 *rows,const u64 *at,unsigned n) {
+  assert(gw_codec() && gw_zstd_codec() && n==65536 && !gw.pack && !gw.zstd);
+  char name[64],other[64];
+  u64 recovered=gw.recovered, sent=gw.inserted;
+  pid_t child=fork();
+  assert(child>=0);
+  if (!child) {
+    gw.pack=gw.zstd=1;
+    assert(gw_freeze(rows,at,n,1000,name));
+    kill(getpid(),SIGKILL);
+    _exit(1);
+  }
+  int status;
+  assert(waitpid(child,&status,0)==child && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+  size_t (*decoder)(void *,size_t,const void *,size_t)=gw_zunpack;
+  gw_zunpack=NULL;
+  assert(!gw_recover() && gw.recovered==recovered && gw.inserted==sent);
+  gw_zunpack=wrong_zstd;
+  assert(!gw_recover() && gw.recovered==recovered && gw.inserted==sent);
+  gw_zunpack=decoder;
+  assert(gw_recover() && gw.recovered==recovered+n && gw.inserted==sent);
+  gw.pack=1;
+  assert(gw_freeze(rows,at,n/2,1000,name));
+  gw.zstd=1;
+  assert(gw_freeze(rows+256*(n/2),at+n/2,n/2,1000+n/2,other));
+  gw_block a,b;
+  assert(gw_block_open(&a,name,name) && gw_block_open(&b,other,other));
+  assert((a.h->flags&GW_LZ4_BLOCK) && (b.h->flags&GW_ZSTD_BLOCK));
+  gw_block_close(&a);
+  gw_block_close(&b);
+  assert(gw_recover() && gw.recovered==recovered+2*n && gw.inserted==sent);
+  assert(gw_recover() && gw.recovered==recovered+2*n && gw.inserted==sent);
+  gw.pack=gw.zstd=0;
+  puts("WAL ZSTD SIGKILL recovered=65536 missing_codec=held wrong_bytes=held mixed=65536 replay_insert=0");
+}
+
 static void mode_file(const char *path,const char *value) {
   int fd=open(path,O_WRONLY|O_EXCL|O_CREAT,0600);
   size_t n=strlen(value);
@@ -870,6 +914,7 @@ static void slow_sync(const u8 *rows,u64 at) {
   assert(!close(gw.dir) && !mkdir("/run/gfw-fast",0700));
   mode_file("/run/gfw-fast/native-format","");
   mode_file("/run/gfw-fast/pack-wal","");
+  if (getenv("GFW_LAB_WAL_ZSTD")) mode_file("/run/gfw-fast/zstd-wal","");
   int volume=getenv("GFW_TEST_VOLUME")!=NULL;
   if (volume) mode_file("/run/gfw-fast/volume-wal","");
   int bounded=getenv("GFW_TEST_BOUNDED")!=NULL;
@@ -898,6 +943,7 @@ static void slow_sync(const u8 *rows,u64 at) {
   } else mode_file("/run/gfw-fast/group-wal","");
   mode_file("/run/gfw-fast/wal-run","11111111111111111111111111111111");
   assert(gw_start(2,524288,0) && gw.native_format && gw.pack && (gw.grouping==!bounded));
+  assert(gw.zstd==(getenv("GFW_LAB_WAL_ZSTD")!=NULL));
   assert(gw.paired==pair && gw.join==join && gw.adjacent==adjacent && gw.large==large);
   assert(gw.read_pair==read_pair && gw.reuse_wire==reuse);
   assert((gw.clock!=NULL)==bounded && gw.bounded==bounded);
@@ -1228,6 +1274,7 @@ int main(void) {
   native_equivalence();
   mixed(rows,times);
   packed_replay(bulk,at,BULK);
+  if (getenv("GFW_LAB_WAL_ZSTD")) zstd_replay(bulk,at,BULK);
   assert(gw_freeze(bulk,at,BULK,1000,name) && gw_deliver(name,1)==BULK);
   gw.native_format=0;
   assert(gw_freeze(bulk,at,BULK,1000,name) && gw_deliver(name,1)==BULK);

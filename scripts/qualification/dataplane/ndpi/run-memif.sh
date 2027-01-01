@@ -48,6 +48,8 @@ columns=${GFW_LAB_NATIVE_WAL:-0}
 db_spread=${GFW_LAB_DB_SPREAD:-0}
 [[ $db_spread == 0 || ( $db_spread =~ ^(1|weighted)$ && $native == 1 && ${GFW_LAB_REMOTE:-0} == 1 ) ]]
 pack=${GFW_LAB_PACK_WAL:-0}
+zstd=${GFW_LAB_WAL_ZSTD:-0}
+[[ $zstd == 0 || ( $zstd == 1 && $pack == 1 ) ]]
 [[ $pack == 0 || ( $pack == 1 && $columns == 1 && ( ${GFW_LAB_REMOTE:-0} == 0 || ${GFW_LAB_PAIR:-0} == 1 ) ) ]]
 grouping=${GFW_LAB_GROUP_WAL:-0}
 [[ $grouping == 0 || ( $grouping == 1 && $columns == 1 && ${GFW_LAB_BURST:-0} == 1 && ${GFW_LAB_REMOTE:-0} == 1 ) ]]
@@ -161,6 +163,12 @@ volume=${GFW_LAB_WAL_VOLUME:-0}
 layout=${GFW_LAB_DB_LAYOUT:-off}
 [[ $volume == 0 || ( $volume == 1 && $wal_disk == 1 ) ]]
 [[ $layout == off || ( $layout =~ ^(base|batch|compact|sync|full)$ && $wal_disk == 1 ) ]]
+codec=${GFW_LAB_DB_CODEC:-}
+if [[ -n $codec ]];then
+ [[ $layout == full && $columns == 1 && -s $stage/ddl.sql ]]
+ source "$(dirname "$0")/wal-codec.sh"
+ journal_ddl=$(gfw_codec_ddl "$codec" "$(<"$stage/ddl.sql")")
+fi
 if [[ $volume == 1 ]];then source "$(dirname "$0")/wal-volume.sh";fi
 wal_dir=
 run_dir=$(mktemp -d /run/gfw-memif.XXXXXXXX)
@@ -259,6 +267,11 @@ if [[ $layout != off ]];then
  cg=$(awk -F: '$1=="0"{print $3}' "/proc/$pid/cgroup")
  [[ $cg == /*"$db"* && -r /sys/fs/cgroup$cg/io.stat ]]
  engine_args+=(-v "/sys/fs/cgroup$cg/io.stat:/run/gfw-db-stat:ro" -e GFW_LAB_DB_IO=1)
+ if [[ -n $codec ]];then
+   # Init in the engine subsequently uses CREATE IF NOT EXISTS.
+   sql "$journal_ddl"
+   gfw_codec_check "$codec"
+ fi
  echo "GFW DB layout=$layout base=$base wide=$wide fsync=$fence"
  echo "GFW DB merge_fsync_rows=$merge_sync"
 fi
@@ -295,7 +308,7 @@ timeout "$timeout_seconds" podman run --rm --pull=never "${lab_name[@]}" --cidfi
  -e GFW_LAB_SHARE="${GFW_LAB_SHARE:-0}" -e GFW_LAB_UDP_GSO="$gso" -e GFW_LAB_RELAY_SPREAD="$elastic" \
  -e GFW_IPS_QUEUES=2 -e GFW_LAB_INDEX="$index" -e GFW_LAB_TLS="$tls" -e GFW_RATE_MAPS=1 "${engine_args[@]}" \
  -e GFW_LAB_WAL_PAIR="$wal_pair" -e GFW_LAB_WAL_JOIN="$wal_join" \
- -e GFW_LAB_XSK_QUEUES="$xsk" -e GFW_LAB_TX_WORKER="$tx_worker" -e GFW_LAB_TX_RING="$tx_ring" -e GFW_LAB_WAL_SPREAD="$spread" -e GFW_LAB_NATIVE_WAL="$columns" -e GFW_LAB_DELIVERY="$delivery" -e GFW_LAB_GROUP_WAL="$grouping" -e GFW_LAB_PACK_WAL="$pack" \
+ -e GFW_LAB_XSK_QUEUES="$xsk" -e GFW_LAB_TX_WORKER="$tx_worker" -e GFW_LAB_TX_RING="$tx_ring" -e GFW_LAB_WAL_SPREAD="$spread" -e GFW_LAB_NATIVE_WAL="$columns" -e GFW_LAB_DELIVERY="$delivery" -e GFW_LAB_GROUP_WAL="$grouping" -e GFW_LAB_WAL_ZSTD="$zstd" -e GFW_LAB_PACK_WAL="$pack" \
  -e GFW_LAB_BURST="${GFW_LAB_BURST:-0}" -e GFW_LAB_TX_CPU="${GFW_LAB_TX_CPU:-2}" \
  -e GFW_LAB_IDENTITY="${GFW_LAB_IDENTITY:-0}" -e GFW_LAB_REMOTE="${GFW_LAB_REMOTE:-0}" -e GFW_LAB_SHADOW="${GFW_LAB_SHADOW:-0}" \
  -e GFW_LAB_ACL_EXTRA="$acl_extra" -e RATES="$rates" -v "$stage:/lab:ro" --entrypoint /bin/bash \

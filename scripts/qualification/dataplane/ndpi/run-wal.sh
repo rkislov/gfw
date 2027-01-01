@@ -7,6 +7,14 @@ stage=${1:?usage: run-wal.sh /absolute/path/to/stage}
 for path in gfw_wal_native.h gfw_wal_columns.h wal-test.c ddl.sql; do
   [[ -f $stage/$path && -s $stage/$path ]]
 done
+codec=${GFW_LAB_DB_CODEC:-}
+if [[ -n $codec ]]; then
+  [[ ${GFW_LAB_DB_FULL:-0} == 1 ]]
+  source "$(dirname "$0")/wal-codec.sh"
+  ddl=$(gfw_codec_ddl "$codec" "$(<"$stage/ddl.sql")")
+else
+  ddl=$(<"$stage/ddl.sql")
+fi
 profile=()
 expected=131072
 case ${GFW_TEST_BOUNDED:-0} in
@@ -18,6 +26,11 @@ case ${GFW_TEST_BOUNDED:-0} in
   *) exit 2 ;;
 esac
 cpus=1,6,7
+[[ ${GFW_LAB_WAL_ZSTD:-0} =~ ^[01]$ ]]
+if [[ ${GFW_LAB_WAL_ZSTD:-0} == 1 ]]; then
+  [[ ${GFW_TEST_BOUNDED:-0} != 0 ]]
+  profile+=(-e GFW_LAB_WAL_ZSTD=1)
+fi
 [[ ${GFW_LAB_WAL_REUSE:-0} =~ ^[01]$ ]]
 if [[ ${GFW_LAB_WAL_REUSE:-0} == 1 ]]; then
   [[ ${GFW_TEST_BOUNDED:-0} != 0 ]]
@@ -64,15 +77,16 @@ for i in {1..100}; do
 done
 if [[ ${GFW_LAB_DB_FULL:-0} == 1 ]]; then
   [[ ${GFW_TEST_BOUNDED:-0} == volume || ${GFW_TEST_BOUNDED:-0} == backlog ]]
-  sql "$(<"$stage/ddl.sql"), merge_selector_base=12,min_bytes_for_wide_part=67108864,
+  sql "$ddl, merge_selector_base=12,min_bytes_for_wide_part=67108864,
        fsync_after_insert=1,fsync_part_directory=1,min_rows_to_fsync_after_merge=1"
   schema=$(sql "SHOW CREATE TABLE gfw_traffic_v1 FORMAT TSVRaw")
   for option in merge_selector_base=12 min_bytes_for_wide_part=67108864 fsync_after_insert=1 fsync_part_directory=1 min_rows_to_fsync_after_merge=1; do
     [[ ${schema// /} == *"$option"* ]]
   done
+  if [[ -n $codec ]]; then gfw_codec_check "$codec"; fi
   echo 'WAL database full=1'
 else
-  sql "$(<"$stage/ddl.sql")"
+  sql "$ddl"
 fi
 if [[ ( ${GFW_LAB_WAL_JOIN:-0} != 0 || ${GFW_LAB_DB_FULL:-0} == 1 ) && ${GFW_TEST_BOUNDED:-0} != pages ]]; then
   sql "SYSTEM STOP MERGES gfw_traffic_v1"
