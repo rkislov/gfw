@@ -106,9 +106,9 @@ func TestURIProjection(t *testing.T) {
 		}
 	}
 	for _, m := range [][2]string{
-		{"alert ", "drop "}, {"$HTTP_SERVERS", "any"}, {"$EXTERNAL_NET", "$HOME_NET"}, {"any ->", "443 ->"}, {"established,to_server", "to_client,established"},
+		{"alert ", "drop "}, {"$HTTP_SERVERS", "$OTHER_NET"}, {"$EXTERNAL_NET", "$HOME_NET"}, {"any ->", "443 ->"}, {"established,to_server", "to_client,established"},
 		{"http.uri;", "http.uri.raw;"}, {"http.uri;", "http.uri; nocase;"}, {"http.uri;", "http.uri; distance:0;"},
-		{"left", "le|66|t"}, {"left", "%61"}, {"left", "a+b"}, {"left", "left right"}, {"left", ""}, {"nocase;", "nocase; nocase;"},
+		{"left", "le|6|t"}, {"left", "%61"}, {"left", "a+b"}, {"left", "left right"}, {"left", ""}, {"nocase;", "nocase; nocase;"},
 		{"distance:0;", "distance:-1;"}, {"distance:0;", "distance:00;"}, {"distance:0;", "distance:0; distance:1;"},
 		{"distance:0;", "within:32;"}, {"distance:0;", "distance:8193;"}, {"distance:0;", "http.host;"},
 		{`content:"right"`, `content:!"right"`}, {"fast_pattern;", "flowbits:isset,x;"}, {"fast_pattern;", "fast_pattern:only;"},
@@ -116,6 +116,45 @@ func TestURIProjection(t *testing.T) {
 	} {
 		if sid, b := uriLiteral(strings.Replace(a, m[0], m[1], 1)); sid != 0 || b != nil {
 			t.Errorf("accepted change %v", m)
+		}
+	}
+}
+
+func TestURIExtensions(t *testing.T) {
+	const prefix = `alert http $EXTERNAL_NET any -> any any (msg:"lab"; flow:established,to_server; `
+	const tail = ` sid:28; rev:1;)`
+	for _, tt := range []struct {
+		rule, literal, extra string
+	}{
+		{`http.uri; content:"/ab|3f 78|y|3D|";`, "/ab?xy=", "\x04"},
+		{`http.uri; bsize:>256; content:"/test";`, "/test", "\x06\x01\x00"},
+		{`http.request_line; content:"xyz|28|";`, "xyz(", "\x05"},
+	} {
+		line := prefix + tt.rule + tail
+		sid, data := uriLiteral(line)
+		if sid != 28 || len(data) != 10+len(tt.literal)+len(tt.extra) || data[0] != 129 || int(data[6]) != len(tt.literal) || string(data[10:]) != tt.literal+tt.extra {
+			t.Fatalf("bad encoding %q: %x", tt.rule, data)
+		}
+		image, _, err := URICandidates(strings.NewReader(line), netip.MustParsePrefix("192.0.2.0/24"))
+		if err != nil || string(image[:4]) != "GFUA" {
+			t.Fatalf("extended index: %v", err)
+		}
+	}
+	for _, bad := range []string{"x||", "x|21", "x|0|", "x|0g|", "x|2b|", "x|25|", "x|22|", "x|5c|", "x|00|", "x|80|", "x|7c|", "x|3f  61|", strings.Repeat("x", 255) + "|41|"} {
+		if _, ok := uriContent(bad); ok {
+			t.Errorf("accepted ambiguous content %q", bad)
+		}
+	}
+	for _, bad := range []string{
+		`http.uri; bsize:>=3; content:"a";`, `http.uri; bsize:>8192; content:"a";`,
+		`http.uri; bsize:>01; content:"a";`, `http.uri; content:"a"; bsize:>5;`,
+		`http.request_line; http.uri; content:"a";`, `http.uri; http.request_line; content:"a";`,
+		`http.request_line; bsize:>2; content:"a";`, `http.request_line; content:"/a"; startswith;`,
+		`http.method; content:"GET"; http.request_line; content:"a";`,
+		`http.request_line; content:"a"; flowbits:set,example;`,
+	} {
+		if sid, b := uriLiteral(prefix + bad + tail); sid != 0 || b != nil {
+			t.Errorf("unsupported condition accepted: %s", bad)
 		}
 	}
 }

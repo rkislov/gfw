@@ -65,7 +65,7 @@ gfw_name_build(gfw_dns_index *d,const uint8_t *p,size_t n,unsigned kind)
       unsigned terms=*p++;n--;
       for (unsigned j=0;j<terms;j++) {
         if (n<3 || !p[0] || p[0]>253 || n-3<p[0] || (p[1]&~9u) || (kind==GFW_NAME_HTTP && (p[1]&1)) ||
-            (p[2] && (p[2]<p[0] || (p[1]&8)))) goto fail;
+            (p[2] && (p[2]<p[0] || ((p[1]&8) && (kind!=GFW_NAME_HTTP || p[2]!=p[0]))))) goto fail;
         n-=3+p[0];p+=3+p[0];
       }
     }
@@ -140,7 +140,8 @@ gfw_name_allowed(const uint8_t *p,const uint8_t *name,unsigned len)
   unsigned count=*p++;
   for (unsigned i=0;i<count;i++,p+=3+p[0]) {
     unsigned size=p[0],bytes=(p[2] && p[2]<len)?p[2]:len;
-    if (bytes<size) continue;
+    // An end anchor refers to the original buffer, never a clipped prefix.
+    if (bytes<size || ((p[1]&8) && bytes<len)) continue;
     unsigned last=bytes-size;
     for (unsigned pos=(p[1]&8)?last:0;pos<=last;pos++) {
       if (!(p[1]&1)) {

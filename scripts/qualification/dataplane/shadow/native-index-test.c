@@ -477,8 +477,84 @@ static void test_uri(void)
   gfw_uri_free(&d);gfw_dns_index_free(&h);
 }
 
+static void test_request_line(void)
+{
+  const uint8_t lan[]={192,0,2,43},wan[]={198,51,100,2};
+  uint8_t bytes[4097],ip[20]={0};
+  gfw_dns_index h={0};
+  size_t n=read_image("hostA",bytes);
+  bytes[n-11]=11;
+  assert(!gfw_name_build(&h,bytes,n,GFW_NAME_HTTP));
+  bytes[n-11]=10;
+  assert(gfw_name_build(&h,bytes,n,GFW_NAME_HTTP));
+  const char *names[]={".ok.example",".x.ok.example",".ok.example.test.example"};
+  gfw_dns_hits nameset={0};
+  for (unsigned j=0;j<3;j++)
+    assert(gfw_name_match(&h,lan,wan,(const uint8_t *)names[j],strlen(names[j]),&nameset)==(j?900u:0u));
+  n=read_image("uriA",bytes);
+  gfw_uri_index d={0};
+  assert(!memcmp(bytes,"GFUA",4));
+  for (size_t j=0;j<n;j++) assert(!gfw_uri_build(&d,bytes,j,&h));
+  bytes[3]='9';
+  assert(!gfw_uri_build(&d,bytes,n,&h));
+  bytes[3]='A';
+  assert(bytes[40]==5);
+  for (unsigned j=0;j<=8;j++) {
+    if (j==1 || j==5 || j==4) continue;
+    bytes[40]=j;
+    assert(!gfw_uri_build(&d,bytes,n,&h));
+  }
+  bytes[40]=5;
+  assert(gfw_uri_build(&d,bytes,n,&h));
+  const char *targets[]={"/Trace","/Trace~","/Trace/../item","/TRace","/./Trace","/Trace%20","/other"};
+  const unsigned want[]={6,14,2,2,6,14,0};
+  gfw_uri_work work;
+  gfw_uri_stats stats={0};
+  gfw_dns_hits empty={0};
+  for (unsigned j=0;j<sizeof targets/sizeof *targets;j++) {
+    gfw_tls_stream s={.http=1};
+    s.used=s.line_end=snprintf((char *)s.payload,sizeof s.payload,"GET %s HTTP/1.1\r\n",targets[j]);
+    memcpy(ip+12,wan,4);
+    memcpy(ip+16,lan,4);
+    unsigned count=gfw_uri_match(&d,&s,ip,&empty,&work,&stats);
+    assert(count==(unsigned)__builtin_popcount(want[j]));
+    if (count) assert(work.combined.words[0]==want[j]);
+    memcpy(ip+16,wan,4);
+    ip[19]++;
+    assert(gfw_uri_match(&d,&s,ip,&empty,&work,&stats)==!!want[j]);
+    if (want[j]) assert(work.combined.words[0]==2);
+    memcpy(ip+12,lan,4);
+    assert(!gfw_uri_match(&d,&s,ip,&empty,&work,&stats));
+  }
+  gfw_tls_stream s={.http=1};
+  s.used=s.line_end=snprintf((char *)s.payload,sizeof s.payload,"POST /items?x=3 HTTP/1.1\r\n");
+  assert(gfw_uri_match(&d,&s,ip,&empty,&work,&stats)==1 && work.combined.words[0]==16);
+  gfw_uri_free(&d);
+  gfw_dns_index_free(&h);
+}
+
+static gfw_tls_table history_table;
+static void test_old_segment(void)
+{
+  gfw_tls_stream *s=&history_table.stream[2];
+  const uint8_t data[]="GET /xyz HTTP/1.1\r\n";
+  memcpy(s->payload,data,sizeof data-1);
+  s->used=sizeof data-1;
+  assert(!gfw_http_history(&history_table,2,s->used,data,3)); // never use TLS record contents
+  s->http=1;
+  assert(gfw_http_history(&history_table,2,s->used,data,3));
+  assert(gfw_http_history(&history_table,2,s->used-5,data+5,3));
+  assert(!gfw_http_history(&history_table,2,s->used,(const uint8_t *)"GUT",3));
+  assert(!gfw_http_history(&history_table,2,s->used+1,data,3));
+  assert(!gfw_http_history(&history_table,2,2,data,3));
+  s->extra=1;
+  assert(!gfw_http_history(&history_table,2,s->used,data,3));
+}
+
 int main(void)
 {
+  test_request_line();
+  test_old_segment();
   test_host_constraints();
   test_uri();
   test_client_hello();

@@ -2,6 +2,7 @@ package shadowips
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net/netip"
@@ -12,7 +13,7 @@ import (
 
 // The lab defines HTTP_SERVERS as HOME_NET and EXTERNAL_NET as its complement.
 // No implicit widening of a user-defined address or port group.
-var uriHeader = regexp.MustCompile(`^alert[ \t]+http[ \t]+((?:\$EXTERNAL_NET|any)[ \t]+any[ \t]+->[ \t]+(?:\$HTTP_SERVERS|\$HOME_NET|\[\$HOME_NET,\$HTTP_SERVERS\])|\$HOME_NET[ \t]+any[ \t]+->[ \t]+\$EXTERNAL_NET)[ \t]+any[ \t]*\((.*)\)$`)
+var uriHeader = regexp.MustCompile(`^alert[ \t]+http[ \t]+((?:\$EXTERNAL_NET|any)[ \t]+any[ \t]+->[ \t]+(?:\$HTTP_SERVERS|\$HOME_NET|\[\$HOME_NET,\$HTTP_SERVERS\])|(?:\$HOME_NET|\$HTTP_SERVERS)[ \t]+any[ \t]+->[ \t]+\$EXTERNAL_NET|\$EXTERNAL_NET[ \t]+any[ \t]+->[ \t]+any)[ \t]+any[ \t]*\((.*)\)$`)
 
 type URIInventory struct {
 	Active      int `json:"active"`
@@ -28,12 +29,30 @@ type uriPart struct {
 	distance int
 }
 
+// Bit 7 announces a GFUA extension after all terms and the optional
+// header mask. Only the length predicate adds a big-endian uint16.
+const (
+	rawRequestLine byte = 1 << iota
+	uriLonger
+	externalToAny
+)
+
+func uriVersion(version, flags byte) byte {
+	if flags&128 != 0 {
+		return 'A'
+	}
+	if version == '8' && flags > 2 {
+		return '9'
+	}
+	return version
+}
+
 // GFU9 preserves the GFU8 Host positions. Its first record byte holds
 // scope (bits 0-1), method (2-3), startswith (4) and endswith (5).
 // Keep GFU8 for policies that don't use any new constraints.
 func URICandidates(src io.Reader, home netip.Prefix) ([]byte, URIInventory, error) {
 	var count int
-	var extended bool
+	version := byte('8')
 	image, r, err := hostCandidates(src, home, "http", "GFU8", func(line string) (uint32, []byte) {
 		if sid, _ := httpLiteral(line); sid != 0 {
 			return sid, binary.BigEndian.AppendUint32([]byte{0}, sid)
@@ -41,15 +60,15 @@ func URICandidates(src io.Reader, home netip.Prefix) ([]byte, URIInventory, erro
 		sid, b := uriLiteral(line)
 		if sid != 0 {
 			count++
-			extended = extended || b[0] > 2
+			version = uriVersion(version, b[0])
 		}
 		return sid, b
 	})
 	if err == nil && count == 0 {
 		return nil, URIInventory{}, errors.New("no HTTP URI candidates")
 	}
-	if err == nil && extended {
-		image[3] = '9'
+	if err == nil {
+		image[3] = version
 	}
 	return image, URIInventory{r.Active, r.Protocol, r.Indexed - count, count, r.Unsupported}, err
 }
@@ -139,16 +158,60 @@ func uriPCREText(s string) (string, bool) {
 	return b.String(), b.Len() > 0 && b.Len() <= 255
 }
 
+// Decode content byte groups before calculating lengths, anchors and
+// distances. Keep the same printable alphabet as the native index reader.
+func uriContent(text string) (string, bool) {
+	if strings.Contains(text, "|") {
+		var b strings.Builder
+		for {
+			prefix, tail, found := strings.Cut(text, "|")
+			b.WriteString(prefix)
+			if !found {
+				break
+			}
+			group, rest, closed := strings.Cut(tail, "|")
+			if !closed || len(group) == 0 {
+				return "", false
+			}
+			for _, pair := range strings.Split(group, " ") {
+				if len(pair) != 2 {
+					return "", false
+				}
+				var dst [1]byte
+				if _, err := hex.Decode(dst[:], []byte(pair)); err != nil {
+					return "", false
+				}
+				b.WriteByte(dst[0])
+			}
+			text = rest
+		}
+		text = b.String()
+	}
+	if len(text) == 0 || len(text) > 255 || strings.ContainsAny(text, "|%+#\\\"") {
+		return "", false
+	}
+	for _, c := range text {
+		if c < 33 || c > 126 {
+			return "", false
+		}
+	}
+	return text, true
+}
+
 func uriLiteral(line string) (uint32, []byte) {
 	h := uriHeader.FindStringSubmatch(line)
 	if h == nil {
 		return 0, nil
 	}
 	scope := byte(1)
-	if strings.HasPrefix(h[1], "$HOME_NET") {
+	var extension byte
+	var longer uint16
+	if strings.HasPrefix(h[1], "$HOME_NET") || strings.HasPrefix(h[1], "$HTTP_SERVERS") {
 		scope = 2
 	} else if strings.HasPrefix(h[1], "any") {
 		scope = 3 // any client, HOME_NET server (includes a local client)
+	} else if strings.HasSuffix(h[1], "any") {
+		extension |= externalToAny
 	}
 	var method byte
 	var methodNoCase bool
@@ -199,13 +262,9 @@ func uriLiteral(line string) (uint32, []byte) {
 				if seen["endswith"] {
 					return 0, nil
 				}
-				if seen["pcre"] || !seen["http.uri"] || len(parts) >= 8 || len(text) > 255 || strings.ContainsAny(text, "|%+#") {
+				text, ok = uriContent(text)
+				if !ok || seen["pcre"] || (!seen["http.uri"] && !seen["http.request_line"]) || len(parts) >= 8 {
 					return 0, nil
-				}
-				for _, c := range text {
-					if c < 33 || c > 126 {
-						return 0, nil
-					}
 				}
 				parts = append(parts, uriPart{text: text, distance: -1})
 			}
@@ -214,15 +273,27 @@ func uriLiteral(line string) (uint32, []byte) {
 				return 0, nil
 			}
 		case "http.method":
-			if has || !seen["flow"] || seen["http.uri"] {
+			if has || !seen["flow"] || seen["http.uri"] || seen["http.request_line"] {
 				return 0, nil
 			}
+		case "http.request_line":
+			if has || !seen["flow"] || seen["http.uri"] || seen["http.method"] || absent != 0 {
+				return 0, nil
+			}
+			extension |= rawRequestLine
+		case "bsize":
+			n, valid := positive(strings.TrimPrefix(v, ">"), 16)
+			if !seen["http.uri"] || len(parts) != 0 || !strings.HasPrefix(v, ">") || !valid || n >= 8192 {
+				return 0, nil
+			}
+			extension |= uriLonger
+			longer = uint16(n)
 		case "http.uri":
-			if has || !seen["flow"] || seen["http.method"] && method == 0 {
+			if has || !seen["flow"] || seen["http.request_line"] || seen["http.method"] && method == 0 {
 				return 0, nil
 			}
 		case "startswith", "endswith":
-			if has || seen["pcre"] || len(parts) == 0 {
+			if has || seen["pcre"] || seen["http.request_line"] || len(parts) == 0 {
 				return 0, nil
 			}
 			if k == "startswith" {
@@ -308,6 +379,13 @@ func uriLiteral(line string) (uint32, []byte) {
 	if absent != 0 {
 		rec[0] |= 64
 		rec = append(rec, absent)
+	}
+	if extension != 0 {
+		rec[0] |= 128
+		rec = append(rec, extension)
+		if longer != 0 {
+			rec = binary.BigEndian.AppendUint16(rec, longer)
+		}
 	}
 	return sid, rec
 }

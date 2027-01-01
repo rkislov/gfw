@@ -12,13 +12,13 @@ CONFIG = tls["CONFIG"].replace("tls:", "http:").replace(
 
 def inventory(image, magic):
     ident, count, skipped, home, bits = struct.unpack_from("!4sII4sI", image)
-    if ident not in (b"GFU8", b"GFU9") or ident != magic or not 1 <= count <= 65536 or home != dns["HOME"] or bits != 24 << 24:
-        raise ValueError("expected GFU8 or GFU9 for the reference network")
+    if ident not in (b"GFU8", b"GFU9", b"GFUA") or ident != magic or not 1 <= count <= 65536 or home != dns["HOME"] or bits != 24 << 24:
+        raise ValueError("expected GFU8, GFU9 or GFUA for the reference network")
     rows, pos = {}, 20
     for _ in range(count):
         scope, sid = struct.unpack_from("!BI", image, pos)
         pos += 5
-        if (not sid or sid in rows or scope > (2 if ident == b"GFU8" else 127)
+        if (not sid or sid in rows or scope > {b"GFU8": 2, b"GFU9": 127, b"GFUA": 255}[ident]
                 or scope and not scope & 3):
             raise ValueError("ambiguous SID or scope")
         parts = []
@@ -48,6 +48,19 @@ def inventory(image, magic):
                 raise ValueError("invalid URI header mask")
             scope |= image[pos] << 8
             pos += 1
+        if scope & 128:
+            ext, = struct.unpack_from("!B", image, pos)
+            pos += 1
+            if (not 1 <= ext <= 7 or ext & 1 and (scope & 124 or ext & 2)
+                    or ext & 4 and scope & 3 != 1):
+                raise ValueError("invalid URI extension")
+            scope |= ext << 16
+            if ext & 2:
+                minimum, = struct.unpack_from("!H", image, pos)
+                pos += 2
+                if not 1 <= minimum < 8192:
+                    raise ValueError("invalid URI size limit")
+                scope |= minimum << 24
         rows[sid] = scope, parts
     if pos != len(image) or not any(scope for scope, _ in rows.values()):
         raise ValueError("trailing bytes or no URI rules")
@@ -61,6 +74,8 @@ def fixtures(rows, stream, hosts=None):
     checks, flows = [], 0
     for sid, (criteria, parts) in rows.items():
         scope = criteria & 3
+        ext = (criteria >> 16) & 7
+        minimum = criteria >> 24
         method = (None, b"GET", b"HEAD", b"POST")[(criteria >> 2) & 3]
         if not scope:
             continue
@@ -74,8 +89,22 @@ def fixtures(rows, stream, hosts=None):
                 if out:
                     out += space if dist == 65535 else b"~"*max(1, dist-1)
                 out += term.swapcase() if swap and fold else term
+            if not criteria & 32 and out.endswith((b"/.", b"/..")):
+                out += b"~"
             return out
         target, varied = build(), build(True, b"%20%20")
+        boundary = None
+        if minimum:
+            def pad(value, size):
+                pad = b"x"*max(0, size-len(value.replace(b"%20", b" ")))
+                if not criteria & 32:
+                    return value+pad
+                if criteria & 16 and pad:
+                    raise ValueError("cannot pad two anchored ends")
+                return b"/"+pad+value[1:]
+            shortest = parts[0][0] if len(parts) == 1 and parts[0][0].startswith(b"/") else target
+            boundary = pad(shortest, minimum)
+            target, varied = pad(target, minimum+1), pad(varied, minimum+2)
         cases = [target, varied, target, b"/gfw~", target, target[::-1],
                  target, target, target, varied, target, target]
         if parts[-1][2] == 65535:
@@ -95,7 +124,15 @@ def fixtures(rows, stream, hosts=None):
         if b"?q=" in target and target.startswith(b"/gfw~?q="):
             cases.append(target.replace(b"?q=", b"", 1)+b"tail")
         headers = {}
-        for field in tls["header_controls"](criteria >> 8):
+        raw_control = None
+        if ext & 1 and all(b"/" not in t and b"?" not in t for t, _, _ in parts):
+            # The raw line retains the old path component, http.uri removes it.
+            raw_control = len(cases)
+            cases.append(target+b"/../unit")
+        if boundary is not None and len(boundary.replace(b"%20", b" ")) == minimum:
+            negative.add(len(cases))
+            cases.append(boundary)
+        for field in tls["header_controls"]((criteria >> 8) & 63):
             negative.add(len(cases))
             headers[len(cases)] = field
             cases.append(target)
@@ -114,13 +151,19 @@ def fixtures(rows, stream, hosts=None):
             flows += 1
             if case == 5:
                 uri = b"/gfw~"+uri.replace(b"02%", b"%20")
+            if len(uri) > 8100:
+                raise ValueError("fixture exceeds the native request buffer")
             ports = (client, 80)
             seq = [100000+client, 800000+client]
 
-            def send(side, flags, data=b"", repeat=False, complete=False, final=False):
+            def send(side, flags, data=b"", repeat=False, complete=False, final=False, back=0):
+                # Preserve the sequence offset of each retransmitted segment.
+                while len(data) > 1400:
+                    send(side, flags, data[:1400], repeat, back=len(data)-1400)
+                    data = data[1400:]
                 number = len(checks)+1
                 wire = tcp["frame"](number & 65535, side, ports[side], ports[1-side],
-                                    seq[side]-(len(data) if repeat else 0),
+                                    seq[side]-(len(data)+back if repeat else 0),
                                     0 if flags == 2 else seq[1-side], flags, data, src, dst)
                 if not repeat:
                     seq[side] += len(data)+bool(flags & 2)
@@ -129,10 +172,13 @@ def fixtures(rows, stream, hosts=None):
                 # Other SIDs can match this same URI with another verb
                 # or with a less restrictive address or anchor condition.
                 forbidden = case in negative or case == 4 or (case == 2 and scope != 3)
-                positive = case in (0, 1, 6, 8, 9, 10, 11) or (scope == 3 and case == 2)
+                positive = case in (0, 1, 6, 8, 9, 10, 11, raw_control) or (scope == 3 and case == 2)
                 ready = final if criteria & 64 else complete
-                checks.append((-sid if forbidden else sid, not (complete or final) or case == 7,
-                               ready and positive))
+                if case == 7:
+                    # Other SIDs can explicitly allow an external destination.
+                    positive = bool(ext & 4)
+                    forbidden = not positive
+                checks.append((-sid if forbidden else sid, not (complete or final), ready and positive))
 
             send(0, 2)
             send(1, 18)
@@ -141,22 +187,25 @@ def fixtures(rows, stream, hosts=None):
             if case == wrong_method:
                 verb = b"HEAD" if verb == b"GET" else b"GET"
             data = verb+b" "+uri+b" HTTP/1.1\r\nHost: unit.invalid\r\n"+headers.get(case, b"")+b"\r\n"
+            emitted = False
             if 8 <= case <= 11:
                 first = 3 if case == 11 else 7
                 cut = data.index(b"Host:")+int(case == 10)
                 send(0, 24, data[:first])
                 send(1, 16)
-                send(0, 24, data[first:cut], complete=case in (10, 11))
+                emitted = case == 10 or (case == 11 and cut-first <= 1400)
+                send(0, 24, data[first:cut], complete=emitted)
                 send(0, 24, data[first:cut], repeat=True)
                 send(1, 16)
                 data = data[cut:]
             if case in (0, 6):
                 cut = len(verb)+1+len(uri)//2 if case == 0 else data.index(b"Host:")
-                send(0, 24, data[:cut], complete=case == 6)
+                emitted = case == 6 and cut <= 1400
+                send(0, 24, data[:cut], complete=emitted)
                 send(0, 24, data[:cut], repeat=True)
                 send(1, 16)
                 data = data[cut:]
-            send(0, 24, data, complete=case not in (6, 10, 11), final=True)
+            send(0, 24, data, complete=not emitted, final=True)
             send(1, 16)
             send(0, 20)
     if hosts is not None:
@@ -178,7 +227,10 @@ def verify(rows, corpus, native, eve, generated=None):
     return dict(result, uri_positive=uri_count, host_positive=len(rows)-uri_count,
                 method_negative=sum(bool(k & 12) for k, _ in rows.values()),
                 prefix_negative=sum(bool(k & 16) for k, _ in rows.values()),
-                suffix_negative=sum(bool(k & 32) for k, _ in rows.values()))
+                suffix_negative=sum(bool(k & 32) for k, _ in rows.values()),
+                raw_line=sum(bool(k & (1 << 16)) for k, _ in rows.values()),
+                size_bound=sum(bool(k & (2 << 16)) for k, _ in rows.values()),
+                external_any=sum(bool(k & (4 << 16)) for k, _ in rows.values()))
 
 
 if __name__ == "__main__":

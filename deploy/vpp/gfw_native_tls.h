@@ -144,6 +144,17 @@ gfw_host_project(gfw_host_observation *o,const gfw_tls_stream *s,unsigned len,un
   o->len=o->outcome==GT_NAME ? len:0;
 }
 
+// Only a contiguous HTTP request retains the original wire bytes. TLS
+// removes record headers, and after extra data the offsets no longer align.
+static inline int
+gfw_http_history(const void *ctx,unsigned slot,uint32_t back,const uint8_t *data,unsigned n)
+{
+  const gfw_tls_table *t=ctx;
+  const gfw_tls_stream *s=t->stream+slot;
+  return s->http && !s->extra && (s->result==GT_MORE || s->result==GT_NAME) &&
+         n<=back && back<=s->used && !memcmp(s->payload+(s->used-back),data,n);
+}
+
 // The caller owns this table and hit set. The TCP key includes both
 // endpoints. Reusing an expired or closed slot never reuses SNI bytes.
 static inline uint32_t
@@ -157,7 +168,7 @@ gfw_host_scan_observed(gfw_tls_table *t,const gfw_dns_index *tls,const gfw_dns_i
   memset(hits->used,0,sizeof hits->used);
   gfw_tcp_observation obs;
   uint64_t ignored;
-  if (!gfw_shadow_tcp_observe(&t->tcp,NULL,ip,n,side,now,0,NULL,NULL,&ignored,&obs)) return 0;
+  if (!gfw_shadow_tcp_observe_history(&t->tcp,NULL,ip,n,side,now,0,NULL,NULL,&ignored,&obs,gfw_http_history,t)) return 0;
   if (observed) {
     observed->slot_plus_one=obs.slot+1;
     observed->created=obs.created;

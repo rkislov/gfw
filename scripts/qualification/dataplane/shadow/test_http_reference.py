@@ -68,6 +68,32 @@ class ReferenceTests(unittest.TestCase):
         self.assertIn(b"POST /test HTTP/1.1", stream.getvalue())
         self.assertTrue(any(sid == -22 for sid, _, _ in checks))
 
+    def test_request_line_and_size_extensions(self):
+        def read(flags, details, magic=b"GFUA"):
+            image = struct.pack("!4sII4sI", magic, 1, 0, bytes((192,0,2,0)), 24 << 24)
+            image += struct.pack("!BIBBBH", flags, 22, 1, 4, 1, 0)+b"demo"+details
+            return uri["inventory"](image, magic)[0]
+
+        for flags, tail in [(129, b""), (129, b"\0"), (129, b"\x08"), (129, b"\x03"),
+                            (130, b"\x04"), (133, b"\x01"), (129, b"\x02\x00\x00"),
+                            (129, b"\x02\x20\x00"), (129, b"\x02\x01")]:
+            with self.assertRaises((ValueError, struct.error)):
+                read(flags, tail)
+        with self.assertRaises(ValueError):
+            read(129, b"\x01", b"GFU9")
+        stream = io.BytesIO()
+        checks, _ = uri["fixtures"](read(129, b"\x05"), stream)
+        self.assertIn(b"demo/../unit", stream.getvalue())
+        self.assertIn((22, False, True), checks)
+        stream = io.BytesIO()
+        checks, _ = uri["fixtures"](read(129, b"\x02\x08\x10"), stream)
+        self.assertIn((-22, False, False), checks)
+        stream.seek(24)
+        while header := stream.read(16):
+            size = struct.unpack("<4I", header)[2]
+            self.assertLessEqual(size, 1514)
+            self.assertEqual(len(stream.read(size)), size)
+
     def test_header_mask_and_negative_segment(self):
         image = struct.pack("!4sII4sI", b"GFU9", 1, 0, bytes((192,0,2,0)), 24 << 24)
         image += struct.pack("!BIBBBH", 2|64, 21, 1, 4, 1, 0)+b"test"
@@ -90,6 +116,10 @@ class ReferenceTests(unittest.TestCase):
             image = header+struct.pack("!IBBH", 51, 4, flags, 0)+b"demo"+extra
             return uri["dns"]["inventory"](image, b"GFH8")[0]
 
+        exact = b"\x01\x04\x08\x04demo"
+        self.assertEqual(parse(32, exact)[51][3], ((b"demo", 8, 4),))
+        with self.assertRaises(ValueError):
+            parse(32, exact.replace(b"\x08\x04", b"\x08\x05"))
         choices = b"\x03\x02\x03.on\x04.off"
         rows = parse(64, choices)
         self.assertEqual(rows[51][4], (3, (b".on", b".off")))

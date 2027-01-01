@@ -49,7 +49,7 @@ def inventory(image, magic_expected=b"GFD1"):
                 offset += 3
                 if (not 1 <= n <= 253 or offset+n > len(image) or mode & ~9
                         or magic_expected == b"GFH8" and mode & 1
-                        or depth and (depth < n or mode & 8)):
+                        or depth and (depth < n or mode & 8 and (magic != b"GFH8" or depth != n))):
                     raise ValueError("invalid exclusion")
                 terms.append((image[offset:offset+n], mode, depth))
                 offset += n

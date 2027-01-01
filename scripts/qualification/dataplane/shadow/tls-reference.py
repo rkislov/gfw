@@ -62,6 +62,14 @@ def extended_hosts(spec):
         if mode & 2:
             negatives.append(positives[0]+b".invalid")
     for excluded, bits, depth in exclusions:
+        if bits & 8 and depth:
+            # Exercise the entire name, a subdomain and a longer prefix.
+            if excluded.endswith(word) and not choices:
+                positives.extend([b"x"+excluded, excluded+b".x"+word])
+                if not any(t in b"x."+excluded for t, m, d in exclusions if not d):
+                    positives.append(b"x."+excluded)
+                negatives.append(excluded)
+            continue
         if bits & 8:
             candidate = join(positives[0], excluded)
         else:

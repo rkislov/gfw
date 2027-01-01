@@ -92,9 +92,20 @@ func BindFeed(src io.Reader, home netip.Prefix, policySHA, zipSHA string) (map[s
 		return nil, err
 	}
 	var m feedManifest
-	if json.Unmarshal(encoded, &m) != nil || m.Format != "gfw-vpp-shadow-v1" || (m.Compiler != "gfw-dev219-et8-v1" && m.Compiler != "gfw-dev221-et8-v1" && m.Compiler != "gfw-dev222-et8-v1" && m.Compiler != "gfw-dev226-et8-v1" && m.Compiler != "gfw-dev227-et8-v1") || m.Mode != "shadow" || m.Source != "et-open" || m.Home != "bind-ipv4-locally" || m.PolicySHA256 != policySHA || len(m.Files) != len(kinds) ||
+	if json.Unmarshal(encoded, &m) != nil || m.Format != "gfw-vpp-shadow-v1" || m.Mode != "shadow" || m.Source != "et-open" || m.Home != "bind-ipv4-locally" || m.PolicySHA256 != policySHA || len(m.Files) != len(kinds) ||
 		m.Active < 1 || m.SourceRules < m.Active || m.SourceRules > 1<<24 || m.Excluded != m.SourceRules-m.Active || m.Indexed < 1 || m.Indexed > m.Active || m.Unsupported != m.Active-m.Indexed {
 		return nil, errors.New("incompatible GFW snapshot or local policy mismatch")
+	}
+	var maxURI byte
+	switch m.Compiler {
+	case "gfw-dev219-et8-v1", "gfw-dev221-et8-v1", "gfw-dev222-et8-v1":
+		maxURI = '8'
+	case "gfw-dev226-et8-v1", "gfw-dev227-et8-v1":
+		maxURI = '9'
+	case "gfw-dev232-et8-v1":
+		maxURI = 'A'
+	default:
+		return nil, errors.New("unsupported GFW snapshot compiler")
 	}
 	images := make(map[string][]byte)
 	total := 0
@@ -107,8 +118,8 @@ func BindFeed(src io.Reader, home netip.Prefix, policySHA, zipSHA string) (map[s
 		records := index.Rules
 		if name == "uri.bin" {
 			records += m.Files["host.bin"].Rules
-			if (m.Compiler == "gfw-dev226-et8-v1" || m.Compiler == "gfw-dev227-et8-v1") && index.Magic == "GFU9" {
-				magic = "GFU9"
+			if (index.Magic == "GFU9" || index.Magic == "GFUA") && index.Magic[3] <= maxURI {
+				magic = index.Magic
 			}
 		}
 		if len(b) <= 20 || index.Size != len(b) || index.Magic != magic || string(b[:4]) != magic || index.SHA256 != feedDigest(b) ||

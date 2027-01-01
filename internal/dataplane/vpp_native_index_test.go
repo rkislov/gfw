@@ -78,6 +78,20 @@ alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"spacing"; flow:established,t
 	if err != nil || us.Hosts != 2 || us.URIs != 4 || us.Unsupported != 0 {
 		t.Fatal(us, err)
 	}
+	const requestRules = `alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"except"; flow:established,to_server; http.host; content:".example"; endswith; content:!"ok.example"; depth:10; endswith; sid:900; rev:1;)
+alert http $EXTERNAL_NET any -> any any (msg:"original"; flow:established,to_server; http.request_line; content:"Trace"; nocase; sid:901; rev:1;)
+alert http $EXTERNAL_NET any -> $HTTP_SERVERS any (msg:"only normalized"; flow:established,to_server; http.uri; content:"/Trace"; sid:902; rev:1;)
+alert http $EXTERNAL_NET any -> $HOME_NET any (msg:"length"; flow:established,to_server; http.uri; bsize:>6; content:"/Trace"; sid:903; rev:1;)
+alert http $HTTP_SERVERS any -> $EXTERNAL_NET any (msg:"hex"; flow:established,to_server; http.uri; content:"/items|3f 78 3d|"; sid:904; rev:1;)`
+	lab := netip.MustParsePrefix("192.0.2.0/24")
+	hostA, hs, err := shadowips.HTTPCandidates(strings.NewReader(requestRules), lab, 8)
+	if err != nil || hs.Indexed != 1 {
+		t.Fatal(hs, err)
+	}
+	uriA, us, err := shadowips.URICandidates(strings.NewReader(requestRules), lab)
+	if err != nil || us.Hosts != 1 || us.URIs != 4 || us.Unsupported != 0 {
+		t.Fatal(us, err)
+	}
 	sha := strings.Repeat("ab", 32)
 	ioc, err := shadowips.CompileIOC(shadowips.Indicators{
 		Action:  "log",
@@ -98,7 +112,7 @@ alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"spacing"; flow:established,t
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, b := range map[string][]byte{"dns": dns, "filtered": filtered, "tls": tls, "host": host, "ioc": ioc, "rx": rx, "uri": uri} {
+	for name, b := range map[string][]byte{"dns": dns, "filtered": filtered, "tls": tls, "host": host, "ioc": ioc, "rx": rx, "uri": uri, "hostA": hostA, "uriA": uriA} {
 		if err := os.WriteFile(filepath.Join(dir, name), b, 0600); err != nil {
 			t.Fatal(err)
 		}

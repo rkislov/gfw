@@ -112,7 +112,10 @@ func nameWithExclusions(options, buffer string, flags byte) (uint32, []byte) {
 				if k == "endswith" {
 					bit = 8
 				}
-				if has || extra[at+1]&bit != 0 || (bit == 8 && extra[at+2] != 0) {
+				// depth equal to the literal length forces position zero.
+				// Combined with endswith this excludes just the whole Host.
+				exactHost := buffer == "http.host" && extra[at+2] == extra[at]
+				if has || extra[at+1]&bit != 0 || (bit == 8 && extra[at+2] != 0 && !exactHost) {
 					return 0, nil
 				}
 				extra[at+1] |= bit

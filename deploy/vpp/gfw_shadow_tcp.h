@@ -110,15 +110,19 @@ typedef struct {
   unsigned slot, size, created, closed;
 } gfw_tcp_observation;
 
+// Optional application-owned history. 'back' counts from the next
+// expected sequence number to the start of a wholly received segment.
+typedef int (*gfw_tcp_history)(const void *ctx,unsigned slot,uint32_t back,const uint8_t *data,unsigned n);
+
 // 1: complete comparison, 0: unsupported, -1: HS failed but hits and
 // stream state still reflect the complete scalar comparison. This bounded
 // observer requires an in-order handshake and data, no TFO, URG, fragments
 // or reassembly across holes. It does not validate checksums or TCP options.
 static inline int
-gfw_shadow_tcp_observe (gfw_shadow_tcp_table *table, const gfw_shadow_policy *policy,
+gfw_shadow_tcp_observe_history (gfw_shadow_tcp_table *table, const gfw_shadow_policy *policy,
                      const uint8_t *ip, size_t n, unsigned side, uint64_t now_ms,
                      unsigned worker, gfw_shadow_prefilter prefilter, void *db, uint64_t *hits,
-                     gfw_tcp_observation *obs)
+                     gfw_tcp_observation *obs,gfw_tcp_history history,const void *ctx)
 {
   enum { FIN = 1, SYN = 2, RST = 4, PSH = 8, ACK = 16, URG = 32 };
   if (hits) *hits = 0;
@@ -210,10 +214,20 @@ gfw_shadow_tcp_observe (gfw_shadow_tcp_table *table, const gfw_shadow_policy *po
   peer->acked = ack;
   if (seq != d->next) {
     // Exactly the previous segment, including any FIN, with the same
-    // payload. Older or partially overlapping data cannot be certified.
+    // payload. The generic scanner retains only the previous segment.
     if ((size || (flags & FIN)) && size == d->last_size && flags == d->last_flags &&
         seq + size + !!(flags & FIN) == d->next &&
         !memcmp (d->data + d->used - size, tcp + head, size)) {
+      s->replays++;
+      goto checked;
+    }
+    // Older, fully covered request bytes can be proved identical using
+    // the parser's existing buffer. Never splice in a new tail or replay
+    // bytes through the parser. Other consumers retain strict rejection.
+    uint32_t back=d->next-seq;
+    if (history && obs && !policy && dir==f->initiator && !d->fin && size && back>size &&
+        (flags==ACK || flags==(ACK|PSH)) &&
+        history(ctx,(hash%GFW_TCP_BUCKETS)*GFW_TCP_WAYS+(unsigned)(f-bucket),back,tcp+head,size)) {
       s->replays++;
       goto checked;
     }
@@ -257,6 +271,15 @@ checked:
   if (now_ms > f->seen_ms) f->seen_ms = now_ms;
   s->checked++;
   return result;
+}
+
+static inline int
+gfw_shadow_tcp_observe (gfw_shadow_tcp_table *table, const gfw_shadow_policy *policy,
+                     const uint8_t *ip, size_t n, unsigned side, uint64_t now_ms,
+                     unsigned worker, gfw_shadow_prefilter prefilter, void *db, uint64_t *hits,
+                     gfw_tcp_observation *obs)
+{
+  return gfw_shadow_tcp_observe_history(table,policy,ip,n,side,now_ms,worker,prefilter,db,hits,obs,NULL,NULL);
 }
 
 static inline int

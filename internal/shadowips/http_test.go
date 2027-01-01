@@ -22,6 +22,7 @@ func TestHTTPChoicesAndExclusions(t *testing.T) {
 		{suffix, 80, "\x02\x02\x09.demo.red\x0a.demo.blue"},
 		{except + suffix, 112, "\x01\x03\x00\x03ok.\x02\x02\x09.demo.red\x0a.demo.blue"},
 		{except, 48, "\x01\x03\x00\x03ok."},
+		{`content:!"ok.demo"; depth:7; endswith;`, 48, "\x01\x07\x08\x07ok.demo"},
 	} {
 		sid, rec := httpLiteral(prefix + tc.extra + end)
 		if sid != 17 || rec[5] != tc.flags || string(rec[13:]) != tc.tail {
@@ -32,7 +33,7 @@ func TestHTTPChoicesAndExclusions(t *testing.T) {
 		}
 	}
 	for _, bad := range []string{
-		relative + " nocase;", relative + suffix, except + relative, except + "depth:4;", except + "nocase;",
+		relative + " nocase;", relative + suffix, except + relative, except + "depth:4;", except + "nocase;", `content:!"ok.demo"; depth:8; endswith;`, `content:!"ok.demo"; endswith; depth:7;`,
 		`pcre:"/a(b|c).test/";`, `pcre:"/(red|blue)?/";`, `pcre:"/(red|blue)/i";`, `pcre:"/^(red|blue)/";`,
 		`pcre:"/(red||blue)/";`, `pcre:"/(?:a|(b|c))/";`, `pcre:"/x\(a|b)/";`, `pcre:"/(a|b)\d/R";`,
 		`pcre:"/(` + strings.Repeat("x|", 16) + `y)/";`, `content:!"good"; within:4;`,

@@ -15,7 +15,7 @@ import (
 )
 
 // FeedCoverage describes the complete, ordered input shared by all four
-// projections. Host positions in GFU8 and GFU9 do not count as additional alerts.
+// projections. Host positions in GFU8, GFU9 and GFUA do not count as additional alerts.
 type FeedCoverage struct {
 	BaseSHA, LocalSHA    string
 	Base, Local, Indexed int
@@ -93,7 +93,7 @@ func MergeFeed(src, pinned, local io.Reader, home netip.Prefix, zipSHA string) (
 	var dns, tls, http int
 	used := map[uint32]bool{}
 	var prefix [4]feedPrefix
-	var extendedURI bool
+	version := byte('8')
 	for i, input := range []io.Reader{pinned, local} {
 		maxSize := int64(128 << 20)
 		if i == 1 {
@@ -147,7 +147,7 @@ func MergeFeed(src, pinned, local io.Reader, home netip.Prefix, zipSHA string) (
 					prefix[2].add(rec)
 					prefix[3].add(binary.BigEndian.AppendUint32([]byte{0}, sid))
 				} else if sid, rec = uriLiteral(line); sid != 0 {
-					extendedURI = extendedURI || rec[0] > 2
+					version = uriVersion(version, rec[0])
 					prefix[3].add(rec)
 				} else {
 					return nil, empty, fmt.Errorf("unsupported local rule %d", r.Local)
@@ -183,8 +183,8 @@ func MergeFeed(src, pinned, local io.Reader, home netip.Prefix, zipSHA string) (
 			return nil, empty, err
 		}
 	}
-	if extendedURI {
-		images["uri.bin"][3] = '9'
+	if version > images["uri.bin"][3] {
+		images["uri.bin"][3] = version
 	}
 	r.DNS = DNSInventory{n, dns, counts[0], n - counts[0]}
 	r.TLS = TLSInventory{n, tls, counts[1], n - counts[1]}
