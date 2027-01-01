@@ -1,3 +1,4 @@
+import json
 import os
 import runpy
 import struct
@@ -103,6 +104,24 @@ class LinuxQueues(unittest.TestCase):
         self.assertTrue(correct(("10.50.0.2", 8044), 8044))
         self.assertFalse(correct(("10.50.0.2", 8045), 8044))
         self.assertFalse(correct(("10.2.0.4", 8044), 8044))
+
+    def test_paired_tx_scope(self):
+        with patch.dict(os.environ, GFW_LAB_PAIR="gateway-debian"):
+            receiver = runpy.run_path(str(ndpi/"relay.py"))
+        env = dict(GFW_DIRECT_LAB="1", GFW_LAB_REMOTE="1", GFW_AUDIT_LAB="isolated",
+                   GFW_LAB_NATIVE="1", GFW_LAB_IDENTITY="1", GFW_LAB_WAL="sendfile",
+                   GFW_LAB_TX_WORKER="both", GFW_LAB_PAIR="1", GFW_LAB_L7_COMPARE="1",
+                   GFW_LAB_HOST="8", GFW_LAB_URI="1", GFW_LAB_WAL_SPREAD="storage")
+        def verify(**changes):
+            settings = [f"{k}={v}" for k, v in {**env, **changes}.items()]
+            info = dict(Id="a"*64, Name=receiver["NAME"], State={"Running": True}, Config={"Env": settings})
+            with patch("subprocess.check_output", return_value=json.dumps([info])):
+                return receiver["container"]()
+        self.assertEqual(verify(), ("a"*64, True))
+        for key in ("GFW_LAB_IDENTITY", "GFW_LAB_HOST", "GFW_LAB_URI", "GFW_LAB_L7_COMPARE",
+                    "GFW_LAB_WAL_SPREAD", "GFW_LAB_REMOTE", "GFW_AUDIT_LAB"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                verify(**{key: "0"})
 
     def test_credit(self):
         cost = source["BITS"]*1000

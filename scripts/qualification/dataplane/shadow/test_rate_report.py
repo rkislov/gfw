@@ -421,6 +421,13 @@ L7 rejected=missing,extra,duplicate,order,side,rule,action,ordinal,app,reason,ad
         # Exclude controls and final drain, retain the whole stalled second.
         self.assertEqual(list(module["load_intervals"](samples, 10, 410)),
                          [(1, 127, 200), (1, 128, 50)])
+        for i, sample in enumerate(samples):
+            sample["vpp_workers"] = {f"vpp_wk_{k}": dict(tid=40+k, interval_ms=1000,
+                                                        cpu_ms=i*100+k*400) for k in range(2)}
+        self.assertEqual(module["worker_load"](samples, 10, 410), (2, 25, 65))
+        samples[3]["vpp_workers"]["vpp_wk_0"]["tid"] = 93
+        with self.assertRaises(ValueError):
+            module["worker_load"](samples, 10, 410)
 
     def test_runtime_profile(self):
         header = "Name State Calls Vectors Suspends Packet-Clocks Vectors/Call\n"
@@ -437,6 +444,37 @@ L7 rejected=missing,extra,duplicate,order,side,rule,action,ordinal,app,reason,ad
                "gfw-tx-handoff active 2 6 0 121 3\n")
         with redirect_stdout(io.StringIO()) as out:
             module["runtime_profile"](log, 6, 4)
+        dispatch = ("GFW pair owner=2 helper=1 shards=2\n"
+                    "GFW TX ports=wan submitted=8 resumed=8 errors=0\n"
+                    "GFW dispatch ports=wan frames=2 peak=4 enqueue_ns=730 longest_ns=400\n")
+        joined = dispatch + log
+        self.assertEqual(module["dispatch_evidence"](joined, "wan"), "wan")
+        ring = ("GFW ring-input worker=1 polling\n" +
+                joined.replace("gfw-tx-resume active", "gfw-tx-ring polling 13 6 0 42 0.46\ngfw-tx-resume active") +
+                "GFW buffer-ring capacity=512 published=8 consumed=8\n")
+        self.assertEqual(module["dispatch_evidence"](ring, "wan", True), "wan")
+        with redirect_stdout(io.StringIO()):
+            module["runtime_profile"](ring, 6, 4)
+        with self.assertRaises(ValueError):
+            module["runtime_profile"](ring.replace("13 6 0", "13 5 0"), 6, 4)
+        for old, new in (("published=8", "published=7"), ("consumed=8", "consumed=9"),
+                         ("worker=1", "worker=2"), ("gfw-tx-ring polling", "gfw-tx-ring disabled"),
+                         ("capacity=512", "capacity=511"), ("GFW buffer-ring", "missing")):
+            with self.assertRaises(ValueError):
+                module["dispatch_evidence"](ring.replace(old, new), "wan", True)
+        with redirect_stdout(io.StringIO()):
+            module["runtime_profile"](joined, 6, 4)
+        with self.assertRaises(ValueError):
+            module["dispatch_evidence"](joined, "both")
+        for old, new in (("GFW dispatch", "missing"), ("ports=wan frames", "ports=both frames"),
+                         ("frames=2", "frames=0"), ("peak=4", "peak=3"), ("peak=4", "peak=9"),
+                         ("resumed=8", "resumed=7"), ("enqueue_ns=730", "enqueue_ns=801"),
+                         ("longest_ns=400", "longest_ns=731"), ("helper=1", "helper=2")):
+            with self.subTest(field=old), self.assertRaises(ValueError):
+                module["runtime_profile"](joined.replace(old, new), 6, 4)
+        with self.assertRaises(ValueError):
+            module["dispatch_evidence"](dispatch + joined)
+        self.assertIsNone(module["dispatch_evidence"](log))
         self.assertIn("CPU 2 host-wanp-tx пакетов=6 вызовов=2 пакетов/вызов=3.00 Packet-Clocks=20800",
                       out.getvalue())
         for a, b in (("2.08e4", "nan"), ("Packet-Clocks", "Clocks"), ("owner=2", "owner=3"),

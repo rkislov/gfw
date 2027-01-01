@@ -156,6 +156,11 @@ def container():
             or env.get("GFW_LAB_REMOTE") != "1" or env.get("GFW_AUDIT_LAB") != "isolated"):
         raise ValueError("not a running external GFW lab")
     native = env.get("GFW_LAB_NATIVE") == "1"
+    if native and env.get("GFW_LAB_TX_WORKER") in {"wan", "both"} and env.get("GFW_LAB_PAIR", "0") != "0":
+        if not (DEBIAN and env.get("GFW_LAB_PAIR") == env.get("GFW_LAB_L7_COMPARE") == "1"
+                and env.get("GFW_LAB_HOST") == "8" and env.get("GFW_LAB_URI") == "1"
+                and env.get("GFW_LAB_WAL_SPREAD") == "storage"):
+            raise ValueError("unexpected combined VPP worker profile")
     if native and (env.get("GFW_LAB_IDENTITY") != "1" or env.get("GFW_LAB_WAL") != "sendfile"
                    or not (env.get("GFW_LAB_TX_WORKER") in {"wan", "both"} or
                            (DEBIAN and env.get("GFW_LAB_TX_WORKER") == "off"

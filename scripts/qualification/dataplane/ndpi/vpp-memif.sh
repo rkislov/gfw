@@ -16,6 +16,8 @@ cd /run/gfw-fast
 native=${GFW_LAB_NATIVE:-0}
 tx_worker=${GFW_LAB_TX_WORKER:-off}
 pair=${GFW_LAB_PAIR:-0}
+tx_ring=${GFW_LAB_TX_RING:-0}
+[[ $tx_ring == 0 || ( $tx_ring == 1 && $pair == 1 && $tx_worker =~ ^(wan|both)$ ) ]]
 profiles=${GFW_LAB_L7_HOSTS:-0}
 extra_names=0
 cache=${GFW_LAB_L7_CACHE:-0}
@@ -439,8 +441,17 @@ if [[ $tx_worker != off ]];then
  ctl gfw tx-worker "$tx_worker" |grep -Fx "GFW TX owner=2 sender=1 ports=$tx_worker"
 fi
 if [[ $pair == 1 ]];then
- [[ $audit_test == TestNativeWAL && $tx_worker == off ]]
- ctl gfw pair |grep -Fx "GFW pair owner=2 helper=1 shards=2"
+ [[ $audit_test == TestNativeWAL ]]
+ pair_options=()
+ if [[ $tx_worker != off ]];then
+   [[ $GFW_LAB_REMOTE == 1 && ${GFW_LAB_L7_COMPARE:-0} == 1 && ${GFW_LAB_URI:-0} == 1 &&
+      ${GFW_LAB_HOST:-0} == 8 && ${GFW_LAB_WAL_SPREAD:-0} == storage ]]
+   pair_options=(with-tx)
+   if [[ $tx_ring == 1 ]];then pair_options=(with-ring);fi
+ fi
+ ctl gfw pair "${pair_options[@]}" |tee pair-start
+ grep -Fxq "GFW pair owner=2 helper=1 shards=2" pair-start
+ if [[ $tx_ring == 1 ]];then grep -Fxq "GFW ring-input worker=1 polling" pair-start;fi
 fi
 if [[ $native == 0 ]];then [[ $(head -1 policy-activate) == "gfw ips-credit queues $queues" ]];fi
 if [[ $lcp == 1 ]];then
@@ -578,6 +589,14 @@ if [[ $tx_worker != off ]];then
  ctl show gfw tx-worker |tee tx-stats
  awk -F '[ =]' -v mode="$tx_worker" '/^GFW TX ports=/ {if ($4==mode && $6>0 && $6==$8 && $10=="0") ok++}
  END {exit ok!=1}' tx-stats
+ if [[ $pair == 1 ]];then
+   grep -Eq "^GFW dispatch ports=$tx_worker frames=[1-9][0-9]* peak=[1-9][0-9]* enqueue_ns=[1-9][0-9]* longest_ns=[1-9][0-9]*$" tx-stats
+   if [[ $tx_ring == 1 ]];then
+     awk -F '[ =]' '/^GFW TX ports=/{n=$6}
+       /^GFW buffer-ring capacity=/ {if ($4>=256 && $6==n && $8==n && n>0) ok++}
+       END {exit ok!=1}' tx-stats
+   fi
+ fi
 fi
 if [[ $native == 1 ]];then
  if [[ ${GFW_LAB_INDEX:-0} == 1 ]];then

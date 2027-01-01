@@ -28,6 +28,36 @@ def number(value):
     return float(value) if "." in value else int(value)
 
 
+def dispatch_evidence(text, expected=None, require_ring=False):
+    """Distinguish a combined worker from two unrelated startup markers."""
+    combined = "GFW pair owner=" in text and "GFW TX owner=" in text
+    polling = require_ring or "GFW ring-input " in text or "gfw-tx-ring " in text
+    ring = polling or "GFW buffer-ring " in text
+    if not (combined or expected or ring or "GFW dispatch " in text):
+        return None
+    single(r"^GFW pair owner=2 helper=1 shards=2$", text)
+    mode = single(r"^GFW TX owner=2 sender=1 ports=(wan|both)$", text)
+    count, resumed = map(int, single(
+        rf"^GFW TX ports={mode} submitted=(\d+) resumed=(\d+) errors=0$", text))
+    frames, peak, elapsed, longest = map(int, single(
+        rf"^GFW dispatch ports={mode} frames=(\d+) peak=(\d+) enqueue_ns=(\d+) longest_ns=(\d+)$", text))
+    if (text.count("GFW dispatch ") != 1 or text.count("GFW TX ") != 2 or (expected and expected != mode)
+            or count != resumed or not 0 < frames <= count <= frames*256
+            or not 0 < peak <= count or peak*frames < count or not 0 < longest <= elapsed <= frames*longest):
+        raise ValueError("не подтверждена передача пакетов потоку совместной проверки")
+    if ring:
+        if polling:
+            single(r"^GFW ring-input worker=1 polling$", text)
+            if text.count("GFW ring-input ") != 1 or not re.search(r"^gfw-tx-ring\s+polling\s", text, re.M):
+                raise ValueError("нет узла чтения кольца VPP в режиме polling")
+        capacity, published, consumed = map(int, single(
+            r"^GFW buffer-ring capacity=(\d+) published=(\d+) consumed=(\d+)$", text))
+        if (text.count("GFW buffer-ring ") != 1 or not 256 <= capacity <= 1 << 20
+                or capacity & (capacity-1) or not published == consumed == count or peak > capacity):
+            raise ValueError("не совпали счётчики или размер кольца индексов VPP")
+    return mode
+
+
 def native_tx_counters(text, lan, wan, passed):
     """Match the TX handoff and Linux device counters to the packet journal."""
     modes = re.findall(r"^GFW TX owner=2 sender=1 ports=(wan|both)$", text, re.M)
@@ -358,7 +388,7 @@ def audit_interval(samples, controls=0, total=None):
     return longest
 
 
-def load_intervals(samples, controls, total):
+def active_samples(samples, controls, total):
     """Use only intervals bounded by two distinct in-flight samples.
     Do not filter by ACK rate. A stalled WAL is part of the measurement.
     """
@@ -371,7 +401,36 @@ def load_intervals(samples, controls, total):
         if after.get("vpp") and after["vpp"].get("cpu_pct") is not None:
             span = after["monotonic_s"]-before["monotonic_s"]
             if 0 < span <= 3:
-                yield span, after["vpp"]["cpu_pct"], b["rows"]-b["confirmed"]
+                yield span, after
+
+
+def load_intervals(samples, controls, total):
+    for span, row in active_samples(samples, controls, total):
+        yield span, row["vpp"]["cpu_pct"], row["audit"]["rows"]-row["audit"]["confirmed"]
+
+
+def worker_load(samples, controls, total):
+    """Measure both workers over the same busy intervals, excluding startup and drain."""
+    tids = None
+    usage = [0., 0.]
+    duration = 0.
+    for span, row in active_samples(samples, controls, total):
+        pair = [row.get("vpp_workers", {}).get(f"vpp_wk_{i}") for i in range(2)]
+        if not all(pair):
+            raise ValueError("нет синхронных измерений обоих потоков VPP")
+        current = [p["tid"] for p in pair]
+        if len(set(current)) != 2 or min(current) <= 0 or (tids and current != tids):
+            raise ValueError("изменились идентификаторы потоков VPP")
+        tids = current
+        duration += span
+        for i, p in enumerate(pair):
+            elapsed, used = p["interval_ms"], p["cpu_ms"]
+            if not (0 < elapsed and abs(elapsed - 1000*span) <= 10 and 0 <= used <= elapsed+10):
+                raise ValueError("неверный интервал нагрузки VPP")
+            usage[i] += used
+    if not duration:
+        return None
+    return duration, *(cpu/(10*duration) for cpu in usage)
 
 
 def telemetry(text, trials, returned, confirmed, native=False, remote=False):
@@ -441,6 +500,13 @@ def telemetry(text, trials, returned, confirmed, native=False, remote=False):
             early, late = statistics.median(queue[:third]), statistics.median(queue[-third:])
             print(f"За {duration:.2f} с измеренной нагрузки VPP занимал в среднем {cores:.3f} ядра. "
                   f"Медиана неподтверждённых записей в первой трети {early:g}, в последней {late:g}.")
+        if "GFW pair owner=" in text and ("GFW dispatch " in text or any(r.get("vpp_workers") for r in samples)):
+            workers = worker_load(samples, controls, confirmed)
+            if workers:
+                duration, helper, owner = workers
+                print(f"Под нагрузкой за {duration:.2f} с CPU помощника {helper:.2f}%, владельца {owner:.2f}%.")
+            if "GFW dispatch " in text and trials[0][0].endswith(":30") and (not workers or workers[0] < 25):
+                raise ValueError("недостаточно измерений обоих потоков VPP под нагрузкой")
     for side, seen in state:
         port = samples[-1]["credits"][side]
         if port["blocked"] != 1 or port["rx"] != int(seen)+1:
@@ -896,9 +962,11 @@ def runtime_profile(text, queries, replies):
     mode = re.findall(r"^GFW TX owner=(\d+) sender=(\d+) ports=(wan|both)$", text, re.M)
     placement = {}
     if "GFW pair owner=" in text:
-        if mode or "GFW pair owner=2 helper=1 shards=2" not in text.splitlines():
+        if "GFW pair owner=2 helper=1 shards=2" not in text.splitlines():
             raise ValueError("неоднозначное распределение работы VPP")
-        # A helper can inspect packet bytes but never owns graph nodes.
+        dispatch_evidence(text)
+        # Inspection alone does not move graph nodes. A confirmed output
+        # handoff below may move only the resume and TX nodes.
         placement = dict.fromkeys(required, "2")
     if mode:
         if len(mode) != 1 or mode[0][0] == mode[0][1]:
@@ -907,6 +975,9 @@ def runtime_profile(text, queries, replies):
         required["gfw-tx-handoff"] = required["gfw-tx-resume"] = queries if ports == "wan" else queries+replies
         placement = dict.fromkeys(required, owner)
         placement["gfw-tx-resume"] = placement["host-wanp-tx"] = sender
+        if "GFW ring-input " in text:
+            required["gfw-tx-ring"] = required["gfw-tx-resume"]
+            placement["gfw-tx-ring"] = sender
         if ports == "both":
             placement["host-lanp-tx"] = sender
     samples = {node: {} for node in required}
@@ -1016,7 +1087,7 @@ def stall_evidence(text, tags, total):
 def report(text, hour=False, measurements=False, require_windows=False, source=None, reference=None,
            profile=False, l7_compare=False, l7_hosts=False, l7_apps=None, l7_cache=False, l7_defaults=False, uri=False,
            feed_local=None, feed_sha=None, acl_extra=0, wal_allocation=False, decisions=False, ports=None,
-           wal_stall=False, source_native=False):
+           wal_stall=False, source_native=False, dispatch=None, tx_ring=False):
     errors = []
 
     def check(ok, detail):
@@ -1141,8 +1212,17 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
               "нет подтверждения проверки URI в VPP")
         remote = native and ("Placement external=" in text or "relay_tx=" in text)
         paired_relay = remote and "GFW pair owner=2 helper=1 shards=2" in text.splitlines()
-        if paired_relay and ("GFW TX owner=" in text or "paired inspection verified " not in text):
+        combined = dispatch_evidence(text, dispatch, tx_ring)
+        if combined and not (paired_relay and uri and ports is not None and "direct decisions " in text):
+            raise ValueError("для совместной проверки и TX нужны порты, решения и внешний стенд с URI")
+        if paired_relay and "paired inspection verified " not in text:
             raise ValueError("не подтверждена совместная обработка VPP с внешним источником")
+        if combined:
+            frames, peak, elapsed, longest = map(int, single(
+                rf"^GFW dispatch ports={combined} frames=(\d+) peak=(\d+) enqueue_ns=(\d+) longest_ns=(\d+)$", text))
+            channel = "кольцо индексов" if "GFW buffer-ring " in text else "очередь VPP"
+            print(f"Вывод {combined}, {channel}. Векторов {frames}, пик {peak} буферов, "
+                  f"постановка в очередь {elapsed/1e6:.3f} мс, максимум {longest/1e6:.3f} мс.")
         if decisions or "GFW L7 switch " in text or "direct decisions " in text:
             old, new = decision_evidence(text, n)
             check(native, "для проверки решений требуется GFW в VPP")
@@ -1218,7 +1298,8 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
             acl_evidence(text, acl_extra, True, tls, profiles)
             host = '"http":' in text or 'GFW Host ' in text or bool(re.search(r"host_profile=[1-9]", text))
             pair = any(k in text for k in ("GFW pair ", "GFW shard ", "paired inspection "))
-            check(not pair or (native and host and (not remote or paired_relay) and "GFW TX owner=" not in text),
+            check(not pair or (native and host and (not remote or paired_relay)
+                               and ("GFW TX owner=" not in text or combined)),
                   "неподдерживаемая схема совместной обработки")
             check(not host or tls, "для HTTP Host нужен индекс TLS")
             check(not tls or captured, "нет парной проверки TLS и HTTP")
@@ -1349,7 +1430,7 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
             if not (native and remote and decisions and ports is not None):
                 raise ValueError("для задержки WAL требуются внешние порты и сверка решений")
             stall_evidence(text, tags, n)
-        if profile:
+        if profile or combined:
             check(native, "для профиля требуется собственный движок")
             runtime_profile(text, totals["q"][0], totals["r"][0])
         if measurements:
@@ -1398,6 +1479,8 @@ if __name__ == "__main__":
     sources.add_argument("--external-logs", type=Path, nargs=3, metavar=("SENDER", "RELAY", "EXIT"),
                          help="исходные протоколы одной ступени и коды завершения процессов")
     sources.add_argument("--source", type=Path, help="протокол внешней ВМ с метками тех же прогонов")
+    parser.add_argument("--dispatch", choices=("wan", "both"), help="проверить вывод через поток совместной проверки")
+    parser.add_argument("--tx-ring", action="store_true", help="требовать подтверждения обоих счётчиков кольца TX")
     parser.add_argument("--source-native", action="store_true", help="требовать подтверждения sendmmsg и recvmmsg")
     parser.add_argument("--external-ports", type=Path, nargs=3, metavar=("ETH1", "ETH2", "EXIT"),
                         help="потребовать независимую сверку меток на обоих портах LAN")
@@ -1420,6 +1503,7 @@ if __name__ == "__main__":
                         args.l7_hosts, args.l7_apps, args.l7_cache, args.l7_defaults, args.uri,
                         args.feed_local.read_text() if args.feed_local else None,
                         hashlib.sha256(args.feed_zip.read_bytes()).hexdigest() if args.feed_zip else None,
-                        args.acl_extra, args.wal_allocation, args.decisions, ports, args.wal_stall, args.source_native))
+                        args.acl_extra, args.wal_allocation, args.decisions, ports, args.wal_stall, args.source_native,
+                        args.dispatch, args.tx_ring))
     except (OSError, ValueError, KeyError) as exc:
         sys.exit(str(exc))

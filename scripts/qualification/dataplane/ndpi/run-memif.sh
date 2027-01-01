@@ -74,6 +74,8 @@ if [[ -n $feed ]];then
 fi
 [[ $uri_index == 0 || ( $uri_index == 1 && $host_index == 8 ) ]]
 pair=${GFW_LAB_PAIR:-0}
+tx_ring=${GFW_LAB_TX_RING:-0}
+[[ $tx_ring == 0 || ( $tx_ring == 1 && $pair == 1 && $tx_worker != off ) ]]
 compare=${GFW_LAB_L7_COMPARE:-0}
 profiles=${GFW_LAB_L7_HOSTS:-0}
 apps=${GFW_LAB_L7_APPS:-}
@@ -85,7 +87,9 @@ defaults=${GFW_LAB_L7_DEFAULTS:-0}
 [[ $profiles == 0 || ( $profiles == 1 && $compare == 1 && $host_index == 8 ) ]]
 [[ $compare == 0 || ( $compare == 1 && $native == 1 && $pair == 1 && $columns == 1 &&
     ( $lcp == 1 || ${#stages[@]} == 1 ) ) ]]
-[[ $pair == 0 || ( $pair =~ ^(1|control)$ && $tx_worker == off &&
+[[ $pair == 0 || ( $pair =~ ^(1|control)$ &&
+    ( $tx_worker == off || ( $pair == 1 && $compare == 1 && $host_index == 8 &&
+      $uri_index == 1 && $spread == storage && ${GFW_LAB_REMOTE:-0} == 1 ) ) &&
     $host_index =~ ^[78]$ && ( ( ${GFW_LAB_SHARE:-0} == local && ${GFW_LAB_REMOTE:-0} == 0 ) ||
     ( ${GFW_LAB_SHARE:-0} == 1 && ${GFW_LAB_REMOTE:-0} == 1 && $compare == 1 && $grouping == 0 ) ) ) ]]
 [[ $host_index == 0 || ( $host_index =~ ^[78]$ && $tls == 1 ) ]]
@@ -218,7 +222,7 @@ timeout "$timeout_seconds" podman run --rm --pull=never "${lab_name[@]}" --cidfi
  -e GFW_TEST_NATIVE_PORT=9000 -e GFW_LAB_QUEUE_MODE="${GFW_LAB_QUEUE_MODE:-economy}" -e GFW_RATE_FLOWS=64 \
  -e GFW_LAB_SHARE="${GFW_LAB_SHARE:-0}" -e GFW_LAB_UDP_GSO="$gso" -e GFW_LAB_RELAY_SPREAD="$elastic" \
  -e GFW_IPS_QUEUES=2 -e GFW_LAB_INDEX="$index" -e GFW_LAB_TLS="$tls" -e GFW_RATE_MAPS=1 "${engine_args[@]}" \
- -e GFW_LAB_XSK_QUEUES="$xsk" -e GFW_LAB_TX_WORKER="$tx_worker" -e GFW_LAB_WAL_SPREAD="$spread" -e GFW_LAB_NATIVE_WAL="$columns" -e GFW_LAB_GROUP_WAL="$grouping" -e GFW_LAB_PACK_WAL="$pack" \
+ -e GFW_LAB_XSK_QUEUES="$xsk" -e GFW_LAB_TX_WORKER="$tx_worker" -e GFW_LAB_TX_RING="$tx_ring" -e GFW_LAB_WAL_SPREAD="$spread" -e GFW_LAB_NATIVE_WAL="$columns" -e GFW_LAB_GROUP_WAL="$grouping" -e GFW_LAB_PACK_WAL="$pack" \
  -e GFW_LAB_BURST="${GFW_LAB_BURST:-0}" -e GFW_LAB_TX_CPU="${GFW_LAB_TX_CPU:-2}" \
  -e GFW_LAB_IDENTITY="${GFW_LAB_IDENTITY:-0}" -e GFW_LAB_REMOTE="${GFW_LAB_REMOTE:-0}" -e GFW_LAB_SHADOW="${GFW_LAB_SHADOW:-0}" \
  -e GFW_LAB_ACL_EXTRA="$acl_extra" -e RATES="$rates" -v "$stage:/lab:ro" --entrypoint /bin/bash \

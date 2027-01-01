@@ -7,6 +7,50 @@
 
 static gfw_pair_slot slot;
 static unsigned stop;
+static uint32_t ids[512];
+static gfw_tx_ring ring={.ids=ids,.size=512};
+
+static void *consumer(void *arg)
+{
+  uint32_t count=*(uint32_t *)arg;
+  for (uint32_t at=0;at<count;) {
+    uint32_t part[121];
+    uint32_t n=gfw_tx_pop(&ring,part,121);
+    if (!n) sched_yield();
+    assert(n<=121 && at+n<=count);
+    for (unsigned j=0;j<n;j++,at++) assert(part[j]==(at^0xfdeac890u));
+  }
+  return NULL;
+}
+
+static void check_ring(void)
+{
+  uint32_t in[512],out[512];
+  for (unsigned i=0;i<512;i++) in[i]=i;
+  ring.head=ring.tail=UINT64_MAX-237;
+  assert(!gfw_tx_pop(&ring,out,512));
+  assert(!gfw_tx_push(&ring,in,513));
+  assert(gfw_tx_push(&ring,in,256));
+  assert(gfw_tx_push(&ring,in+256,256));
+  assert(!gfw_tx_push(&ring,in,1));
+  assert(gfw_tx_pop(&ring,out,3)==3);
+  assert(!gfw_tx_push(&ring,in,4));
+  assert(gfw_tx_pop(&ring,out+3,509)==509);
+  assert(!memcmp(in,out,sizeof in));
+  assert(ring.head==ring.tail);
+  pthread_t reader;
+  uint32_t count=2000003;
+  assert(!pthread_create(&reader,NULL,consumer,&count));
+  for (uint32_t at=0;at<count;) {
+    unsigned n=1+(at*37u)%256;
+    if (n>count-at) n=count-at;
+    for (unsigned i=0;i<n;i++) in[i]=(at+i)^0xfdeac890u;
+    while (!gfw_tx_push(&ring,in,n)) sched_yield();
+    at+=n;
+  }
+  assert(!pthread_join(reader,NULL));
+  assert(ring.head==ring.tail && !gfw_tx_pop(&ring,out,512));
+}
 
 typedef struct {
   uint64_t serial;
@@ -103,5 +147,6 @@ int main(void)
 {
   check_shards();
   check_mailbox();
+  check_ring();
   return 0;
 }

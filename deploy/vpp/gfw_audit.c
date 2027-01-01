@@ -1068,6 +1068,8 @@ typedef struct {
 } gfw_pair_batch;
 
 static gfw_pair_slot pair_slot __attribute__((aligned(64)));
+static gfw_tx_ring tx_ring;
+enum { GFW_RING_TX_SPINS=128, GFW_RING_RX_SPINS=256 };
 static __thread int pair_active;
 static struct __attribute__((aligned(64))) {
   u64 calls, claimed, reclaimed, helper_rows, owner_rows, local_rows, join_ns;
@@ -1089,10 +1091,11 @@ static void
 gfw_pair_poll(vlib_main_t *vm,u64 now)
 {
   gfw_pair_batch *work=gfw_pair_claim(&pair_slot);
-  if (!work) return;
-  gfw_pair_run(work,1);
-  pair_active=1;
-  gfw_pair_finish(&pair_slot);
+  if (work) {
+    gfw_pair_run(work,1);
+    pair_active=1;
+    gfw_pair_finish(&pair_slot);
+  }
 }
 
 static inline void
@@ -1453,7 +1456,13 @@ VNET_FEATURE_INIT (gfw_audit_feature, static) = {
 // The optional one-way TX queue transfers VPP buffer indices after the
 // output checks. No packet data or audit slots are copied between workers.
 static u32 native_tx_queue = ~0;
-static u64 native_tx_submit, native_tx_resume, native_tx_error;
+static u64 native_tx_submit, native_tx_error;
+static u64 native_tx_resume __attribute__((aligned(64)));
+// Written only by the owner. Peak includes the frame being offered and
+// frames still being resumed. Downstream device completion is independent.
+static struct __attribute__((aligned(64))) {
+  u64 frames, peak, enqueue_ns, longest_ns;
+} dispatch;
 static int native_tx_both;
 
 static inline void
@@ -1474,13 +1483,36 @@ VLIB_NODE_FN (gfw_tx_handoff_node) (vlib_main_t *vm,vlib_node_runtime_t *node,vl
     native_tx_continue(vm,node,frame);
     return n;
   }
-  u16 worker[VLIB_FRAME_SIZE];
-  for (u32 i=0;i<n;i++) worker[i]=1;
+  u64 started=0;
+  if (native_second) {
+    // The pair is joined before publishing each vector. The helper never
+    // waits for the owner and cannot enqueue back to it, even at a barrier.
+    u64 depth=GFW_READ(native_tx_submit)+n-GFW_READ(native_tx_resume);
+    if (depth>dispatch.peak) dispatch.peak=depth;
+    dispatch.frames++;
+    started=gw_time_ns();
+  }
   // Only worker 2 can send and worker 1 has no input queues. Never form
   // a cycle or request drop-on-congestion from the frame queue.
-  u32 sent=vlib_buffer_enqueue_to_thread(vm,node,native_tx_queue,
-                                         vlib_frame_vector_args(frame),worker,n,0);
+  u32 sent;
+  if (tx_ring.ids) {
+    sent=gfw_tx_push(&tx_ring,vlib_frame_vector_args(frame),n)?n:0;
+    // Not possible with unique unicast indices and the fixed lab pool.
+    // Never overwrite unread indices. Invalidate the trial and retain
+    // ownership of the current frame if the pool invariant is broken.
+    if (!sent) native_tx_continue(vm,node,frame);
+  } else {
+    u16 worker[VLIB_FRAME_SIZE];
+    for (u32 i=0;i<n;i++) worker[i]=1;
+    sent=vlib_buffer_enqueue_to_thread(vm,node,native_tx_queue,
+                                      vlib_frame_vector_args(frame),worker,n,0);
+  }
   __atomic_fetch_add(&native_tx_submit,n,__ATOMIC_RELAXED);
+  if (native_second) {
+    u64 took=gw_time_ns()-started;
+    dispatch.enqueue_ns+=took;
+    if (took>dispatch.longest_ns) dispatch.longest_ns=took;
+  }
   if (sent!=n) __atomic_fetch_add(&native_tx_error,1,__ATOMIC_RELAXED);
   return n;
 }
@@ -1493,11 +1525,32 @@ VLIB_NODE_FN (gfw_tx_resume_node) (vlib_main_t *vm,vlib_node_runtime_t *node,vli
   if (vm->thread_index!=1) __atomic_fetch_add(&native_tx_error,1,__ATOMIC_RELAXED);
   native_tx_continue(vm,node,frame);
   __atomic_fetch_add(&native_tx_resume,n,__ATOMIC_RELAXED);
+  if (native_second) pair_active=1;
   return n;
 }
 VLIB_REGISTER_NODE (gfw_tx_resume_node) = {
   .name="gfw-tx-resume", .vector_size=sizeof(u32), .type=VLIB_NODE_TYPE_INTERNAL,
   .sibling_of="gfw-tx-handoff",
+};
+
+// A worker with no active input node may park between callback polls.
+// Register the ring as a real input, on the sender only. The resume node
+// continues the same feature arc and never re-runs policy or NAT.
+VLIB_NODE_FN (gfw_tx_ring_node) (vlib_main_t *vm,vlib_node_runtime_t *node,vlib_frame_t *unused)
+{
+  if (GFW_READ(tx_ring.head)==GFW_READ(tx_ring.tail)) return 0;
+  // One frame per poll bounds the time before the next inspection job.
+  u32 index=gfw_tx_resume_node.index;
+  vlib_frame_t *frame=vlib_get_frame_to_node(vm,index);
+  u32 n=gfw_tx_pop(&tx_ring,vlib_frame_vector_args(frame),VLIB_FRAME_SIZE);
+  frame->n_vectors=n;
+  vlib_put_frame_to_node(vm,index,frame);
+  pair_active=1;
+  return n;
+}
+VLIB_REGISTER_NODE (gfw_tx_ring_node) = {
+  .name="gfw-tx-ring", .vector_size=sizeof(u32), .type=VLIB_NODE_TYPE_INPUT,
+  .state=VLIB_NODE_STATE_DISABLED,
 };
 VNET_FEATURE_INIT (gfw_tx_handoff_feature, static) = {
   .arc_name="interface-output", .node_name="gfw-tx-handoff",
@@ -1536,6 +1589,14 @@ show_native_tx (vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
   vlib_cli_output(vm,"GFW TX ports=%s submitted=%llu resumed=%llu errors=%llu",
     native_tx_both?"both":"wan",(unsigned long long)GFW_READ(native_tx_submit),
     (unsigned long long)GFW_READ(native_tx_resume),(unsigned long long)GFW_READ(native_tx_error));
+  if (native_second)
+    vlib_cli_output(vm,"GFW dispatch ports=%s frames=%llu peak=%llu enqueue_ns=%llu longest_ns=%llu",
+      native_tx_both?"both":"wan",(unsigned long long)dispatch.frames,
+      (unsigned long long)dispatch.peak,(unsigned long long)dispatch.enqueue_ns,
+      (unsigned long long)dispatch.longest_ns);
+  if (tx_ring.ids)
+    vlib_cli_output(vm,"GFW buffer-ring capacity=%u published=%llu consumed=%llu",
+      tx_ring.size,(unsigned long long)GFW_READ(tx_ring.head),(unsigned long long)GFW_READ(tx_ring.tail));
   return 0;
 }
 VLIB_CLI_COMMAND (gfw_native_tx_show,static) = {
@@ -1545,8 +1606,13 @@ VLIB_CLI_COMMAND (gfw_native_tx_show,static) = {
 static clib_error_t *
 pair_enable(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
 {
+  int ring=unformat(input,"with-ring");
+  int tx=ring || unformat(input,"with-tx");
   if (unformat_check_input(input)!=UNFORMAT_END_OF_INPUT || native_second ||
-      native_tx_queue!=~0u || !async_enabled || !gw.lane || gw.lane->worker!=2 ||
+      (native_tx_queue!=~0u)!=!!tx || !async_enabled || !gw.lane || gw.lane->worker!=2 ||
+      (tx && (native_tx_submit || native_tx_resume || native_tx_error ||
+              vnet_feature_is_enabled("interface-output","gfw-tx-handoff",wan)!=1 ||
+              vnet_feature_is_enabled("interface-output","gfw-tx-handoff",lan)!=native_tx_both)) ||
       !native_dns.rules || !native_primary.sni || !native_host.rules ||
       vlib_num_workers()!=2 || GFW_READ(gw.lane->head) || GFW_READ(gw.lane->lost))
     return clib_error_return(0,"requires an idle two-worker native WAL with DNS, TLS and Host indexes");
@@ -1557,8 +1623,28 @@ pair_enable(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
     free(ctx);
     return clib_error_return(0,"cannot allocate worker streams");
   }
+  if (ring) {
+    u64 total=0;
+    vlib_buffer_pool_t *pool;
+    vec_foreach(pool,vm->buffer_main->buffer_pools) total+=pool->n_buffers;
+    if (total && total<=(1u<<20)) {
+      u32 size=VLIB_FRAME_SIZE;
+      while (size<total) size*=2;
+      tx_ring.size=size;
+      tx_ring.ids=calloc(size,sizeof(*tx_ring.ids));
+    }
+    if (!tx_ring.ids) {
+      free(ctx->sni);free(ctx);
+      return clib_error_return(0,"cannot cover the VPP buffer pool with the TX ring");
+    }
+  }
   native_second=ctx;
   vlib_main_t *w=vlib_get_main_by_index(1);
+  if (ring) {
+    vlib_node_set_state(w,gfw_tx_ring_node.index,VLIB_NODE_STATE_POLLING);
+    vlib_cli_output(vm,"GFW ring-input worker=1 polling");
+    vlib_cli_output(vm,"GFW ring-idle rx=%u tx=%u",GFW_RING_RX_SPINS,GFW_RING_TX_SPINS);
+  }
   clib_callback_enable_disable(w->worker_thread_main_loop_callbacks,
     w->worker_thread_main_loop_callback_tmp,w->worker_thread_main_loop_callback_lock,
     gfw_pair_poll,1);
@@ -1566,7 +1652,7 @@ pair_enable(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
   return 0;
 }
 VLIB_CLI_COMMAND (gfw_pair_enable,static) = {
-  .path="gfw pair", .short_help="gfw pair", .function=pair_enable,
+  .path="gfw pair", .short_help="gfw pair [with-tx|with-ring]", .function=pair_enable,
 };
 
 static clib_error_t *
@@ -1643,7 +1729,8 @@ packet_idle_loop (vlib_main_t *vm, u64 now)
   static __thread u64 previous;
   static __thread u32 previous_input, empty;
 #ifdef GFW_VPP_WAL
-  if (pair_active) {
+  if (pair_active || (vm->thread_index==1 && tx_ring.ids &&
+                      GFW_READ(tx_ring.head)!=GFW_READ(tx_ring.tail))) {
     pair_active=0;
     empty=0;
     return;
@@ -1661,9 +1748,10 @@ packet_idle_loop (vlib_main_t *vm, u64 now)
     }
   u32 spins=4096;
 #ifdef GFW_VPP_WAL
-  // This helper owns no RX or TX queues. An unclaimed batch is always
-  // processed by the owner, so prolonged idle polling here wastes CPU.
-  if (native_second && vm->thread_index==1) spins=256;
+  // The ring is independently polled. Yield sooner in gaps between
+  // vectors, but never when indices are pending on the sending side.
+  if (tx_ring.ids) spins=vm->thread_index==1?GFW_RING_TX_SPINS:GFW_RING_RX_SPINS;
+  else if (native_second && native_tx_queue==~0u && vm->thread_index==1) spins=256;
 #endif
   if (empty < spins)
     {

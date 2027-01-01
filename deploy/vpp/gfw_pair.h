@@ -2,6 +2,45 @@
 #define GFW_PAIR_H
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
+
+// One unicast TX producer, one VPP consumer. The storage covers the
+// complete buffer pool. Only buffer indices cross the CPU boundary.
+typedef struct {
+  uint32_t *ids;
+  uint32_t size;
+  uint64_t head __attribute__((aligned(64)));
+  uint64_t tail __attribute__((aligned(64)));
+} gfw_tx_ring;
+
+static inline int
+gfw_tx_push(gfw_tx_ring *q, const uint32_t *ids, uint32_t n)
+{
+  uint64_t h=__atomic_load_n(&q->head,__ATOMIC_RELAXED);
+  uint64_t t=__atomic_load_n(&q->tail,__ATOMIC_ACQUIRE);
+  if (!n || n>q->size || h-t>q->size-n) return 0;
+  uint32_t pos=h&(q->size-1), first=q->size-pos;
+  if (first>n) first=n;
+  memcpy(q->ids+pos,ids,first*sizeof(*ids));
+  if (n>first) memcpy(q->ids,ids+first,(n-first)*sizeof(*ids));
+  __atomic_store_n(&q->head,h+n,__ATOMIC_RELEASE);
+  return 1;
+}
+
+static inline uint32_t
+gfw_tx_pop(gfw_tx_ring *q, uint32_t *ids, uint32_t limit)
+{
+  uint64_t t=__atomic_load_n(&q->tail,__ATOMIC_RELAXED);
+  uint64_t ready=__atomic_load_n(&q->head,__ATOMIC_ACQUIRE)-t;
+  if (!ready || !limit) return 0;
+  uint32_t n=ready>limit?limit:(uint32_t)ready;
+  uint32_t pos=t&(q->size-1), first=q->size-pos;
+  if (first>n) first=n;
+  memcpy(ids,q->ids+pos,first*sizeof(*ids));
+  if (n>first) memcpy(ids+first,q->ids,(n-first)*sizeof(*ids));
+  __atomic_store_n(&q->tail,t+n,__ATOMIC_RELEASE);
+  return n;
+}
 
 // Select by the low bit of the canonical state bucket. FNV's offset
 // basis and multiplier are both odd, so this bit is XOR, independent of
