@@ -21,6 +21,20 @@ trap 'kill "$vpid" 2>/dev/null || true; tail -10 vpp.log' EXIT
 for i in {1..100}; do test ! -S cli.sock || break; kill -0 "$vpid"; sleep .05; done
 ctl() { timeout 85 vppctl -s /run/gfw-fast/cli.sock "$@" | tr -d '\r'; }
 ctl show version
+# The file reader runs on the main thread, with no input ports. Keep the
+# idle pollers on one CPU in both variants for a fair comparison on 8 vCPU.
+workers=0
+for t in /proc/"$vpid"/task/*; do
+  case $(<"$t/comm") in
+    vpp_wk_0|vpp_wk_1)
+      taskset -pc 2 "${t##*/}" >/dev/null
+      grep -Eq '^Cpus_allowed_list:[[:space:]]+2$' "$t/status"
+      workers=$((workers+1))
+      ;;
+  esac
+done
+echo "GFW file pollers=$workers cpu=2"
+[[ $workers == 2 ]]
 ctl create loopback interface
 ctl create loopback interface
 ctl gfw audit loop0 loop1
@@ -38,12 +52,28 @@ if [[ ${GFW_LAB_WAL_DISK:-0} == 1 ]]; then
   awk '$5=="/var/lib/gfw-vpp-wal" && / - ext4 / {ok=1} END{exit !ok}' /proc/self/mountinfo
   (( $(stat -f -c %a "$wal") * $(stat -f -c %S "$wal") >= 7*1024*1024*1024 ))
   touch volume-wal
+  echo 'GFW WAL mount=ext4'
 else
   mkdir -m 700 "$wal"
 fi
 touch native-format pack-wal bounded-wal measure-wal
+if [[ ${GFW_LAB_WAL_PAIR:-0} == 1 ]]; then touch pair-wal; fi
 printf '%032d' 238 >wal-run
 ctl gfw wal-async backlog 524288 | grep '^GFW WAL async'
+if [[ ${GFW_LAB_DB_SPREAD:-0} == 1 ]]; then
+  senders=0
+  for t in /proc/"$vpid"/task/*; do
+    case $(<"$t/comm") in
+      gfw-insert-0|gfw-insert-1)
+        taskset -pc 4,5,7 "${t##*/}" >/dev/null
+        grep -Eq '^Cpus_allowed_list:[[:space:]]+4-5,7$' "$t/status"
+        senders=$((senders+1))
+        ;;
+    esac
+  done
+  [[ $senders == 2 ]]
+  echo "GFW file senders=$senders cpus=4,5,7"
+fi
 ctl gfw test-flow-replay "$GFW_FILE_MBPS" | tee replay.log
 grep -q '^GFW replay rows=' replay.log
 ctl show gfw native-index | tee after.log
@@ -51,5 +81,6 @@ grep -q 'tcp_errors=0 ' after.log
 grep -q 'GFW Flowbits .* alerts=[1-9][0-9]* deferred=0 incomplete=0' after.log
 ctl show gfw wal stats
 ctl show gfw wal timing
+ctl show gfw wal timeline
 find /var/lib/gfw-vpp-wal -mindepth 1 | grep . && exit 1
 echo "GFW VPP smoke verified"

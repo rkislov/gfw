@@ -4,6 +4,14 @@
 #error "requires the isolated GFW native test build"
 #endif
 #include "gfw_audit.c"
+#include <sys/resource.h>
+
+static u64
+usage_us(const struct rusage *r)
+{
+  return ((u64)r->ru_utime.tv_sec+r->ru_stime.tv_sec)*1000000+
+         r->ru_utime.tv_usec+r->ru_stime.tv_usec;
+}
 
 static clib_error_t *
 flow_replay(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
@@ -21,6 +29,8 @@ flow_replay(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
   u64 count=0,peak=0,denied=0,lan_rows=0,bits=0;
   if (fread(hdr,1,24,fp)!=24 || hdr[0]!=0xa1b2c3d4 || hdr[5]!=1) goto failed;
   gfw_async_lane *q=gw.lane;
+  struct rusage before,after;
+  if (getrusage(RUSAGE_SELF,&before)) goto failed;
   u64 start=gw_time_ns();
   struct timespec rt;
   if (clock_gettime(CLOCK_REALTIME,&rt)) goto failed;
@@ -73,7 +83,10 @@ flow_replay(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
   u64 end=gw_time_ns();
   if (!count || GFW_READ(q->acked)!=count || GFW_READ(q->tail)!=count ||
       gw.inserted!=count || gw.disk_errors || gw.retries || q->lost) goto failed;
+  if (getrusage(RUSAGE_SELF,&after)) goto failed;
   fclose(fp);
+  vlib_cli_output(vm,"GFW file cpu_us=%llu maxrss_kib=%llu",
+    (unsigned long long)(usage_us(&after)-usage_us(&before)),(unsigned long long)after.ru_maxrss);
   vlib_cli_output(vm,"GFW replay rows=%llu lan=%llu deny=%llu peak=%llu inserted=%llu acked=%llu blocks=%llu target_mbps=%u wire_bits=%llu processing_us=%llu drain_us=%llu",
     count,lan_rows,denied,peak,gw.inserted,q->acked,gw.written,mbps,bits,(loaded-start)/1000,(end-loaded)/1000);
   return 0;

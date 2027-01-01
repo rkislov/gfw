@@ -33,7 +33,8 @@ _Static_assert(GW_VOLUME_FILES*(4096ull+1024ull+GW_MAX_ROWS*GW_ROW_LIMIT) < (7ul
 
 // One worker owns NAT and both receive queues in this dedicated topology.
 // Its packet graph publishes to the normal bounded RAM lane. Only the disk
-// thread reads those records; only the HTTP thread reads frozen segments.
+// thread and its optional encoder read those records. Only the disk thread
+// publishes segments, in order. Uploaders only read published segments.
 typedef struct {
   u32 magic, count, bytes, flags;
   u64 first, low_ms, high_ms;
@@ -150,7 +151,7 @@ typedef struct {
   unsigned native_format,grouping,pack;
   u64 packed,stored_bytes,allocated_bytes,grows,sync_retries;
   unsigned fence_error;
-  u8 *scratch; // private to the single WAL encoder, never sent or persisted by reference
+  u8 *scratch; // private to the primary encoder, never shared with the helper
   unsigned packed_hint; // bytes per row, owned by that same encoder
   u64 extended_groups,group_wait_ns;
   char run[33];
@@ -161,7 +162,8 @@ typedef struct {
   u64 freeze_ns, insert_ns, verify_ns, encode_ns, sync_ns, row_bytes;
   u64 prefault_ns, prefault_bytes, prefault_fallback;
   size_t huge_bytes;
-  unsigned volume;
+  unsigned volume,paired,retry_solo;
+  u64 pairs,pair_rows,pair_wait_ns,pair_cpu_ns,disk_cpu_ns;
   unsigned order[GW_VOLUME_FILES], peak_slot;
   u64 reuse_after[GW_VOLUME_FILES];
   char names[GW_VOLUME_FILES][64];
@@ -615,12 +617,19 @@ gw_packed_hint(size_t stored, unsigned count)
 
 // A WAL file contains one immutable flight. The hash includes the metadata
 // (with digest zeroed) and all the encoded bytes. Only linkat publishes it.
+typedef struct {
+  int fd;
+  size_t encoded,stored,allocated;
+  unsigned grew,compressed,hint;
+} gw_file;
+
 static int
-gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *name)
+gw_prepare(gw_file *file,const u8 *rows,const u64 *times,unsigned count,u64 first,
+           unsigned hint,u8 *scratch,gw_trace *trace)
 {
+  file->fd=-1;
   if (GFW_READ(gw.fence_error)) return 0;
   if (!count || count>GW_MAX_ROWS || !first || first>UINT64_MAX-count) return 0;
-  snprintf(name,64,"%.32s-%020llu.wal",gw.run,(unsigned long long)first);
   // Reserve virtual address space for the worst case, disk space for
   // the typical row. Grow the allocation before referencing any page
   // beyond it. This keeps ENOSPC on the I/O thread instead of a SIGBUS.
@@ -629,7 +638,7 @@ gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *na
   size_t prefault=GW_DATA+overhead+clib_min(count*GW_ROW_LIMIT,count*288u+GW_ROW_LIMIT);
   int pack=gw.pack && gw.native_format && count>=128;
   size_t minimum=GW_DATA+overhead+count*24u;
-  if (pack) prefault=gw.packed_hint ? GW_DATA+overhead+count*gw.packed_hint : minimum;
+  if (pack) prefault=hint ? GW_DATA+overhead+count*hint : minimum;
   size_t allocated=gw.native_format && !pack ? len : prefault;
   // An incomplete file never appears in the replay directory.
   int f=openat(gw.dir,".",O_RDWR|O_TMPFILE|O_CLOEXEC,0600);
@@ -674,7 +683,6 @@ gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *na
   h->low_ms=h->high_ms=times[0];
   clib_memcpy(h->run,gw.run,33);
   u8 *p=base+GW_DATA;
-  gw_trace *trace=gw.clock ? gw_trace_at(GFW_READ(gw.written)):NULL;
   u64 encoding=gw_time_ns();
   if (trace) trace->encode=encoding;
   for (unsigned i=0;i<count;i++) {
@@ -698,12 +706,12 @@ gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *na
       // Encode once into anonymous RAM. Only the compact representation
       // dirties pages of the persistent file. Never compress in place.
       size_t bound=len-GW_DATA;
-      u8 *plain=gw.scratch;
+      u8 *plain=scratch;
       if (!plain) plain=mmap(NULL,bound,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
       if (plain==MAP_FAILED) goto unmap;
       u8 *end=gw_native_write(plain,rows,times,count,first,gw.run);
       if (!end || end<=plain || (size_t)(end-plain)>bound) {
-        if (!gw.scratch) munmap(plain,bound);
+        if (!scratch) munmap(plain,bound);
         goto unmap;
       }
       encoded=end-plain;
@@ -714,7 +722,7 @@ gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *na
       if ((size<=0 || (size_t)size>cap) && allocated<GW_DATA+encoded) {
         size_t extra=GW_DATA+encoded-allocated;
         if (posix_fallocate(f,allocated,extra)) {
-          if (!gw.scratch) munmap(plain,bound);
+          if (!scratch) munmap(plain,bound);
           goto unmap;
         }
         allocated+=extra;
@@ -732,7 +740,7 @@ gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *na
         clib_memcpy(p,plain,encoded);
         p+=encoded;
       }
-      if (!gw.scratch) munmap(plain,bound);
+      if (!scratch) munmap(plain,bound);
     } else {
       p=gw_native_write(p,rows,times,count,first,gw.run);
       if (!p || (size_t)(p-base)>allocated) goto unmap;
@@ -758,21 +766,41 @@ gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *na
 unmap:
   munmap(base,len);
 done:
+  if (!ok) { close(f);return 0; }
+  *file=(gw_file){.fd=f,.encoded=encoded,.stored=stored,.allocated=allocated,
+                  .grew=grew,.compressed=compressed,.hint=pack?gw_packed_hint(stored,count):0};
+  return 1;
+}
+
+// A prepared file has no directory entry. Never link the second file if
+// publishing its predecessor failed, even when both data syncs succeeded.
+static int
+gw_publish(gw_file *file,char *name)
+{
+  char path[64];
+  snprintf(path,sizeof path,"/proc/self/fd/%d",file->fd);
+  int ok=!GFW_READ(gw.fence_error) &&
+         !linkat(AT_FDCWD,path,gw.dir,name,AT_SYMLINK_FOLLOW) && gw_directory_fence();
+  close(file->fd);
+  file->fd=-1;
   if (ok) {
-    char path[64];
-    snprintf(path,sizeof path,"/proc/self/fd/%d",f);
-    ok=!linkat(AT_FDCWD,path,gw.dir,name,AT_SYMLINK_FOLLOW) && gw_directory_fence();
-    if (ok) {
-      __atomic_fetch_add(&gw.row_bytes,encoded,__ATOMIC_RELAXED);
-      __atomic_fetch_add(&gw.stored_bytes,stored,__ATOMIC_RELAXED);
-      __atomic_fetch_add(&gw.allocated_bytes,allocated,__ATOMIC_RELAXED);
-      if (pack) gw.packed_hint=gw_packed_hint(stored,count);
-      if (grew) __atomic_fetch_add(&gw.grows,1,__ATOMIC_RELAXED);
-      if (compressed) __atomic_fetch_add(&gw.packed,1,__ATOMIC_RELAXED);
-    }
+    __atomic_fetch_add(&gw.row_bytes,file->encoded,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&gw.stored_bytes,file->stored,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&gw.allocated_bytes,file->allocated,__ATOMIC_RELAXED);
+    if (file->hint) gw.packed_hint=file->hint;
+    if (file->grew) __atomic_fetch_add(&gw.grows,1,__ATOMIC_RELAXED);
+    if (file->compressed) __atomic_fetch_add(&gw.packed,1,__ATOMIC_RELAXED);
   }
-  close(f);
   return ok;
+}
+
+static inline int
+gw_freeze(const u8 *rows,const u64 *times,unsigned count,u64 first,char *name)
+{
+  gw_file file;
+  snprintf(name,64,"%.32s-%020llu.wal",gw.run,(unsigned long long)first);
+  return gw_prepare(&file,rows,times,count,first,gw.packed_hint,gw.scratch,gw_trace_at(GFW_READ(gw.written))) &&
+         gw_publish(&file,name);
 }
 
 // Do not release space or advance the durable frontier on a short read,
@@ -915,6 +943,176 @@ gw_group_pause(u64 elapsed,u64 avail,unsigned target,int growing)
   return clib_min((320000000ull-elapsed)/1000000ull, avail<8192 ? 5u:10u);
 }
 
+// The optional helper owns one anonymous file and scratch buffer. Only
+// the coordinator owns the ring frontier, directory, slots and timestamps.
+typedef struct {
+  u64 idx,tail;
+  unsigned off,n,slot,hint;
+  u64 *spill;
+  gw_file file;
+} gw_job;
+
+static struct {
+  pthread_mutex_t lock;
+  pthread_cond_t cv;
+  pthread_t thread;
+  gw_job *job;
+  int stop,ready;
+} gw_helper={.lock=PTHREAD_MUTEX_INITIALIZER,.cv=PTHREAD_COND_INITIALIZER};
+
+static u64
+gw_thread_ns(void)
+{
+  struct timespec ts;
+  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID,&ts)) return 0;
+  return (u64)ts.tv_sec*1000000000+ts.tv_nsec;
+}
+
+static void
+gw_encode_job(gfw_async_lane *q,gw_job *j,u8 *scratch)
+{
+  gw_prepare(&j->file,q->data+256*j->off,gw.at+j->off,j->n,j->tail+1,
+             j->hint,scratch,gw_trace_at(j->idx));
+}
+
+static void *
+gw_second(void *arg)
+{
+  (void)arg;
+  prctl(PR_SET_NAME,"gfw-wal-pair",0L,0L,0L);
+  unsigned long mask=1ul<<3;
+  int pinned=!syscall(SYS_sched_setaffinity,0,sizeof mask,&mask);
+  void *scratch=mmap(NULL,GW_SCRATCH,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  pthread_mutex_lock(&gw_helper.lock);
+  gw_helper.ready=pinned && scratch!=MAP_FAILED ? 1 : -1;
+  pthread_cond_signal(&gw_helper.cv);
+  while (gw_helper.ready==1 && !gw_helper.stop) {
+    while (!gw_helper.job && !gw_helper.stop)
+      pthread_cond_wait(&gw_helper.cv,&gw_helper.lock);
+    if (gw_helper.stop) break;
+    gw_job *j=gw_helper.job;
+    pthread_mutex_unlock(&gw_helper.lock);
+    u64 t=gw_thread_ns();
+    gw_encode_job(gw.lane,j,scratch);
+    __atomic_fetch_add(&gw.pair_cpu_ns,gw_thread_ns()-t,__ATOMIC_RELAXED);
+    pthread_mutex_lock(&gw_helper.lock);
+    gw_helper.job=NULL;
+    pthread_cond_signal(&gw_helper.cv);
+  }
+  pthread_mutex_unlock(&gw_helper.lock);
+  if (scratch!=MAP_FAILED) munmap(scratch,GW_SCRATCH);
+  return NULL;
+}
+
+static int
+gw_pair_start(void)
+{
+  gw_helper.stop=gw_helper.ready=0;
+  gw_helper.job=NULL;
+  if (pthread_create(&gw_helper.thread,NULL,gw_second,NULL)) return 0;
+  pthread_mutex_lock(&gw_helper.lock);
+  while (!gw_helper.ready) pthread_cond_wait(&gw_helper.cv,&gw_helper.lock);
+  int ok=gw_helper.ready==1;
+  pthread_mutex_unlock(&gw_helper.lock);
+  if (!ok) pthread_join(gw_helper.thread,NULL);
+  return ok;
+}
+
+static void
+gw_pair_stop(void)
+{
+  pthread_mutex_lock(&gw_helper.lock);
+  gw_helper.stop=1;
+  pthread_cond_signal(&gw_helper.cv);
+  pthread_mutex_unlock(&gw_helper.lock);
+  pthread_join(gw_helper.thread,NULL);
+}
+
+static int
+gw_commit_job(gfw_async_lane *q,gw_job *j,u64 start)
+{
+  unsigned n=j->n,slot=j->slot,off=j->off;
+  u64 idx=j->idx;
+  if (j->file.fd<0) return 0;
+  snprintf(gw.names[slot],64,"%.32s-%020llu.wal",gw.run,(unsigned long long)(j->tail+1));
+  if (!gw_publish(&j->file,gw.names[slot])) return 0;
+  u64 durable=gw_time_ns();
+  gw.reuse_after[slot]=idx+2;
+  gw.order[idx%gw_slots()]=slot;
+  if (slot+1>GFW_READ(gw.peak_slot)) GFW_WRITE(gw.peak_slot,slot+1);
+  // Sum work intervals, including both intervals of a pair. This is
+  // intentionally not wall time, which is measured by the timeline.
+  __atomic_fetch_add(&gw.freeze_ns,durable-start,__ATOMIC_RELAXED);
+  if (gw.clock) {
+    // Copy before releasing the ring. A slow or retrying HTTP lane must
+    // not read stamps from the next generation of packets.
+    if (j->spill) gw.clock->overflow[slot-GW_FILES]=j->spill;
+    u64 *saved=j->spill ? j->spill : gw.clock->segment[slot];
+    j->spill=NULL;
+    clib_memcpy(saved,gw.clock->stamp+off,n*sizeof(*saved));
+    gw_trace *trace=gw_trace_at(idx);
+    if (trace) {
+      trace->count=n; trace->oldest=saved[0]; trace->newest=saved[n-1];
+      trace->start=start; trace->durable=durable;
+    }
+    GFW_WRITE(gw.clock->last_input,saved[n-1]);
+    GFW_WRITE(gw.clock->last_sync,durable);
+    u64 area=gw_latency_add(&gw.clock->durable,saved,n,durable);
+    if (trace) trace->ram_ns=area;
+  }
+  GFW_WRITE(q->tail,j->tail+n);
+  GFW_WRITE(q->batches,idx+1);
+  GFW_WRITE(gw.written,idx+1);
+  return 1;
+}
+
+// Do not wait for a second block. Both ranges must already be published
+// by VPP and have distinct available slots (the two parity lanes).
+static int
+gw_batch(gfw_async_lane *q,u64 idx,u64 tail,u64 avail,unsigned slot,unsigned n)
+{
+  unsigned mask=q->capacity-1;
+  gw_job a={.idx=idx,.tail=tail,.off=tail&mask,.n=n,.slot=slot,.hint=gw.packed_hint};
+  gw_job b={.idx=idx+1,.tail=tail+n,.off=(tail+n)&mask,.hint=a.hint};
+  if (gw.paired && !gw.retry_solo && avail>=n+GW_SHORT_ROWS && (b.slot=gw_available_slot(idx+1))<gw_slots())
+    b.n=clib_min(avail-n,clib_min(GW_MAX_ROWS,q->capacity-b.off));
+  if (gw.clock && slot>=GW_FILES && !(a.spill=malloc(n*sizeof(u64)))) return 0;
+  if (b.n && b.slot>=GW_FILES && !(b.spill=malloc(b.n*sizeof(u64)))) {
+    free(a.spill);
+    gw.retry_solo=1;
+    return 0;
+  }
+  u64 start=gw_time_ns(),cpu=gw_thread_ns();
+  if (b.n) {
+    pthread_mutex_lock(&gw_helper.lock);
+    gw_helper.job=&b;
+    pthread_cond_signal(&gw_helper.cv);
+    pthread_mutex_unlock(&gw_helper.lock);
+  }
+  gw_encode_job(q,&a,gw.scratch);
+  int ok=gw_commit_job(q,&a,start);
+  free(a.spill);
+  if (b.n) {
+    u64 wait=gw_time_ns();
+    pthread_mutex_lock(&gw_helper.lock);
+    while (gw_helper.job) pthread_cond_wait(&gw_helper.cv,&gw_helper.lock);
+    pthread_mutex_unlock(&gw_helper.lock);
+    __atomic_fetch_add(&gw.pair_wait_ns,gw_time_ns()-wait,__ATOMIC_RELAXED);
+    if (ok) ok=gw_commit_job(q,&b,start);
+    else if (b.file.fd>=0) close(b.file.fd);
+    free(b.spill);
+    if (ok) {
+      __atomic_fetch_add(&gw.pairs,1,__ATOMIC_RELAXED);
+      __atomic_fetch_add(&gw.pair_rows,b.n,__ATOMIC_RELAXED);
+    }
+  }
+  // Two temporary files can exhaust space even if one still fits. Give
+  // the oldest unpublished block exclusive use of that space on retry.
+  gw.retry_solo=!ok;
+  __atomic_fetch_add(&gw.disk_cpu_ns,gw_thread_ns()-cpu,__ATOMIC_RELAXED);
+  return ok;
+}
+
 static void *
 gw_disk (void *arg)
 {
@@ -975,50 +1173,12 @@ gw_disk (void *arg)
       }
     }
     unsigned n=clib_min(avail,limit);
-    u64 start=gw_time_ns();
-    // VPP can prefault calloc memory. Only allocate the extra timing
-    // buffers on spill, before publishing any file. Retry from RAM if
-    // allocation fails, leaving the durable frontier unchanged.
-    u64 *spill=NULL;
-    if (gw.clock && slot>=GW_FILES) {
-      spill=malloc(GW_MAX_ROWS*sizeof(*spill));
-      if (!spill) {
-        __atomic_fetch_add(&gw.disk_errors,1,__ATOMIC_RELAXED);
-        gw_sleep(100);
-        continue;
-      }
-    }
-    if (!gw_freeze(q->data+256*off,gw.at+off,n,tail+1,gw.names[slot])) {
-      free(spill);
+    if (!gw_batch(q,idx,tail,avail,slot,n)) {
       __atomic_fetch_add(&gw.disk_errors,1,__ATOMIC_RELAXED);
       gw_sleep(100);
-      continue;
     }
-    u64 durable=gw_time_ns();
-    gw.reuse_after[slot]=idx+2;
-    gw.order[idx%gw_slots()]=slot;
-    if (slot+1>GFW_READ(gw.peak_slot)) GFW_WRITE(gw.peak_slot,slot+1);
-    __atomic_fetch_add(&gw.freeze_ns,durable-start,__ATOMIC_RELAXED);
-    if (gw.clock) {
-      // Copy timestamps before releasing the ring. A slow or retrying HTTP
-      // lane must not read the stamps of the next generation of packets.
-      if (spill) gw.clock->overflow[slot-GW_FILES]=spill;
-      u64 *saved=spill ? spill : gw.clock->segment[slot];
-      clib_memcpy(saved,gw.clock->stamp+off,n*sizeof(*saved));
-      gw_trace *trace=gw_trace_at(idx);
-      if (trace) {
-        trace->count=n; trace->oldest=saved[0]; trace->newest=saved[n-1];
-        trace->start=start; trace->durable=durable;
-      }
-      GFW_WRITE(gw.clock->last_input,saved[n-1]);
-      GFW_WRITE(gw.clock->last_sync,durable);
-      u64 area=gw_latency_add(&gw.clock->durable,saved,n,durable);
-      if (trace) trace->ram_ns=area;
-    }
-    GFW_WRITE(q->tail,tail+n);
-    GFW_WRITE(q->batches,idx+1);
-    GFW_WRITE(gw.written,idx+1);
   }
+  if (gw.paired) gw_pair_stop();
   if (gw.scratch) { munmap(gw.scratch,GW_SCRATCH);gw.scratch=NULL; }
   return NULL;
 }
@@ -1085,6 +1245,8 @@ gw_start (unsigned workers,unsigned capacity,int huge)
   if (gw.adaptive && !gw.bounded) return 0;
   gw.volume=!access("/run/gfw-fast/volume-wal",F_OK);
   if (gw.volume && (!gw.native_format || capacity!=524288)) return 0;
+  gw.paired=!access("/run/gfw-fast/pair-wal",F_OK);
+  if (gw.paired && (!gw.bounded || !gw.pack)) return 0;
   int measure=!access("/run/gfw-fast/measure-wal",F_OK);
   if ((gw.bounded && !measure) || (measure && (!gw.native_format || gw.grouping || capacity!=524288)))
     return 0;
@@ -1128,7 +1290,9 @@ gw_start (unsigned workers,unsigned capacity,int huge)
   unsigned active=0;
   while (active<2 && !pthread_create(&gw.http[active],NULL,gw_upload,(void *)(uintptr_t)active))
     active++;
-  if (active!=2 || pthread_create(&gw.lane->sender,NULL,gw_disk,gw.lane)) {
+  int helper=active==2 && gw.paired && gw_pair_start();
+  if (active!=2 || (gw.paired && !helper) || pthread_create(&gw.lane->sender,NULL,gw_disk,gw.lane)) {
+    if (helper) gw_pair_stop();
     GFW_WRITE(gw.lane->stopping,1);
     while (active) pthread_join(gw.http[--active],NULL);
     free(gw.clock);gw.clock=NULL;

@@ -47,10 +47,12 @@ class VPPWorkers:
     """Optional Linux per-thread schedstat deltas; missing data is not zero."""
     names = ("vpp_wk_0", "vpp_wk_1")
 
-    def __init__(self, process, native=False):
+    def __init__(self, process, native=False, paired=False):
         self.process = process
         if native:
             self.names += ("gfw-wal", "gfw-insert-0", "gfw-insert-1")
+            if paired:
+                self.names += ("gfw-wal-pair",)
         self.last = {}
 
     @staticmethod
@@ -259,7 +261,7 @@ def main(pids):
         raise SystemExit("use vpp-memif.sh in the isolated lab")
     procs = {k: Process(Path("/proc") / pid / "stat")
              for k, pid in zip(names, pids)}
-    workers = VPPWorkers(procs["vpp"].path.parent, native)
+    workers = VPPWorkers(procs["vpp"].path.parent, native, os.getenv("GFW_LAB_WAL_PAIR") == "1")
     audit = Audit(Path("/tmp/audit"))
     page = Path("/run/gfw-fast/ips.credits")
     stop = Path("/tmp/gfw-load.stop")

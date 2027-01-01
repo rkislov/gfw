@@ -39,6 +39,14 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(times["gfw-insert-1"]["tid"], 256)
         self.assertEqual(self.worker.sample(2), EMPTY)
 
+    def test_optional_second_encoder(self):
+        threads = VPPWorkers(self.root, native=True, paired=True)
+        self.task(761, "gfw-wal-pair")
+        threads.sample(1)
+        self.task(761, "gfw-wal-pair", "1000100 250000200 8")
+        self.assertEqual(threads.sample(2)["gfw-wal-pair"]["wait_ms"], 250)
+        self.assertNotIn("gfw-wal-pair", VPPWorkers(self.root, native=True).names)
+
     def test_only_workers_and_interval_scaling(self):
         self.task(250, A)  # process leader
         self.task(253, "vpp_wk_2")

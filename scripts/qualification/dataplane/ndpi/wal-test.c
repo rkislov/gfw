@@ -409,6 +409,51 @@ static void latency_fixture(void) {
   puts("WAL latency bins, invalid stamps, two writers, deadlines and ring boundary verified");
 }
 
+// Simulate failure in either half of a pair spanning the ring boundary.
+// Neither failed nor speculative segments may be visible after a crash.
+static void pair_failure(const u8 *rows,u64 at) {
+  enum { N=GW_SHORT_ROWS };
+  for (int bad=0;bad<2;bad++) {
+    pid_t pid=fork();
+    assert(pid>=0);
+    if (!pid) {
+      int dir=gw.dir;
+      memset(&gw,0,sizeof gw);
+      gw.dir=dir;
+      memset(gw.run,'9',32);
+      gw.next[1]=1;
+      gw.native_format=gw.pack=gw.paired=1;
+      gw.at=calloc(2*N,sizeof(u64));
+      gw.lane=calloc(1,sizeof(gfw_async_lane)+2*N*256);
+      assert(gw.at && gw.lane && gw_pair_start());
+      gfw_async_lane *q=gw.lane;
+      q->capacity=2*N;q->tail=N;q->head=3*N;
+      for (unsigned i=0;i<2*N;i++) {
+        memcpy(q->data+i*256,rows+(i%2)*256,256);
+        gw.at[i]=at+i;
+      }
+      q->data[(bad?0:N)*256]=0;
+      assert(!gw_batch(q,0,N,2*N,0,N));
+      assert(gw.retry_solo && q->tail==N+bad*N && !q->acked && gw.written==bad);
+      char name[64];
+      for (int i=0;i<2;i++) {
+        snprintf(name,64,"%.32s-%020u.wal",gw.run,(i+1)*N+1);
+        if (bad && !i) assert(!unlinkat(dir,name,0));
+        else assert(faccessat(dir,name,F_OK,0)<0 && errno==ENOENT);
+      }
+      q->data[(bad?0:N)*256]=rows[0];
+      assert(gw_batch(q,bad,q->tail,q->head-q->tail,bad,N));
+      assert(!gw.retry_solo && !gw.pairs && gw.written==bad+1 && q->tail==(2+bad)*N);
+      assert(!unlinkat(dir,gw.names[bad],0));
+      gw_pair_stop();
+      _exit(0);
+    }
+    int status;
+    assert(waitpid(pid,&status,0)==pid && WIFEXITED(status) && !WEXITSTATUS(status));
+  }
+  puts("WAL pair wrap first_failed=held second_failed=prefix_only early_ack=0 solo_retry=ok");
+}
+
 // Exercise the real disk thread and both uploaders. While block one is
 // stalled, continue to publish two directions into the bounded RAM ring.
 static void slow_sync(const u8 *rows,u64 at) {
@@ -419,6 +464,8 @@ static void slow_sync(const u8 *rows,u64 at) {
   int volume=getenv("GFW_TEST_VOLUME")!=NULL;
   if (volume) mode_file("/run/gfw-fast/volume-wal","");
   int bounded=getenv("GFW_TEST_BOUNDED")!=NULL;
+  int pair=getenv("GFW_LAB_WAL_PAIR")!=NULL;
+  if (pair) mode_file("/run/gfw-fast/pair-wal","");
   if (bounded) {
     if (!strcmp(getenv("GFW_TEST_BOUNDED"),"adaptive"))
       mode_file("/run/gfw-fast/adaptive-wal","");
@@ -428,6 +475,7 @@ static void slow_sync(const u8 *rows,u64 at) {
   } else mode_file("/run/gfw-fast/group-wal","");
   mode_file("/run/gfw-fast/wal-run","11111111111111111111111111111111");
   assert(gw_start(2,524288,0) && gw.native_format && gw.pack && (gw.grouping==!bounded));
+  assert(gw.paired==pair);
   assert((gw.clock!=NULL)==bounded && gw.bounded==bounded);
   assert(gw.adaptive==(bounded && !strcmp(getenv("GFW_TEST_BOUNDED"),"adaptive")));
   gfw_async_lane *q=gw.lane;
@@ -531,6 +579,12 @@ static void slow_sync(const u8 *rows,u64 at) {
   }
   free(expected);
   assert(!backlog || gw.peak_slot==slots);
+  if (pair) {
+    assert(gw.pairs==1 && gw.pair_rows==32768 && gw.pair_cpu_ns>0);
+    assert(gw.clock->trace[1].start==gw.clock->trace[2].start &&
+           gw.clock->trace[1].durable<=gw.clock->trace[2].durable);
+    puts("WAL paired ordered=1 helper_rows=32768");
+  }
   assert(!gw.scratch && (extra || gw.allocated_bytes<GW_ROW_LIMIT*TOTAL/4));
   assert(q->head==total && q->tail==total && q->acked==total && gw.inserted==total);
   assert(gw.written==blocks && q->batches==blocks && gw.packed==blocks &&
@@ -682,6 +736,7 @@ int main(void) {
   assert(gw_freeze(bulk,at,BULK,1000,name) && gw_deliver(name,1)==BULK);
   free(at);free(bulk);
   puts("Native bulk rows=65536 long labels cross-checked against RowBinary");
+  if (getenv("GFW_LAB_WAL_PAIR")) pair_failure(rows,times[0]);
   slow_sync(rows,times[0]);
   return 0;
 }

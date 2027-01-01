@@ -17,6 +17,12 @@ case ${GFW_TEST_BOUNDED:-0} in
   1|adaptive) profile=(-e GFW_TEST_BOUNDED="$GFW_TEST_BOUNDED") ;;
   *) exit 2 ;;
 esac
+cpus=1,6,7
+if [[ ${GFW_LAB_WAL_PAIR:-0} == 1 ]]; then
+  [[ ${GFW_TEST_BOUNDED:-0} != 0 ]]
+  cpus=1,3,6,7
+  profile+=(-e GFW_LAB_WAL_PAIR=1)
+fi
 db=$(podman run -d --rm --network none --pull=never --memory=2g --cpuset-cpus=4,5 \
   docker.io/clickhouse/clickhouse-server:25.8)
 [[ $db =~ ^[0-9a-f]{64}$ ]]
@@ -42,7 +48,7 @@ for i in {1..100}; do
   sleep .3
 done
 sql "$(<"$stage/ddl.sql")"
-podman run --rm --network "container:$db" --pull=never --memory=1g --cpuset-cpus=1,6,7 \
+podman run --rm --network "container:$db" --pull=never --memory=1g --cpuset-cpus="$cpus" \
   "${profile[@]}" -e GFW_AUDIT_LAB=isolated -v "$stage:/lab:ro" -w /lab --entrypoint bash \
   localhost/gfw-vpp:202nft -euc '
     cc -std=gnu11 -O3 -Wall -o /tmp/wal-test wal-test.c -pthread -ldl -lvppinfra

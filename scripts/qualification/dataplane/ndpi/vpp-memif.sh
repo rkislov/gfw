@@ -118,6 +118,10 @@ if [[ $native == 1 && ${GFW_LAB_WAL:-collector} == sendfile ]];then
        touch /run/gfw-fast/volume-wal
      fi
      if [[ $GFW_LAB_DELIVERY != measure ]];then touch /run/gfw-fast/bounded-wal;fi
+     if [[ ${GFW_LAB_WAL_PAIR:-0} == 1 ]]; then
+       [[ $GFW_LAB_DELIVERY != measure && $GFW_LAB_WAL_SPREAD == storage && $GFW_LAB_PACK_WAL == 1 ]]
+       touch /run/gfw-fast/pair-wal
+     fi
      if [[ $GFW_LAB_DELIVERY == adaptive ]];then touch /run/gfw-fast/adaptive-wal;fi
      echo "GFW requested delivery $GFW_LAB_DELIVERY"
    fi
@@ -349,6 +353,8 @@ import time
 
 tasks = Path("/proc") / sys.argv[1] / "task"
 expected = {"gfw-wal": 6, "gfw-insert-0": 7, "gfw-insert-1": 7}
+if os.getenv("GFW_LAB_WAL_PAIR") == "1":
+    expected["gfw-wal-pair"] = 3
 for _ in range(100):
     found = [(p, (p / "comm").read_text().strip()) for p in tasks.iterdir()]
     active = [(p, name) for p, name in found if name in expected]
@@ -364,7 +370,7 @@ for path, name in active:
         raise SystemExit("unexpected WAL placement")
     allowed = {4, 7} if sys.argv[2] == "irq6" else {4, 5, own}
     if sys.argv[3] == "storage":
-        allowed.discard(6)
+        allowed -= {3, 6}
     os.sched_setaffinity(tid, allowed)
     if os.sched_getaffinity(tid) != allowed:
         raise SystemExit("WAL placement failed")

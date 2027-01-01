@@ -5,8 +5,14 @@ set -euo pipefail
 umask 077
 [[ ${GFW_AUDIT_LAB:-} == isolated && -s test.pcap && -s smoke/hashes && -s ddl.sql ]]
 [[ ${GFW_LAB_WAL_DISK:-0} =~ ^[01]$ ]]
+[[ ${GFW_LAB_WAL_PAIR:-0} =~ ^[01]$ ]]
+[[ ${GFW_LAB_DB_FULL:-0} =~ ^[01]$ ]]
+[[ ${GFW_LAB_DB_COSTS:-0} =~ ^[01]$ ]]
+[[ ${GFW_LAB_DB_SPREAD:-0} =~ ^[01]$ ]]
 (cd smoke && sha256sum -c hashes) >&2
-db=$(podman run -d --rm --network none --pull=never --memory=2g --cpuset-cpus=4,5 docker.io/clickhouse/clickhouse-server:25.8)
+db_cpus=4,5
+if [[ ${GFW_LAB_DB_SPREAD:-0} == 1 ]]; then db_cpus=4,5,7; fi
+db=$(podman run -d --rm --network none --pull=never --memory=2g --cpuset-cpus="$db_cpus" docker.io/clickhouse/clickhouse-server:25.8)
 [[ $db =~ ^[0-9a-f]{64}$ ]]
 wal_dir=
 profile=()
@@ -20,6 +26,7 @@ cleanup() {
 }
 trap cleanup EXIT
 if [[ ${GFW_LAB_WAL_DISK:-0} == 1 ]]; then
+  echo 'GFW requested WAL ext4' >&2
   source "$(dirname "$0")/../ndpi/wal-volume.sh"
   wal_volume_open >&2
   wal_dir=$(mktemp -d "$wal_mount/gfw-flow.XXXXXXXX")
@@ -30,11 +37,45 @@ for i in {1..100}; do
   if sql 'SELECT 1' >/dev/null 2>&1; then break; fi
   sleep .3
 done
-sql "$(<ddl.sql)"
+if [[ ${GFW_LAB_DB_FULL:-0} == 1 ]]; then
+  # Apply the durable lab layout only to this new table. Keep the merge
+  # pause for independent inspection of duplicates before replacement.
+  sql "$(<ddl.sql), merge_selector_base=12,min_bytes_for_wide_part=67108864,
+       fsync_after_insert=1,fsync_part_directory=1,min_rows_to_fsync_after_merge=1"
+  schema=$(sql "SHOW CREATE TABLE gfw_traffic_v1 FORMAT TSVRaw")
+  for option in merge_selector_base=12 min_bytes_for_wide_part=67108864 fsync_after_insert=1 fsync_part_directory=1 min_rows_to_fsync_after_merge=1; do
+    [[ ${schema// /} == *"$option"* ]]
+  done
+  echo 'GFW file db_full=1' >&2
+else
+  sql "$(<ddl.sql)"
+fi
 sql "SYSTEM STOP MERGES gfw_traffic_v1"
-podman run --rm --network "container:$db" --pull=never --memory=2g --cpuset-cpus=1,2,3,6,7 \
+if [[ ${GFW_LAB_DB_SPREAD:-0} == 1 ]]; then
+  [[ $(podman exec "$db" awk '/^Cpus_allowed_list:/{print $2}' /proc/self/status) == 4-5,7 ]]
+  echo 'GFW file db_spread=1' >&2
+fi
+podman run --rm --network "container:$db" --pull=never --memory=2g --cpuset-cpus=1-7 \
+  -e GFW_LAB_DB_SPREAD="${GFW_LAB_DB_SPREAD:-0}" \
+  -e GFW_LAB_WAL_PAIR="${GFW_LAB_WAL_PAIR:-0}" \
   "${profile[@]}" -e GFW_AUDIT_LAB=isolated -e GFW_FILE_MBPS="${GFW_FILE_MBPS:-1000}" -v "$PWD:/tmp/gfwinput:ro" --entrypoint bash localhost/gfw-vpp:202nft \
   /tmp/gfwinput/flow-boot.sh >&2
+if [[ ${GFW_LAB_DB_COSTS:-0} == 1 ]]; then
+  # Read only this private container's completed requests after the timed
+  # interval. Do not mix the separate external audit with VPP readback.
+  sql "SYSTEM FLUSH LOGS"
+  sql "SELECT 'GFW file db_cost', if(query_kind='Insert','insert','verify') stage,
+    count(), sum(if(query_kind='Insert',written_rows,result_rows)), sum(query_duration_ms),
+    sum(ProfileEvents['UserTimeMicroseconds']),sum(ProfileEvents['SystemTimeMicroseconds']),
+    sum(ProfileEvents['OSCPUWaitMicroseconds']),sum(ProfileEvents['OSIOWaitMicroseconds']),
+    sum(ProfileEvents['DelayedInsertsMilliseconds']), sum(ProfileEvents['FileSync']),
+    sum(ProfileEvents['FileSyncElapsedMicroseconds']),sum(ProfileEvents['DirectorySync']),
+    sum(ProfileEvents['DirectorySyncElapsedMicroseconds']),sum(ProfileEvents['SelectedParts'])
+    FROM system.query_log WHERE type='QueryFinish' AND is_initial_query AND position(query,'gfw_traffic_v1')!=0
+    AND (query_kind='Insert' OR (query_kind='Select' AND position(query,'PREWHERE at_ms BETWEEN')!=0
+      AND position(query,'FORMAT Native')!=0))
+    GROUP BY stage ORDER BY stage FORMAT TSVRaw" >&2
+fi
 sql "SELECT count(),uniqExact(event_id),countIf(action='drop') FROM gfw_traffic_v1" >&2
 sql "SELECT event_id,direction,action,rule,src,dst,sport,dport,bytes,packets,proto,revision,flow_id
      FROM gfw_traffic_v1 ORDER BY toUInt64(substring(event_id,36)) FORMAT TSVRaw"

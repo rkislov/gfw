@@ -210,6 +210,40 @@ class DeliveryTests(unittest.TestCase):
 
 
 class TimelineTests(unittest.TestCase):
+    def test_isolated_database_profile_checks_both_stages(self):
+        costs = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["database_costs"]
+        write = "GFW file db_cost\tinsert\t2\t19" + "\t1"*11
+        read = write.replace("insert", "verify")
+        self.assertEqual(costs([write,read], 2, 19)["insert"]["requests"], 2)
+        for invalid in ([write], [write, read, read], [write, read[:-2]],
+                        [write, read.replace("19", "18")], [write.replace("2", "3"), read]):
+            with self.assertRaises(ValueError):
+                costs(invalid, 2, 19)
+
+    def test_paired_preparation_requires_ordered_publication(self):
+        verify = module["wal_timeline"]
+        log = ("GFW WAL encoders=2 pairs=1 helper_rows=2 wait_us=1 disk_cpu_us=4 helper_cpu_us=3\n"
+               "GFW drain last=11 durable=19 confirmed=24 segments=3 limit=65536\n"
+               "GFW page begin=0 end=3\n"
+               "GFW segment 0 2 1 4 9 10 11 13 14 15 16 17 18 19 ram_ns=23\n"
+               "GFW segment 1 2 6 8 9 10 11 12 16 17 18 19 20 21 ram_ns=18\n"
+               "GFW segment 2 1 11 11 16 17 18 19 19 19 20 21 22 24 ram_ns=8\n")
+        stats = verify(log, 5)
+        self.assertEqual(stats["blocks"], 3)
+        mean = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["occupancy"]
+        self.assertEqual(mean(stats), dict(ram=9.8e-6, waiting=.8e-6, unpack=1e-6, insert=1e-6,
+                                           readback=1e-6, unlink=1.2e-6, total=14.8e-6))
+        stats["phases"]["INSERT"][0] += 1
+        with self.assertRaisesRegex(ValueError, "missing time"):
+            mean(stats)
+        for bad in (log.split("\n",1)[1], log.replace("encoders=2","encoders=1"),
+                    log.replace("helper_rows=2","helper_rows=3"), log.replace("pairs=1","pairs=0"),
+                    log.replace("6 8 9 10","6 8 10 10"), log.replace("11 11 16 17","11 11 15 17"),
+                    log.replace("12 16 17","12 13 17").replace("ram_ns=18","ram_ns=12"),
+                    log.replace("helper_cpu_us=3","helper_cpu_us=0")):
+            with self.assertRaises(ValueError):
+                verify(bad,5)
+
     def test_trace_with_independent_uploaders(self):
         verify = module["wal_timeline"]
         # The second lane confirms first. Drain must include the first lane.

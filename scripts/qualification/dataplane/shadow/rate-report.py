@@ -567,7 +567,7 @@ def telemetry(text, trials, returned, confirmed, native=False, remote=False):
         port = samples[-1]["credits"][side]
         if port["blocked"] != 1 or port["rx"] != int(seen)+1:
             raise ValueError(f"{side} не совпали счётчики memif и IPS")
-    for worker in ("vpp_wk_0", "vpp_wk_1", "gfw-wal", "gfw-insert-0", "gfw-insert-1"):
+    for worker in ("vpp_wk_0", "vpp_wk_1", "gfw-wal", "gfw-wal-pair", "gfw-insert-0", "gfw-insert-1"):
         intervals = [r["vpp_workers"][worker] for r in samples if r.get("vpp_workers", {}).get(worker)]
         if intervals:
             elapsed = sum(t["interval_ms"] for t in intervals)
@@ -1247,6 +1247,14 @@ def wal_timeline(text, total, expected_slots=None):
     last, durable, confirmed, blocks, limit = map(int, single(
         r"^GFW drain last=(\d+) durable=(\d+) confirmed=(\d+) segments=(\d+) limit=(512|65536)$", text))
     paged = limit == 65536
+    workers, paired, helper_rows = 1, 0, 0
+    if "GFW WAL encoders=" in text:
+        workers, paired, helper_rows, wait, cpu, helper_cpu = map(int, single(
+            r"^GFW WAL encoders=([12]) pairs=(\d+) helper_rows=(\d+) wait_us=(\d+) disk_cpu_us=(\d+) helper_cpu_us=(\d+)$", text))
+        if (text.count("GFW WAL encoders=") != 1 or paired*2 > blocks or
+                (paired and (workers != 2 or not paged or not helper_cpu or not cpu)) or
+                (not paired and (wait or helper_rows or helper_cpu))):
+            raise ValueError("расхождение счётчиков кодировщиков WAL")
     lines, areas = [], []
     if (not 0 < last <= durable <= confirmed < 2**64 or not 1 <= blocks <= total
             or (paged and blocks > limit) or text.count("GFW drain ") != 1):
@@ -1269,6 +1277,8 @@ def wal_timeline(text, total, expected_slots=None):
               "ожидание выгрузки", "распаковка и проверка", "INSERT", "сверка", "удаление")
     series = {key: [] for key in phases}
     rows = previous = newest = 0
+    joined = assisted = 0
+    pair_start = None
     lanes = [0, 0]
     pending, older, residence = [], [], []
     for i, line in enumerate(lines):
@@ -1280,8 +1290,18 @@ def wal_timeline(text, total, expected_slots=None):
         if not re.fullmatch(r"\d+(?: \d+){13}", line):
             raise ValueError("неверный формат времён WAL")
         idx, count, first, final, *times = map(int, line.split())
+        # A pair shares one dispatch timestamp. Both ranges must already
+        # exist at that time, and the second publication must follow the first.
+        concurrent = workers == 2 and times[0] == pair_start
+        if concurrent:
+            joined += 1
+            assisted += count
+            pair_start = None
+        else:
+            pair_start = times[0]
         if (idx != i or not 1 <= count <= 65536 or not 0 < first <= final <= last
-                or first < newest or times[0] < max(final, previous) or times[4] > durable
+                or first < newest or times[0] < final or not previous <= times[4] <= durable
+                or (not concurrent and times[0] < previous)
                 or times[5] < lanes[i % 2] or times[-1] > confirmed or times != sorted(times)):
             raise ValueError("нарушена последовательность этапов WAL")
         if paged:
@@ -1303,6 +1323,8 @@ def wal_timeline(text, total, expected_slots=None):
         residence.append((count, first, final, times[4], times[-1]))
         for key, begin, end in zip(phases, [first, final]+times, [final]+times):
             series[key].append((end-begin)/1e6)
+    if (joined, assisted) != (paired, helper_rows):
+        raise ValueError("расхождение параллельных блоков WAL")
     if blocks <= limit:
         if (rows, newest, previous, max(lanes)) != (total, last, durable, confirmed):
             raise ValueError("итог очереди расходится с сегментами WAL")

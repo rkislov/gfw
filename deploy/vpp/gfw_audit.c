@@ -293,6 +293,10 @@ show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
     return 0;
   }
   if (async_enabled && unformat(input,"timing")) {
+    vlib_cli_output(vm,"GFW WAL encoders=%u pairs=%llu helper_rows=%llu wait_us=%llu disk_cpu_us=%llu helper_cpu_us=%llu",
+       gw.paired?2:1,(unsigned long long)GFW_READ(gw.pairs),(unsigned long long)GFW_READ(gw.pair_rows),
+       (unsigned long long)(GFW_READ(gw.pair_wait_ns)/1000),(unsigned long long)(GFW_READ(gw.disk_cpu_ns)/1000),
+       (unsigned long long)(GFW_READ(gw.pair_cpu_ns)/1000));
     vlib_cli_output(vm,"GFW WAL slots=%u touched=%u",gw_slots(),GFW_READ(gw.peak_slot));
     vlib_cli_output(vm,"GFW WAL SHA256=%s",gw_sha?"libcrypto":"clib");
     vlib_cli_output(vm,"GFW WAL prefault bytes=%llu time_us=%llu fallback=%llu",
