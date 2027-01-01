@@ -60,6 +60,7 @@ touch native-format pack-wal bounded-wal measure-wal
 if [[ ${GFW_LAB_WAL_JOIN:-0} == 1 ]]; then touch join-wal; fi
 if [[ ${GFW_LAB_WAL_JOIN:-0} == small ]]; then touch join-small-wal; fi
 if [[ ${GFW_LAB_WAL_PAIR:-0} == 1 ]]; then touch pair-wal; fi
+if [[ ${GFW_LAB_WAL_LARGE:-0} == 1 ]]; then touch large-pressure-wal; fi
 printf '%032d' 238 >wal-run
 ctl gfw wal-async backlog 524288 | grep '^GFW WAL async'
 if [[ ${GFW_LAB_DB_SPREAD:-0} == 1 ]]; then
@@ -76,13 +77,19 @@ if [[ ${GFW_LAB_DB_SPREAD:-0} == 1 ]]; then
   [[ $senders == 2 ]]
   echo "GFW file senders=$senders cpus=4,5,7"
 fi
-ctl gfw test-flow-replay "$GFW_FILE_MBPS" | tee replay.log
+passes=${GFW_FILE_PASSES:-1}
+[[ $passes =~ ^([1-9]|1[0-6])$ ]]
+ctl gfw test-flow-replay "$GFW_FILE_MBPS" "$passes" | tee replay.log
 grep -q '^GFW replay rows=' replay.log
 ctl show gfw native-index | tee after.log
 grep -q 'tcp_errors=0 ' after.log
 grep -q 'GFW Flowbits .* alerts=[1-9][0-9]* deferred=0 incomplete=0' after.log
 ctl show gfw wal stats
 ctl show gfw wal timing
-ctl show gfw wal timeline
+blocks=$(sed -n 's/^GFW replay .* blocks=\([0-9][0-9]*\) .*/\1/p' replay.log)
+[[ $blocks =~ ^[1-9][0-9]*$ && $blocks -le 65536 ]]
+for ((start=0; start<blocks; start+=128)); do
+  ctl show gfw wal timeline "$start"
+done
 find /var/lib/gfw-vpp-wal -mindepth 1 | grep . && exit 1
 echo "GFW VPP smoke verified"

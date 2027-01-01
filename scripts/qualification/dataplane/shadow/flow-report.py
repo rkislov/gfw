@@ -51,6 +51,35 @@ def database_costs(lines, blocks, rows, joined=0):
     return out
 
 
+def part_counts(lines, rows, requests):
+    """Check physical rows independently of the visible ReplacingMergeTree result."""
+    records = [line for line in lines if line.startswith("GFW file db_parts")]
+    if not records:
+        return None  # Older runs without physical counters cannot attest merges.
+    keys = ("enabled", "created", "input_rows", "started", "finished", "concurrent",
+            "sources", "read_rows", "output_rows", "elapsed_ms", "input_bytes",
+            "merged_bytes", "errors", "active", "active_rows")
+    fields = records[0].split("\t")
+    require(len(records) == 1 and fields[0] == "GFW file db_parts" and
+            len(fields) == len(keys)+1 and all(re.fullmatch(r"[0-9]+", v) for v in fields[1:]),
+            "malformed part history")
+    p = dict(zip(keys, map(int, fields[1:])))
+    require(p["enabled"] in (0, 1) and not p["errors"] and p["input_bytes"] and
+            0 < requests <= p["created"] <= rows and p["input_rows"] == rows == p["active_rows"],
+            "physical insert count mismatch")
+    done = p["finished"]
+    require(p["started"] == done and p["concurrent"] <= done and
+            p["read_rows"] == p["output_rows"] and p["active"] > 0 and
+            p["active"] + p["sources"] == p["created"] + done, "incomplete or lossy merge")
+    if done:
+        require(p["enabled"] and p["sources"] >= done*2 and p["read_rows"] >= p["sources"]
+                and p["merged_bytes"], "invalid merged parts")
+    else:
+        require(not any(p[k] for k in ("sources", "read_rows", "merged_bytes", "elapsed_ms")),
+                "unexpected merge activity")
+    return p
+
+
 def native_checks(lines, blocks, rows):
     """Older builds did not report the SELECT layout."""
     matches = [line for line in lines if line.startswith("GFW WAL native")]
@@ -68,6 +97,30 @@ def native_checks(lines, blocks, rows):
                 split_blocks=split, split_rows=fragmented)
 
 
+def delay_bounds(blocks, data, column):
+    """Bound each percentile using every segment, including the >=4096 ms bin."""
+    total = sum(b[0] for b in blocks)
+    require(total == data["rows"] > 0 and column in (3, 4), "incomplete delay measurements")
+    def weighted(endpoint, pct):
+        seen = 0
+        for ns, count in sorted((b[column]-b[endpoint], b[0]) for b in blocks):
+            seen += count
+            if 100*seen >= pct*total:
+                return ns//1000
+    peak = max(b[column]-b[1] for b in blocks)//1000
+    tail = data["ge4096"]
+    require(data["max_us"] == peak and 0 <= tail <= total and bool(tail) == (peak >= 4096000),
+            "peak or overflow count disagrees with timeline")
+    for pct in (50, 95, 99):
+        lo, hi = weighted(2, pct), weighted(1, pct)
+        value = data[f"p{pct}_ms"]
+        require((value == 4096) == (100*(total-tail) < pct*total) and
+                min(lo//1000, 4096) <= value <= min(hi//1000, 4096), "percentile disagrees with timeline")
+    # Intersect the interval supplied by the last bin with the exact
+    # per-segment limits, rounding both to the same whole microseconds.
+    return (max(lo, value*1000), hi if value == 4096 else min(hi, value*1000+999))
+
+
 def result(log, audit, reference, encoders, full):
     def counters(prefix):
         lines = [line for line in log.splitlines() if line.startswith(prefix)]
@@ -80,6 +133,12 @@ def result(log, audit, reference, encoders, full):
     require("GFW VPP smoke verified" in lines and "GFW WAL volume detached" in lines and
             "GFW file pollers=2 cpu=2" in lines, "incomplete isolated run")
     require(lines.count("GFW file db_full=1") == int(full), "wrong database profile")
+    settings = [s for s in lines if s.startswith("GFW file merge_base")]
+    merge_base = None
+    if settings:
+        require(full and settings in (["GFW file merge_base=12"], ["GFW file merge_base=24"]),
+                "wrong merge selection setting")
+        merge_base = int(settings[0].split("=")[1])
     spread = "GFW file db_spread=1" in lines
     require(spread == ("GFW file senders=2 cpus=4,5,7" in lines), "incomplete CPU placement")
     require(re.fullmatch("[0-9a-f]{64}", audit["pcap"]) and audit["pcap"] == reference["pcap"]
@@ -88,10 +147,16 @@ def result(log, audit, reference, encoders, full):
     cpu = counters("GFW file cpu_us=")
     wan, lan, deny = audit["wan"], audit["lan"], audit["deny_rules"]
     n = audit["rows"]
-    require(n == r["rows"] == r["inserted"] == r["acked"] == wan + lan == reference["packets"] + deny
-            and min(wan, lan) > 0 and lan == r["lan"] and r["deny"] == audit["drops"] == deny == 4096
-            and audit["alerts"] == reference["alerts"], "decision audit mismatch")
-    require(lines.count(f"{n}\t{n}\t{deny}") == 1 and
+    passes = audit.get("passes", 1)
+    if "passes" in audit or "GFW file passes=" in log:
+        source = counters("GFW file passes=")
+        require("passes" in audit and source == dict(passes=passes, per_pass=reference["packets"]+deny),
+                "capture pass mismatch")
+    require(1 <= passes <= 16 and n == r["rows"] == r["inserted"] == r["acked"] == wan + lan
+            == passes*(reference["packets"]+deny) and min(wan, lan) > 0 and lan == r["lan"]
+            and deny == 4096 and r["deny"] == audit["drops"] == deny*passes
+            and audit["alerts"] == reference["alerts"]*passes, "decision audit mismatch")
+    require(lines.count(f"{n}\t{n}\t{deny*passes}") == 1 and
             f"GFW WAL async acked {n} pending 0 lost 0 uncertain 0 errors 0 " in log, "incomplete WAL or duplicate")
     require(0 < r["peak"] < 524288 and work["encoders"] == encoders and
             r["processing_us"] > 0 and r["drain_us"] >= 0 and r["wire_bits"] > 0 and
@@ -108,6 +173,10 @@ def result(log, audit, reference, encoders, full):
     # Measure remaining work from the last published stamp, independently
     # of the polling interval of the process that waits for the full drain.
     blocks = stats["residence"]
+    rate["volume_evidence"](log)
+    for position, key in enumerate(("durable", "confirmed"), 3):
+        data = latency[key]
+        data["p99_bounds_us"] = delay_bounds(blocks, data, position)
     last = blocks[-1][2]
     pending_ram = sum(size for size, _, _, durable, _ in blocks if durable > last)
     pending_disk = sum(size for size, _, _, durable, ack in blocks if durable <= last < ack)
@@ -117,11 +186,29 @@ def result(log, audit, reference, encoders, full):
     require(mean["total"] <= (max(b[4] for b in blocks)-blocks[0][1])/1e6, "invalid mean delay")
     costs = database_costs(lines, r["blocks"], n, stats["joined"])
     upload = dict(limit=stats["join_limit"], pairs=stats["joined"], rows=stats["joined_rows"])
-    return dict(native=native_checks(lines, r["blocks"], n), db=costs, upload=upload, replay=r, work=work, cpu=cpu, full=full, spread=spread, latency=latency, mean_ms=mean,
+    parts = part_counts(lines, n, r["blocks"]-stats["joined"])
+    require(not parts or costs, "missing query log for physical counters")
+    if "passes" in audit and costs:
+        require(parts, "missing physical counters for profiled run")
+    if passes > 1:
+        require(parts and costs and full, "multi-pass replay needs a durable physical audit")
+    large = [s for s in lines if s.startswith("GFW WAL pressure")]
+    require(not large or large == ["GFW WAL pressure target=65536 budget_ms=160"], "wrong pressure profile")
+    delivery = [s for s in lines if s.startswith("GFW delivery ")]
+    pressure = None
+    if large:
+        require(len(delivery) == 1, "missing pressure measurements")
+        profile = re.fullmatch(r"GFW delivery mode=bounded target=16384 budget_ms=96 backoffs=(\d+) wait_us=(\d+)",
+                               delivery[0])
+        require(profile and int(profile[1]) <= r["blocks"], "inconsistent pressure measurements")
+        pressure = dict(batches=int(profile[1]), wait_us=int(profile[2]))
+    return dict(native=native_checks(lines, r["blocks"], n), db=costs, upload=upload,
+                passes=passes, parts=parts, large=bool(large), pressure=pressure, replay=r, work=work, cpu=cpu, full=full,
+                spread=spread, merge_base=merge_base, latency=latency, mean_ms=mean,
                 wal=counters("GFW WAL mapped "), stages=counters("GFW WAL time "),
                 slots=stats["touched"], ram=pending_ram, disk=pending_disk,
                 wal_ms=stats["wal_ms"], ack_ms=stats["ack_ms"], windows=windows,
-                wan=wan, lan=lan, drops=deny, alerts=audit["alerts"], pcap=audit["pcap"],
+                wan=wan, lan=lan, drops=deny*passes, alerts=audit["alerts"], pcap=audit["pcap"],
                 index=reference["index"], outside=reference["outside_alerts"])
 
 
@@ -131,6 +218,11 @@ if __name__ == "__main__":
     parser.add_argument("audit", type=Path)
     parser.add_argument("reference", type=Path)
     parser.add_argument("--encoders", required=True, choices=(1, 2), type=int)
+    parser.add_argument("--passes", type=int, default=1, choices=range(1, 17))
+    parser.add_argument("--spread", action="store_true", help="require shared CPUs 4,5,7")
+    parser.add_argument("--large", action="store_true", help="require the 65536-row pressure target")
+    parser.add_argument("--merge-base", type=int, choices=(12, 24))
+    parser.add_argument("--merges", choices=("paused", "enabled", "observed"))
     parser.add_argument("--full", action="store_true")
     parser.add_argument("--costs", action="store_true")
     parser.add_argument("--tag", choices=("baseline", "sha"), help="require Native counters and check the tag encoder")
@@ -138,6 +230,17 @@ if __name__ == "__main__":
     args = parser.parse_args()
     proof = result(args.log.read_text(), json.loads(args.audit.read_text()),
                    json.loads(args.reference.read_text().splitlines()[-1]), args.encoders, args.full)
+    require(proof["passes"] == args.passes, "unexpected pass count")
+    require(proof["large"] == args.large, "unexpected pressure mode")
+    if args.spread:
+        require(proof["spread"], "shared CPU placement missing")
+    if args.merge_base is not None:
+        require(proof["merge_base"] == args.merge_base, "unverified merge selection setting")
+    if args.merges:
+        parts = proof["parts"]
+        require(parts and parts["enabled"] == int(args.merges != "paused"), "missing or wrong merge mode")
+        if args.merges == "observed":
+            require(parts["concurrent"] > 0, "no merge during write and readback")
     if args.tag:
         require(proof["native"] and proof["native"]["accelerated"] == int(args.tag == "sha"),
                 "unexpected or missing tag encoder")

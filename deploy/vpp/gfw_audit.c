@@ -301,6 +301,8 @@ show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
       vlib_cli_output(vm,"GFW WAL joined=%llu joined_rows=%llu limit_rows=%u",
         (unsigned long long)GFW_READ(gw.joined),(unsigned long long)GFW_READ(gw.joined_rows),
         gw.join==2 ? GW_SHORT_ROWS:2*GW_MAX_ROWS);
+    if (gw.large)
+      vlib_cli_output(vm,"GFW WAL pressure target=%u budget_ms=160",GW_MAX_ROWS);
     vlib_cli_output(vm,"GFW WAL native accelerated=%u exact_blocks=%llu exact_rows=%llu split_blocks=%llu split_rows=%llu",
        (unsigned)(gw_tag!=NULL),(unsigned long long)GFW_READ(gw.exact_blocks),
        (unsigned long long)GFW_READ(gw.exact_rows),(unsigned long long)GFW_READ(gw.split_blocks),

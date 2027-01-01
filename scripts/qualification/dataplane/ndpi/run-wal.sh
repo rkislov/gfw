@@ -18,6 +18,11 @@ case ${GFW_TEST_BOUNDED:-0} in
   *) exit 2 ;;
 esac
 cpus=1,6,7
+[[ ${GFW_LAB_WAL_LARGE:-0} =~ ^[01]$ ]]
+if [[ ${GFW_LAB_WAL_LARGE:-0} == 1 ]]; then
+  [[ ${GFW_TEST_BOUNDED:-0} =~ ^(1|backlog|volume|pages)$ ]]
+  profile+=(-e GFW_LAB_WAL_LARGE=1)
+fi
 [[ ${GFW_LAB_WAL_JOIN:-0} =~ ^(0|1|small)$ ]]
 if [[ ${GFW_LAB_WAL_JOIN:-0} != 0 ]]; then
   [[ ${GFW_TEST_BOUNDED:-0} != 0 ]]

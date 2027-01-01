@@ -210,6 +210,38 @@ class DeliveryTests(unittest.TestCase):
 
 
 class TimelineTests(unittest.TestCase):
+    def test_tail_bounds_cover_out_of_order_ack_and_overflow_bin(self):
+        bounds = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["delay_bounds"]
+        blocks = [(2, 0, 50000000, 60000000, 5100000000),
+                  (98, 60000000, 61000000, 64000000, 71000000)]
+        item = dict(rows=100, p50_ms=10, p95_ms=11, p99_ms=4096, ge4096=2, max_us=5100000)
+        self.assertEqual(bounds(blocks, item, 4), (5050000, 5100000))
+        good = dict(item, p50_ms=3, p95_ms=4, p99_ms=60, max_us=60000, ge4096=0)
+        self.assertEqual(bounds(blocks, good, 3), (60000, 60000))
+        for bad in (dict(item, ge4096=1), dict(item, max_us=5200000),
+                    dict(item, p95_ms=4096), dict(item, p99_ms=4000)):
+            with self.assertRaises(ValueError):
+                bounds(blocks, bad, 4)
+
+    def test_replacing_tree_does_not_hide_duplicates_or_interrupted_merges(self):
+        check = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["part_counts"]
+        def line(*values):
+            return "GFW file db_parts\t"+"\t".join(map(str, values))
+        active = line(1, 2, 4, 1, 1, 1, 2, 4, 4, 1, 600, 370, 0, 1, 4)
+        paused = line(0, 2, 4, 0, 0, 0, 0, 0, 0, 0, 600, 0, 0, 2, 4)
+        self.assertEqual(check([active], 4, 2)["concurrent"], 1)
+        self.assertEqual(check([paused], 4, 2)["active"], 2)
+        self.assertIsNone(check([], 4, 2))
+        for bad in ([active, paused], [active+"\t1"], [active.replace("600", "-1")],
+                    [line(1, 2, 5, 1, 1, 1, 2, 5, 4, 1, 665, 346, 0, 1, 4)],
+                    [line(1, 2, 4, 1, 0, 0, 0, 0, 0, 0, 600, 0, 0, 2, 4)],
+                    [line(1, 2, 4, 1, 1, 1, 2, 5, 4, 1, 600, 370, 0, 1, 4)],
+                    [line(0, 2, 4, 1, 1, 1, 2, 4, 4, 1, 600, 370, 0, 1, 4)],
+                    [line(1, 2, 4, 1, 1, 1, 2, 4, 4, 1, 600, 370, 1, 1, 4)],
+                    [line(1, 2, 4, 1, 1, 1, 2, 4, 4, 1, 600, 370, 0, 2, 4)]):
+            with self.assertRaises(ValueError):
+                check(bad, 4, 2)
+
     def test_native_readback_accounts_for_each_block_and_row(self):
         check = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["native_checks"]
         line = "GFW WAL native accelerated=1 exact_blocks=1 exact_rows=5 split_blocks=2 split_rows=45"

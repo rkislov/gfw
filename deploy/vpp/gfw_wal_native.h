@@ -131,11 +131,11 @@ gw_pressure(u64 idx,u64 even,u64 odd,unsigned *cooldown)
 }
 
 static inline unsigned
-gw_wait_ms(u64 first,u64 now,u64 avail,unsigned limit,int pressure,int adaptive)
+gw_wait_ms(u64 first,u64 now,u64 avail,unsigned limit,int pressure,int adaptive,int large)
 {
   // Charge time spent waiting for a previous segment to the oldest
   // pending row. Do not start a new timeout on each visit or retry.
-  unsigned goal=pressure ? 32768u:(adaptive ? GW_MID_ROWS:GW_SHORT_ROWS);
+  unsigned goal=pressure ? (large ? GW_MAX_ROWS:32768u):(adaptive ? GW_MID_ROWS:GW_SHORT_ROWS);
   if (!first || now<first || avail>=clib_min(limit,goal)) return 0;
   u64 age=(now-first)/1000000ull, budget=pressure ? 160u:(adaptive ? GW_MID_MS:GW_SHORT_MS);
   if (age>=budget) return 0;
@@ -145,7 +145,7 @@ gw_wait_ms(u64 first,u64 now,u64 avail,unsigned limit,int pressure,int adaptive)
 typedef struct {
   gfw_async_lane *lane;
   gw_clock *clock;
-  unsigned bounded,adaptive;
+  unsigned bounded,adaptive,large;
   u64 backoffs;
   int dir;
   unsigned native_format,grouping,pack;
@@ -1333,11 +1333,13 @@ gw_disk (void *arg)
       u64 begin=gw_time_ns(), first=gw.clock->stamp[off];
       // Never wait once a boundary is reached or the oldest row is due.
       u64 even=GFW_READ(gw.next[0]), odd=GFW_READ(gw.next[1]);
-      int pressure=gw.adaptive ? gw_pressure(idx,even,odd,&cooldown) :
+      // In the optional large mode use both senders' outstanding work
+      // to avoid oscillating between tiny fsyncs and large inserts.
+      int pressure=(gw.adaptive || gw.large) ? gw_pressure(idx,even,odd,&cooldown) :
                    (idx>even+2 && idx>odd+2);
       if (pressure) __atomic_fetch_add(&gw.backoffs,1,__ATOMIC_RELAXED);
       for (unsigned j=0;j<80 && !GFW_READ(q->stopping);j++) {
-        unsigned delay=gw_wait_ms(first,gw_time_ns(),avail,limit,pressure,gw.adaptive);
+        unsigned delay=gw_wait_ms(first,gw_time_ns(),avail,limit,pressure,gw.adaptive,gw.large);
         if (!delay) break;
         gw_sleep(delay);
         avail=GFW_READ(q->head)-tail;
@@ -1452,7 +1454,9 @@ gw_start (unsigned workers,unsigned capacity,int huge)
   gw.grouping=gw.native_format && capacity==524288 && !access("/run/gfw-fast/group-wal",F_OK);
   gw.bounded=!access("/run/gfw-fast/bounded-wal",F_OK);
   gw.adaptive=!access("/run/gfw-fast/adaptive-wal",F_OK);
-  if (gw.adaptive && !gw.bounded) return 0;
+  gw.large=!access("/run/gfw-fast/large-pressure-wal",F_OK);
+  if ((gw.adaptive || gw.large) && !gw.bounded) return 0;
+  if (gw.large && (!gw.native_format || !gw.pack || gw.adaptive || gw.grouping)) return 0;
   gw.volume=!access("/run/gfw-fast/volume-wal",F_OK);
   if (gw.volume && (!gw.native_format || capacity!=524288)) return 0;
   gw.paired=!access("/run/gfw-fast/pair-wal",F_OK);

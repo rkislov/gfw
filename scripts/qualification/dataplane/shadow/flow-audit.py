@@ -1,6 +1,7 @@
 """Generate and independently verify the isolated VPP decision/WAL corpus."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import runpy
 import socket
@@ -43,28 +44,45 @@ def prepare():
     print("Capture", digest, "extra_denies", DENIES*2)
 
 
-def verify():
+def verify(passes=1):
+    assert 1 <= passes <= 16
     count = REPORT["packets"]
     rows, _ = ref["inventory"](Path("flow").read_bytes(), b"GFUD")
     alerts = lan = drops = 0
     rules = set()
     with open("test.pcap", "rb") as frames, open("reference.txt", "rb") as expected:
-        assert frames.read(24) == ref["dns"]["PCAP"]
-        for seq in range(1, count+2*DENIES+1):
-            size = struct.unpack("<4I", frames.read(16))[2]
+        per_pass = count+2*DENIES
+        for seq in range(1, passes*per_pass+1):
+            local = (seq-1) % per_pass+1
+            if local == 1:
+                frames.seek(0)
+                expected.seek(0)
+                header = frames.read(24)
+                assert header == ref["dns"]["PCAP"]
+                digest = hashlib.sha256(header)
+            record = frames.read(16)
+            size = struct.unpack("<4I", record)[2]
+            assert 54 <= size <= 1514
             packet = frames.read(size)
+            assert len(packet) == size
+            if local <= count:
+                digest.update(record)
+                digest.update(packet)
+            if local == per_pass:
+                assert digest.hexdigest() == REPORT["pcap"]
+                assert not frames.read(1) and not expected.read(1)
             ip = packet[14:]
             side = "lan" if packet[:6] == tcp["LAN_MAC"] else "wan"
             lan += side == "lan"
-            deny = seq > count
+            deny = local > count
             action = "drop" if deny else "egress"
-            rule = side+(str((seq-count-1)//2) if deny else "web")
+            rule = side+(str((local-count-1)//2) if deny else "web")
             src, dst = socket.inet_ntoa(ip[12:16]), socket.inet_ntoa(ip[16:20])
             sport, dport = struct.unpack_from("!HH", ip, 20)
             length = int.from_bytes(ip[2:4], "big")
             columns = sys.stdin.readline().rstrip("\n").split("\t")
             assert columns[:-1] == [RUN+str(seq), side, action, rule, src, dst, str(sport), str(dport),
-                                    str(length), "1", "6", "238"], (seq, columns)
+                                    str(length), "1", "6", "238"], ("wrong event", seq)
             tag = b"\x04\x06"+ip[2:6]+b"\0"+ip[33:34]+ip[24:32]
             fields = columns[-1].split("|")
             assert len(fields) == 14 and fields[6] == hashlib.sha256(tag).hexdigest()[:32]
@@ -75,19 +93,19 @@ def verify():
                 hits = []
             else:
                 number, *hits = expected.readline().decode().split()
-                assert int(number) == seq
+                assert int(number) == local
             if hits:
                 raw = sum(bool(rows[int(sid)][0] & ref["STREAM"]) for sid in hits)
                 label = "GFW-HTTP" if not raw else "GFW-TCP" if raw == len(hits) else "GFW-WEB"
-                assert fields[2] == label and fields[4] == "SID "+",".join(hits), (seq, fields, hits)
+                assert fields[2] == label and fields[4] == "SID "+",".join(hits), ("wrong signature", seq)
                 assert fields[10:12] == ["log", "1"]
                 alerts += len(hits)
             else:
                 assert not any(fields[k] for k in (2, 4, 10, 11))
         assert not sys.stdin.read(1) and not frames.read(1) and not expected.read(1)
-    assert alerts == REPORT["alerts"] and len(rules) == drops == 2*DENIES
+    assert alerts == passes*REPORT["alerts"] and drops == passes*2*DENIES and len(rules) == 2*DENIES
     print(json.dumps(dict(rows=seq, wan=seq-lan, lan=lan, drops=drops, deny_rules=len(rules),
-                          alerts=alerts, pcap=REPORT["pcap"]), sort_keys=True))
+                          alerts=alerts, passes=passes, pcap=REPORT["pcap"]), sort_keys=True))
 
 
 if __name__ == "__main__":
@@ -96,4 +114,4 @@ if __name__ == "__main__":
     assert hashlib.sha256(Path("flow").read_bytes()).hexdigest() == REPORT["index"]
     for role, name in (("uri", "flow"), ("host", "new-http")):
         assert Path("smoke/policy-"+role).read_bytes() == Path(name).read_bytes()
-    prepare() if sys.argv[1] == "prepare" else verify()
+    prepare() if sys.argv[1] == "prepare" else verify(int(os.environ.get("GFW_FILE_PASSES", "1")))

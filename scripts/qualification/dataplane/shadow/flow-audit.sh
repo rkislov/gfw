@@ -7,6 +7,15 @@ umask 077
 [[ ${GFW_LAB_WAL_DISK:-0} =~ ^[01]$ ]]
 [[ ${GFW_LAB_WAL_PAIR:-0} =~ ^[01]$ && ${GFW_LAB_WAL_JOIN:-0} =~ ^(0|1|small)$ ]]
 [[ ${GFW_LAB_DB_FULL:-0} =~ ^[01]$ ]]
+passes=${GFW_FILE_PASSES:-1}
+merges=${GFW_LAB_DB_MERGES:-0}
+large=${GFW_LAB_WAL_LARGE:-0}
+merge_base=${GFW_LAB_DB_MERGE_BASE:-12}
+[[ $merge_base == 12 || ( $merge_base == 24 && $merges == 1 ) ]]
+[[ $passes =~ ^([1-9]|1[0-6])$ && $merges =~ ^[01]$ && $large =~ ^[01]$ ]]
+if [[ $merges == 1 || $passes != 1 ]]; then
+  [[ ${GFW_LAB_DB_COSTS:-0} == 1 && ${GFW_LAB_DB_FULL:-0} == 1 && ${GFW_LAB_WAL_DISK:-0} == 1 ]]
+fi
 [[ ${GFW_LAB_DB_COSTS:-0} =~ ^[01]$ ]]
 [[ ${GFW_LAB_DB_SPREAD:-0} =~ ^[01]$ ]]
 (cd smoke && sha256sum -c hashes) >&2
@@ -38,32 +47,59 @@ for i in {1..100}; do
   sleep .3
 done
 if [[ ${GFW_LAB_DB_FULL:-0} == 1 ]]; then
-  # Apply the durable lab layout only to this new table. Keep the merge
-  # pause for independent inspection of duplicates before replacement.
-  sql "$(<ddl.sql), merge_selector_base=12,min_bytes_for_wide_part=67108864,
+  # Apply the durable lab layout only to this new table.
+  sql "$(<ddl.sql), merge_selector_base=$merge_base,min_bytes_for_wide_part=67108864,
        fsync_after_insert=1,fsync_part_directory=1,min_rows_to_fsync_after_merge=1"
   schema=$(sql "SHOW CREATE TABLE gfw_traffic_v1 FORMAT TSVRaw")
-  for option in merge_selector_base=12 min_bytes_for_wide_part=67108864 fsync_after_insert=1 fsync_part_directory=1 min_rows_to_fsync_after_merge=1; do
-    [[ ${schema// /} == *"$option"* ]]
+  for option in merge_selector_base="$merge_base" min_bytes_for_wide_part=67108864 fsync_after_insert=1 fsync_part_directory=1 min_rows_to_fsync_after_merge=1; do
+    [[ "${schema// /}," == *"$option,"* ]]
   done
   echo 'GFW file db_full=1' >&2
+  echo "GFW file merge_base=$merge_base" >&2
 else
   sql "$(<ddl.sql)"
 fi
-sql "SYSTEM STOP MERGES gfw_traffic_v1"
+if [[ $merges == 0 ]]; then sql "SYSTEM STOP MERGES gfw_traffic_v1"; fi
 if [[ ${GFW_LAB_DB_SPREAD:-0} == 1 ]]; then
   [[ $(podman exec "$db" awk '/^Cpus_allowed_list:/{print $2}' /proc/self/status) == 4-5,7 ]]
   echo 'GFW file db_spread=1' >&2
 fi
 podman run --rm --network "container:$db" --pull=never --memory=2g --cpuset-cpus=1-7 \
-  -e GFW_LAB_DB_SPREAD="${GFW_LAB_DB_SPREAD:-0}" \
+  -e GFW_LAB_WAL_LARGE="$large" -e GFW_FILE_PASSES="$passes" -e GFW_LAB_DB_SPREAD="${GFW_LAB_DB_SPREAD:-0}" \
   -e GFW_LAB_WAL_PAIR="${GFW_LAB_WAL_PAIR:-0}" -e GFW_LAB_WAL_JOIN="${GFW_LAB_WAL_JOIN:-0}" \
   "${profile[@]}" -e GFW_AUDIT_LAB=isolated -e GFW_FILE_MBPS="${GFW_FILE_MBPS:-1000}" -v "$PWD:/tmp/gfwinput:ro" --entrypoint bash localhost/gfw-vpp:202nft \
   /tmp/gfwinput/flow-boot.sh >&2
 if [[ ${GFW_LAB_DB_COSTS:-0} == 1 ]]; then
   # Read only this private container's completed requests after the timed
   # interval. Do not mix the separate external audit with VPP readback.
+  if [[ $merges == 1 ]]; then
+    # Freeze a stable view after WAL drain. Do not count post-test merges
+    # as concurrent. Interrupted or incomplete merges invalidate the run.
+    for i in {1..100}; do
+      [[ $(sql "SELECT count() FROM system.merges WHERE database='default' AND table='gfw_traffic_v1'") == 0 ]] && break
+      sleep .2
+    done
+    sql "SYSTEM STOP MERGES gfw_traffic_v1"
+    [[ $(sql "SELECT count() FROM system.merges WHERE database='default' AND table='gfw_traffic_v1'") == 0 ]]
+  fi
   sql "SYSTEM FLUSH LOGS"
+  # A ReplacingMergeTree can hide identical rows. Count physical inputs
+  # separately and reconcile every completed merge with its source parts.
+  sql "WITH (SELECT max(event_time_microseconds) FROM system.query_log
+       WHERE type='QueryFinish' AND is_initial_query AND query_kind='Select'
+       AND position(query,'PREWHERE at_ms BETWEEN')!=0 AND position(query,'FORMAT Native')!=0) AS last_read
+    SELECT 'GFW file db_parts', $merges,
+      countIf(event_type='NewPart'), sumIf(rows,event_type='NewPart'),
+      countIf(event_type='MergePartsStart'),countIf(event_type='MergeParts'),
+      countIf(event_type='MergePartsStart' AND event_time_microseconds<=last_read),
+      sumIf(length(merged_from),event_type='MergeParts'),
+      sumIf(read_rows,event_type='MergeParts'),sumIf(rows,event_type='MergeParts'),
+      sumIf(duration_ms,event_type='MergeParts'),
+      sumIf(size_in_bytes,event_type='NewPart'), sumIf(size_in_bytes,event_type='MergeParts'),
+      countIf(error!=0 OR event_type NOT IN ('NewPart','MergePartsStart','MergeParts','RemovePart')),
+      (SELECT count() FROM system.parts WHERE database='default' AND table='gfw_traffic_v1' AND active),
+      (SELECT sum(rows) FROM system.parts WHERE database='default' AND table='gfw_traffic_v1' AND active)
+    FROM system.part_log WHERE database='default' AND table='gfw_traffic_v1' FORMAT TSVRaw" >&2
   sql "SELECT 'GFW file db_cost', if(query_kind='Insert','insert','verify') stage,
     count(), sum(if(query_kind='Insert',written_rows,result_rows)), sum(query_duration_ms),
     sum(ProfileEvents['UserTimeMicroseconds']),sum(ProfileEvents['SystemTimeMicroseconds']),
@@ -76,6 +112,11 @@ if [[ ${GFW_LAB_DB_COSTS:-0} == 1 ]]; then
       AND position(query,'FORMAT Native')!=0))
     GROUP BY stage ORDER BY stage FORMAT TSVRaw" >&2
 fi
-sql "SELECT count(),uniqExact(event_id),countIf(action='drop') FROM gfw_traffic_v1" >&2
+# Use a numeric serial for the memory-bounded cardinality check on long
+# captures. The independent stream verifier also checks every full ID.
+key=event_id
+if ((passes>1)); then key='toUInt64(substring(event_id,36))'; fi
+sql "SELECT count(),uniqExact($key),countIf(action='drop') FROM gfw_traffic_v1 SETTINGS max_threads=1" >&2
 sql "SELECT event_id,direction,action,rule,src,dst,sport,dport,bytes,packets,proto,revision,flow_id
-     FROM gfw_traffic_v1 ORDER BY toUInt64(substring(event_id,36)) FORMAT TSVRaw"
+     FROM gfw_traffic_v1 ORDER BY toUInt64(substring(event_id,36))
+     SETTINGS max_threads=1,max_bytes_before_external_sort=268435456 FORMAT TSVRaw"

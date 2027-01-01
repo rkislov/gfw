@@ -16,8 +16,11 @@ usage_us(const struct rusage *r)
 static clib_error_t *
 flow_replay(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
 {
-  unsigned mbps=0;
+  unsigned mbps=0,passes=1;
   if (!unformat(input,"%u",&mbps) || mbps>1000) return clib_error_return(0,"expected 0..1000 Mbit/s");
+  if (unformat_check_input(input)!=UNFORMAT_END_OF_INPUT &&
+      (!unformat(input,"%u",&passes) || !passes || passes>16))
+    return clib_error_return(0,"expected 1..16 capture passes");
   if (!async_enabled || !gw.lane || !native_uri.reads || !native_primary.sni ||
       native_second || !shadow_policy.count || gw.lane->head ||
       unformat_check_input(input)!=UNFORMAT_END_OF_INPUT)
@@ -35,11 +38,23 @@ flow_replay(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
   struct timespec rt;
   if (clock_gettime(CLOCK_REALTIME,&rt)) goto failed;
   u64 ms=(u64)rt.tv_sec*1000+rt.tv_nsec/1000000;
+  // A continuous run: never reset TCP state, the journal, serial numbers
+  // or pacing at the capture boundary. Only rewind the immutable input.
+  u64 pass_rows=0,base=0;
+  unsigned pass=1,saturated=0;
   for (;;) {
     size_t bytes=fread(hdr,1,16,fp);
-    if (!bytes && feof(fp) && !ferror(fp)) break;
+    if (!bytes && feof(fp) && !ferror(fp)) {
+      if (!pass_rows) pass_rows=count;
+      if (!pass_rows || count-base!=pass_rows) goto failed;
+      if (pass==passes) break;
+      if (fseek(fp,24,SEEK_SET)) goto failed;
+      pass++;
+      base=count;
+      continue;
+    }
     unsigned n=hdr[2];
-    if (bytes!=16 || n!=hdr[3] || n<54 || n>sizeof packet || count>=1500000 ||
+    if (bytes!=16 || n!=hdr[3] || n<54 || n>sizeof packet || count-base>=1500000 ||
         fread(packet,1,n,fp)!=n || packet[12]!=8 || packet[13] || packet[14]!=0x45 ||
         packet[23]!=6 || (packet[4]!=1 && packet[4]!=2) || packet[5]!=2) goto failed;
     const u8 *ip=packet+14;
@@ -54,7 +69,12 @@ flow_replay(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
       if (due>now+1000000) vlib_process_suspend(vm,(double)(due-now)/1e9);
     }
     u64 depth=count-GFW_READ(q->tail);
-    if (depth>=q->capacity) goto failed;
+    if (depth>=q->capacity) {
+      // Never slow the source to match the writer. Reject this run, but
+      // first give every previously accepted row the usual drain window.
+      saturated=1;
+      break;
+    }
     peak=clib_max(peak,depth+1);
     unsigned slot=count&(q->capacity-1);
     u8 *r=q->data+256*slot;
@@ -83,8 +103,14 @@ flow_replay(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
   u64 end=gw_time_ns();
   if (!count || GFW_READ(q->acked)!=count || GFW_READ(q->tail)!=count ||
       gw.inserted!=count || gw.disk_errors || gw.retries || q->lost) goto failed;
+  if (saturated) {
+    vlib_cli_output(vm,"GFW replay saturated capacity=%u accepted=%llu acked=%llu",
+                    q->capacity,count,q->acked);
+    goto failed;
+  }
   if (getrusage(RUSAGE_SELF,&after)) goto failed;
   fclose(fp);
+  vlib_cli_output(vm,"GFW file passes=%u per_pass=%llu",pass,(unsigned long long)pass_rows);
   vlib_cli_output(vm,"GFW file cpu_us=%llu maxrss_kib=%llu",
     (unsigned long long)(usage_us(&after)-usage_us(&before)),(unsigned long long)after.ru_maxrss);
   vlib_cli_output(vm,"GFW replay rows=%llu lan=%llu deny=%llu peak=%llu inserted=%llu acked=%llu blocks=%llu target_mbps=%u wire_bits=%llu processing_us=%llu drain_us=%llu",
@@ -96,5 +122,5 @@ failed:
     count,peak,gw.inserted,gw.lane->acked,gw.disk_errors,gw.retries);
 }
 VLIB_CLI_COMMAND(test_flow_replay,static)={
-  .path="gfw test-flow-replay", .short_help="gfw test-flow-replay <Mbit/s>", .function=flow_replay,
+  .path="gfw test-flow-replay", .short_help="gfw test-flow-replay <Mbit/s> [passes]", .function=flow_replay,
 };

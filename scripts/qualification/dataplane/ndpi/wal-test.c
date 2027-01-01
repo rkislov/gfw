@@ -489,15 +489,22 @@ static void latency_fixture(void) {
   gw_latency_add(both,late,4,t);
   p=gw_latency_read(both,2);
   assert(p.rows==102 && p.invalid==2 && p.tail==2 && p.p99==4096 && p.maximum_us==5000000);
-  assert(!gw_wait_ms(0,t,1,100,0,0) && !gw_wait_ms(t+1,t,1,100,0,0));
-  assert(!gw_wait_ms(t,t,1,1,0,0) && !gw_wait_ms(t,t,16384,65536,0,0));
-  assert(gw_wait_ms(t,t,16384,65536,1,0)==2 && !gw_wait_ms(t,t,32768,65536,1,0));
-  assert(gw_wait_ms(t,t+95000000,10,65536,0,0)==1 && !gw_wait_ms(t,t+96000000,10,65536,0,0));
-  assert(gw_wait_ms(t,t+159000000,10,65536,1,0)==1 && !gw_wait_ms(t,t+160000000,10,65536,1,0));
-  assert(gw_wait_ms(t,t+127000000,18000,65536,0,1)==1);
-  assert(!gw_wait_ms(t,t+128000000,18000,65536,0,1));
-  assert(!gw_wait_ms(t,t,24576,65536,0,1) && gw_wait_ms(t,t,24576,65536,1,1));
+  assert(!gw_wait_ms(0,t,1,100,0,0,0) && !gw_wait_ms(t+1,t,1,100,0,0,0));
+  assert(!gw_wait_ms(t,t,1,1,0,0,0) && !gw_wait_ms(t,t,16384,65536,0,0,0));
+  assert(gw_wait_ms(t,t,16384,65536,1,0,0)==2 && !gw_wait_ms(t,t,32768,65536,1,0,0));
+  assert(gw_wait_ms(t,t+95000000,10,65536,0,0,0)==1 && !gw_wait_ms(t,t+96000000,10,65536,0,0,0));
+  assert(gw_wait_ms(t,t+159000000,10,65536,1,0,0)==1 && !gw_wait_ms(t,t+160000000,10,65536,1,0,0));
+  assert(gw_wait_ms(t,t+127000000,18000,65536,0,1,0)==1);
+  assert(!gw_wait_ms(t,t+128000000,18000,65536,0,1,0));
+  assert(!gw_wait_ms(t,t,24576,65536,0,1,0) && gw_wait_ms(t,t,24576,65536,1,1,0));
   unsigned remaining=0;
+  // Backlog grows the batch, never the deadline or the ring extent.
+  assert(!gw_wait_ms(t,t,16384,65536,0,0,1));
+  assert(gw_wait_ms(t,t,32768,65536,1,0,1)==2);
+  assert(!gw_wait_ms(t,t,65536,65536,1,0,1));
+  assert(!gw_wait_ms(t,t,24576,24576,1,0,1));
+  assert(gw_wait_ms(t,t+159000000,32768,65536,1,0,1)==1);
+  assert(!gw_wait_ms(t,t+160000000,32768,65536,1,0,1));
   assert(!gw_pressure(0,0,1,&remaining) && !gw_pressure(1,0,1,&remaining));
   assert(gw_pressure(2,0,1,&remaining) && remaining==7);
   for (int i=0;i<7;i++) assert(gw_pressure(3,2,3,&remaining));
@@ -672,6 +679,8 @@ static void slow_sync(const u8 *rows,u64 at) {
   if (volume) mode_file("/run/gfw-fast/volume-wal","");
   int bounded=getenv("GFW_TEST_BOUNDED")!=NULL;
   int pair=getenv("GFW_LAB_WAL_PAIR")!=NULL;
+  int large=getenv("GFW_LAB_WAL_LARGE")!=NULL;
+  if (large) mode_file("/run/gfw-fast/large-pressure-wal","");
   const char *mode=getenv("GFW_LAB_WAL_JOIN");
   unsigned join=mode ? (!strcmp(mode,"small") ? 2:1):0;
   if (join) mode_file(join==2?"/run/gfw-fast/join-small-wal":"/run/gfw-fast/join-wal","");
@@ -685,7 +694,7 @@ static void slow_sync(const u8 *rows,u64 at) {
   } else mode_file("/run/gfw-fast/group-wal","");
   mode_file("/run/gfw-fast/wal-run","11111111111111111111111111111111");
   assert(gw_start(2,524288,0) && gw.native_format && gw.pack && (gw.grouping==!bounded));
-  assert(gw.paired==pair && gw.join==join);
+  assert(gw.paired==pair && gw.join==join && gw.large==large);
   assert((gw.clock!=NULL)==bounded && gw.bounded==bounded);
   assert(gw.adaptive==(bounded && !strcmp(getenv("GFW_TEST_BOUNDED"),"adaptive")));
   gfw_async_lane *q=gw.lane;
@@ -814,6 +823,11 @@ static void slow_sync(const u8 *rows,u64 at) {
   assert(q->head==total && q->tail==total && q->acked==total && gw.inserted==total);
   assert(gw.written==blocks && q->batches==blocks && gw.packed==blocks &&
          gw.next[0]==blocks+blocks%2 && gw.next[1]==blocks+1-blocks%2 && !gw.disk_errors && !gw.retries && !gw.flight);
+  if (large && backlog) {
+    assert(gw.backoffs>0 && gw.exact_rows+gw.split_rows==total);
+    printf("WAL pressure goal=65536 charged=%llu confirmed=%u early_ack=0\n",
+           (unsigned long long)gw.backoffs,total);
+  }
   if (extra) printf("WAL timeline blocks=%u verified_rows=%u exact_ram_area=1\n",blocks,total);
   printf("WAL slow sync hold_ms=%.2f incoming=%u pending=%u early_ack=0 drain_ms=%.2f "
          "acked=%u streams=2 packed=3 errors=0 retries=0\n",
