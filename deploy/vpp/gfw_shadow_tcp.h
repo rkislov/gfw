@@ -108,6 +108,9 @@ gfw_shadow_tcp_content (gfw_shadow_tcp_half *d, const gfw_shadow_policy *p,
 typedef struct {
   const uint8_t *data;
   unsigned slot, size, created, closed;
+  // Verified initiator retransmissions never re-enter application parsers.
+  // 1 repeats the latest segment, 2 has older, byte-identical history.
+  unsigned replay;
 } gfw_tcp_observation;
 
 // Optional application-owned history. 'back' counts from the next
@@ -218,6 +221,7 @@ gfw_shadow_tcp_observe_history (gfw_shadow_tcp_table *table, const gfw_shadow_po
     if ((size || (flags & FIN)) && size == d->last_size && flags == d->last_flags &&
         seq + size + !!(flags & FIN) == d->next &&
         !memcmp (d->data + d->used - size, tcp + head, size)) {
+      if (obs && size && dir==f->initiator) obs->replay=1;
       s->replays++;
       goto checked;
     }
@@ -228,6 +232,7 @@ gfw_shadow_tcp_observe_history (gfw_shadow_tcp_table *table, const gfw_shadow_po
     if (history && obs && !policy && dir==f->initiator && !d->fin && size && back>size &&
         (flags==ACK || flags==(ACK|PSH)) &&
         history(ctx,(hash%GFW_TCP_BUCKETS)*GFW_TCP_WAYS+(unsigned)(f-bucket),back,tcp+head,size)) {
+      obs->replay=2;
       s->replays++;
       goto checked;
     }

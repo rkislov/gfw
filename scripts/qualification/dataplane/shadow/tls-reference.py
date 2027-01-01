@@ -154,12 +154,12 @@ def fixtures(rows, stream, http=False, prior=None):
     return checks, flows
 
 
-def verify(rows, corpus, native, eve):
+def verify(rows, corpus, native, eve, *, early_stream_sids=frozenset()):
     checks, flows = corpus
     for (sid, _, _), line in zip(checks, native.splitlines()):
         if sid < 0 and -sid in map(int, line.split()[1:]):
             raise ValueError(f"negative fixture matched SID {-sid}")
-    result = dns["compare"](rows, checks, native, eve)
+    result = dns["compare"](rows, checks, native, eve, early_stream_sids=early_stream_sids)
     return dict(result, flows=flows)
 
 

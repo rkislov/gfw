@@ -10,6 +10,9 @@ CONFIG = tls["CONFIG"].replace("tls:", "http:").replace(
     "default-rule-path:", '    HTTP_SERVERS: "$HOME_NET"\ndefault-rule-path:')
 
 
+STREAM = 1 << 40
+
+
 class Terms(list):
     condition = None
 
@@ -80,20 +83,33 @@ def suffix_example(dfa):
 
 def inventory(image, magic):
     ident, count, skipped, home, bits = struct.unpack_from("!4sII4sI", image)
-    if ident not in (b"GFU8", b"GFU9", b"GFUA", b"GFUB") or ident != magic or not 1 <= count <= 65536 or home != dns["HOME"] or bits != 24 << 24:
-        raise ValueError("expected GFU8, GFU9, GFUA or GFUB for the reference network")
+    streams = bits & 65535
+    if bool(streams) != (ident == b"GFUC"):
+        raise ValueError("unexpected stream count")
+    if ident not in (b"GFU8", b"GFU9", b"GFUA", b"GFUB", b"GFUC") or ident != magic or not 1 <= count <= 65536 or home != dns["HOME"] or bits != (24 << 24) | streams:
+        raise ValueError("expected GFU8, GFU9, GFUA, GFUB or GFUC for the reference network")
     rows, pos = {}, 20
     for _ in range(count):
         scope, sid = struct.unpack_from("!BI", image, pos)
         pos += 5
-        if (not sid or sid in rows or scope > {b"GFU8": 2, b"GFU9": 127, b"GFUA": 255, b"GFUB": 255}[ident]
+        if (not sid or sid in rows or scope > {b"GFU8": 2, b"GFU9": 127, b"GFUA": 255, b"GFUB": 255, b"GFUC": 255}[ident]
                 or scope and not scope & 3):
             raise ValueError("ambiguous SID or scope")
         parts = Terms()
         compound = False
         if scope:
+            if image[pos] == 32:
+                size, fold = struct.unpack_from("!BB", image, pos+1)
+                word = image[pos+3:pos+3+size]
+                if (not streams or scope > 3 or not size or fold > 1 or len(word) != size
+                        or any(b < 32 or b > 126 or b in (34, 92, 124) for b in word)):
+                    raise ValueError("invalid TCP literal")
+                streams -= 1
+                rows[sid] = scope | STREAM, [(word, fold, 0)]
+                pos += 3+size
+                continue
             n, compound = image[pos] & 63, image[pos] & 128
-            if image[pos] & 192 and ident != b"GFUB":
+            if image[pos] & 192 and ident not in (b"GFUB", b"GFUC"):
                 raise ValueError("unexpected GFUB flag")
             if image[pos] & 64:
                 if scope & 3 != 2:
@@ -139,9 +155,61 @@ def inventory(image, magic):
         if compound:
             pos = read_condition(image, pos, sid, scope, parts)
         rows[sid] = scope, parts
-    if pos != len(image) or not any(scope for scope, _ in rows.values()):
+    if streams or pos != len(image) or not any(scope and not scope & STREAM for scope, _ in rows.values()):
         raise ValueError("trailing bytes or no URI rules")
     return rows, skipped
+
+
+def stream_fixtures(sid, scope, term, stream, checks, flows):
+    # Literal bytes stay in a private PCAP. Exercise header segmentation,
+    # retransmission, wrong port and both address directions independently.
+    word, fold, _ = term
+    start = b"GET /unit HTTP/1.1\r\nHost: unit.invalid\r\nX-Lab: "
+    tail = b"\r\n\r\n"
+    for case in range(8):
+        src, dst = (tcp["LAN"], tcp["WAN"]) if scope == 2 else (tcp["WAN"], tcp["LAN"])
+        if case == 3:
+            src, dst = dst, src
+        if case == 4:
+            src, dst = bytes((192, 0, 2, 4)), tcp["LAN"]
+        ports = (10000+flows % 54000, 8081 if case == 5 else 8080 if case == 1 else 80)
+        flows += 1
+        seq = [100000+flows, 800000+flows]
+        literal = word.swapcase() if case in (1, 2) else word
+        accepted = case not in (3, 5) and (case != 4 or scope == 3) and (literal == word or fold)
+        if case == 7:
+            literal += b" "+word
+
+        def send(side, flags, data=b"", repeat=False, match=False):
+            number = len(checks)+1
+            wire = tcp["frame"](number & 65535, side, ports[side], ports[1-side],
+                                seq[side]-(len(data) if repeat else 0),
+                                0 if flags == 2 else seq[1-side], flags, data, src, dst)
+            if not repeat:
+                seq[side] += len(data)+bool(flags & 2)
+            stream.write(struct.pack("<4I", 1700000000+number//1000, number % 1000*1000,
+                                     len(wire), len(wire))+wire)
+            checks.append((sid if match else -sid, not bool(data), bool(match)))
+
+        send(0, 2)
+        send(1, 18)
+        send(0, 16)
+        if case in (0, 1, 2):
+            cut = len(word)//2
+            send(0, 24, start+literal[:cut])
+            send(1, 16)
+            send(0, 24, literal[cut:], match=accepted)
+            send(0, 24, literal[cut:], repeat=True, match=accepted)
+            send(1, 16)
+            send(0, 24, tail, match=accepted)
+        else:
+            send(0, 24, start+literal+tail, match=accepted)
+        send(1, 16)
+        if case == 6:
+            send(1, 24, word)
+            send(0, 16)
+        send(0, 20)
+    return flows
 
 
 def fixtures(rows, stream, hosts=None):
@@ -155,6 +223,9 @@ def fixtures(rows, stream, hosts=None):
         minimum = criteria >> 24
         method = (None, b"GET", b"HEAD", b"POST")[(criteria >> 2) & 3]
         if not scope:
+            continue
+        if criteria & STREAM:
+            flows = stream_fixtures(sid, scope, parts[0], stream, checks, flows)
             continue
         def build(swap=False, space=b"%20"):
             # Dot segments normalize away in the path. Such unanchored
@@ -329,14 +400,16 @@ def fixtures(rows, stream, hosts=None):
 
 def verify(rows, corpus, native, eve, generated=None):
     checks, flows = corpus
-    result = tls["verify"](rows, corpus, native, eve)
+    raw_sids = {sid for sid, (scope, _) in rows.items() if scope & STREAM}
+    result = tls["verify"](rows, corpus, native, eve, early_stream_sids=raw_sids)
     if generated is not None:
         rows = generated
     positives = {sid for sid, _, exact in checks if exact}
     if not positives or positives != rows.keys():
         raise ValueError("incomplete URI or Host corpus")
-    uri_count = sum(bool(scope) for scope, _ in rows.values())
-    return dict(result, uri_positive=uri_count, host_positive=len(rows)-uri_count,
+    raw_count = sum(bool(scope & STREAM) for scope, _ in rows.values())
+    uri_count = sum(bool(scope) for scope, _ in rows.values())-raw_count
+    return dict(result, uri_positive=uri_count, stream_positive=raw_count, host_positive=len(rows)-uri_count-raw_count,
                 method_negative=sum(bool(k & 12) for k, _ in rows.values()),
                 prefix_negative=sum(bool(k & 16) for k, _ in rows.values()),
                 suffix_negative=sum(bool(k & 32) for k, _ in rows.values()),
@@ -357,6 +430,7 @@ if __name__ == "__main__":
     parser.add_argument("--full-et", action="store_true", help="compare against all pinned rules, exit 2 for uncovered alerts")
     parser.add_argument("--corpus", nargs=2, type=Path, metavar=("HOST", "URI"),
                         help="generate the old corpus and check ALL current SIDs against it")
+    parser.add_argument("--fixed-window", action="store_true", help="pin the TCP inspection window for boundary tests")
     args = parser.parse_args()
     hosts, _ = dns["inventory"](args.host.read_bytes(), b"GFH8")
     with args.uri.open("rb") as stream:
@@ -371,6 +445,11 @@ if __name__ == "__main__":
             if any(latest.get(sid) != row for sid, row in former.items()):
                 raise ValueError("old corpus has a changed or missing rule")
         hosts = old_hosts
+    if magic == b"GFUC":
+        CONFIG = CONFIG.split("vars:", 1)[0]+dns["ET_VARS"]+"default-rule-path:"+CONFIG.split("default-rule-path:", 1)[1]
+    if args.fixed_window:
+        CONFIG = CONFIG.replace("depth: 1mb", "depth: 1mb\n    randomize-chunk-size: no\n    toserver-chunk-size: 2560")
     dns["run"](args.rules, args.uri, args.replay, args.suricata, proto="http", magic=magic,
                config=CONFIG, generate=lambda rows, stream: fixtures(old or rows, stream, hosts),
-               verify=lambda *a: verify(*a, generated=old), full_et=args.full_et, decode=inventory, companion=args.host)
+               verify=lambda *a: verify(*a, generated=old), full_et=args.full_et, decode=inventory, companion=args.host,
+               protocol_for=lambda rule: b"tcp" if rule[0] & STREAM else b"http")

@@ -10,10 +10,19 @@
 // This is an alert-only projection. No decryption or inference from IPs.
 enum { GT_MORE, GT_OTHER, GT_NAME, GT_NO_NAME, GT_ECH, GT_BAD, GT_LIMIT };
 enum { GT_MAX=8192, GT_RECORDS=32 };
+// Per-stream cursor for the GFUC projection. Retain offsets only, never
+// borrowed VPP packet pointers. Saturation is reported as incomplete.
+enum { GFW_WEB_RECENT=16, GFW_WEB_WINDOW=2560, GFW_WEB_DEPTH=1u<<20 };
+typedef struct {
+  gfw_mp_stream cursor;
+  struct { uint32_t id,start; } recent[GFW_WEB_RECENT];
+  unsigned count, deferred;
+} gfw_web_stream;
 typedef struct {
   uint16_t used, remaining,first_size,line_end;
   uint8_t head[5], have, records, result;
   uint8_t http, extra,uri_wait,headers,uri_pending;
+  gfw_web_stream raw;
   uint8_t payload[GT_MAX];
 } gfw_tls_stream;
 #include "gfw_native_host.h"
@@ -123,6 +132,7 @@ typedef struct {
   // Zero means the TCP observer could not certify this packet. Preserve
   // lifecycle metadata for both directions even without new payload.
   unsigned slot_plus_one,created,closed;
+  unsigned fresh,replay;
   uint8_t name[254];
 } gfw_host_observation;
 
@@ -162,7 +172,8 @@ gfw_host_scan_observed(gfw_tls_table *t,const gfw_dns_index *tls,const gfw_dns_i
               const uint8_t *ip,size_t n,unsigned side,uint64_t now,gfw_dns_hits *hits,
               unsigned *is_http,gfw_host_observation *observed)
 {
-  if (observed) { observed->outcome=GT_MORE; observed->slot_plus_one=0; observed->line_end=0; }
+  if (observed) { observed->outcome=GT_MORE; observed->slot_plus_one=0; observed->line_end=0;
+                  observed->fresh=observed->replay=0; }
   *is_http=0;
   hits->count=0;
   memset(hits->used,0,sizeof hits->used);
@@ -173,6 +184,8 @@ gfw_host_scan_observed(gfw_tls_table *t,const gfw_dns_index *tls,const gfw_dns_i
     observed->slot_plus_one=obs.slot+1;
     observed->created=obs.created;
     observed->closed=obs.closed;
+    observed->fresh=obs.size;
+    observed->replay=obs.replay;
   }
   gfw_tls_stream *s=t->stream+obs.slot;
   if (obs.created || obs.closed) {

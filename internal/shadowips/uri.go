@@ -60,9 +60,20 @@ func uriVersion(version byte, rec []byte) byte {
 // scope (bits 0-1), method (2-3), startswith (4) and endswith (5).
 // Keep GFU8 for policies that don't use any new constraints.
 func URICandidates(src io.Reader, home netip.Prefix) ([]byte, URIInventory, error) {
-	var count int
+	image, r, err := webCandidates(src, home, false)
+	return image, r.URIInventory, err
+}
+
+func webCandidates(src io.Reader, home netip.Prefix, raw bool) ([]byte, WebInventory, error) {
+	var count, streams int
 	version := byte('8')
 	image, r, err := hostCandidates(src, home, "http", "GFU8", func(line string) (uint32, []byte) {
+		if raw && strings.HasPrefix(line, "alert") {
+			if sid, rec := webStreamLiteral(line); sid != 0 {
+				streams++
+				return sid, rec
+			}
+		}
 		if sid, _ := httpLiteral(line); sid != 0 {
 			return sid, binary.BigEndian.AppendUint32([]byte{0}, sid)
 		}
@@ -74,12 +85,16 @@ func URICandidates(src io.Reader, home netip.Prefix) ([]byte, URIInventory, erro
 		return sid, b
 	})
 	if err == nil && count == 0 {
-		return nil, URIInventory{}, errors.New("no HTTP URI candidates")
+		return nil, WebInventory{}, errors.New("no HTTP URI candidates")
 	}
 	if err == nil {
 		image[3] = version
+		if streams > 0 {
+			image[3] = 'C'
+			binary.BigEndian.PutUint16(image[18:], uint16(streams))
+		}
 	}
-	return image, URIInventory{r.Active, r.Protocol, r.Indexed - count, count, r.Unsupported}, err
+	return image, WebInventory{URIInventory{r.Active, r.Protocol, r.Indexed - count - streams, count, r.Unsupported}, streams}, err
 }
 
 // On printable origin-form URIs a chain of literals separated by .+ or .*

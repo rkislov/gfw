@@ -462,6 +462,16 @@ class RateTests(unittest.TestCase):
         run = module["uri_evidence"]
         with redirect_stdout(io.StringIO()):
             run(text, host, inv, 28)
+        raw = dict(inv, unsupported=47766, stream=4)
+        mixed = (text.replace("unsupported=47770", "unsupported=47766") +
+                 "GFW TCP web indexed=4 window=2560 scanned=0 bytes=0 replays=0 alerts=0 overlap=0 deferred=0\n")
+        with redirect_stdout(io.StringIO()):
+            run(mixed, host, raw, 28)
+        for key in ("deferred=0", "alerts=0", "indexed=4", "window=2560"):
+            with self.assertRaises(ValueError):
+                run(mixed.replace(key, key+"1"), host, raw, 28)
+        with self.assertRaises(ValueError):
+            run(text, host, raw, 28)
         for field in inv:
             with self.assertRaises(ValueError):
                 run(text, host, dict(inv, **{field: inv[field]-1}), 28)

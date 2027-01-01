@@ -172,17 +172,21 @@ def run(pcap, program, web=None, full_et=False):
         ref = runpy.run_path(str(Path(__file__).with_name("uri-reference.py")))
         image = uri.read_bytes()
         rows, skipped = ref["inventory"](image, image[:4])
+
+        def protocol_for(row):
+            return b"tcp" if row[0] & ref["STREAM"] else b"http"
+
         if full_et:
             with controls.open("rb") as first, gzip.open(snapshot, "rb") as other:
                 local = first.read((4 << 20)+1)
                 raw = other.read((128 << 20)+1)
             if len(raw) > 128 << 20 or len(local) > 4 << 20 or not local.endswith(b"\n"):
                 raise ValueError("invalid ET snapshot or controls")
-            ref["dns"]["select"](itertools.chain(io.BytesIO(local), io.BytesIO(raw)), rows, skipped, b"http")
+            ref["dns"]["select"](itertools.chain(io.BytesIO(local), io.BytesIO(raw)), rows, skipped, b"http", protocol_for)
             extra = local+raw
         else:
             with controls.open("rb") as first, gzip.open(snapshot, "rb") as other:
-                extra = ref["dns"]["select"](itertools.chain(first, other), rows, skipped, b"http")
+                extra = ref["dns"]["select"](itertools.chain(first, other), rows, skipped, b"http", protocol_for)
     with tempfile.TemporaryDirectory(prefix="gfw-file-") as work:
         base = Path(work)
         dump = base / "lan.pcap"

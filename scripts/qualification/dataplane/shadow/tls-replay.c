@@ -1,7 +1,7 @@
 // Offline only. Accept the fixed Ethernet/IPv4/TCP format emitted by
 // tls-reference.py, and report every matching SID in policy order.
 #include <stdio.h>
-#include "gfw_native_uri.h"
+#include "gfw_native_web.h"
 
 static gfw_tls_table table;
 
@@ -14,6 +14,7 @@ static int replay(const gfw_dns_index *d,int http,const gfw_uri_index *uri)
 {
   gfw_uri_work work;
   gfw_uri_stats stats_uri={0};
+  gfw_web_stats raw={0};
   unsigned port=http ? 80:443;
   gfw_host_stats *stats=http ? &table.http:&table.tls;
   uint8_t frame[1514], head[24];
@@ -27,19 +28,18 @@ static int replay(const gfw_dns_index *d,int http,const gfw_uri_index *uri)
     unsigned n=le32(head+8);
     if (n!=le32(head+12) || n<54 || n>sizeof frame || fread(frame,1,n,stdin)!=n ||
         gfw_shadow_u16(frame+12)!=0x800 || frame[14]!=0x45 || frame[23]!=6 ||
-        gfw_shadow_u16(frame+16)>n-14 || (gfw_shadow_u16(frame+20)&0xbfff) ||
-        (gfw_shadow_u16(frame+34)!=port && gfw_shadow_u16(frame+36)!=port)) return 1;
-    unsigned side=gfw_shadow_u16(frame+34)==port;
+        gfw_shadow_u16(frame+16)>n-14 || (gfw_shadow_u16(frame+20)&0xbfff)) return 1;
+    unsigned src=gfw_shadow_u16(frame+34),dst=gfw_shadow_u16(frame+36);
+    int web=uri && uri->raw.ready;
+    unsigned side=src==port || (web && (src==8080 || src==8081));
+    if (!side && dst!=port && !(web && (dst==8080 || dst==8081))) return 1;
     unsigned is_http;
     gfw_host_observation obs={0};
     uint32_t first=gfw_host_scan_observed(&table,http?NULL:d,http?d:NULL,frame+14,n-14,side,index,
                                          &hits,&is_http,uri?&obs:NULL);
     if (first && is_http!=(unsigned)http) return 1;
-    if (uri && (obs.line_end || first)) {
-      if (!obs.slot_plus_one) return 1;
-      gfw_uri_match(uri,obs.line_end?table.stream+obs.slot_plus_one-1:NULL,frame+14,&hits,&work,&stats_uri);
+    if (uri && gfw_web_match(uri,&table,&obs,frame+14,&hits,is_http,&work,&stats_uri,&raw))
       hits=work.combined;
-    }
     unsigned count=0;
     printf("%u",index);
     for (unsigned i=0;i<sizeof hits.used/sizeof *hits.used;i++)
@@ -64,6 +64,12 @@ static int replay(const gfw_dns_index *d,int http,const gfw_uri_index *uri)
   if (uri) fprintf(stderr,"URI checked=%llu deferred=%llu matched=%llu alerts=%llu\n",
                   (unsigned long long)stats_uri.checked,(unsigned long long)stats_uri.skipped,
                   (unsigned long long)stats_uri.matched,(unsigned long long)stats_uri.alerts);
+  if (uri && uri->raw.ready)
+    fprintf(stderr,"TCP web indexed=%u window=%u scanned=%llu bytes=%llu replays=%llu alerts=%llu overlap=%llu deferred=%llu\n",
+            uri->raw.count,GFW_WEB_WINDOW,(unsigned long long)raw.scanned,(unsigned long long)raw.bytes,
+            (unsigned long long)raw.replays,(unsigned long long)raw.alerts,(unsigned long long)raw.overlap,
+            (unsigned long long)raw.deferred);
+  if (raw.deferred) return 1;
   if (uri && (stats_uri.skipped || stats_uri.checked!=stats->outcomes[GT_NAME])) return 1;
   return stats->extra || table.tcp.stats.unsupported || stats->incomplete || table.tcp.stats.checked!=index ||
     stats->outcomes[GT_NAME]!=table.tcp.stats.rst || !index || !feof(stdin) || ferror(stdin) || fflush(stdout) || ferror(stdout);

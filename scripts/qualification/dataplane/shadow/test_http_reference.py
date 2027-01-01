@@ -88,6 +88,20 @@ class ReferenceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 read(**params)
 
+    def test_pre_header_stream_is_still_checked(self):
+        def compare_raw(line, hit):
+            events = [{"event_type": "stats", "stats": {"decoder": {"pkts": 1}}}]
+            if hit:
+                events.append({"event_type": "alert", "pcap_cnt": 1,
+                               "alert": {"signature_id": hit, "action": "allowed"}})
+            return uri["dns"]["compare"]({11: (), 12: ()}, [(12, True, False)], line, events,
+                                          early_stream_sids={11})
+
+        self.assertEqual(compare_raw(b"1 11", 11)["alerts"], 1)
+        for line, sid in ((b"1", 11), (b"1 12", 12), (b"1 11", 0), (b"1 11 11", 11)):
+            with self.assertRaises(ValueError):
+                compare_raw(line, sid)
+
     def test_request_line_and_size_extensions(self):
         def read(flags, details, magic=b"GFUA"):
             image = struct.pack("!4sII4sI", magic, 1, 0, bytes((192,0,2,0)), 24 << 24)

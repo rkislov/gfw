@@ -871,7 +871,13 @@ def host_evidence(text, catalogs, profiles=False, uri=False, merged=False):
 def uri_evidence(text, host, inv, requests):
     indexed, excluded = map(int, single(
         rf"^GFW URI indexed=(\d+) unsupported=(\d+) checked={requests} skipped=0 matched=3 alerts=5 overlap=1$", text))
-    if not (host["active"] == inv["active"] == excluded+indexed+inv["hosts"]
+    stream = inv.get("stream", 0)
+    if stream or "GFW TCP web " in text:
+        actual = int(single(r"^GFW TCP web indexed=([1-9][0-9]*) window=2560 scanned=[0-9]+ bytes=[0-9]+ "
+                            r"replays=[0-9]+ alerts=0 overlap=0 deferred=0$", text))
+        if actual != stream:
+            raise ValueError("расхождение состава TCP-индекса")
+    if not (host["active"] == inv["active"] == excluded+indexed+inv["hosts"]+stream
             and host["http"] == inv["http"] and host["indexed"] == inv["hosts"]
             and 2 < indexed == inv["uris"] <= inv["http"]-inv["hosts"] and inv["unsupported"] == excluded):
         raise ValueError("расхождение состава индексов URI и Host")
@@ -926,7 +932,7 @@ def http_evidence(text, reference, total, queries, host=0):
             r"^URI reference pcap=([0-9a-f]{64}) frames=(\d+) indexed=(\d+) uri=5 host=5 differences=0$", reference)
         uri_catalog = [json.loads(row) for row in re.findall(r'^\{"active":.*"uris":.*\}$', text, re.M)]
         if ((ref_hash, ref_count) != (digest, count) or len(uri_catalog) != 1
-                or int(rules) != uri_catalog[0]["hosts"]+uri_catalog[0]["uris"]):
+                or int(rules) != uri_catalog[0]["hosts"]+uri_catalog[0]["uris"]+uri_catalog[0].get("stream", 0)):
             raise ValueError("не совпали захваты или индексы HTTP URI")
         print("Suricata и GFW сопоставили все десять срабатываний URI и Host с одними и теми же кадрами.")
     offsets = single(r"^HTTP alert frame delta 8060=(-?\d+) 8061=(-?\d+) 8063=(-?\d+)$", reference)

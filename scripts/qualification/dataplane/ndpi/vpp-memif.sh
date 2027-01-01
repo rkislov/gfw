@@ -268,7 +268,9 @@ while read -r -a args;do
             }
             web_rules | /lab/linux-compiler "--http-shadow-$GFW_LAB_HOST" "$home_net" >policy-host
             if [[ ${GFW_LAB_URI:-0} == 1 ]];then
-              web_rules | /lab/linux-compiler --uri-shadow-8 "$home_net" >policy-uri
+              opt=--uri-shadow-8
+              if [[ ${GFW_LAB_TCP_WEB:-0} == 1 ]];then opt=--web-shadow-8;fi
+              web_rules | /lab/linux-compiler "$opt" "$home_net" >policy-uri
             fi
           fi
         fi
@@ -630,6 +632,9 @@ if [[ $native == 1 ]];then
      host_counts='matched=2 alerts=3 multiple=1'
      if [[ $GFW_LAB_HOST == 8 ]];then host_counts='matched=3 alerts=5 multiple=2';fi
      if [[ ${GFW_LAB_URI:-0} == 1 ]];then
+       if [[ ${GFW_LAB_TCP_WEB:-0} == 1 ]];then
+         grep -Eq '^GFW TCP web indexed=[1-9][0-9]* window=2560 scanned=[0-9]+ bytes=[0-9]+ replays=[0-9]+ alerts=0 overlap=0 deferred=0$' index-stats
+       fi
        grep -Eq '^GFW URI indexed=[1-9][0-9]* unsupported=[0-9]+ checked=[1-9][0-9]* skipped=0 matched=3 alerts=5 overlap=1$' index-stats
      fi
      grep -Eq "^GFW Host version=$GFW_LAB_HOST indexed=[1-9][0-9]* unsupported=[0-9]+ names=$((names+3*defaults)) $host_counts omitted=0 incomplete=0 invalid=0 limited=0 no_name=$((profiles+defaults)) other=0 extra=$((20*cache+4*defaults))$" index-stats

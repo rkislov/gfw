@@ -85,7 +85,9 @@ gfw_uri_exclusions(const gfw_uri_condition *c,const gfw_tls_stream *s)
 enum { GFW_URI_RAW_LINE=1, GFW_URI_LONGER=2, GFW_URI_EXTERNAL_ANY=4 };
 // One longest anchor per rule feeds the shared GFW multiple-pattern scanner.
 typedef struct {
-  gfw_mp mp;
+  gfw_mp mp,raw;
+  uint16_t (*raw_fast)[256];
+  unsigned raw_scopes;
   uint8_t *image;
   uint32_t *offset,*host_ids;
   gfw_dns_predicate *rules;
@@ -93,11 +95,14 @@ typedef struct {
   uint32_t count,unsupported,home,mask,extensions;
 } gfw_uri_index;
 typedef struct { uint64_t checked,skipped,matched,alerts,overlap; } gfw_uri_stats;
+typedef struct { uint64_t scanned,bytes,replays,alerts,overlap,deferred; } gfw_web_stats;
 typedef struct { gfw_dns_hits candidates,combined; uint8_t scratch[GT_MAX]; } gfw_uri_work;
 
 static inline void gfw_uri_free(gfw_uri_index *d)
 {
   gfw_mp_free(&d->mp);
+  gfw_mp_free(&d->raw);
+  free(d->raw_fast);
   if (d->conditions) {
     for (unsigned i=0;i<d->count;i++) if (d->conditions[i]) {
       gfw_rx_free(&d->conditions[i]->suffix);
@@ -121,11 +126,13 @@ static inline int
 gfw_uri_build(gfw_uri_index *d,const uint8_t *image,size_t n,const gfw_dns_index *host)
 {
   if (!d || d->image || !host || !host->rules || host->http_version!=8 ||
-      !image || n<20 || n>(16u<<20) || (memcmp(image,"GFU8",4) && memcmp(image,"GFU9",4) && memcmp(image,"GFUA",4) && memcmp(image,"GFUB",4)) ||
-      !image[16] || image[16]>32 || image[17] || image[18] || image[19]) return 0;
+      !image || n<20 || n>(16u<<20) || (memcmp(image,"GFU8",4) && memcmp(image,"GFU9",4) && memcmp(image,"GFUA",4) && memcmp(image,"GFUB",4) && memcmp(image,"GFUC",4)) ||
+      !image[16] || image[16]>32 || image[17]) return 0;
+  unsigned streams=gfw_shadow_u16(image+18);
+  if ((image[3]=='C')!=!!streams) return 0;
   unsigned count=gfw_shadow_u32(image+4),unsupported=gfw_shadow_u32(image+8);
   unsigned hosts=host->mp.count;
-  if (count<=hosts || count>GFW_MP_MAX_IDS ||
+  if (count<=hosts+streams || count>GFW_MP_MAX_IDS ||
       (uint64_t)count+unsupported!=(uint64_t)hosts+host->unsupported ||
       gfw_shadow_u32(image+12)!=host->home || (UINT32_MAX<<(32-image[16]))!=host->mask) return 0;
   uint32_t *sids=calloc(count,sizeof *sids);
@@ -134,9 +141,10 @@ gfw_uri_build(gfw_uri_index *d,const uint8_t *image,size_t n,const gfw_dns_index
   d->host_ids=calloc(hosts,sizeof *d->host_ids);
   d->image=malloc(n);
   if (!sids || !d->rules || !d->offset || !d->host_ids || !d->image ||
-      !gfw_mp_init(&d->mp,count-hosts)) goto fail;
+      !gfw_mp_init(&d->mp,count-hosts-streams) ||
+      (streams && !gfw_mp_init(&d->raw,streams))) goto fail;
   d->count=count;
-  if (image[3]=='B' && !(d->conditions=calloc(count,sizeof *d->conditions))) goto fail;
+  if (image[3]>='B' && !(d->conditions=calloc(count,sizeof *d->conditions))) goto fail;
   memcpy(d->image,image,n);
   const uint8_t *p=d->image+20,*end=d->image+n;
   unsigned k=0;
@@ -151,8 +159,21 @@ gfw_uri_build(gfw_uri_index *d,const uint8_t *image,size_t n,const gfw_dns_index
       continue;
     }
     if (end-p<6) goto fail;
+    if (p[5]==32) {
+      // TCP rule in source order. The raw MPM has its own cursor and never
+      // examines normalized URI bytes or server replies.
+      if (!streams || p[0]>3 || end-p<8 || !p[6] || p[7]>1 || end-p<8+p[6]) goto fail;
+      for (unsigned j=0;j<p[6];j++)
+        if (p[8+j]<32 || p[8+j]>126 || p[8+j]=='|' || p[8+j]=='"' || p[8+j]=='\\') goto fail;
+      if (!gfw_mp_add(&d->raw,p+8,p[6],p[7],id)) goto fail;
+      d->raw_scopes|=1u<<p[0];
+      d->rules[id].flags=p[0];
+      d->rules[id].length=p[6];
+      p+=8+p[6];
+      continue;
+    }
     unsigned parts=p[5]&63,compound=p[5]&128;
-    if (!parts || parts>8 || ((p[5]&192) && image[3]!='B') ||
+    if (!parts || parts>8 || ((p[5]&192) && image[3]<'B') ||
         ((p[5]&64) && (p[0]&3)!=2)) goto fail;
     d->offset[id]=p-d->image;
     const uint8_t *anchor=NULL,*prior=NULL;
@@ -197,7 +218,21 @@ gfw_uri_build(gfw_uri_index *d,const uint8_t *image,size_t n,const gfw_dns_index
     }
     if (!anchor || !gfw_mp_add(&d->mp,anchor+4,anchor[0],anchor[1],id)) goto fail;
   }
-  if (k!=hosts || p!=end || !gfw_mp_finish(&d->mp)) goto fail;
+  if (k!=hosts || p!=end || !gfw_mp_finish(&d->mp) || (streams && !gfw_mp_finish(&d->raw))) goto fail;
+  // Small single-alphabet sets fit a closed table of at most 128 KiB.
+  // Cache case folding, failure links and the output bit outside the worker.
+  // Mixed or larger projections use the sparse AC cursor unchanged.
+  if (streams && d->raw.active!=3 && d->raw.used<=256) {
+    const gfw_mp *m=&d->raw;
+    d->raw_fast=calloc(m->used,sizeof *d->raw_fast);
+    if (!d->raw_fast) goto fail;
+    for (unsigned state=1;state<m->used;state++) for (unsigned c=0;c<256;c++) {
+      uint8_t byte=m->active==2 ? gfw_fold(c):c;
+      unsigned at=state,next;
+      while (!(next=gfw_mp_edge(m,at,byte))) at=m->nodes[at].fail;
+      d->raw_fast[state][c]=next | ((m->nodes[next].emit || m->nodes[next].suffix) ? 0x8000:0);
+    }
+  }
   qsort(sids,count,sizeof *sids,gfw_uri_sid_cmp);
   for (unsigned j=1;j<count;j++) if (sids[j-1]==sids[j]) goto fail;
   free(sids);

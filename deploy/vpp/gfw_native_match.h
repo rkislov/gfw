@@ -3,7 +3,7 @@
 #include "gfw_native_file.h"
 #include "gfw_regex.h"
 #include "gfw_native_tls.h"
-#include "gfw_native_uri.h"
+#include "gfw_native_web.h"
 #include <arpa/inet.h>
 
 // Disconnected native VPP qualification. No external IPS, sockets or
@@ -40,6 +40,7 @@ typedef struct {
 typedef struct {
   native_counts hits;
   gfw_uri_stats uri;
+  gfw_web_stats raw;
   gfw_uri_work uri_work;
   gfw_tls_table *sni;
   gfw_http_table http;
@@ -308,6 +309,18 @@ native_report(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
       native_uri.mp.count,native_uri.unsupported,(unsigned long long)u.checked,(unsigned long long)u.skipped,
       (unsigned long long)u.matched,(unsigned long long)u.alerts,(unsigned long long)u.overlap);
   }
+  if (native_uri.raw.ready) {
+    gfw_web_stats a=native_primary.raw;
+    if (native_second) {
+      const gfw_web_stats *b=&native_second->raw;
+      a.scanned+=b->scanned;a.bytes+=b->bytes;a.replays+=b->replays;
+      a.alerts+=b->alerts;a.overlap+=b->overlap;a.deferred+=b->deferred;
+    }
+    vlib_cli_output(vm,"GFW TCP web indexed=%u window=%u scanned=%llu bytes=%llu replays=%llu alerts=%llu overlap=%llu deferred=%llu",
+      native_uri.raw.count,GFW_WEB_WINDOW,(unsigned long long)a.scanned,(unsigned long long)a.bytes,
+      (unsigned long long)a.replays,(unsigned long long)a.alerts,(unsigned long long)a.overlap,
+      (unsigned long long)a.deferred);
+  }
   unsigned pending=0;
   struct { uint64_t complete,unsupported,chunked,reordered,repeated,conflicts,body_bytes; } native_http={0};
   for (unsigned j=0;j<(native_second?2:1);j++) {
@@ -478,7 +491,9 @@ static inline void native_name_label(uint8_t *r,const gfw_dns_hits *hits,
                                      const gfw_dns_predicate *rules,unsigned http,gfw_host_stats *stats)
 {
   r[128]=2;r[129]=1;
-  if (http) memcpy(r+132,"GFW-HTTP",8);
+  if (http==2) memcpy(r+132,"GFW-TCP",7);
+  else if (http==3) memcpy(r+132,"GFW-WEB",7);
+  else if (http) memcpy(r+132,"GFW-HTTP",8);
   else memcpy(r+132,"GFW-TLS",7);
   char *group=(char *)r+196;
   unsigned used=0,stored=0;
@@ -556,19 +571,19 @@ native_check(const uint8_t *ip,unsigned n,uint64_t now,uint8_t *r,native_shard *
     int bound=native_l7h && !r[1] && !memcmp(r+48,native_l7h->rule,64);
     if (native_cache_enabled || bound) out=&obs;
 #endif
-    uint32_t sid=gfw_host_scan_observed(native_sni,&native_tls,native_host.rules?&native_host:NULL,
+    gfw_host_scan_observed(native_sni,&native_tls,native_host.rules?&native_host:NULL,
                                         ip,n,r[1],now,&hits,&http,out);
 #ifdef GFW_L7_COMPARE
     if (native_cache_enabled || bound) native_host_record(shard,seq,ip,out,bound,r[1]);
 #endif
     const gfw_dns_hits *labels=&hits;
     const gfw_dns_predicate *rules=http?native_host.rules:native_tls.rules;
-    if (native_uri.rules && (obs.line_end || (sid && http))) {
-      gfw_tls_stream *s=obs.line_end?native_sni->stream+obs.slot_plus_one-1:NULL;
-      gfw_uri_match(&native_uri,s,ip,&hits,&shard->uri_work,&shard->uri);
+    int web=native_uri.rules ? gfw_web_match(&native_uri,native_sni,&obs,ip,&hits,http,
+                                               &shard->uri_work,&shard->uri,&shard->raw):0;
+    if (web) {
       labels=&shard->uri_work.combined;
       rules=native_uri.rules;
-      http=1;
+      http=web;
     }
     if (labels->count) {
       gfw_host_stats *stats=http ? &native_sni->http:&native_sni->tls;

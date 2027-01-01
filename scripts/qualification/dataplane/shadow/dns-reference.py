@@ -78,7 +78,7 @@ def inventory(image, magic_expected=b"GFD1"):
     return rows, skipped
 
 
-def select(lines, rules, skipped, proto=b"dns"):
+def select(lines, rules, skipped, proto=b"dns", protocol_for=None):
     selected, active = {}, 0
     for line in lines:
         line = line.strip()
@@ -88,7 +88,8 @@ def select(lines, rules, skipped, proto=b"dns"):
         ids = re.findall(rb"(?:[;(])\s*sid:\s*([0-9]+)\s*;", line)
         for sid in map(int, ids):
             if sid in rules:
-                if sid in selected or len(ids) != 1 or not line.startswith(b"alert "+proto+b" "):
+                expected = protocol_for(rules[sid]) if protocol_for else proto
+                if sid in selected or len(ids) != 1 or not line.startswith(b"alert "+expected+b" "):
                     raise ValueError(f"ambiguous SID {sid}")
                 selected[sid] = line
     if list(selected) != list(rules) or active != len(rules)+skipped:
@@ -174,7 +175,7 @@ def prior_fixtures(prior, rows, stream):
     return fixtures(prior, stream)
 
 
-def compare(rows, checks, native, eve):
+def compare(rows, checks, native, eve, *, early_stream_sids=frozenset()):
     expected = [set() for _ in checks]
     decoded = None
     for event in eve:
@@ -204,7 +205,9 @@ def compare(rows, checks, native, eve):
         missing += len(ref-set(hits))
         extra += len(set(hits)-ref)
         bad_order += hits != sorted(hits, key=order.get)
-        invalid = bool(ref) if external else (exact and sid not in ref or sid < 0 and -sid in ref)
+        # A TCP literal can already match before a complete HTTP buffer.
+        # Always compare the entire per-packet SID set against the reference.
+        invalid = bool(ref - early_stream_sids) if external else (exact and sid not in ref or sid < 0 and -sid in ref)
         uncovered += invalid
         if (invalid or set(hits) != ref) and len(examples) < 6:
             examples.append((i, sid, sorted(ref), hits))
@@ -276,7 +279,7 @@ def indexed_events(events, rows, frames, outside):
 
 
 def run(rules, image, replay, suricata, *, proto="dns", magic=b"GFD1", config=CONFIG,
-        generate=fixtures, verify=compare, decode=inventory, companion=None, full_et=False):
+        generate=fixtures, verify=compare, decode=inventory, companion=None, full_et=False, protocol_for=None):
     data = image.read_bytes()
     rows, skipped = decode(data, magic)
     with gzip.open(rules, "rb") as stream:
@@ -284,10 +287,10 @@ def run(rules, image, replay, suricata, *, proto="dns", magic=b"GFD1", config=CO
             chosen = stream.read((128 << 20)+1)
             if len(chosen) > 128 << 20:
                 raise ValueError("oversized ET snapshot")
-            select(io.BytesIO(chosen), rows, skipped, proto.encode())
+            select(io.BytesIO(chosen), rows, skipped, proto.encode(), protocol_for)
             config = config.split("vars:", 1)[0]+ET_VARS+"default-rule-path:"+config.split("default-rule-path:", 1)[1]
         else:
-            chosen = select(stream, rows, skipped, proto.encode())
+            chosen = select(stream, rows, skipped, proto.encode(), protocol_for)
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
         pcap = base/f"{proto}.pcap"

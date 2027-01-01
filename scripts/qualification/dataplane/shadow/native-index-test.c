@@ -5,7 +5,7 @@
 #include "gfw_native_file.h"
 #include "gfw_regex.h"
 #include "gfw_native_tls.h"
-#include "gfw_native_uri.h"
+#include "gfw_native_web.h"
 
 static size_t read_image(const char *file,uint8_t *p)
 {
@@ -528,6 +528,62 @@ static void test_compound_uri(void)
   gfw_dns_index_free(&h);
 }
 
+static void test_stream_window(void)
+{
+  uint8_t bytes[4097],ip[100]={0x45};
+  gfw_dns_index h={0};
+  gfw_uri_index d={0};
+  size_t n=read_image("hostC",bytes);
+  assert(gfw_name_build(&h,bytes,n,GFW_NAME_HTTP));
+  n=read_image("uriC",bytes);
+  assert(!memcmp(bytes,"GFUC",4));
+  for (size_t j=0;j<n;j++) assert(!gfw_uri_build(&d,bytes,j,&h));
+  bytes[3]='B';
+  assert(!gfw_uri_build(&d,bytes,n,&h));
+  bytes[3]='C';
+  bytes[19]=1;
+  assert(!gfw_uri_build(&d,bytes,n,&h));
+  bytes[19]=2;
+  bytes[n-5]=2;
+  assert(!gfw_uri_build(&d,bytes,n,&h));
+  bytes[n-5]=1;
+  assert(gfw_uri_build(&d,bytes,n,&h) && d.raw_fast && d.raw.count==2);
+  assert(d.mp.count==1 && d.count==4 && d.rules[2].sid==17 && d.rules[3].sid==18);
+  memcpy(ip+12,(uint8_t[]){198,51,100,2,192,0,2,43},8);
+  ip[23]=80; ip[32]=0x50;
+  gfw_dns_hits hits={0};
+  gfw_web_stats stats={0};
+  gfw_tls_stream s={0};
+  gfw_host_observation o={.fresh=4};
+  for (unsigned pass=0;pass<2;pass++) {
+    // The fast table and the sparse cursor must agree even at a suffix
+    // output and on a verified replay that doesn't advance the cursor.
+    if (pass) { free(d.raw_fast); d.raw_fast=NULL; }
+    memset(&s.raw,0,sizeof s.raw);
+    ip[3]=44;
+    memcpy(ip+40,"bLuE",4);
+    assert(!gfw_web_raw(&d,&s,&o,ip,&hits,&stats));
+    memcpy(ip+40,"lamp",4);
+    assert(gfw_web_raw(&d,&s,&o,ip,&hits,&stats)==2 && hits.words[0]==12);
+    o.fresh=0; o.replay=1;
+    assert(gfw_web_raw(&d,&s,&o,ip,&hits,&stats)==2 && s.raw.cursor.off==8);
+    o.replay=2;
+    assert(gfw_web_raw(&d,&s,&o,ip,&hits,&stats)==1 && hits.words[0]==8);
+    assert(s.raw.cursor.off==8);
+    o.fresh=4;o.replay=0;
+    s.raw.cursor.off=GFW_WEB_DEPTH;
+    assert(!gfw_web_raw(&d,&s,&o,ip,&hits,&stats) && s.raw.deferred);
+    assert(!gfw_web_raw(&d,&s,&o,ip,&hits,&stats));
+  }
+  assert(stats.deferred==4 && stats.alerts==10 && stats.replays==4 && stats.bytes==16);
+  gfw_web_stream full={.count=GFW_WEB_RECENT};
+  gfw_web_scan ctx={&d,&full,&hits,2};
+  gfw_web_emit(&ctx,2,9);
+  assert(full.deferred && full.count==GFW_WEB_RECENT);
+  gfw_uri_free(&d);
+  gfw_dns_index_free(&h);
+}
+
 static void test_request_line(void)
 {
   const uint8_t lan[]={192,0,2,43},wan[]={198,51,100,2};
@@ -606,6 +662,7 @@ int main(void)
 {
   test_request_line();
   test_compound_uri();
+  test_stream_window();
   test_old_segment();
   test_host_constraints();
   test_uri();
