@@ -50,6 +50,24 @@ class ReferenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             uri["verify"](rows, corpus, native, [dict(events[0],pcap_cnt=1)]+events[1:])
 
+    def test_method_and_anchor_controls(self):
+        def index(flags, word=b"/test", magic=b"GFU9"):
+            header = struct.pack("!4sII4sI", magic, 1, 0, bytes((192,0,2,0)), 24 << 24)
+            record = struct.pack("!BIBBBH", flags, 22, 1, len(word), 1, 0)+word
+            return uri["inventory"](header+record, magic)[0]
+
+        for flags, word in ((64|2, b"x"), (12, b"x"), (16|3, b"test")):
+            with self.assertRaises(ValueError):
+                index(flags, word)
+        with self.assertRaises(ValueError):
+            index(2|4, magic=b"GFU8")
+        stream = io.BytesIO()
+        checks, flows = uri["fixtures"](index(3|12|16|32), stream)
+        self.assertEqual(flows, 15)
+        self.assertIn(b"GET /test HTTP/1.1", stream.getvalue())
+        self.assertIn(b"POST /test HTTP/1.1", stream.getvalue())
+        self.assertTrue(any(sid == -22 for sid, _, _ in checks))
+
     def test_space_pair_boundaries(self):
         header = struct.pack("!4sII4sI", b"GFU8", 1, 0, bytes((192,0,2,0)), 24 << 24)
         def term(word, fold=1, dist=0):

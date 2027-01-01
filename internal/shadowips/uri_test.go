@@ -39,6 +39,44 @@ func TestURIGap(t *testing.T) {
 	}
 }
 
+func TestURIMethodAndAnchors(t *testing.T) {
+	const rule = `alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"lab"; flow:established,to_server; http.method; content:"GET"; nocase; http.uri; content:"/item"; startswith; content:"tail"; distance:2; endswith; sid:19; rev:1;)`
+	for _, tt := range []struct {
+		verb string
+		code byte
+	}{{"GET", 4}, {"HEAD", 8}, {"POST", 12}} {
+		line := strings.Replace(rule, "GET", tt.verb, 1)
+		for _, z := range []struct {
+			header string
+			scope  byte
+		}{
+			{"$HOME_NET any -> $EXTERNAL_NET", 2},
+			{"$EXTERNAL_NET any -> $HOME_NET", 1},
+			{"any any -> [$HOME_NET,$HTTP_SERVERS]", 3},
+		} {
+			input := strings.Replace(line, "$HOME_NET any -> $EXTERNAL_NET", z.header, 1)
+			data, stats, err := URICandidates(strings.NewReader(input), netip.MustParsePrefix("192.0.2.0/24"))
+			if err != nil || stats.URIs != 1 || string(data[:4]) != "GFU9" || data[20] != tt.code|z.scope|48 || data[25] != 2 || data[27] != 0 || binary.BigEndian.Uint16(data[37:]) != 3 {
+				t.Fatalf("bad criteria for %s/%d: %x %v", tt.verb, z.scope, data, err)
+			}
+		}
+	}
+	for _, bad := range [][2]string{
+		{"GET", "DELETE"}, {"GET", "G"}, {"GET", "get"}, {"http.method;", "http.method; http.method;"},
+		{"http.method;", "http.method:GET;"}, {`content:"GET";`, ""},
+		{`content:"GET";`, `content:!"GET";`}, {`content:"GET";`, `content:"GET"; content:"POST";`},
+		{"nocase;", "nocase; nocase;"}, {"http.uri;", "http.request_body;"},
+		{"startswith;", "startswith; startswith;"}, {"startswith;", "startswith:1;"},
+		{"endswith;", `endswith; content:"z";`}, {"endswith;", `endswith; pcre:"/a.*b/";`},
+		{"endswith;", "startswith;"}, {"/item", "item"}, {"/item", "/./item"}, {"/item", "/foo/../item"},
+		{"$EXTERNAL_NET", "$HTTP_SERVERS"}, {"$HOME_NET", "any"},
+	} {
+		if sid, b := uriLiteral(strings.Replace(rule, bad[0], bad[1], 1)); sid != 0 || b != nil {
+			t.Errorf("incomplete condition accepted: %q", bad)
+		}
+	}
+}
+
 func TestURIProjection(t *testing.T) {
 	home := netip.MustParsePrefix("192.0.2.0/24")
 	const a = `alert http $EXTERNAL_NET any -> $HTTP_SERVERS any (msg:"lab"; flow:established,to_server; http.uri; content:"left"; nocase; content:"right"; distance:0; fast_pattern; sid:17; rev:1;)`

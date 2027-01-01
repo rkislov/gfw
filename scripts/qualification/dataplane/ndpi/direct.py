@@ -124,8 +124,11 @@ def web(port=8060):
                 b"notweb.audit.example", b"WEB.audit.EXAMPLE:8080")[port-8060]
         target = b"/audit"
         if os.getenv("GFW_LAB_URI") == "1":
-            target = b"/GFW-portal?mode="+(b"left%20riGht", b"left~left%20%20RIGHT", b"left%20~%20right", b"leftright")[port-8060]
-        request = b"GET "+target+b" HTTP/1.1\r\nhOsT: "+host+b"\r\nConnection: close\r\n\r\n"
+            target = b"/GFW-portal?mode="+(b"left%20riGht", b"left~left%20%20RIGHT", b"left%20riGht", b"leftright")[port-8060]
+        # Same URI at 8060 and 8062. The GET-only rule must miss on POST.
+        post = port == 8062 and os.getenv("GFW_LAB_URI") == "1"
+        request = ((b"POST " if post else b"GET ")+target+b" HTTP/1.1\r\nhOsT: "+host+
+                   (b"\r\nContent-Length: 0" if post else b"")+b"\r\nConnection: close\r\n\r\n")
     body = b"gfw-test" * 512 if port == 8060 else bytes(range(256))*256
     if port == 8062:
         body = body[:-1]+b"\x00"  # identical prefix, clean object

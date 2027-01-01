@@ -179,7 +179,7 @@ gfw_host_scan_observed(gfw_tls_table *t,const gfw_dns_index *tls,const gfw_dns_i
   }
   // HTTP and TLS share the very same TCP observation and 8 KiB slot.
   // Choose only on the first byte. Never rescan opaque data for Host.
-  if (!s->used && !s->have && !s->records && http && (*obs.data=='G' || *obs.data=='H')) {
+  if (!s->used && !s->have && !s->records && http && (*obs.data=='G' || *obs.data=='H' || *obs.data=='P')) {
     s->http=1;
     t->tls.outcomes[GT_OTHER]++;
   }

@@ -239,6 +239,9 @@ static void test_http_host(void)
     assert(!gfw_name_match(&d,away,home,host,len,&hits) && !hits.count);
   }
   assert(d.http_version==8);
+  const char zero[]="POST / HTTP/1.1\r\nHost: bad.example\r\nContent-Length:\t0 \r\n\r\n";
+  assert(gfw_host_request(8,(const uint8_t *)zero,sizeof zero-1,host,&len,0)==GT_NAME);
+  assert(gfw_host_request(7,(const uint8_t *)zero,sizeof zero-1,host,&len,0)==GT_LIMIT);
   const char rooted[]="GET / HTTP/1.1\r\nHost: API.Max.Ru.:8080\r\n\r\n";
   gfw_tls_stream rooted_http={.http=1};
   gfw_host_observation observation={0};
@@ -272,6 +275,10 @@ static void test_http_host(void)
     "GET / HTTP/1.1\r\nHost: bad.example \r\n another\r\n\r\n",
     "GET / HTTP/1.1\r\nHost: bad..example\r\n\r\n",
     "GET / HTTP/1.1\r\nHost: bad.example\r\nContent-Length: 1\r\n\r\n",
+    "POST / HTTP/1.1\r\nHost: bad.example\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+    "POST / HTTP/1.1\r\nHost: bad.example\r\nContent-Length: 00\r\n\r\n",
+    "POST / HTTP/1.1\r\nHost: bad.example\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n",
+    "POST / HTTP/1.1\r\nHost: bad.example\r\nContent-Length: 0\r\n\r\nx",
     "GET http://other/ HTTP/1.1\r\nHost: bad.example\r\n\r\n",
     "GET / HTTP/1.1\r\nHost: bad.example\r\n\r\nGET / HTTP/1.1\r\n\r\n",
     "HTTP/1.1 200 OK\r\nHost: bad.example\r\n\r\n",
@@ -330,7 +337,8 @@ static void test_uri(void)
   static const struct { const char *path; unsigned mask; } cases[]={
     {"/LEFT~right",15}, {"/LEFTright",14}, {"/right~left",14},
     {"/left~RIGHT",10}, {"/left",10}, {"/left~right~left~right",15},
-    {"/a?arg=LEFT~right",15}, {"/left~right%31",10}, {"/left//right",10},
+    {"/a?arg=LEFT~right",15}, {"/left~right%31",10}, {"/left//right",15}, {"/left/./right",15},
+    {"/left/a/../right",15}, {"/other/../left%20right",47}, {"/x?left/../right",15},
     {"/left/../right",10}, {"/left+right",10},
     {"/left%20right",47}, {"/left%20%20RIGHT",42}, {"/left%20~%20right",15},
     {"/q?arg=left~left%20right",47}, {"/left%20right%20",47}, {"/%20",10},
@@ -356,11 +364,11 @@ static void test_uri(void)
       assert(gfw_uri_match(&d,NULL,ip,&names,&work,&stats)==2 && work.combined.words[0]==10);
     }
   }
-  assert(stats.skipped==7);
+  assert(stats.skipped==5);
   // The method is recognized in an earlier read only after the space.
   // Exercise every possible first split including a split CRLF.
-  const char *methods[]={"GET","HEAD"};
-  for (unsigned m=0;m<2;m++) {
+  const char *methods[]={"GET","HEAD","POST"};
+  for (unsigned m=0;m<3;m++) {
     unsigned line=snprintf((char *)bytes,sizeof bytes,"%s /left~right HTTP/1.1\r\n",methods[m]);
     bytes[line]='H';
     for (unsigned split=0;split<line;split++) {
@@ -375,6 +383,39 @@ static void test_uri(void)
       assert(gfw_uri_match(&d,&s,ip,&names,&work,&stats)==4);
     }
   }
+  gfw_uri_free(&d);
+  n=read_image("uri",bytes);
+  bytes[20]=2|12;
+  assert(!gfw_uri_build(&d,bytes,n,&h)); // never interpret GFU9 flags in GFU8
+  bytes[3]='9';
+  bytes[20]=64|2;
+  assert(!gfw_uri_build(&d,bytes,n,&h));
+  bytes[20]=12;
+  assert(!gfw_uri_build(&d,bytes,n,&h));
+  bytes[20]=2|12|16|32;
+  assert(!gfw_uri_build(&d,bytes,n,&h)); // startswith must include the initial slash
+  bytes[30]='/';
+  assert(gfw_uri_build(&d,bytes,n,&h));
+  gfw_dns_hits empty={0};
+  gfw_tls_stream post={.http=1};
+  const char *targets[]={"/eft~right","/x/eft~right","/eft~right1","/eftright"};
+  for (unsigned m=0;m<3;m++) {
+    for (unsigned t=0;t<4;t++) {
+      post.used=post.line_end=snprintf((char *)post.payload,sizeof post.payload,
+                                      "%s %s HTTP/1.1\r\n",methods[m],targets[t]);
+      assert(gfw_uri_match(&d,&post,ip,&empty,&work,&stats)==(unsigned)(m==2 && !t));
+    }
+  }
+  gfw_uri_free(&d);
+  bytes[20]=3|12|16|32;
+  assert(gfw_uri_build(&d,bytes,n,&h));
+  post.used=post.line_end=snprintf((char *)post.payload,sizeof post.payload,
+                                   "POST /eft~right HTTP/1.1\r\n");
+  assert(!gfw_uri_match(&d,&post,ip,&empty,&work,&stats));
+  memcpy(ip+16,addr,4);
+  assert(gfw_uri_match(&d,&post,ip,&empty,&work,&stats)==1);
+  memcpy(ip+12,addr+4,4);
+  assert(gfw_uri_match(&d,&post,ip,&empty,&work,&stats)==1);
   gfw_uri_free(&d);gfw_dns_index_free(&h);
 }
 

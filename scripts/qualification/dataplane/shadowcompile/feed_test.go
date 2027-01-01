@@ -152,6 +152,9 @@ alert ip any any -> any any (sid:5; rev:1;)
 `)
 	build := func(change string) []byte {
 		entries := projections(t, policy, netip.MustParsePrefix("192.0.2.0/24"))
+		if change == "new format" || change == "old compiler with GFU9" {
+			entries["uri.bin"][3] = '9'
+		}
 		files := map[string]any{}
 		for k, v := range entries {
 			if change != "bound" {
@@ -165,6 +168,8 @@ alert ip any any -> any any (sid:5; rev:1;)
 		}
 		m := map[string]any{"format": "gfw-vpp-shadow-v1", "compiler": "gfw-dev219-et8-v1", "mode": "shadow", "home_net": "bind-ipv4-locally", "source": "et-open", "policy_sha256": sum(policy), "files": files, "source_rules": 5, "active": 5, "indexed": 4, "unsupported": 1, "excluded": 0}
 		switch change {
+		case "new format", "new compiler":
+			m["compiler"] = "gfw-dev226-et8-v1"
 		case "version":
 			m["compiler"] = "unknown"
 		case "coverage":
@@ -210,6 +215,16 @@ alert ip any any -> any any (sid:5; rev:1;)
 	verifyOverlay(t, policy, bundle)
 	checkFetchedBundle(t, policy, bundle)
 	home := netip.MustParsePrefix("192.0.2.0/24")
+	for _, kind := range []string{"new compiler", "new format"} {
+		raw := build(kind)
+		got, err := shadowips.BindFeed(bytes.NewReader(raw), home, sum(policy), sum(raw))
+		if err != nil {
+			t.Fatal(kind, err)
+		}
+		if (string(got["uri.bin"][:4]) == "GFU9") != (kind == "new format") {
+			t.Fatalf("unexpected URI format for %s", kind)
+		}
+	}
 	first := strings.Split(string(policy), "\n")[0] + "\n"
 	valid := strings.Replace(first, "sid:1;", "sid:50;", 1)
 	for name, local := range map[string]string{
@@ -226,7 +241,7 @@ alert ip any any -> any any (sid:5; rev:1;)
 			t.Fatal("emitted partial overlay", name)
 		}
 	}
-	for _, bad := range []string{"home", "ipv6", "policy", "zip", "version", "coverage", "mode", "missing", "checksum", "path", "duplicate", "bound"} {
+	for _, bad := range []string{"home", "ipv6", "policy", "zip", "version", "coverage", "mode", "missing", "checksum", "path", "duplicate", "bound", "old compiler with GFU9"} {
 		raw := build(bad)
 		args := []string{"--feed-shadow-8", "192.0.2.0/24", sum(policy), sum(raw)}
 		switch bad {

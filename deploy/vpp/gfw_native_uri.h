@@ -2,7 +2,7 @@
 #define GFW_NATIVE_URI_H
 #include "gfw_native_tls.h"
 
-// GFU8 augments GFH8. All offsets are into one immutable policy image.
+// GFU8 and GFU9 augment GFH8. All offsets are into one immutable policy image.
 // One longest anchor per rule feeds the shared GFW multiple-pattern scanner.
 typedef struct {
   gfw_mp mp;
@@ -33,7 +33,7 @@ static inline int
 gfw_uri_build(gfw_uri_index *d,const uint8_t *image,size_t n,const gfw_dns_index *host)
 {
   if (!d || d->image || !host || !host->rules || host->http_version!=8 ||
-      !image || n<20 || n>(16u<<20) || memcmp(image,"GFU8",4) ||
+      !image || n<20 || n>(16u<<20) || (memcmp(image,"GFU8",4) && memcmp(image,"GFU9",4)) ||
       !image[16] || image[16]>32 || image[17] || image[18] || image[19]) return 0;
   unsigned count=gfw_shadow_u32(image+4),unsupported=gfw_shadow_u32(image+8);
   unsigned hosts=host->mp.count;
@@ -51,7 +51,8 @@ gfw_uri_build(gfw_uri_index *d,const uint8_t *image,size_t n,const gfw_dns_index
   const uint8_t *p=d->image+20,*end=d->image+n;
   unsigned k=0;
   for (unsigned id=0;id<count;id++) {
-    if (end-p<5 || p[0]>2 || !(sids[id]=gfw_shadow_u32(p+1))) goto fail;
+    if (end-p<5 || (image[3]=='8' ? p[0]>2 : p[0]>63 || (p[0] && !(p[0]&3))) ||
+        !(sids[id]=gfw_shadow_u32(p+1))) goto fail;
     d->rules[id].sid=sids[id];
     if (!p[0]) {
       if (k>=hosts || host->rules[k].sid!=sids[id]) goto fail;
@@ -62,18 +63,19 @@ gfw_uri_build(gfw_uri_index *d,const uint8_t *image,size_t n,const gfw_dns_index
     if (end-p<6 || !p[5] || p[5]>8) goto fail;
     d->offset[id]=p-d->image;
     const uint8_t *anchor=NULL,*prior=NULL;
-    unsigned parts=p[5];
+    unsigned parts=p[5], criteria=p[0];
     p+=6;
     for (unsigned j=0;j<parts;j++) {
       if (end-p<4 || !p[0] || end-p<4+p[0] || p[1]>1) goto fail;
       unsigned distance=gfw_shadow_u16(p+2);
       if (distance==UINT16_MAX) {
-        if (j<2 || j+1!=parts || !prior || gfw_shadow_u16(prior+2) || p[1]!=prior[1]) goto fail;
+        if ((criteria&32) || j<2 || j+1!=parts || !prior || gfw_shadow_u16(prior+2) || p[1]!=prior[1]) goto fail;
       } else if (distance>(j?8193:0)) goto fail;
       for (unsigned z=0;z<p[0];z++) {
         unsigned c=p[4+z];
         if (c<33 || c>126 || c=='|' || c=='%' || c=='+' || c=='#' || c=='\\' || c=='"') goto fail;
       }
+      if (!j && (criteria&16) && p[4]!='/') goto fail;
       if (!anchor || p[0]>anchor[0]) anchor=p;
       prior=p;
       p+=4+p[0];
@@ -90,31 +92,60 @@ fail:
   free(sids);gfw_uri_free(d);return 0;
 }
 
+// Compact dot segments of the path only. The query has different rules.
+// Read and write may alias the same per-worker scratch, never the TCP slot.
+// Each copied segment can be removed at most once.
+static inline unsigned
+gfw_uri_path(const uint8_t *src,unsigned n,uint8_t *dest)
+{
+  unsigned i=0,out=0;
+  while (i<n && src[i]!='?') {
+    unsigned begin=i++;
+    while (i<n && src[i]!='/' && src[i]!='?') i++;
+    unsigned len=i-begin;
+    if (len==2 && src[begin+1]=='.') continue;
+    if (len==3 && src[begin+1]=='.' && src[begin+2]=='.') {
+      // Defer empty-segment and trailing parent cases to the full parser.
+      if ((out && dest[out-1]=='/') ||
+          (i<n && src[i]=='/' && (i+1==n || src[i+1]=='?'))) return 0;
+      while (out && dest[--out]!='/') {}
+      continue;
+    }
+    memmove(dest+out,src+begin,len);
+    out+=len;
+  }
+  if (!out) return 0;
+  if (i<n) memmove(dest+out,src+i,n-i);
+  return out+n-i;
+}
+
 // Leave plain targets in place. For a target containing %20 decode only
 // spaces into per-worker scratch, never the TCP buffer or packet itself.
-// Defer dot segments, other escapes and ambiguous forms to the full parser.
+// Defer other escapes and ambiguous forms to the full parser.
 static inline unsigned
 gfw_uri_bytes(const gfw_tls_stream *s,const uint8_t **uri,uint8_t scratch[GT_MAX])
 {
   if (!s->http || s->used>GT_MAX || s->line_end>s->used || s->line_end<16) return 0;
   const uint8_t *p=s->payload;
-  unsigned at=!memcmp(p,"GET /",5)?4:!memcmp(p,"HEAD /",6)?5:0;
+  unsigned method=gfw_http_method(p,s->line_end);
+  unsigned at=method==4?4:method?5:0;
   unsigned end=s->line_end-11;
   if (!at || end<=at || (memcmp(p+end," HTTP/1.1\r\n",11) && memcmp(p+end," HTTP/1.0\r\n",11))) return 0;
-  unsigned path=1,seg=at+1,copied=0;
+  unsigned path=1,seg=at+1,copied=0,dots=0;
   for (unsigned i=at;i<=end;i++) {
     uint8_t c=p[i];
     if (c=='+' || c=='\\' || c=='#' || c<32 || c>126 || (c==' ' && i!=end)) return 0;
     if (path && i>at && (c==' ' || c=='/' || c=='?')) {
-      if (i==seg && c=='/') return 0;
       if ((i==seg+1 && p[seg]=='.') ||
-          (i==seg+2 && p[seg]=='.' && p[seg+1]=='.')) return 0;
+          (i==seg+2 && p[seg]=='.' && p[seg+1]=='.')) dots=1;
       if (c=='?') path=0;
       seg=i+1;
     }
     if (i==end) {
-      *uri=copied?scratch:p+at;
-      return copied?copied:end-at;
+      const uint8_t *decoded=copied?scratch:p+at;
+      unsigned size=copied?copied:end-at;
+      *uri=dots?scratch:decoded;
+      return dots?gfw_uri_path(decoded,size,scratch):size;
     }
     if (c=='%') {
       if (end-i<3 || p[i+1]!='2' || p[i+2]!='0') return 0;
@@ -163,8 +194,11 @@ gfw_uri_verify(const uint8_t *r,const uint8_t *uri,unsigned n)
     if (i+2==count && gfw_shadow_u16(p+4+len+2)==UINT16_MAX)
       return gfw_uri_spaces(p,p+4+len,uri,n);
     if (len>n || start>n-len) return 0;
+    unsigned last=n-len;
+    if (!i && (r[0]&16)) last=0;
+    if (i+1==count && (r[0]&32)) start=n-len;
     for (;;start++) {
-      if (start>n-len) return 0;
+      if (start>last) return 0;
       if (gfw_uri_equal(uri+start,p)) break;
     }
     prev=start+len;
@@ -200,8 +234,10 @@ gfw_uri_match(const gfw_uri_index *d,const gfw_tls_stream *s,const uint8_t *ip,
   stats->checked++;
   int from_home=(gfw_shadow_u32(ip+12)&d->mask)==d->home;
   int to_home=(gfw_shadow_u32(ip+16)&d->mask)==d->home;
-  if (from_home==to_home) return out->count;
-  unsigned scope=from_home?2:1;
+  if (!from_home && !to_home) return out->count;
+  // 1 external -> home, 2 home -> external, 3 any -> home.
+  unsigned scopes=to_home ? ((1u<<3) | (!from_home<<1)) : 1u<<2;
+  unsigned method=gfw_http_method(s->payload,s->line_end);
   memset(c->used,0,sizeof c->used);c->count=0;
   gfw_mp_stream st={0};
   gfw_mp_scan(&d->mp,&st,uri,n,gfw_uri_candidate,c);
@@ -211,7 +247,9 @@ gfw_uri_match(const gfw_uri_index *d,const gfw_tls_stream *s,const uint8_t *ip,
       for (uint64_t b=c->words[word];b;b&=b-1) {
         unsigned id=64*word+__builtin_ctzll(b);
         const uint8_t *r=d->image+d->offset[id];
-        if (r[0]==scope && gfw_uri_verify(r,uri,n)) gfw_dns_record(out,id);
+        unsigned verb=r[0]&12;
+        if ((scopes&(1u<<(r[0]&3))) && (!verb || verb==method) && gfw_uri_verify(r,uri,n))
+          gfw_dns_record(out,id);
       }
     }
   if (out->count>hosts->count) {

@@ -97,7 +97,7 @@ def compare(events, ends):
     return {p: hits[p]-ends[p] for p in sorted(hits)}
 
 
-def web_frames(data):
+def web_frames(data, check_method=False):
     """Derive URI and Host boundaries independently of the VPP capture reader."""
     offset, number = 24, 0
     seq, streams, expected = {}, {}, {}
@@ -135,6 +135,12 @@ def web_frames(data):
                     expected[port, 4000000000+suffix] = number
     if len(expected) != 10 or len(set(expected.values())) != 5:
         raise ValueError("incomplete URI/Host fixture")
+    if check_method:
+        get = streams[8060].split(b"\r\n", 1)[0].split(b" ")
+        post = streams[8062].split(b"\r\n", 1)[0].split(b" ")
+        if (len(get) != 3 or get[0] != b"GET" or post != [b"POST", *get[1:]]
+                or b"\r\nContent-Length: 0\r\n" not in streams[8062]):
+            raise ValueError("the method control needs a GET and a bodyless POST for the same URI")
     return expected
 
 
@@ -164,7 +170,8 @@ def run(pcap, program, web=None, full_et=False):
     if web:
         controls, snapshot, uri = web
         ref = runpy.run_path(str(Path(__file__).with_name("uri-reference.py")))
-        rows, skipped = ref["inventory"](uri.read_bytes(), b"GFU8")
+        image = uri.read_bytes()
+        rows, skipped = ref["inventory"](image, image[:4])
         if full_et:
             with controls.open("rb") as first, gzip.open(snapshot, "rb") as other:
                 local = first.read((4 << 20)+1)
@@ -226,7 +233,7 @@ outputs:""").replace("        - alert", "        - stats\n        - alert"))
         with (base/"eve.json").open() as stream:
             events = [json.loads(row) for row in stream]
             if web:
-                compare_web(events, web_frames(payload), frames)
+                compare_web(events, web_frames(payload, bool(rows[4000000132][0] & 12)), frames)
                 events = [e for e in events if e["event_type"] != "alert" or e["alert"]["signature_id"] == SID]
             delta = compare(events, ends)
         if not all(1 <= ends[p]+shift <= frames for p, shift in delta.items()):
@@ -244,6 +251,6 @@ if __name__ == "__main__":
     parser.add_argument("pcap", type=Path)
     parser.add_argument("--suricata", default="suricata")
     parser.add_argument("--full-et", action="store_true", help="load the complete pinned ET snapshot for --web")
-    parser.add_argument("--web", nargs=3, type=Path, metavar=("CONTROLS", "RULES_GZ", "GFU8"))
+    parser.add_argument("--web", nargs=3, type=Path, metavar=("CONTROLS", "RULES_GZ", "URI_INDEX"))
     args = parser.parse_args()
     run(args.pcap, args.suricata, args.web, args.full_et)

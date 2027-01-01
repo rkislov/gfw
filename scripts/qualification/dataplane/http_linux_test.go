@@ -164,12 +164,16 @@ func tcpReceipts(pcap []byte, tls bool) (map[string]int, int, error) {
 			req, err := http.ReadRequest(input)
 			expected := []string{"WEB.audit.EXAMPLE", "api.web.audit.example:8080",
 				"notweb.audit.example", "WEB.audit.EXAMPLE:8080"}
-			target := "/audit"
+			method, target := http.MethodGet, "/audit"
 			uri := os.Getenv("GFW_LAB_URI") == "1"
 			if uri {
-				target = "/GFW-portal?mode=" + []string{"left%20riGht", "left~left%20%20RIGHT", "left%20~%20right", "leftright"}[i-4]
+				target = "/GFW-portal?mode=" + []string{"left%20riGht", "left~left%20%20RIGHT", "left%20riGht", "leftright"}[i-4]
+				if i == 6 {
+					method = http.MethodPost
+				}
 			}
-			if err != nil || req.Method != "GET" || req.RequestURI != target ||
+			if err != nil || req.Method != method || req.RequestURI != target ||
+				(method == http.MethodPost && req.Header.Get("Content-Length") != "0") || len(req.TransferEncoding) != 0 ||
 				req.Host != expected[i-4] || req.ContentLength != 0 || input.Buffered() > 0 ||
 				!bytes.HasSuffix(s.payload[:s.high], []byte("\r\n\r\n")) {
 				return nil, 0, fmt.Errorf("unexpected HTTP request for port %d", client+i-4)

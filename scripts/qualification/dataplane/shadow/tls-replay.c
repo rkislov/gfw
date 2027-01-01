@@ -23,7 +23,7 @@ static int replay(const gfw_dns_index *d,int http,const gfw_uri_index *uri)
   unsigned index=0;
   size_t got;
   while ((got=fread(head,1,16,stdin))) {
-    if (got!=16 || ++index>500000) return 1;
+    if (got!=16 || ++index>1500000) return 1;
     unsigned n=le32(head+8);
     if (n!=le32(head+12) || n<54 || n>sizeof frame || fread(frame,1,n,stdin)!=n ||
         gfw_shadow_u16(frame+12)!=0x800 || frame[14]!=0x45 || frame[23]!=6 ||
@@ -61,6 +61,9 @@ static int replay(const gfw_dns_index *d,int http,const gfw_uri_index *uri)
           (unsigned long long)stats->alerts,(unsigned long long)stats->multiple,
           (unsigned long long)table.tcp.stats.replays,(unsigned long long)table.tcp.stats.unsupported,
           (unsigned long long)stats->incomplete,(unsigned long long)stats->outcomes[GT_BAD]);
+  if (uri) fprintf(stderr,"URI checked=%llu deferred=%llu matched=%llu alerts=%llu\n",
+                  (unsigned long long)stats_uri.checked,(unsigned long long)stats_uri.skipped,
+                  (unsigned long long)stats_uri.matched,(unsigned long long)stats_uri.alerts);
   if (uri && (stats_uri.skipped || stats_uri.checked!=stats->outcomes[GT_NAME])) return 1;
   return stats->extra || table.tcp.stats.unsupported || stats->incomplete || table.tcp.stats.checked!=index ||
     stats->outcomes[GT_NAME]!=table.tcp.stats.rst || !index || !feof(stdin) || ferror(stdin) || fflush(stdout) || ferror(stdout);

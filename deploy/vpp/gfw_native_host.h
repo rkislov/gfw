@@ -39,13 +39,24 @@ gfw_visible_name(const uint8_t *p,unsigned n,int lower,uint8_t name[254],unsigne
   return GT_NAME;
 }
 
+// GFU9 verb bits. Recognize only the canonical token plus the separator
+// and origin-form slash. A partial method cannot activate a URI predicate.
+static inline unsigned
+gfw_http_method(const uint8_t *p,unsigned n)
+{
+  if (n>=5 && !memcmp(p,"GET /",5)) return 4;
+  if (n>=6 && !memcmp(p,"HEAD /",6)) return 8;
+  if (n>=6 && !memcmp(p,"POST /",6)) return 12;
+  return 0;
+}
+
 static inline int
 gfw_host_request(unsigned version,const uint8_t *p,unsigned n,uint8_t name[254],unsigned *len,
                  int strip_root)
 {
   *len=0;
   if (version!=7 && version!=8) return GT_BAD;
-  unsigned line=0,bytes=0,port_present=0;
+  unsigned line=0,bytes=0,port_present=0,length_seen=0;
   const uint8_t *host=NULL;
   for (unsigned i=0;i<n;) {
     unsigned start=i;
@@ -58,10 +69,9 @@ gfw_host_request(unsigned version,const uint8_t *p,unsigned n,uint8_t name[254],
     i+=2;
     if (++line>128) return GT_LIMIT;
     if (line==1) {
-      unsigned path=0;
-      if (end>=5 && !memcmp(p,"GET /",5)) path=4;
-      else if (end>=6 && !memcmp(p,"HEAD /",6)) path=5;
-      else return GT_OTHER;
+      unsigned method=gfw_http_method(p,end);
+      if (!method) return GT_OTHER;
+      unsigned path=method==4?4:5;
       if (end<path+10 || (memcmp(p+end-9," HTTP/1.1",9) && memcmp(p+end-9," HTTP/1.0",9)))
         return GT_BAD;
       for (unsigned j=path;j<end-9;j++)
@@ -85,8 +95,17 @@ gfw_host_request(unsigned version,const uint8_t *p,unsigned n,uint8_t name[254],
     if (colon==start || colon==end) return GT_BAD;
     const uint8_t *key=p+start;
     unsigned k=colon-start;
-    if (gfw_header_is(key,k,"transfer-encoding") || gfw_header_is(key,k,"content-length") ||
-        gfw_header_is(key,k,"upgrade")) return GT_LIMIT;
+    if (gfw_header_is(key,k,"transfer-encoding") || gfw_header_is(key,k,"upgrade")) return GT_LIMIT;
+    // Accept one unambiguous declaration of an empty body only.
+    if (gfw_header_is(key,k,"content-length")) {
+      if (version!=8 || length_seen) return GT_LIMIT;
+      length_seen=1;
+      unsigned v=colon+1;
+      while (v<end && (p[v]==' ' || p[v]=='\t')) v++;
+      while (end>v && (p[end-1]==' ' || p[end-1]=='\t')) end--;
+      if (end-v!=1 || p[v]!='0') return GT_LIMIT;
+      continue;
+    }
     if (!gfw_header_is(key,k,"host")) continue;
     if (host) return GT_BAD;
     start=colon+1;

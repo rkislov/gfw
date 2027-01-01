@@ -12,7 +12,7 @@ import (
 
 // The lab defines HTTP_SERVERS as HOME_NET and EXTERNAL_NET as its complement.
 // No implicit widening of a user-defined address or port group.
-var uriHeader = regexp.MustCompile(`^alert[ \t]+http[ \t]+(\$EXTERNAL_NET[ \t]+any[ \t]+->[ \t]+\$HTTP_SERVERS|\$HOME_NET[ \t]+any[ \t]+->[ \t]+\$EXTERNAL_NET)[ \t]+any[ \t]*\((.*)\)$`)
+var uriHeader = regexp.MustCompile(`^alert[ \t]+http[ \t]+((?:\$EXTERNAL_NET|any)[ \t]+any[ \t]+->[ \t]+(?:\$HTTP_SERVERS|\$HOME_NET|\[\$HOME_NET,\$HTTP_SERVERS\])|\$HOME_NET[ \t]+any[ \t]+->[ \t]+\$EXTERNAL_NET)[ \t]+any[ \t]*\((.*)\)$`)
 
 type URIInventory struct {
 	Active      int `json:"active"`
@@ -28,10 +28,12 @@ type uriPart struct {
 	distance int
 }
 
-// GFU8 carries Host SID positions so a combined hit retains the original
-// policy order. Host predicates themselves remain in the GFH8 index.
+// GFU9 preserves the GFU8 Host positions. Its first record byte holds
+// scope (bits 0-1), method (2-3), startswith (4) and endswith (5).
+// Keep GFU8 for policies that don't use any new constraints.
 func URICandidates(src io.Reader, home netip.Prefix) ([]byte, URIInventory, error) {
 	var count int
+	var extended bool
 	image, r, err := hostCandidates(src, home, "http", "GFU8", func(line string) (uint32, []byte) {
 		if sid, _ := httpLiteral(line); sid != 0 {
 			return sid, binary.BigEndian.AppendUint32([]byte{0}, sid)
@@ -39,11 +41,15 @@ func URICandidates(src io.Reader, home netip.Prefix) ([]byte, URIInventory, erro
 		sid, b := uriLiteral(line)
 		if sid != 0 {
 			count++
+			extended = extended || b[0] > 2
 		}
 		return sid, b
 	})
 	if err == nil && count == 0 {
 		return nil, URIInventory{}, errors.New("no HTTP URI candidates")
+	}
+	if err == nil && extended {
+		image[3] = '9'
 	}
 	return image, URIInventory{r.Active, r.Protocol, r.Indexed - count, count, r.Unsupported}, err
 }
@@ -112,7 +118,11 @@ func uriLiteral(line string) (uint32, []byte) {
 	scope := byte(1)
 	if strings.HasPrefix(h[1], "$HOME_NET") {
 		scope = 2
+	} else if strings.HasPrefix(h[1], "any") {
+		scope = 3 // any client, HOME_NET server (includes a local client)
 	}
+	var method byte
+	var methodNoCase bool
 	var parts []uriPart
 	var sid uint32
 	seen := map[string]bool{}
@@ -135,6 +145,27 @@ func uriLiteral(line string) (uint32, []byte) {
 			}
 			if k == "content" {
 				text := v[1 : len(v)-1]
+				if seen["http.method"] && !seen["http.uri"] {
+					if method != 0 {
+						return 0, nil
+					}
+					// These are the only canonical request methods consumed
+					// by this projection. Never turn a substring into a verb.
+					switch text {
+					case "GET":
+						method = 4
+					case "HEAD":
+						method = 8
+					case "POST":
+						method = 12
+					default:
+						return 0, nil
+					}
+					break
+				}
+				if seen["endswith"] {
+					return 0, nil
+				}
 				if seen["pcre"] || !seen["http.uri"] || len(parts) >= 8 || len(text) > 255 || strings.ContainsAny(text, "|%+#") {
 					return 0, nil
 				}
@@ -149,12 +180,34 @@ func uriLiteral(line string) (uint32, []byte) {
 			if v != "established,to_server" || seen["http.uri"] {
 				return 0, nil
 			}
-		case "http.uri":
-			if has || !seen["flow"] {
+		case "http.method":
+			if has || !seen["flow"] || seen["http.uri"] {
 				return 0, nil
 			}
+		case "http.uri":
+			if has || !seen["flow"] || seen["http.method"] && method == 0 {
+				return 0, nil
+			}
+		case "startswith", "endswith":
+			if has || seen["pcre"] || len(parts) == 0 {
+				return 0, nil
+			}
+			if k == "startswith" {
+				if len(parts) != 1 || parts[0].text[0] != '/' {
+					return 0, nil
+				}
+				// A fixed path prefix cannot contain segments removed
+				// by URI normalization. An unanchored term can be in a query.
+				path, _, _ := strings.Cut(parts[0].text, "?")
+				if strings.Contains(path, "/./") || strings.Contains(path, "/../") {
+					return 0, nil
+				}
+				scope |= 16
+			} else {
+				scope |= 32
+			}
 		case "pcre":
-			if !seen["http.uri"] || len(parts) == 0 || len(parts) > 6 {
+			if seen["endswith"] || !seen["http.uri"] || len(parts) == 0 || len(parts) > 6 {
 				return 0, nil
 			}
 			gap, ok := uriGap(v)
@@ -163,6 +216,10 @@ func uriLiteral(line string) (uint32, []byte) {
 			}
 			parts = append(parts, gap...)
 		case "nocase", "fast_pattern":
+			if !seen["http.uri"] && method != 0 && k == "nocase" && !has && !methodNoCase {
+				methodNoCase = true
+				break
+			}
 			if seen["pcre"] || has || len(parts) == 0 {
 				return 0, nil
 			}
@@ -203,7 +260,7 @@ func uriLiteral(line string) (uint32, []byte) {
 	if !seen["msg"] || !seen["rev"] || sid == 0 || len(parts) == 0 {
 		return 0, nil
 	}
-	rec := binary.BigEndian.AppendUint32([]byte{scope}, sid)
+	rec := binary.BigEndian.AppendUint32([]byte{scope | method}, sid)
 	rec = append(rec, byte(len(parts)))
 	for _, p := range parts {
 		flags := byte(0)
