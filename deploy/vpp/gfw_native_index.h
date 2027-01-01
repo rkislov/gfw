@@ -13,12 +13,17 @@ typedef struct {
 typedef struct {
   gfw_mp mp;
   gfw_dns_predicate *rules;
+  uint8_t **excluded;
   uint32_t home, mask, unsupported;
   unsigned http_version;
 } gfw_dns_index;
 
 static inline void gfw_dns_index_free(gfw_dns_index *d)
 {
+  if (d->excluded) {
+    for (unsigned i=0;i<d->mp.limit;i++) free(d->excluded[i]);
+    free(d->excluded);
+  }
   free(d->rules); gfw_mp_free(&d->mp); memset(d,0,sizeof *d);
 }
 
@@ -42,7 +47,7 @@ gfw_name_build(gfw_dns_index *d,const uint8_t *p,size_t n,unsigned kind)
   if (!d->rules) goto fail;
   p+=20;n-=20;
   for (uint32_t i=0;i<count;i++) {
-    if (n<8 || !p[4] || p[4]>254 || n-8<p[4] || p[5]>(kind==GFW_NAME_DNS?15:31) ||
+    if (n<8 || !p[4] || p[4]>254 || n-8<p[4] || p[5]>(kind==GFW_NAME_DNS?63:31) ||
         (kind==GFW_NAME_HTTP && (p[5]&1))) goto fail;
     gfw_dns_predicate *r=d->rules+i;
     r->sid=gfw_shadow_u32(p); r->length=p[4]; r->flags=p[5];
@@ -50,6 +55,19 @@ gfw_name_build(gfw_dns_index *d,const uint8_t *p,size_t n,unsigned kind)
     if (!r->sid || r->size>254 || (r->size && r->size<r->length) ||
         !gfw_mp_add(&d->mp,p+8,p[4],p[5]&1,i)) goto fail;
     n-=8+p[4];p+=8+p[4];
+    if (r->flags&32) {
+      if (!n || !*p || *p>4) goto fail;
+      const uint8_t *start=p;
+      unsigned terms=*p++;n--;
+      for (unsigned j=0;j<terms;j++) {
+        if (n<3 || !p[0] || p[0]>253 || n-3<p[0] || (p[1]&~9u) ||
+            (p[2] && (p[2]<p[0] || (p[1]&8)))) goto fail;
+        n-=3+p[0];p+=3+p[0];
+      }
+      if (!d->excluded) d->excluded=calloc(count,sizeof *d->excluded);
+      if (!d->excluded || !(d->excluded[i]=malloc(p-start))) goto fail;
+      memcpy(d->excluded[i],start,p-start);
+    }
   }
   if (!n && gfw_mp_finish(&d->mp)) return 1;
 fail:
@@ -90,7 +108,31 @@ typedef struct {
   uint32_t first;
   gfw_dns_hits *hits;
   unsigned external;
+  const uint8_t *name;
 } gfw_dns_result;
+
+// Only visited for the few SIDs with independent negative DNS terms.
+// A depth bound applies to the start of the buffer, not the positive hit.
+static inline int
+gfw_dns_excluded(const uint8_t *p,const uint8_t *name,unsigned len)
+{
+  unsigned count=*p++;
+  for (unsigned i=0;i<count;i++,p+=3+p[0]) {
+    unsigned size=p[0],bytes=(p[2] && p[2]<len)?p[2]:len;
+    if (bytes<size) continue;
+    unsigned last=bytes-size;
+    for (unsigned pos=(p[1]&8)?last:0;pos<=last;pos++) {
+      if (!(p[1]&1)) {
+        if (!memcmp(name+pos,p+3,size)) return 1;
+      } else {
+        unsigned j=0;
+        while (j<size && gfw_fold(name[pos+j])==gfw_fold(p[3+j])) j++;
+        if (j==size) return 1;
+      }
+    }
+  }
+  return 0;
+}
 
 static inline void gfw_dns_found(void *arg,uint32_t id,uint64_t end)
 {
@@ -100,6 +142,7 @@ static inline void gfw_dns_found(void *arg,uint32_t id,uint64_t end)
   if (((r->flags&16) && !s->external) || end<r->length+offset || (r->size && r->size!=s->bytes-offset) ||
       ((r->flags&4) && end!=offset+r->length) ||
       ((r->flags&8) && end!=s->bytes)) return;
+  if ((r->flags&32) && gfw_dns_excluded(s->db->excluded[id],s->name+offset,s->bytes-offset)) return;
   if (s->first>id) s->first=id;
   if (s->hits) gfw_dns_record(s->hits,id);
 }
@@ -114,7 +157,7 @@ gfw_name_match(const gfw_dns_index *d,const uint8_t *src,const uint8_t *dst,
     memset(hits->used,0,sizeof hits->used);
   }
   if (!d->rules || !len || len>254 || (gfw_shadow_u32(src)&d->mask)!=d->home) return 0;
-  gfw_dns_result r={d,len,UINT32_MAX,hits,dst && (gfw_shadow_u32(dst)&d->mask)!=d->home};
+  gfw_dns_result r={d,len,UINT32_MAX,hits,dst && (gfw_shadow_u32(dst)&d->mask)!=d->home,name};
   gfw_mp_stream st={0};
   gfw_mp_scan(&d->mp,&st,name,len,gfw_dns_found,&r);
   return r.first==UINT32_MAX ? 0:d->rules[r.first].sid;

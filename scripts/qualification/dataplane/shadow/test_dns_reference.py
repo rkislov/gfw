@@ -31,6 +31,28 @@ class DNSProof(unittest.TestCase):
         self.eve.append({"event_type": "stats", "stats": {"decoder": {"pkts": 10}}})
         self.native = b"1 71 3\n2\n3 71 3\n4 71\n5\n6 71 3\n7\n8 71 3\n9 71\n10\n"
 
+    def test_exclusions_and_frozen_corpus(self):
+        image = (b"GFD1"+struct.pack("!II4sB3x", 3, 0, dns["HOME"], 24)+self.image[20:]
+                 + struct.pack("!IBBH", 99, 8, 57, 0)+b".example")
+        data = image + b"\x01\x0c\x01\x0csafe.example"
+        rows, _ = dns["inventory"](data)
+        self.assertEqual(rows[99], (b".example", 57, 0, ((b"safe.example", 1, 12),)))
+        for suffix in (b"", b"\x00", b"\x05", b"\x01\x0c\x02\x00safe.example",
+                       b"\x01\x0c\x08\x0csafe.example", b"\x01\x0c\x01\x0bsafe.example",
+                       b"\x01\x0c\x01\x00safe.examp"):
+            with self.assertRaises(ValueError):
+                dns["inventory"](image + suffix)
+        original, frozen = io.BytesIO(), io.BytesIO()
+        dns["fixtures"](self.rows, original)
+        self.assertEqual(dns["prior_fixtures"](self.rows, rows, frozen), self.cases)
+        self.assertEqual(original.getvalue(), frozen.getvalue())
+        extended = dns["fixtures"](rows, io.BytesIO())
+        self.assertIn((-99, False, False), extended)
+        self.assertGreater(len(extended), len(self.cases)+6)
+        for changed in ({}, {**rows, 3: rows[99]}):
+            with self.assertRaises(ValueError):
+                dns["prior_fixtures"](self.rows, changed, io.BytesIO())
+
     def test_full_snapshot_never_loses_unindexed_alerts(self):
         actual = self.eve + [event(3, 92), event(7, 92), event(7, 90)]
         outside = {}

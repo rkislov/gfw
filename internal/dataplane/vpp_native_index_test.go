@@ -33,6 +33,12 @@ func TestNativeIndexes(t *testing.T) {
 	if err != nil || s.Indexed != 5 {
 		t.Fatal(s, err)
 	}
+	filtered, fs, err := shadowips.DNSCandidates(strings.NewReader(`alert dns $HOME_NET any -> $EXTERNAL_NET any (msg:"lab"; dns.query; content:".example"; nocase; endswith; content:!"safe.example"; depth:12; nocase; content:!".zone.example"; endswith; sid:501; rev:1;)
+alert dns $HOME_NET any -> any any (msg:"suffix"; dns.query; content:".example"; nocase; isdataat:!1,relative; sid:502; rev:1;)
+`), netip.MustParsePrefix("192.0.2.0/24"))
+	if err != nil || fs.Indexed != 2 {
+		t.Fatal(fs, err)
+	}
 	tls, ts, err := shadowips.TLSCandidates(strings.NewReader(
 		`alert tls $HOME_NET any -> $EXTERNAL_NET any (msg:"one"; flow:established,to_server; tls.sni; dotprefix; content:".bad.example"; nocase; endswith; sid:15; rev:1;)
 alert tls $HOME_NET any -> any any (msg:"two"; flow:established,to_server; tls.sni; content:"Bad.example"; bsize:11; sid:14; rev:1;)`),
@@ -75,7 +81,7 @@ alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"spacing"; flow:established,t
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, b := range map[string][]byte{"dns": dns, "tls": tls, "host": host, "ioc": ioc, "rx": rx, "uri": uri} {
+	for name, b := range map[string][]byte{"dns": dns, "filtered": filtered, "tls": tls, "host": host, "ioc": ioc, "rx": rx, "uri": uri} {
 		if err := os.WriteFile(filepath.Join(dir, name), b, 0600); err != nil {
 			t.Fatal(err)
 		}

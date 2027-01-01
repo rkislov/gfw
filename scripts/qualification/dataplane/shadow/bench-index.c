@@ -7,14 +7,45 @@
 
 static double cpu(void){return (double)clock()/CLOCKS_PER_SEC;}
 
+// Independent scalar walk of a validated image. The benchmark has no
+// destination address, so it must not select EXTERNAL_NET-only rules.
+static const uint8_t *next_record(const uint8_t *p)
+{
+  const uint8_t *q=p+8+p[4];
+  if (p[5]&32) for (unsigned j=*q++;j;j--) q+=3+q[0];
+  return q;
+}
+
+static int excluded(const uint8_t *p,const uint8_t *name,unsigned len)
+{
+  for (unsigned terms=*p++;terms;terms--,p+=3+p[0]) {
+    unsigned stop=(p[2] && p[2]<len)?p[2]:len;
+    for (unsigned end=p[0];end<=stop;end++) {
+      if ((p[1]&8) && end!=stop) continue;
+      unsigned j=0;
+      for (;j<p[0];j++) {
+        unsigned a=name[end-p[0]+j],b=p[3+j];
+        if (p[1]&1) {
+          if (a>='A'&&a<='Z') a+=32;
+          if (b>='A'&&b<='Z') b+=32;
+        }
+        if (a!=b) break;
+      }
+      if (j==p[0]) return 1;
+    }
+  }
+  return 0;
+}
+
 static uint32_t reference(const uint8_t *p,const uint8_t *name,unsigned len)
 {
   unsigned n=gfw_shadow_u32(p+4);
   p+=20;
-  for (unsigned i=0;i<n;i++,p+=8+p[4]) {
+  for (unsigned i=0;i<n;i++,p=next_record(p)) {
     unsigned k=p[4],flags=p[5],size=gfw_shadow_u16(p+6);
     unsigned start=!(flags&2);
-    if (k+start>len || (size && len-start!=size)) continue;
+    if ((flags&16) || k+start>len || (size && len-start!=size)) continue;
+    if ((flags&32) && excluded(p+8+k,name+start,len-start)) continue;
     unsigned last=len-k;
     if ((flags&12)==12 && start!=last) continue;
     if (flags&4) last=start;
@@ -55,7 +86,7 @@ int main(void)
     memcpy(names[i]+dot,p+8,p[4]);
     lens[i+1]=snprintf((char *)names[i+1],256,".%08x.98765432.audit.example",i);
     for (unsigned j=0;j<7;j++){
-      p+=8+p[4];
+      p=next_record(p);
       if (p==image+size) p=image+20;
     }
   }

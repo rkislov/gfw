@@ -27,7 +27,7 @@ static int replay(const gfw_dns_index *d)
       return 1;
     unsigned len=gfw_dns_name(frame+42,n-42,name);
     if (!len) return 1;
-    uint32_t first=gfw_dns_match(d,frame+26,name,len,&hits);
+    uint32_t first=gfw_name_match(d,frame+26,frame+30,name,len,&hits);
     unsigned count=0;
     printf("%u",index);
     for (unsigned i=0;i<sizeof hits.used/sizeof *hits.used;i++)

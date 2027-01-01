@@ -10,6 +10,36 @@ import (
 	"github.com/rkislov/gfw/internal/feed"
 )
 
+func TestDNSExclusionPredicates(t *testing.T) {
+	rules := strings.Split(`alert dns $HOME_NET any -> $EXTERNAL_NET any (msg:"lab"; dns.query; content:".example"; nocase; endswith; content:!"safe.example"; depth:12; nocase; content:!".zone.example"; endswith; sid:501; rev:1;)
+alert dns $HOME_NET any -> any any (msg:"suffix"; dns.query; content:".example"; nocase; isdataat:!1,relative; sid:502; rev:1;)
+`, "\n")
+	sid, b := dnsLiteral(rules[0])
+	if sid != 501 || len(b) < 17 || b[5] != 16|32|1|8 || string(b[16:]) != "\x02\x0c\x01\x0csafe.example\x0d\x08\x00.zone.example" {
+		t.Fatalf("bad DNS exclusion encoding %d %x", sid, b)
+	}
+	sid, b = dnsLiteral(rules[1])
+	if sid != 502 || len(b) != 16 || b[5] != 1|8 {
+		t.Fatalf("bad DNS end condition %d %x", sid, b)
+	}
+	for _, bad := range []string{
+		"depth:11;", "depth:0;", "depth:256;", "depth:12; depth:12;",
+		"depth:20; endswith;", "distance:1;", "nocase;", "startswith;",
+		`content:!"one"; content:!"two"; content:!"three";`,
+		`content:!"..";`, `content:!"bad|00|";`, `content:"second";`,
+		"threshold:type limit, track by_src, count 1, seconds 60;",
+	} {
+		if sid, _ := dnsLiteral(strings.Replace(rules[0], "depth:12;", bad, 1)); sid != 0 {
+			t.Errorf("accepted unsupported predicate %q", bad)
+		}
+	}
+	for _, bad := range []string{"isdataat:1,relative;", "isdataat:!1;", "isdataat:!1,relative; endswith;", "endswith; isdataat:!1,relative;"} {
+		if sid, _ := dnsLiteral(strings.Replace(rules[1], "isdataat:!1,relative;", bad, 1)); sid != 0 {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+}
+
 func TestDNSCandidates(t *testing.T) {
 	home := netip.MustParsePrefix("192.0.2.0/24")
 	valid := "alert dns $HOME_NET any -> any any (" +

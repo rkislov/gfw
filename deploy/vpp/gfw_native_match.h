@@ -524,7 +524,7 @@ native_check(const uint8_t *ip,unsigned n,uint64_t now,uint8_t *r,native_shard *
       for (uint64_t hits=scan.hits;hits;hits&=hits-1)
         counts->regex[__builtin_ctzll(hits)]++;
       static _Thread_local gfw_dns_hits hits;
-      uint32_t sid=gfw_dns_match(&native_dns,ip+12,name,len,&hits);
+      uint32_t sid=gfw_name_match(&native_dns,ip+12,ip+16,name,len,&hits);
       counts->signatures+=hits.count;
       counts->multiple+=hits.count>1;
       if (sid) { counts->candidates++;counts->last=sid;counts->last_seq=seq; }

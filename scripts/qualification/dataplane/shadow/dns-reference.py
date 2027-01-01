@@ -27,12 +27,27 @@ def inventory(image, magic_expected=b"GFD1"):
         sid, length, flags, size = struct.unpack_from("!IBBH", image, offset)
         offset += 8
         literal = image[offset:offset+length]
-        if (not sid or sid in rows or not length or len(literal) != length or flags > (15 if magic_expected == b"GFD1" else 31)
+        if (not sid or sid in rows or not 1 <= length <= 254 or len(literal) != length or flags > (63 if magic_expected == b"GFD1" else 31)
                 or magic_expected in (b"GFH7", b"GFH8") and (flags & 1 or literal.lower() != literal)
                 or (size and not length <= size <= 254)):
             raise ValueError("ambiguous or invalid index")
         rows[sid] = literal, flags, size
         offset += length
+        if flags & 32:
+            if offset >= len(image) or not 1 <= image[offset] <= 4:
+                raise ValueError("invalid exclusion count")
+            term_count = image[offset]
+            offset += 1
+            terms = []
+            for _ in range(term_count):
+                n, mode, depth = struct.unpack_from("!BBB", image, offset)
+                offset += 3
+                if (not 1 <= n <= 253 or offset+n > len(image) or mode & ~9
+                        or depth and (depth < n or mode & 8)):
+                    raise ValueError("invalid exclusion")
+                terms.append((image[offset:offset+n], mode, depth))
+                offset += n
+            rows[sid] += (tuple(terms),)
     if offset != len(image):
         raise ValueError("trailing bytes in index")
     return rows, skipped
@@ -84,7 +99,7 @@ def positive(sid, literal, flags, size):
     raise ValueError(f"no positive DNS fixture for SID {sid}")
 
 
-def packet(number, name, external=False):
+def packet(number, name, external=False, internal_dst=False):
     if not valid(name):
         raise ValueError("invalid DNS fixture")
     q = b"".join(bytes([len(s)])+s for s in name.split(b"."))+b"\0"
@@ -92,7 +107,7 @@ def packet(number, name, external=False):
     udp = struct.pack("!HHHH", 1024+number % 64000, 53, len(dns)+8, 0)+dns
     src = bytes([203, 0, 113, 1]) if external else HOME[:3]+bytes([1+number//64000])
     ip = struct.pack("!BBHHHBBH4s4s", 69, 0, 20+len(udp), 0, 0x4000, 64, 17,
-                     0, src, bytes([198, 51, 100, 2]))
+                     0, src, HOME[:3]+b"\x05" if internal_dst else bytes([198, 51, 100, 2]))
     total = sum(struct.unpack("!10H", ip))
     while total > 65535:
         total = (total & 65535)+(total >> 16)
@@ -104,7 +119,7 @@ def fixtures(rows, stream):
     stream.write(PCAP)
     checks = []
     for sid, spec in rows.items():
-        name = positive(sid, *spec)
+        name = positive(sid, *spec[:3])
         # Keep an explicit expected positive and an out-of-HOME_NET negative
         # per SID. Other controls can legitimately hit unrelated signatures.
         for value, external in ((name, False), (name, True), (name.swapcase(), False),
@@ -112,7 +127,26 @@ def fixtures(rows, stream):
             if valid(value):
                 checks.append((sid, external, value == name))
                 stream.write(packet(len(checks), value, external))
+        if spec[1] & 16:
+            checks.append((-sid, False, False))
+            stream.write(packet(len(checks), name, internal_dst=True))
+        if spec[1] & 32:
+            for term, _, _ in spec[3]:
+                for variant in (term, term.swapcase(), b"x."+term, term+b".invalid"):
+                    if not variant or len(variant) > 253:
+                        continue
+                    if variant.startswith(b"."):
+                        variant = b"x"+variant
+                    if valid(variant):
+                        checks.append((sid, False, False))
+                        stream.write(packet(len(checks), variant))
     return checks
+
+
+def prior_fixtures(prior, rows, stream):
+    if not prior.items() <= rows.items():
+        raise ValueError("changed or missing prior predicates")
+    return fixtures(prior, stream)
 
 
 def compare(rows, checks, native, eve):
@@ -145,7 +179,7 @@ def compare(rows, checks, native, eve):
         missing += len(ref-set(hits))
         extra += len(set(hits)-ref)
         bad_order += hits != sorted(hits, key=order.get)
-        invalid = bool(ref) if external else exact and sid not in ref
+        invalid = bool(ref) if external else (exact and sid not in ref or sid < 0 and -sid in ref)
         uncovered += invalid
         if (invalid or set(hits) != ref) and len(examples) < 6:
             examples.append((i, sid, sorted(ref), hits))
@@ -274,6 +308,13 @@ if __name__ == "__main__":
     parser.add_argument("image", type=Path)
     parser.add_argument("replay", type=Path)
     parser.add_argument("--suricata", default="suricata")
+    parser.add_argument("--corpus-index", type=Path, help="replay the exact earlier DNS corpus against this index")
     parser.add_argument("--full-et", action="store_true", help="compare against all pinned rules, exit 2 for uncovered alerts")
     args = parser.parse_args()
-    run(args.rules, args.image, args.replay, args.suricata, full_et=args.full_et)
+    generate = fixtures
+    if args.corpus_index:
+        prior, _ = inventory(args.corpus_index.read_bytes())
+
+        def generate(rows, stream):
+            return prior_fixtures(prior, rows, stream)
+    run(args.rules, args.image, args.replay, args.suricata, full_et=args.full_et, generate=generate)

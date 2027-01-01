@@ -24,7 +24,7 @@ type DNSInventory struct {
 	Unsupported int `json:"unsupported"`
 }
 
-var dnsHeader = regexp.MustCompile(`^alert[ \t]+dns[ \t]+\$HOME_NET[ \t]+any[ \t]+->[ \t]+any[ \t]+any[ \t]*\((.*)\)$`)
+var dnsHeader = regexp.MustCompile(`^alert[ \t]+dns[ \t]+\$HOME_NET[ \t]+any[ \t]+->[ \t]+(any|\$EXTERNAL_NET)[ \t]+any[ \t]*\((.*)\)$`)
 
 // TLSInventory counts the independent SNI projection of the same snapshot.
 // EXTERNAL_NET is exactly the complement of the supplied IPv4 HOME_NET.
@@ -53,14 +53,91 @@ func positive(s string, bits int) (uint64, bool) {
 	return n, err == nil && n > 0 && s[0] != '0'
 }
 
-// Only one content on dns.query. Reject unsupported modifiers, escapes,
-// negation, ranges, conflicting actions and dependencies as whole rules.
+// DNS uses one positive MPM anchor. Independent negative contents are
+// checked only on an anchor hit and never change the order of SID output.
 func dnsLiteral(line string) (uint32, []byte) {
 	h := dnsHeader.FindStringSubmatch(line)
 	if h == nil {
 		return 0, nil
 	}
-	return hostLiteral(h[1], "dns.query", 0)
+	var flags byte
+	if h[1] == "$EXTERNAL_NET" {
+		flags = 16
+	}
+	options := h[2]
+	if !strings.Contains(options, "content:!") {
+		return hostLiteral(options, "dns.query", flags)
+	}
+	// Leave the ordinary options to the same strict single-buffer parser.
+	// The negative terms may occur only together after the positive content.
+	var base strings.Builder
+	var extra []byte
+	var count, at int
+	closed, positiveSeen := false, false
+	for rest := strings.TrimSpace(options); rest != ""; {
+		token, tail, end := strings.Cut(rest, ";")
+		if !end {
+			return 0, nil
+		}
+		rest = strings.TrimSpace(tail)
+		token = strings.TrimSpace(token)
+		k, v, has := strings.Cut(token, ":")
+		if k == "content" && strings.HasPrefix(v, `!"`) {
+			if !positiveSeen || closed || count >= 4 || len(v) < 4 || v[len(v)-1] != '"' {
+				return 0, nil
+			}
+			literal := v[2 : len(v)-1]
+			if len(literal) > 253 || !hostPattern.MatchString(literal) || strings.Contains(literal, "..") {
+				return 0, nil
+			}
+			at = len(extra)
+			extra = append(extra, byte(len(literal)), 0, 0)
+			extra = append(extra, literal...)
+			count++
+			continue
+		}
+		if count > 0 {
+			if closed && (k == "content" || k == "nocase" || k == "endswith" || k == "depth") {
+				return 0, nil
+			}
+			switch k {
+			case "nocase", "endswith":
+				bit := byte(1)
+				if k == "endswith" {
+					bit = 8
+				}
+				if has || extra[at+1]&bit != 0 || (bit == 8 && extra[at+2] != 0) {
+					return 0, nil
+				}
+				extra[at+1] |= bit
+				continue
+			case "depth":
+				n, ok := positive(strings.TrimSpace(v), 8)
+				if !ok || n < uint64(extra[at]) || extra[at+2] != 0 || extra[at+1]&8 != 0 {
+					return 0, nil
+				}
+				extra[at+2] = byte(n)
+				continue
+			case "reference", "metadata", "classtype", "target", "sid", "rev":
+				closed = true
+			default:
+				return 0, nil
+			}
+		}
+		if k == "content" {
+			positiveSeen = true
+		}
+		base.WriteString(token)
+		base.WriteByte(';')
+	}
+	if count == 0 {
+		return 0, nil
+	}
+	sid, rec := hostLiteral(base.String(), "dns.query", flags|32)
+	if sid == 0 {
+		return 0, nil
+	}
+	return sid, append(append(rec, byte(count)), extra...)
 }
 
 // Only visible DNS labels are covered. A content may also be a fragment
@@ -153,6 +230,12 @@ func hostLiteral(options, buffer string, flags byte) (uint32, []byte) {
 				return 0, nil
 			}
 			size = uint16(n)
+		case "isdataat":
+			if buffer != "dns.query" || content == "" || v != "!1,relative" || seen["endswith"] {
+				return 0, nil
+			}
+			flags |= 8
+			seen["endswith"] = true
 		case "fast_pattern", "endswith", "startswith", "nocase":
 			if has || content == "" {
 				return 0, nil

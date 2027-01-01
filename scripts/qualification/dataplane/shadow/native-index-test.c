@@ -408,6 +408,27 @@ int main(void)
   assert(!ALL(".bad.example") && !all.count && !all.used[15]);
   assert(!CAND(".bad.example"));
   gfw_dns_index_free(&d);
+  n=read_image("filtered",p);
+  for (size_t j=0;j<n;j++) assert(!gfw_dns_build(&d,p,j));
+  assert(p[36]==2 && p[37]==12 && p[38]==1 && p[39]==12);
+  p[36]=0; assert(!gfw_dns_build(&d,p,n));
+  p[36]=5; assert(!gfw_dns_build(&d,p,n));
+  p[36]=2; p[38]=2; assert(!gfw_dns_build(&d,p,n));
+  p[38]=8; assert(!gfw_dns_build(&d,p,n));
+  p[38]=1; p[39]=11; assert(!gfw_dns_build(&d,p,n));
+  p[39]=12; assert(gfw_dns_build(&d,p,n));
+  memset(p,0,n);
+  uint8_t lan[]={192,0,2,1},wan[]={198,51,100,1};
+#define FILTERED(dst,x) gfw_name_match(&d,lan,dst,(const uint8_t *)x,sizeof(x)-1,&all)
+  assert(FILTERED(wan,".SAFE.example")==502 && all.count==1);
+  assert(FILTERED(wan,".x.safe.example")==501 && all.count==2);
+  assert(FILTERED(wan,".a.zone.example")==502 && all.count==1);
+  assert(FILTERED(wan,".a.ZONE.example")==501 && all.count==2);
+  assert(!FILTERED(wan,".a.example.invalid") && !all.count);
+  assert(FILTERED(lan,".a.example")==502 && all.count==1);
+  assert(FILTERED(NULL,".a.example")==502 && all.count==1);
+#undef FILTERED
+  gfw_dns_index_free(&d);
   uint8_t query[19]={[12]=1,'a',3,'C','O','M',0}, name[254];
   assert(gfw_dns_name(query,19,name)==6 && !memcmp(name,".a.COM",6));
   query[16]='.';
