@@ -17,6 +17,11 @@
 #define GW_MAX_ROWS 65536u
 #define GW_ROW_LIMIT 768u
 #define GW_FILES 16u
+// Only on the reserved 8 GiB lab volume. Even 128 uncompressed
+// worst-case blocks leave more than 1 GiB for metadata and rounding.
+#define GW_VOLUME_FILES 128u
+_Static_assert(GW_VOLUME_FILES*(4096ull+1024ull+GW_MAX_ROWS*GW_ROW_LIMIT) < (7ull<<30),
+               "WAL window exceeds volume budget");
 #define GW_DIR "/var/lib/gfw-vpp-wal"
 #define GW_DATA 4096u
 #define GW_MAGIC 0x57414c31u
@@ -42,18 +47,20 @@ enum { GW_LAT_MAX=4096, GW_SHORT_ROWS=16384, GW_SHORT_MS=96, GW_MID_ROWS=24576, 
 typedef struct {
   u64 bins[GW_LAT_MAX+1], maximum_us, invalid;
 } gw_latency;
-// One immutable record per segment in the short qualification window.
+// One immutable record per segment in the qualification window.
 // Disk publishes through gw.written, then one uploader publishes through
 // acknowledged. No per-packet timers or locks are added to the graph.
-enum { GW_TRACE_LIMIT=512 };
+enum { GW_TRACE_LIMIT=65536, GW_TRACE_PAGE=128 };
 typedef struct {
   u64 count,oldest,newest,start,encode,sync,publish,durable,taken,insert,verify,remove,acknowledged;
+  u64 ram_ns; // Integral of rows waiting for durability, including batch formation.
 } gw_trace;
 typedef struct {
   gw_trace trace[GW_TRACE_LIMIT];
   u64 last_input,last_sync,last_ack[2];
   gw_latency durable, confirmed[2];
   u64 segment[GW_FILES][GW_MAX_ROWS];
+  u64 *overflow[GW_VOLUME_FILES-GW_FILES];
   u64 stamp[];
 } gw_clock;
 typedef struct {
@@ -63,14 +70,15 @@ typedef struct {
 
 // Each distribution has one writer. Aggregate consecutive equal bins
 // before publishing, so monitoring does not need a lock or a paused VPP.
-static void
+static u64
 gw_latency_add(gw_latency *lat,const u64 *at,unsigned n,u64 now)
 {
-  u64 peak=0;
+  u64 peak=0,area=0;
   unsigned invalid=0,count=0,last=0;
   for (unsigned i=0;i<n;i++) {
     if (!at[i] || at[i]>now) { invalid++;continue; }
     u64 ns=now-at[i];
+    if (__builtin_add_overflow(area,ns,&area)) invalid++;
     if (ns>peak) peak=ns;
     unsigned bin=clib_min(ns/1000000ull,GW_LAT_MAX);
     if (count && bin!=last) {
@@ -83,6 +91,7 @@ gw_latency_add(gw_latency *lat,const u64 *at,unsigned n,u64 now)
   if (count) __atomic_fetch_add(lat->bins+last,count,__ATOMIC_RELAXED);
   if (invalid) __atomic_fetch_add(&lat->invalid,invalid,__ATOMIC_RELAXED);
   if (peak/1000>GFW_READ(lat->maximum_us)) GFW_WRITE(lat->maximum_us,peak/1000);
+  return invalid ? 0 : area;
 }
 
 // Called after the writers have drained for a qualification result.
@@ -151,9 +160,32 @@ typedef struct {
   u64 freeze_ns, insert_ns, verify_ns, encode_ns, sync_ns, row_bytes;
   u64 prefault_ns, prefault_bytes, prefault_fallback;
   size_t huge_bytes;
-  char names[GW_FILES][64];
+  unsigned volume;
+  unsigned order[GW_VOLUME_FILES], peak_slot;
+  u64 reuse_after[GW_VOLUME_FILES];
+  char names[GW_VOLUME_FILES][64];
 } gw_journal;
 static gw_journal gw;
+
+static inline unsigned
+gw_slots(void)
+{
+  return gw.volume ? GW_VOLUME_FILES : GW_FILES;
+}
+
+// Single writer. Keep the low pages of the stamp pool hot, only touch
+// extra slots if the database actually falls behind. Each uploader owns
+// one parity. Its release of next[] also frees the associated stamps.
+static inline unsigned
+gw_available_slot(u64 idx)
+{
+  unsigned lane=idx%2, slots=gw_slots();
+  u64 next=GFW_READ(gw.next[lane]);
+  if (idx>=next+slots) return slots;
+  for (unsigned i=lane;i<slots;i+=2)
+    if (gw.reuse_after[i]<=next) return i;
+  return slots;
+}
 
 static inline gw_trace *
 gw_trace_at(u64 idx)
@@ -826,7 +858,8 @@ gw_upload (void *arg)
     if (idx>=GFW_READ(gw.written)) { gw_sleep(5); continue; }
     gw_trace *trace=gw_trace_at(idx);
     if (trace && !retry) trace->taken=gw_time_ns();
-    int n=gw_deliver_timed(gw.names[idx%GW_FILES],retry!=0,trace);
+    unsigned slot=gw.order[idx%gw_slots()];
+    int n=gw_deliver_timed(gw.names[slot],retry!=0,trace);
     if (!n) {
       __atomic_fetch_add(&gw.retries,1,__ATOMIC_RELAXED);
       if (retry<5) retry++;
@@ -839,7 +872,12 @@ gw_upload (void *arg)
       u64 now=gw_time_ns();
       if (trace) GFW_WRITE(trace->acknowledged,now);
       GFW_WRITE(gw.clock->last_ack[stream],now);
-      gw_latency_add(gw.clock->confirmed+stream,gw.clock->segment[idx%GW_FILES],n,now);
+      u64 *stamps=slot<GW_FILES ? gw.clock->segment[slot] : gw.clock->overflow[slot-GW_FILES];
+      gw_latency_add(gw.clock->confirmed+stream,stamps,n,now);
+      if (slot>=GW_FILES) {
+        free(stamps);
+        gw.clock->overflow[slot-GW_FILES]=NULL;
+      }
     }
     __atomic_fetch_add(&q->acked,n,__ATOMIC_RELEASE);
     GFW_WRITE(gw.next[stream],idx+2);
@@ -875,7 +913,9 @@ gw_disk (void *arg)
   while (!GFW_READ(q->stopping) && !GFW_READ(gw.fence_error)) {
     u64 tail=GFW_READ(q->tail), avail=GFW_READ(q->head)-tail;
     u64 idx=GFW_READ(gw.written);
-    if (!avail || idx>=GFW_READ(gw.next[idx%2])+GW_FILES) { gw_sleep(5); continue; }
+    if (!avail) { gw_sleep(5); continue; }
+    unsigned slot=gw_available_slot(idx);
+    if (slot==gw_slots()) { gw_sleep(5); continue; }
     // A block cannot straddle the ring. Bound the partial-block delay even
     // when the final packet is the only one in the queue.
     unsigned off=tail&(q->capacity-1);
@@ -918,17 +958,34 @@ gw_disk (void *arg)
     }
     unsigned n=clib_min(avail,limit);
     u64 start=gw_time_ns();
-    if (!gw_freeze(q->data+256*off,gw.at+off,n,tail+1,gw.names[idx%GW_FILES])) {
+    // VPP can prefault calloc memory. Only allocate the extra timing
+    // buffers on spill, before publishing any file. Retry from RAM if
+    // allocation fails, leaving the durable frontier unchanged.
+    u64 *spill=NULL;
+    if (gw.clock && slot>=GW_FILES) {
+      spill=malloc(GW_MAX_ROWS*sizeof(*spill));
+      if (!spill) {
+        __atomic_fetch_add(&gw.disk_errors,1,__ATOMIC_RELAXED);
+        gw_sleep(100);
+        continue;
+      }
+    }
+    if (!gw_freeze(q->data+256*off,gw.at+off,n,tail+1,gw.names[slot])) {
+      free(spill);
       __atomic_fetch_add(&gw.disk_errors,1,__ATOMIC_RELAXED);
       gw_sleep(100);
       continue;
     }
     u64 durable=gw_time_ns();
+    gw.reuse_after[slot]=idx+2;
+    gw.order[idx%gw_slots()]=slot;
+    if (slot+1>GFW_READ(gw.peak_slot)) GFW_WRITE(gw.peak_slot,slot+1);
     __atomic_fetch_add(&gw.freeze_ns,durable-start,__ATOMIC_RELAXED);
     if (gw.clock) {
       // Copy timestamps before releasing the ring. A slow or retrying HTTP
       // lane must not read the stamps of the next generation of packets.
-      u64 *saved=gw.clock->segment[idx%GW_FILES];
+      if (spill) gw.clock->overflow[slot-GW_FILES]=spill;
+      u64 *saved=spill ? spill : gw.clock->segment[slot];
       clib_memcpy(saved,gw.clock->stamp+off,n*sizeof(*saved));
       gw_trace *trace=gw_trace_at(idx);
       if (trace) {
@@ -937,7 +994,8 @@ gw_disk (void *arg)
       }
       GFW_WRITE(gw.clock->last_input,saved[n-1]);
       GFW_WRITE(gw.clock->last_sync,durable);
-      gw_latency_add(&gw.clock->durable,saved,n,durable);
+      u64 area=gw_latency_add(&gw.clock->durable,saved,n,durable);
+      if (trace) trace->ram_ns=area;
     }
     GFW_WRITE(q->tail,tail+n);
     GFW_WRITE(q->batches,idx+1);
@@ -1007,6 +1065,8 @@ gw_start (unsigned workers,unsigned capacity,int huge)
   gw.bounded=!access("/run/gfw-fast/bounded-wal",F_OK);
   gw.adaptive=!access("/run/gfw-fast/adaptive-wal",F_OK);
   if (gw.adaptive && !gw.bounded) return 0;
+  gw.volume=!access("/run/gfw-fast/volume-wal",F_OK);
+  if (gw.volume && (!gw.native_format || capacity!=524288)) return 0;
   int measure=!access("/run/gfw-fast/measure-wal",F_OK);
   if ((gw.bounded && !measure) || (measure && (!gw.native_format || gw.grouping || capacity!=524288)))
     return 0;

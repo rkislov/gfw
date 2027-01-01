@@ -262,26 +262,38 @@ show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
   }
   if (async_enabled && gw.clock && unformat(input,"timeline")) {
     gw_clock *c=gw.clock;
-    u64 a=GFW_READ(c->last_ack[0]),b=GFW_READ(c->last_ack[1]);
-    vlib_cli_output(vm,"GFW drain last=%llu durable=%llu confirmed=%llu segments=%llu limit=%u",
-       (unsigned long long)GFW_READ(c->last_input), (unsigned long long)GFW_READ(c->last_sync),
-       (unsigned long long)(a>b?a:b),(unsigned long long)GFW_READ(gw.written),GW_TRACE_LIMIT);
-    for (unsigned i=0;i<GW_TRACE_LIMIT;i++) {
+    u32 offset=0;
+    if (unformat_check_input(input)!=UNFORMAT_END_OF_INPUT &&
+        (!unformat(input,"%u",&offset) || offset%GW_TRACE_PAGE || offset>=GW_TRACE_LIMIT ||
+         unformat_check_input(input)!=UNFORMAT_END_OF_INPUT))
+      return clib_error_return(0,"expected timeline offset in steps of %u below %u",GW_TRACE_PAGE,GW_TRACE_LIMIT);
+    u64 written=GFW_READ(gw.written);
+    if (!offset) {
+      u64 a=GFW_READ(c->last_ack[0]),b=GFW_READ(c->last_ack[1]);
+      vlib_cli_output(vm,"GFW drain last=%llu durable=%llu confirmed=%llu segments=%llu limit=%u",
+         (unsigned long long)GFW_READ(c->last_input), (unsigned long long)GFW_READ(c->last_sync),
+         (unsigned long long)(a>b?a:b),(unsigned long long)written,GW_TRACE_LIMIT);
+    }
+    u32 end=clib_min(written,offset+GW_TRACE_PAGE);
+    if (offset>end) return clib_error_return(0,"timeline offset exceeds written blocks");
+    vlib_cli_output(vm,"GFW page begin=%u end=%u",offset,end);
+    for (unsigned i=offset;i<end;i++) {
       const gw_trace *t=c->trace+i;
       u64 ack=GFW_READ(t->acknowledged);
       if (!ack) continue;
       // Absolute monotonic nanoseconds, in pipeline order. Read only once
       // published. Never dump a payload, identifier or user address.
-      vlib_cli_output(vm,"GFW segment %u %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+      vlib_cli_output(vm,"GFW segment %u %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu ram_ns=%llu",
         i,(unsigned long long)t->count,(unsigned long long)t->oldest,(unsigned long long)t->newest,
         (unsigned long long)t->start,(unsigned long long)t->encode,(unsigned long long)t->sync,
         (unsigned long long)t->publish,(unsigned long long)t->durable,(unsigned long long)t->taken,
         (unsigned long long)t->insert,(unsigned long long)t->verify,(unsigned long long)t->remove,
-        (unsigned long long)ack);
+        (unsigned long long)ack,(unsigned long long)t->ram_ns);
     }
     return 0;
   }
   if (async_enabled && unformat(input,"timing")) {
+    vlib_cli_output(vm,"GFW WAL slots=%u touched=%u",gw_slots(),GFW_READ(gw.peak_slot));
     vlib_cli_output(vm,"GFW WAL SHA256=%s",gw_sha?"libcrypto":"clib");
     vlib_cli_output(vm,"GFW WAL prefault bytes=%llu time_us=%llu fallback=%llu",
        (unsigned long long)GFW_READ(gw.prefault_bytes),
@@ -363,7 +375,7 @@ show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
   return 0;
 }
 VLIB_CLI_COMMAND(gfw_wal_show,static) = {
-  .path="show gfw wal", .short_help="show gfw wal [stats|buffers|format|direct|memory|timing|timeline]", .function=show_wal,
+  .path="show gfw wal", .short_help="show gfw wal [stats|buffers|format|direct|memory|timing|timeline [offset]]", .function=show_wal,
 };
 
 // The reverse ACL still runs for every packet. The direct topology commits

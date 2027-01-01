@@ -4,6 +4,7 @@
 #define GFW_NATIVE_LAB 1
 #define GFW_TEST_IDENTITY 1
 #include <assert.h>
+#include <arpa/inet.h>
 #include <stdint.h>
 #include <dirent.h>
 #include <errno.h>
@@ -60,6 +61,17 @@ static int lab_allocate(int fd,off_t pos,off_t len) {
   if (pos && fail_growth) { fail_growth=0; return ENOSPC; }
   return posix_fallocate(fd,pos,len);
 }
+// Hold both HTTP lanes inside this process only. Neither lane can issue
+// its INSERT until the writer has filled all reusable segment slots.
+static unsigned hold_db,waiting_db;
+static int lab_connect(int fd,const struct sockaddr *addr,socklen_t len) {
+  if (GFW_READ(hold_db)) {
+    __atomic_fetch_add(&waiting_db,1,__ATOMIC_RELEASE);
+    while (GFW_READ(hold_db)) usleep(1000);
+  }
+  return connect(fd,addr,len);
+}
+#define connect lab_connect
 #define posix_fallocate lab_allocate
 #define fsync lab_fsync
 #define msync lab_msync
@@ -69,6 +81,7 @@ static int lab_allocate(int fd,off_t pos,off_t len) {
 #undef msync
 #undef fsync
 #undef posix_fallocate
+#undef connect
 
 static void open_dir(void) {
   gw.dir=open(GW_DIR,O_DIRECTORY|O_RDONLY|O_NOFOLLOW);
@@ -360,8 +373,8 @@ static void latency_fixture(void) {
   gw_latency both[2]={0};
   u64 t=8000000000ull, a[100];
   for (int i=0;i<100;i++) a[i]=t-i*1000000ull;
-  gw_latency_add(both,a,40,t);
-  gw_latency_add(both+1,a+40,60,t);
+  assert(gw_latency_add(both,a,40,t)==780000000ull);
+  assert(gw_latency_add(both+1,a+40,60,t)==4170000000ull);
   gw_percentiles p=gw_latency_read(both,2);
   assert(p.rows==100 && !p.invalid && !p.tail && p.p50==49 && p.p95==94 &&
          p.p99==98 && p.maximum_us==99000);
@@ -393,6 +406,8 @@ static void slow_sync(const u8 *rows,u64 at) {
   assert(!close(gw.dir) && !mkdir("/run/gfw-fast",0700));
   mode_file("/run/gfw-fast/native-format","");
   mode_file("/run/gfw-fast/pack-wal","");
+  int volume=getenv("GFW_TEST_VOLUME")!=NULL;
+  if (volume) mode_file("/run/gfw-fast/volume-wal","");
   int bounded=getenv("GFW_TEST_BOUNDED")!=NULL;
   if (bounded) {
     if (!strcmp(getenv("GFW_TEST_BOUNDED"),"adaptive"))
@@ -429,12 +444,61 @@ static void slow_sync(const u8 *rows,u64 at) {
   GFW_WRITE(delay_release,1);
   for (unsigned i=0;i<6000 && GFW_READ(q->acked)!=TOTAL;i++) gw_sleep(5);
   u64 done=gw_time_ns();
+  assert(GFW_READ(q->acked)==TOTAL);
+  // Real sub-threshold batches cross the old trace limit. Leave the
+  // earlier delay/recovery test and its measured drain time unchanged.
+  int backlog=getenv("GFW_TEST_BACKLOG")!=NULL;
+  unsigned slots=gw_slots();
+  assert(slots==(volume ? 128 : 16));
+  unsigned extra=backlog ? slots+1 : (getenv("GFW_TEST_PAGES") ? 514 : 0);
+  unsigned size=backlog ? 8192 : 256;
+  unsigned total=TOTAL+extra*size, blocks=3+extra;
+  assert((!extra || bounded) && q->capacity%size==0);
+  u64 *expected=bounded ? calloc(total,sizeof(u64)) : NULL;
+  if (bounded) {
+    assert(expected);
+    memcpy(expected,gw.clock->stamp,TOTAL*sizeof(u64));
+  }
+  if (backlog) GFW_WRITE(hold_db,1);
+  for (unsigned j=0;j<extra;j++) {
+    unsigned base=TOTAL+size*j;
+    u64 tick=gw_time_ns();
+    for (unsigned i=base;i<base+size;i++) {
+      unsigned pos=i%q->capacity;
+      expected[i]=gw.clock->stamp[pos]=tick;
+      memcpy(q->data+256*pos,rows+256*(i%2),256);
+      gw.at[pos]=at+i/175;
+    }
+    GFW_WRITE(q->head,base+size);
+    if (backlog && j==slots) {
+      // Wait past the longest normal flush timeout. The next batch must
+      // remain intact in RAM until a durable slot is confirmed and freed.
+      gw_sleep(400);
+      assert(GFW_READ(waiting_db)==2 && GFW_READ(q->acked)==TOTAL &&
+             GFW_READ(gw.written)==3+slots && GFW_READ(q->tail)==base);
+      u64 bytes=0;
+      for (unsigned k=GW_FILES;k<GW_VOLUME_FILES;k++)
+        assert((gw.clock->overflow[k-GW_FILES]!=NULL)==volume);
+      for (unsigned k=0;k<slots;k++) {
+        struct stat st;
+        assert(!fstatat(gw.dir,gw.names[k],&st,AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode));
+        bytes+=st.st_size;
+      }
+      printf("WAL blocked lanes=2 segments=%u file_bytes=%llu durable_pending=%u ram_pending=%u early_ack=0\n",
+             slots,(unsigned long long)bytes,base-TOTAL,size);
+      GFW_WRITE(hold_db,0);
+    }
+    for (unsigned k=0;k<2000 && GFW_READ(q->tail)!=base+size;k++) gw_sleep(2);
+    assert(GFW_READ(q->tail)==base+size);
+  }
+  for (unsigned i=0;i<6000 && GFW_READ(q->acked)!=total;i++) gw_sleep(5);
   GFW_WRITE(q->stopping,1);
   assert(!pthread_join(q->sender,NULL));
   for (unsigned i=0;i<2;i++) assert(!pthread_join(gw.http[i],NULL));
   if (bounded) {
+    for (unsigned k=GW_FILES;k<GW_VOLUME_FILES;k++) assert(!gw.clock->overflow[k-GW_FILES]);
     gw_percentiles wal=gw_latency_read(&gw.clock->durable,1), ch=gw_latency_read(gw.clock->confirmed,2);
-    assert(wal.rows==TOTAL && ch.rows==TOTAL && !wal.invalid && !ch.invalid);
+    assert(wal.rows==total && ch.rows==total && !wal.invalid && !ch.invalid);
     assert(!gw_trace_at(GW_TRACE_LIMIT));
     u64 sum=0;
     for (u64 i=0;i<gw.written;i++) {
@@ -443,19 +507,25 @@ static void slow_sync(const u8 *rows,u64 at) {
              t->start<=t->encode && t->encode<=t->sync && t->sync<=t->publish &&
              t->publish<=t->durable && t->durable<=t->taken && t->taken<=t->insert &&
              t->insert<=t->verify && t->verify<=t->remove && t->remove<=t->acknowledged);
+      u64 area=0;
+      for (u64 j=0;j<t->count;j++) area+=t->durable-expected[sum+j];
+      assert(area==t->ram_ns);
       sum+=t->count;
     }
-    assert(sum==TOTAL && gw.clock->trace[0].publish>=resume &&
+    assert(sum==total && gw.clock->trace[0].publish>=resume &&
            gw.clock->last_input==gw.clock->trace[gw.written-1].newest &&
            gw.clock->last_sync==gw.clock->trace[gw.written-1].durable);
     assert(wal.maximum_us>=(resume-start)/1000 && ch.maximum_us>=wal.maximum_us &&
            ch.p50>=wal.p50 && ch.p95>=wal.p95 && ch.p99>=wal.p99);
-    printf("WAL latency durable_p99_ms=%u confirmed_p99_ms=%u rows=%u\n",wal.p99,ch.p99,TOTAL);
+    printf("WAL latency durable_p99_ms=%u confirmed_p99_ms=%u rows=%u\n",wal.p99,ch.p99,total);
   }
-  assert(!gw.scratch && gw.allocated_bytes<GW_ROW_LIMIT*TOTAL/4);
-  assert(q->head==TOTAL && q->tail==TOTAL && q->acked==TOTAL && gw.inserted==TOTAL);
-  assert(gw.written==3 && q->batches==3 && gw.packed==3 &&
-         gw.next[0]==4 && gw.next[1]==3 && !gw.disk_errors && !gw.retries && !gw.flight);
+  free(expected);
+  assert(!backlog || gw.peak_slot==slots);
+  assert(!gw.scratch && (extra || gw.allocated_bytes<GW_ROW_LIMIT*TOTAL/4));
+  assert(q->head==total && q->tail==total && q->acked==total && gw.inserted==total);
+  assert(gw.written==blocks && q->batches==blocks && gw.packed==blocks &&
+         gw.next[0]==blocks+blocks%2 && gw.next[1]==blocks+1-blocks%2 && !gw.disk_errors && !gw.retries && !gw.flight);
+  if (extra) printf("WAL timeline blocks=%u verified_rows=%u exact_ram_area=1\n",blocks,total);
   printf("WAL slow sync hold_ms=%.2f incoming=%u pending=%u early_ack=0 drain_ms=%.2f "
          "acked=%u streams=2 packed=3 errors=0 retries=0\n",
          (resume-start)/1e6,TOTAL-FIRST,TOTAL,(done-resume)/1e6,TOTAL);
@@ -483,7 +553,15 @@ static void stage_receipts(void) {
 
 int main(void) {
   assert(getenv("GFW_AUDIT_LAB") && !strcmp(getenv("GFW_AUDIT_LAB"),"isolated"));
-  assert(!mkdir(GW_DIR,0700));
+  if (getenv("GFW_TEST_VOLUME")) {
+    // run-wal mounts a new private subdirectory, never an existing WAL.
+    DIR *dir=opendir(GW_DIR);
+    assert(dir);
+    struct dirent *entry;
+    errno=0;
+    while ((entry=readdir(dir))) assert(!strcmp(entry->d_name,".") || !strcmp(entry->d_name,".."));
+    assert(!errno && !closedir(dir));
+  } else assert(!mkdir(GW_DIR,0700));
   strcpy(gw.run,"0123456789abcdef0123456789abcdef");
   u8 rows[512]={7,0,4,17,0,60,1,2};
   rows[8]=192; rows[11]=2; rows[24]=198; rows[27]=1;

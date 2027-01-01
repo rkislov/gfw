@@ -112,6 +112,11 @@ if [[ $native == 1 && ${GFW_LAB_WAL:-collector} == sendfile ]];then
      [[ $GFW_LAB_DELIVERY =~ ^(measure|bounded|adaptive)$ && ${GFW_LAB_GROUP_WAL:-0} == 0 &&
         ${GFW_LAB_BURST:-0} == 1 && ${GFW_LAB_REMOTE:-0} == 1 ]]
      touch /run/gfw-fast/measure-wal
+     if [[ -n ${GFW_LAB_WAL_BACKING:-} ]];then
+       [[ ${GFW_LAB_WAL_DISK:-0} == 1 && $(stat -f -c %T "$wal") == ext2/ext3 ]]
+       (( $(stat -f -c %a "$wal") * $(stat -f -c %S "$wal") >= 7*1024*1024*1024 ))
+       touch /run/gfw-fast/volume-wal
+     fi
      if [[ $GFW_LAB_DELIVERY != measure ]];then touch /run/gfw-fast/bounded-wal;fi
      if [[ $GFW_LAB_DELIVERY == adaptive ]];then touch /run/gfw-fast/adaptive-wal;fi
      echo "GFW requested delivery $GFW_LAB_DELIVERY"
@@ -674,7 +679,22 @@ if [[ -f /lab/require-wal-stall ]];then
 fi
 if [[ $audit_test == TestNativeWAL ]];then
  ctl show gfw wal timing
- if [[ ${GFW_LAB_DELIVERY:-off} != off ]];then ctl show gfw wal timeline;fi
+ if [[ ${GFW_LAB_DELIVERY:-off} != off ]];then
+   # Only collect after drain, so pages are immutable and include both lanes.
+   grep -q 'pending 0 ' stats || exit 1
+   blocks=1
+   for ((offset=0;offset<blocks;offset+=128));do
+     page=$(ctl show gfw wal timeline "$offset")
+     if ((offset==0));then
+       blocks=$(sed -nE 's/^GFW drain .* segments=([0-9]+) limit=65536$/\1/p' <<<"$page")
+       [[ $blocks =~ ^[1-9][0-9]{0,4}$ ]] && ((blocks<=65536)) || { echo "Incomplete WAL timeline ($blocks)" >&2;exit 1; }
+     fi
+     end=$((offset+128<blocks ? offset+128 : blocks))
+     grep -Fxq "GFW page begin=$offset end=$end" <<<"$page"
+     [[ $(grep -c '^GFW segment ' <<<"$page") == $((end-offset)) ]]
+     printf '%s\n' "$page"
+   done
+ fi
 fi
 if [[ $native == 1 ]];then ctl show gfw wal buffers;fi
 grep -q 'pending 0 lost 0 uncertain 0 errors 0 ' stats || result=1

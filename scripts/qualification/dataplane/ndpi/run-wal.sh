@@ -8,15 +8,34 @@ for path in gfw_wal_native.h gfw_wal_columns.h wal-test.c ddl.sql; do
   [[ -f $stage/$path && -s $stage/$path ]]
 done
 profile=()
+expected=131072
 case ${GFW_TEST_BOUNDED:-0} in
   0) ;;
+  volume) profile=(-e GFW_TEST_BOUNDED=1 -e GFW_TEST_BACKLOG=1 -e GFW_TEST_VOLUME=1);expected=1187840 ;;
+  backlog) profile=(-e GFW_TEST_BOUNDED=1 -e GFW_TEST_BACKLOG=1);expected=270336 ;;
+  pages) profile=(-e GFW_TEST_BOUNDED=1 -e GFW_TEST_PAGES=1);expected=262656 ;;
   1|adaptive) profile=(-e GFW_TEST_BOUNDED="$GFW_TEST_BOUNDED") ;;
   *) exit 2 ;;
 esac
 db=$(podman run -d --rm --network none --pull=never --memory=2g --cpuset-cpus=4,5 \
   docker.io/clickhouse/clickhouse-server:25.8)
 [[ $db =~ ^[0-9a-f]{64}$ ]]
-trap 'podman stop --ignore -t 10 "$db" >/dev/null' EXIT
+wal_dir=
+cleanup() {
+  local rc=$?
+  podman stop --ignore -t 10 "$db" >/dev/null || rc=1
+  if [[ -n $wal_dir ]];then rmdir -- "$wal_dir" || rc=1;fi
+  if [[ ${GFW_TEST_BOUNDED:-0} == volume ]] && declare -F wal_volume_close >/dev/null;then wal_volume_close || rc=1;fi
+  exit "$rc"
+}
+trap cleanup EXIT
+if [[ ${GFW_TEST_BOUNDED:-0} == volume ]];then
+  source "$(dirname "$0")/wal-volume.sh"
+  wal_volume_open
+  wal_dir=$(mktemp -d "$wal_mount/gfw-native-test.XXXXXXXX")
+  (( $(stat -f -c %a "$wal_dir") * $(stat -f -c %S "$wal_dir") >= 7*1024*1024*1024 ))
+  profile+=(-v "$wal_dir:/var/lib/gfw-vpp-wal:rw")
+fi
 sql() { podman exec "$db" clickhouse-client -q "$1"; }
 for i in {1..100}; do
   if sql 'SELECT 1' >/dev/null 2>&1; then break; fi
@@ -27,7 +46,7 @@ podman run --rm --network "container:$db" --pull=never --memory=1g --cpuset-cpus
   "${profile[@]}" -e GFW_AUDIT_LAB=isolated -v "$stage:/lab:ro" -w /lab --entrypoint bash \
   localhost/gfw-vpp:202nft -euc '
     cc -std=gnu11 -O3 -Wall -o /tmp/wal-test wal-test.c -pthread -ldl -lvppinfra
-    timeout 90 stdbuf -oL /tmp/wal-test
+    timeout 150 stdbuf -oL /tmp/wal-test
   '
 slow="startsWith(event_id,'11111111111111111111111111111111-v-')"
 rows=$(sql "SELECT count(),uniqExact(event_id),countIf(action='drop'),countIf(direction='wan')
@@ -45,5 +64,6 @@ proof=$(sql "SELECT countIf(revision=if(seq%2=1,217,218)
  FROM (SELECT toUInt64(substring(event_id,36)) AS seq,revision,splitByChar('|',flow_id) AS f
  FROM gfw_traffic_v1 WHERE $slow)")
 printf 'WAL slow decision receipts verified=%s\n' "$proof"
-[[ $proof == 131072 ]]
-[[ $held == $'131072\t131072\t1\t131072\t65536\t65536' ]]
+[[ $proof == "$expected" ]]
+half=$((expected/2))
+[[ $held == "$(printf '%s\t%s\t1\t%s\t%s\t%s' "$expected" "$expected" "$expected" "$half" "$half")" ]]

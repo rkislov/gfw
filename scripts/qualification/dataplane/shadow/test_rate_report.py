@@ -235,6 +235,92 @@ class TimelineTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify(bad, 5)
 
+    def test_exact_history(self):
+        # Uneven arrivals, two blocks in flight, ACK order reversed.
+        data = [(1, 2), (3, 5, 6), (7, 9), (10, 10, 11), (13, 14), (16, 17, 18)]
+        stamps = [(7, 14), (9, 12), (14, 20), (15, 17), (18, 24), (20, 23)]
+        rows, areas, lines = [], [], []
+        for i, (batch, (sync, ack)) in enumerate(zip(data, stamps)):
+            areas.append(sum(sync-x for x in batch))
+            rows.extend((x, sync, ack) for x in batch)
+            times = [sync]*5 + [ack]*5
+            seq = [i, len(batch), batch[0], batch[-1], *times]
+            lines.append("GFW segment "+" ".join(map(str, seq))+f" ram_ns={areas[-1]}")
+        log = ("GFW drain last=18 durable=20 confirmed=24 segments=6 limit=65536\n"
+               "GFW page begin=0 end=6\n"+"\n".join(lines)+"\n")
+        verify, history = module["wal_timeline"], module["queue_history"]
+        stats = verify(log, len(rows))
+        self.assertEqual(stats["ram_ns"], areas)
+        for controls, start in [(0, 1), (2, 3), (3, 7), (5, 7)]:
+            parts = history(stats, controls)
+            self.assertEqual(parts[0]["begin_ns"], 0)
+            self.assertEqual(parts[-1]["end_ns"], 18-start)
+            for w in parts:
+                ticks = range(w["begin_ns"]+start, w["end_ns"]+start)
+                ram = sum(x <= t < s for x, s, a in rows for t in ticks)
+                disk = sum(s <= t < a for x, s, a in rows for t in ticks)
+                self.assertEqual((w["ram_ns"], w["disk_ns"]), (ram, disk))
+        for bad in (log.replace("ram_ns=11", "ram_ns=10", 1), log.replace("ram_ns=11", "ram_ns=12", 1),
+                    log.replace("ram_ns=", "ns="), log.replace("end=6", "end=7"),
+                    log.replace("limit=65536", "limit=512"), log.replace("segments=6", "segments=65537"),
+                    log.replace("GFW page", "GFW page begin=0 end=6\nGFW page")):
+            with self.assertRaises(ValueError):
+                verify(bad, len(rows))
+        with self.assertRaises(ValueError):
+            history(stats, len(rows)-1)
+        with self.assertRaises(ValueError):
+            history(dict(stats, ram_ns=[]), 0)
+
+    def test_durable_slots(self):
+        verify = module["wal_timeline"]
+        # The even uploader has a backlog. The odd lane catches up
+        # immediately. Fewer than 16 pending in total can still exhaust
+        # the 8 slots of a single default lane.
+        lines = ["GFW requested WAL ext4", "GFW WAL mount=ext4",
+                 "GFW WAL volume ext4 backing=254:2 loop=7:0 direct=1",
+                 "GFW WAL slots=128 touched=17",
+                 "GFW drain last=17 durable=17 confirmed=18 segments=17 limit=65536",
+                 "GFW page begin=0 end=17"]
+        for i in range(17):
+            t = i+1
+            seq = [i, 1, t, t]+[t]*5+([t]*5 if i%2 else [18]*5)
+            lines.append("GFW segment "+" ".join(map(str, seq))+" ram_ns=0")
+        text = "\n".join(lines)
+        self.assertEqual(verify(text, 17, 128)["touched"], 17)
+        for bad in (text.replace("slots=128 touched=17", "slots=16 touched=16"),
+                    text.replace("touched=17", "touched=0"), text.replace("touched=17", "touched=18"),
+                    text.replace("volume ext4", "volume tmpfs")):
+            with self.assertRaises(ValueError):
+                verify(bad, 17)
+        with self.assertRaises(ValueError):
+            verify(text, 17, 16)
+
+    def test_hour_pages(self):
+        # One simulated hour at 200 ms per segment. Real clock/IO tests
+        # are separate, this only checks paging and time integration.
+        count, n, dt = 18000, 35000, 200_000_000
+        end = 1+count*dt
+        log = [f"GFW drain last={end} durable={end+1} confirmed={end+dt+1} segments={count} limit=65536"]
+        for i in range(count):
+            if i%128 == 0:
+                log.append(f"GFW page begin={i} end={min(i+128, count)}")
+            t = 1+i*dt
+            seq = [i, n, t, t+dt]+[t+dt+1]*5+[t+dt*2+1]*5
+            log.append("GFW segment "+" ".join(map(str, seq))+f" ram_ns={n*(dt//2+1)}")
+        text = "\n".join(log)
+        verify = module["wal_timeline"]
+        stats = verify(text, n*count)
+        history = module["queue_history"](stats, 0)
+        self.assertEqual(len(history), 60)
+        self.assertEqual(sum(w["rows"] for w in history), n*count)
+        self.assertEqual(history[-1]["end_ns"], 3600*10**9)
+        self.assertEqual(history[-1]["disk"], n)
+        self.assertAlmostEqual(history[-1]["ram"], n*(dt//2+1)/dt)
+        for bad in (text.replace("begin=512", "begin=384"), text.replace("GFW page begin=512 end=640\n", ""),
+                    text.rsplit("\n", 1)[0], text+"\n"+log[-1]):
+            with self.assertRaises(ValueError):
+                verify(bad, n*count)
+
     def test_device_interval(self):
         measure = module["device_interval"]
         stats = dict(writes=4, sectors=512, write_ms=10, weighted_ms=1000)

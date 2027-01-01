@@ -1216,21 +1216,42 @@ def storage_evidence(text, total, layout, volume):
     return parts
 
 
-def wal_timeline(text, total):
+def wal_timeline(text, total, expected_slots=None):
     """Validate immutable per-block timings. Uploaders can finish out of order."""
     disk = "GFW requested WAL ext4" in text or "GFW WAL mount=" in text
     if disk:
         single(r"^GFW requested WAL ext4$", text)
         single(r"^GFW WAL mount=ext4$", text)
-    if not disk and "GFW drain " not in text and "GFW segment " not in text:
+    slots, touched = 16, None
+    if "GFW WAL slots=" in text or expected_slots:
+        slots, touched = map(int, single(r"^GFW WAL slots=(16|128) touched=(\d+)$", text))
+        if (not 1 <= touched <= slots or text.count("GFW WAL slots=") != 1
+                or (expected_slots and slots != expected_slots)
+                or (slots == 128 and (not disk or "GFW WAL volume ext4 " not in text))):
+            raise ValueError("не подтверждена ёмкость очереди WAL")
+    if touched is None and not disk and not any(tag in text for tag in ("GFW drain ", "GFW segment ", "GFW page ")):
         return None  # earlier plugins
-    last, durable, confirmed, blocks = map(int, single(
-        r"^GFW drain last=(\d+) durable=(\d+) confirmed=(\d+) segments=(\d+) limit=512$", text))
-    lines = re.findall(r"^GFW segment (.+)$", text, re.M)
-    if (not 0 < last <= durable <= confirmed or not 1 <= blocks <= total
-            or len(lines) != min(512, blocks) or text.count("GFW segment ") != len(lines)
-            or text.count("GFW drain ") != 1):
+    last, durable, confirmed, blocks, limit = map(int, single(
+        r"^GFW drain last=(\d+) durable=(\d+) confirmed=(\d+) segments=(\d+) limit=(512|65536)$", text))
+    paged = limit == 65536
+    lines, areas = [], []
+    if (not 0 < last <= durable <= confirmed < 2**64 or not 1 <= blocks <= total
+            or (paged and blocks > limit) or text.count("GFW drain ") != 1):
         raise ValueError("неполная хронология WAL")
+    records = iter(re.findall(r"^GFW (?:drain|segment|page) .*$", text, re.M))
+    if not next(records, "").startswith("GFW drain "):
+        raise ValueError("пропущен заголовок WAL")
+    for idx in range(min(limit, blocks)):
+        if paged and idx % 128 == 0:
+            if next(records, "") != f"GFW page begin={idx} end={min(idx+128, blocks)}":
+                raise ValueError("пропущена или нарушена страница WAL")
+        entry = next(records, "")
+        if not entry.startswith("GFW segment "):
+            raise ValueError("пропущен блок WAL")
+        lines.append(entry[len("GFW segment "):])
+    if (next(records, None) is not None or text.count("GFW segment ") != len(lines)
+            or text.count("GFW page ") != ((blocks+127)//128 if paged else 0)):
+        raise ValueError("лишние записи хронологии WAL")
     phases = ("набор блока", "ожидание после набора", "подготовка", "кодирование", "синхронизация", "публикация",
               "ожидание выгрузки", "распаковка и проверка", "INSERT", "сверка", "удаление")
     series = {key: [] for key in phases}
@@ -1238,6 +1259,11 @@ def wal_timeline(text, total):
     lanes = [0, 0]
     pending, older, residence = [], [], []
     for i, line in enumerate(lines):
+        if paged:
+            line, _, area = line.partition(" ram_ns=")
+            if not re.fullmatch(r"\d{1,20}", area):
+                raise ValueError("нет интеграла очереди в памяти")
+            areas.append(int(area))
         if not re.fullmatch(r"\d+(?: \d+){13}", line):
             raise ValueError("неверный формат времён WAL")
         idx, count, first, final, *times = map(int, line.split())
@@ -1245,26 +1271,86 @@ def wal_timeline(text, total):
                 or first < newest or times[0] < max(final, previous) or times[4] > durable
                 or times[5] < lanes[i % 2] or times[-1] > confirmed or times != sorted(times)):
             raise ValueError("нарушена последовательность этапов WAL")
+        if paged:
+            width = final-first
+            low, high = count*(times[4]-final)+width, count*(times[4]-first)-width
+            if not low <= areas[-1] <= high or areas[-1] >= 2**64:
+                raise ValueError("интеграл очереди расходится со временем блока")
         rows += count
         newest, previous, lanes[i % 2] = final, times[4], times[-1]
         # Always sample at the same phase, immediately before counting
         # this newly durable segment. Exclude the open batch and avoid
         # counting concurrent HTTP requests twice.
         pending = [(ack, n) for ack, n in pending if ack > times[4]]
-        if len(pending) >= 16:
-            raise ValueError("слишком много одновременных сегментов WAL")
+        if (len(pending) >= (touched or slots) or
+                (i >= slots and residence[i-slots][4] > times[0])):
+            raise ValueError("повторное использование занятого слота WAL")
         older.append(sum(n for _, n in pending))
         pending.append((times[-1], count))
         residence.append((count, first, final, times[4], times[-1]))
         for key, begin, end in zip(phases, [first, final]+times, [final]+times):
             series[key].append((end-begin)/1e6)
-    if blocks <= 512:
+    if blocks <= limit:
         if (rows, newest, previous, max(lanes)) != (total, last, durable, confirmed):
             raise ValueError("итог очереди расходится с сегментами WAL")
     elif not blocks-512 <= total-rows <= (blocks-512)*65536:
         raise ValueError("неверный остаток за пределами выборки WAL")
-    return dict(blocks=blocks, sampled=len(lines), wal_ms=(durable-last)/1e6,
-                ack_ms=(confirmed-last)/1e6, phases=series, older=older, ext4=disk, residence=residence)
+    if touched and touched > blocks:
+        raise ValueError("слотов использовано больше, чем блоков WAL")
+    return dict(blocks=blocks, sampled=len(lines), slots=slots, touched=touched, wal_ms=(durable-last)/1e6,
+                ack_ms=(confirmed-last)/1e6, phases=series, older=older, ext4=disk, residence=residence, ram_ns=areas)
+
+
+def queue_history(stats, controls):
+    """Integrate actual per-row residence, ending at the last input, before drain.
+
+    Cut only between WAL blocks. That lets us split an exact block sum
+    across windows without recording individual arrival timestamps.
+    """
+    if not stats or not stats.get("ram_ns") or stats["sampled"] != stats["blocks"]:
+        raise ValueError("нет полной хронологии очереди WAL")
+    blocks, areas = stats["residence"], stats["ram_ns"]
+    if not 0 <= controls < sum(b[0] for b in blocks) or len(areas) != len(blocks):
+        raise ValueError("неверное число строк в хронологии WAL")
+    # Skip a block mixing controls and load. Carry over its remaining
+    # occupancy along with any earlier blocks still awaiting confirmation.
+    pos, skipped = 0, 0
+    while skipped < controls:
+        skipped += blocks[pos][0]
+        pos += 1
+    stop = blocks[-1][2]
+    if pos == len(blocks) or blocks[pos][1] >= stop:
+        raise ValueError("недостаточно блоков данных для хронологии очереди")
+    start = blocks[pos][1]
+    span = stop-start
+    # Three windows on short runs, minute targets on sustained runs.
+    step = min(60_000_000_000, (span+2)//3)
+    if span > 24*3600*10**9:
+        raise ValueError("неверная длительность хронологии WAL")
+    cuts = [(pos, start)]
+    target = start+step
+    for i in range(pos+1, len(blocks)):
+        first = blocks[i][1]
+        if first >= target and first < stop:
+            cuts.append((i, first))
+            target += ((first-target)//step+1)*step
+    cuts.append((len(blocks), stop))
+    windows = []
+    pending = 0
+    for (begin, lo), (end, hi) in zip(cuts, cuts[1:]):
+        ram = disk = 0
+        while pending < begin and blocks[pending][4] <= lo:
+            pending += 1
+        for i in range(pending, end):
+            n, _, _, durable, ack = blocks[i]
+            if i < begin:
+                ram += n*max(0, min(durable, hi)-lo)
+            else:
+                ram += areas[i]-n*max(0, durable-hi)
+            disk += n*max(0, min(ack, hi)-max(durable, lo))
+        windows.append(dict(begin_ns=lo-start, end_ns=hi-start, rows=sum(b[0] for b in blocks[begin:end]),
+                            ram_ns=ram, disk_ns=disk, ram=ram/(hi-lo), disk=disk/(hi-lo)))
+    return windows
 
 
 def durable_occupancy(stats, controls):
@@ -1289,6 +1375,8 @@ def durable_occupancy(stats, controls):
 def print_timeline(stats):
     print(f"От последней строки до завершения WAL {stats['wal_ms']:.3f} мс, "
           f"до последнего подтверждения ClickHouse {stats['ack_ms']:.3f} мс.")
+    if stats.get("touched"):
+        print(f"Использовано слотов WAL {stats['touched']} из {stats['slots']}.")
     print(f"Замеры по первым {stats['sampled']} из {stats['blocks']} блоков, мс.")
     older = stats["older"]
     print(f"Блоков с неподтверждёнными предыдущими записями {sum(bool(v) for v in older)}. "
@@ -1338,7 +1426,7 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
            profile=False, l7_compare=False, l7_hosts=False, l7_apps=None, l7_cache=False, l7_defaults=False, uri=False,
            feed_local=None, feed_sha=None, acl_extra=0, wal_allocation=False, decisions=False, ports=None,
            wal_stall=False, source_native=False, dispatch=None, tx_ring=False, delivery=None, wal_disk=False,
-           wal_volume=False, db_layout=None):
+           wal_volume=False, db_layout=None, queue_history_required=False, wal_slots=None):
     errors = []
 
     def check(ok, detail):
@@ -1454,9 +1542,20 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
         check(vpp == ch == lan+wan and lan >= int(f["lan_logged"]) and wan >= int(f["wan_logged"]),
               "расхождение VPP и ClickHouse")
         delays = delivery_evidence(text, vpp, delivery)
-        timeline = wal_timeline(text, vpp)
+        timeline = wal_timeline(text, vpp, wal_slots)
         if (wal_disk or wal_volume or db_layout) and not (timeline and timeline["ext4"] and delays):
             raise ValueError("нет подтверждения записи WAL на ext4")
+        if queue_history_required or (hour and timeline):
+            if len(lines) != 1 or not delays:
+                raise ValueError("для истории очереди нужен один прогон с измерением задержек")
+            history = queue_history(timeline, vpp-totals["q"][0]-totals["r"][0])
+            if hour and (len(history) < 59 or history[-1]["end_ns"] < 3598*10**9
+                         or max(w["end_ns"]-w["begin_ns"] for w in history) > 61*10**9):
+                raise ValueError("неполное покрытие часовой нагрузки хронологией WAL")
+            for w in history:
+                print(f"Очередь {w['begin_ns']/1e9:.3f}–{w['end_ns']/1e9:.3f} с, среднее по времени "
+                      f"в памяти {w['ram']:.0f}, записано в WAL до подтверждения {w['disk']:.0f}, "
+                      f"всего {w['ram']+w['disk']:.0f} строк")
         if db_layout:
             disk = storage_evidence(text, vpp, db_layout, wal_volume)
             mean = durable_occupancy(timeline, vpp-totals["q"][0]-totals["r"][0])
@@ -1760,6 +1859,8 @@ if __name__ == "__main__":
                          help="исходные протоколы одной ступени и коды завершения процессов")
     sources.add_argument("--source", type=Path, help="протокол внешней ВМ с метками тех же прогонов")
     parser.add_argument("--wal-disk", action="store_true", help="требовать хронологию блоков и отдельный каталог WAL на ext4")
+    parser.add_argument("--wal-slots", type=int, choices=(16, 128), help="требовать указанную ёмкость WAL")
+    parser.add_argument("--queue-history", action="store_true", help="проверить хронологию ожидания в RAM и WAL")
     parser.add_argument("--wal-volume", action="store_true", help="проверить резерв и отключение тома WAL")
     parser.add_argument("--db-layout", choices=DB_LAYOUTS, help="проверить настройки MergeTree, запись и слияния")
     parser.add_argument("--delivery", choices=("measure", "bounded", "adaptive"), help="сверить ожидание WAL и задержки всех записей")
@@ -1788,6 +1889,6 @@ if __name__ == "__main__":
                         args.feed_local.read_text() if args.feed_local else None,
                         hashlib.sha256(args.feed_zip.read_bytes()).hexdigest() if args.feed_zip else None,
                         args.acl_extra, args.wal_allocation, args.decisions, ports, args.wal_stall, args.source_native,
-                        args.dispatch, args.tx_ring, args.delivery, args.wal_disk, args.wal_volume, args.db_layout))
+                        args.dispatch, args.tx_ring, args.delivery, args.wal_disk, args.wal_volume, args.db_layout, args.queue_history, args.wal_slots))
     except (OSError, ValueError, KeyError) as exc:
         sys.exit(str(exc))
