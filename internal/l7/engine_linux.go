@@ -261,6 +261,12 @@ func (s *shard) run() {
 	}
 }
 func (s *shard) handle(f frame, d *dispatch, now time.Time) bool {
+	return s.handleObserved(f, d, now, nil)
+}
+
+// A replay can inspect the class exactly when a decision enters the cache.
+// Do not carry extra strings in the hot flow entry or re-run the classifier.
+func (s *shard) handleObserved(f frame, d *dispatch, now time.Time, observed *Class) bool {
 	s.mark = 0
 	if !d.AuditTickets {
 		f.event.Ticket = 0
@@ -341,6 +347,9 @@ func (s *shard) handle(f frame, d *dispatch, now time.Time) bool {
 			if c.App == "Unknown" {
 				s.unknown.Add(1)
 			}
+		}
+		if observed != nil {
+			*observed = c
 		}
 		v.done = true
 		s.classified.Add(1)

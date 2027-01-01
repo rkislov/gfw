@@ -16,7 +16,8 @@ static gfw_rx native_rx;
 static gfw_l7h_index *native_l7h;
 typedef struct {
   uint64_t serial;
-  unsigned port,http,outcome,ordinal;
+  unsigned port,http,outcome;
+  gfw_l7h_result choice;
 } native_host_receipt;
 #endif
 typedef struct {
@@ -49,10 +50,11 @@ native_host_record(native_shard *s,uint64_t serial,const uint8_t *ip,const gfw_h
 {
   if (!o->outcome) return;
   if (!serial || s->recorded>=ARRAY_LEN(s->records)) { s->overflow++;return; }
-  unsigned ordinal=o->outcome==GT_NAME && o->len>1 ?
-    gfw_l7h_lookup(native_l7h,o->name+1,o->len-1):0;
+  gfw_l7h_result choice={0};
+  if (o->outcome==GT_NAME && o->len>1)
+    choice=gfw_l7h_decide(native_l7h,o->name+1,o->len-1,o->http,o->split);
   s->records[s->recorded++]=(native_host_receipt){
-    serial,gfw_shadow_u16(ip+20),o->http,o->outcome,ordinal
+    serial,gfw_shadow_u16(ip+20),o->http,o->outcome,choice
   };
 }
 static clib_error_t *
@@ -64,7 +66,17 @@ native_host_report(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *c
     native_shard *s=j?native_second:&native_primary;
     for (unsigned k=0;k<s->recorded;k++) {
       const native_host_receipt *r=s->records+k;
-      unsigned id=r->ordinal;
+      unsigned id=r->choice.ordinal;
+      const gfw_l7_service *v=r->choice.service ? gfw_l7_services+r->choice.service-1:NULL;
+      const char *app=v?v->app:(id?native_l7h->groups[id-1].app:"-");
+      if (native_l7h->mixed) {
+        vlib_cli_output(vm,"%llu|%llu|%s|%u|%u|%u|%u|%u|%s|%s|%u|%s|%s",
+          (unsigned long long)r->serial,(unsigned long long)native_l7h->revision,
+          native_l7h->rule,r->port,r->http,r->outcome,id,
+          id?native_l7h->groups[id-1].action:0,app,id?native_l7h->groups[id-1].name:"-",
+          r->choice.reason,v?(r->http?"HTTP":"TLS"):"-",v?v->category:"-");
+        continue;
+      }
       vlib_cli_output(vm,"%llu|%llu|%s|%u|%u|%u|%u|%u|%s|%s",
         (unsigned long long)r->serial,(unsigned long long)native_l7h->revision,
         native_l7h->rule,r->port,r->http,r->outcome,id,
@@ -277,6 +289,9 @@ native_load(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
       clib_sha256(image,size,digest);
       for (unsigned j=0;j<32;j++) snprintf(hex+2*j,3,"%02x",digest[j]);
       vlib_cli_output(vm,"GFW L7 host shadow %s",hex);
+      if (native_l7h->mixed)
+        vlib_cli_output(vm,"GFW L7 service selectors=%u unmapped=%u",native_l7h->services.tokens,
+                        native_l7h->services.unmapped);
     }
     free(image);
   }

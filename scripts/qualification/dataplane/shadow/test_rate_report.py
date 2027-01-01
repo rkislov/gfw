@@ -42,6 +42,52 @@ checked input={n} deny=9691 ips={n-9691} blocked=2 returned={n-9693}
 
 
 class RateTests(unittest.TestCase):
+    def test_mixed_service_shadow(self):
+        controls = f"""GFW L7 host shadow {'e'*64}
+GFW L7 service selectors=21 unmapped=3
+GFW L7 priority=categories
+test=profiles status=ok sessions=40 source=ok frames=392 capture_loss=0
+    reference.go:104: Linux nDPI host reference frames=392 flows=40 matched=31
+    direct.go:90: host shadow receipts revision=216 frames=392 flows=40 http=15 tls=16 negative=8 deferred=1 differences=0 order=categories
+"""
+        check = module["host_profile_evidence"]
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(check(controls, "categories"), 392)
+            self.assertEqual(check(controls.replace("categories", "services"), "services"), 392)
+            with self.assertRaises(ValueError):
+                check(controls, "services")
+            for line in controls.splitlines(keepends=True):
+                for replacement in ("", line + line):
+                    with self.assertRaises(ValueError):
+                        check(controls.replace(line, replacement), "categories")
+            for old, new in (("matched=31", "matched=30"), ("frames=392", "frames=391"),
+                             ("revision=216", "revision=215"), ("negative=8", "negative=9"),
+                             ("unmapped=3", "unmapped=0"), ("order=categories", "order=services"),
+                             ("deferred=1", "deferred=0"), ("differences=0", "differences=1"),
+                             ("capture_loss=0", "capture_loss=1")):
+                with self.assertRaises(ValueError):
+                    check(controls.replace(old, new, 1))
+            self.assertEqual(report(fixture(), l7_apps="services"), 1)
+
+    def test_ring_and_confirmation_are_distinct(self):
+        def sample(acked, pending, high):
+            return (f"GFW WAL async acked {acked} pending {pending} lost 0 uncertain 0 errors 0 "
+                    f"peak 0 capacity 512 high-water {high}\n")
+        # Work already frozen can make pending exceed the ring high-water.
+        data = sample(0, 0, 0)+sample(805, 200, 125)+sample(1905, 100, 153)+sample(2005, 0, 153)
+        def run(text):
+            module["mixed_wal_evidence"](text, [("first", 500), ("second", 500)], 2005,
+                                         [("2", "2005", "2005", "4", "153")])
+        with redirect_stdout(io.StringIO()):
+            run(data)
+            for before, after in (("pending 200", "pending 201"), ("acked 1905", "acked 1904"),
+                                  ("capacity 512", "capacity 256"), ("high-water 125", "high-water 154"),
+                                  ("acked 2005", "acked 2004"), ("lost 0", "lost 1")):
+                with self.assertRaises(ValueError):
+                    run(data.replace(before, after, 1))
+            with self.assertRaises(ValueError):
+                run(data+sample(2005, 0, 153))
+
     def test_domain_policy_shadow(self):
         controls = f"""GFW L7 host shadow {'e'*64}
 test=profiles status=ok sessions=16 source=ok frames=192 capture_loss=0

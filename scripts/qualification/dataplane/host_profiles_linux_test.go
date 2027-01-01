@@ -13,19 +13,86 @@ import (
 	"github.com/rkislov/gfw/internal/traffic"
 )
 
+// ET Open signatures in the pinned qualification snapshot, independent
+// of the shadow group. They must survive on the same packet in ClickHouse.
+func profileTLSAlert(port int) string {
+	switch port {
+	case 8140:
+		return "SID 2071628"
+	case 8144:
+		return "SID 2035463,2060505"
+	}
+	return ""
+}
+
+// Expected outcomes are independent of the policy compiler and the Linux
+// replay. The two priority orders deliberately disagree on the same hosts.
+func expectedHostDecisions(order string) map[int]string {
+	expect := map[int]string{}
+	for i, entry := range []string{"1|3|GFWMAX|max", "2|1|GFWRutube|rutube", "3|2|GFWYandex|yandex", "4|3|GFWMailRu|mailru", "5|1|GFWVK|vk"} {
+		if order != "" {
+			entry += "|1|-|-"
+		}
+		expect[8100+i] = entry
+		expect[8110+i] = entry
+	}
+	if order == "" {
+		return expect
+	}
+	for _, s := range []struct {
+		index                  int
+		app, category          string
+		service, categoryFirst string
+	}{
+		{0, "Telegram", "Chat", "8|3|telegram|2", "9|1|chat|2"},
+		{1, "Google", "Web", "9|2|google|2", "11|2|google|2"},
+		{2, "YouTube", "Media", "10|3|youtube|2", "8|1|media|2"},
+		{3, "WhatsApp", "Chat", "11|2|whatsapp|2", "9|1|chat|2"},
+		{4, "Discord", "Collaborative", "12|1|discord|2", "14|1|discord|2"},
+		{5, "Github", "Collaborative", "13|3|github|2", "15|3|github|2"},
+		{6, "Signal", "Chat", "15|1|chat|3", "9|1|chat|3"},
+		{7, "YouTubeUpload", "Media", "10|3|youtube|2", "8|1|media|3"},
+		{8, "GoogleDocs", "Collaborative", "9|2|google|2", "11|2|google|2"},
+		{11, "YouTube", "Media", "10|3|youtube|2", "8|1|media|2"},
+	} {
+		value := s.service
+		if order == "categories" {
+			value = s.categoryFirst
+		}
+		part := strings.Split(value, "|")
+		for _, test := range []struct {
+			base   int
+			master string
+		}{{8120, "HTTP"}, {8140, "TLS"}} {
+			if s.index == 11 && test.master == "HTTP" {
+				continue
+			}
+			expect[test.base+s.index] = strings.Join([]string{part[0], part[1], s.app, part[2], part[3], test.master, s.category}, "|")
+		}
+	}
+	expect[8129] = "7|2|Internal|private|1|-|-"
+	expect[8149] = expect[8129]
+	return expect
+}
+
 // Cross-check every LAN frame including retransmissions. Bind each shadow
 // decision to the exact WAL sequence whose header completed the visible name.
 func verifyHostProfiles(t *testing.T, ctx context.Context, d traffic.Destination, run string) {
 	t.Helper()
+	order := os.Getenv("GFW_LAB_L7_APPS")
+	flowCount, revision := 16, 215
+	if order != "" {
+		flowCount, revision = 40, 216
+	}
+	wantDecisions := expectedHostDecisions(order)
 	var linux struct {
 		Frames []string
 		Last   map[int]string
 	}
 	raw, err := os.ReadFile("/run/gfw-fast/linux-hosts.json")
-	if err != nil || json.Unmarshal(raw, &linux) != nil || len(linux.Last) != 16 || len(linux.Frames) > 2048 {
+	if err != nil || json.Unmarshal(raw, &linux) != nil || len(linux.Last) != flowCount || len(linux.Frames) > 2048 {
 		t.Fatal("missing or malformed Linux profile evidence")
 	}
-	matches := []string{"1|3|GFWMAX|max", "2|1|GFWRutube|rutube", "3|2|GFWYandex|yandex", "4|3|GFWMailRu|mailru", "5|1|GFWVK|vk"}
 	frames := map[string]int{}
 	decisions := map[int]string{}
 	for _, line := range linux.Frames {
@@ -38,12 +105,12 @@ func verifyHostProfiles(t *testing.T, ctx context.Context, d traffic.Destination
 			continue
 		}
 		port, err := strconv.Atoi(parts[0])
-		if err != nil || port < 8100 || port > 8114 || port%10 >= 5 || decisions[port] != "" || parts[3] != matches[port%10] || linux.Last[port] != parts[2] {
+		if err != nil || decisions[port] != "" || wantDecisions[port] == "" || parts[3] != wantDecisions[port] || linux.Last[port] != parts[2] {
 			t.Fatalf("wrong Linux profile decision %s", line)
 		}
 		decisions[port] = parts[3]
 	}
-	if len(decisions) != 10 {
+	if len(decisions) != len(wantDecisions) {
 		t.Fatal("missing Linux matches")
 	}
 	raw, err = os.ReadFile("/run/gfw-fast/host-shadow")
@@ -58,11 +125,11 @@ func verifyHostProfiles(t *testing.T, ctx context.Context, d traffic.Destination
 		}
 		shadow[id] = decision
 	}
-	if len(shadow) != 16 {
-		t.Fatalf("host receipts got %d want 16", len(shadow))
+	if len(shadow) != flowCount {
+		t.Fatalf("host receipts got %d want %d", len(shadow), flowCount)
 	}
 	rows := directQuery(t, ctx, d, fmt.Sprintf(`WITH splitByChar('|',flow_id) AS f, '%s-v-' AS prefix
- SELECT substring(event_id,length(prefix)+1), sport, dport, f[7]
+ SELECT substring(event_id,length(prefix)+1), sport, dport, f[7], f[5]
  FROM gfw_traffic_v1 WHERE kind='vpp' AND startsWith(event_id,prefix)
  AND proto=6 AND (sport=8444 OR dport=8444) FORMAT TabSeparated`, run))
 	defer rows.Close()
@@ -70,10 +137,10 @@ func verifyHostProfiles(t *testing.T, ctx context.Context, d traffic.Destination
 	checked := 0
 	for lines.Scan() {
 		part := strings.Split(lines.Text(), "\t")
-		if len(part) != 4 {
+		if len(part) != 5 {
 			t.Fatal("invalid profile receipt")
 		}
-		key := strings.Join(part[1:], "|")
+		key := strings.Join(part[1:4], "|")
 		if frames[key] <= 0 {
 			t.Fatalf("unexpected profile packet %s", key)
 		}
@@ -85,11 +152,12 @@ func verifyHostProfiles(t *testing.T, ctx context.Context, d traffic.Destination
 			continue
 		}
 		port, err := strconv.Atoi(part[1])
-		if err != nil || part[2] != "8444" || linux.Last[port] != part[3] || port < 8100 || port > 8117 || port%10 > 7 {
+		valid := port >= 8100 && port <= 8117 && port%10 <= 7 || order != "" && (port >= 8120 && port <= 8131 || port >= 8140 && port <= 8151)
+		if err != nil || part[2] != "8444" || linux.Last[port] != part[3] || !valid {
 			t.Fatalf("wrong host packet %s", key)
 		}
 		http, outcome := 0, 2
-		if port < 8110 {
+		if port < 8110 || port >= 8120 && port <= 8131 {
 			http = 1
 		}
 		if port == 8107 {
@@ -101,8 +169,18 @@ func verifyHostProfiles(t *testing.T, ctx context.Context, d traffic.Destination
 		result := decisions[port]
 		if result == "" {
 			result = "0|0|-|-"
+			if order != "" {
+				if port == 8131 {
+					result += "|5|-|-"
+				} else {
+					result += "|0|-|-"
+				}
+			}
 		}
-		want := fmt.Sprintf("215|profiles|%d|%d|%d|%s", port, http, outcome, result)
+		want := fmt.Sprintf("%d|profiles|%d|%d|%d|%s", revision, port, http, outcome, result)
+		if part[4] != profileTLSAlert(port) {
+			t.Fatalf("ET alerts for profile port %d got %q", port, part[4])
+		}
 		if proposed != want {
 			t.Fatalf("host shadow mismatch %s want %s", proposed, want)
 		}
@@ -110,8 +188,12 @@ func verifyHostProfiles(t *testing.T, ctx context.Context, d traffic.Destination
 		delete(linux.Last, port)
 		checked++
 	}
-	if lines.Err() != nil || len(frames) != 0 || len(linux.Last) != 0 || checked != 16 {
+	if lines.Err() != nil || len(frames) != 0 || len(linux.Last) != 0 || checked != flowCount {
 		t.Fatalf("host readback error=%v missing=%d unverified=%d", lines.Err(), len(frames), len(linux.Last))
+	}
+	if order != "" {
+		t.Logf("host shadow receipts revision=216 frames=%d flows=40 http=15 tls=16 negative=8 deferred=1 differences=0 order=%s", len(linux.Frames), order)
+		return
 	}
 	t.Logf("host shadow receipts revision=215 frames=%d flows=16 http=5 tls=5 negative=6 differences=0", len(linux.Frames))
 }

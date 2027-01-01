@@ -198,16 +198,24 @@ def host_profiles():
     for mode in ("http", "tls"):
         names = (b"api.MaX.Ru", b"Rutube.ru", b"cdn.YaStatic.NET", b"mail.ru",
                  b"vkvideo.ru", b"notmax.ru", b"max.ru.example", b"max.ru")
-        for i, name in enumerate(names):
-            port = (8100 if mode == "http" else 8110) + i
+        sessions = [(8100 if mode == "http" else 8110, names)]
+        if os.getenv("GFW_LAB_L7_APPS"):
+            sessions.append((8120 if mode == "http" else 8140, (
+                b"web.telegram.org", b"www.google.com", b"www.youtube.com",
+                b"web.whatsapp.com", b"discord.com", b"github.com", b"signal.org",
+                b"upload.youtube.com", b"docs.google.com", b"api.github.com",
+                b"notgithub.com", b"www.youtube.com")))
+        for port, name in ((base+i, n) for base, group in sessions for i, n in enumerate(group)):
+            # Full service requests and the same YouTube request split over TCP.
+            segmented = port < 8120 or port in (8131, 8151)
             if mode == "http":
-                header = b"hOsT: " + name + b":8444\r\n" if i != 7 else b""
+                header = b"hOsT: " + name + b":8444\r\n" if port != 8107 else b""
                 data = b"GET / HTTP/1.1\r\n" + header + b"Connection: close\r\n\r\n"
                 pivot = 25
             else:
                 n = len(name)
                 ext = struct.pack("!HHHBH", 0, n+5, n+3, 0, n)+name
-                if i == 7:
+                if port == 8117:
                     ext += bytes.fromhex("fe0d 0001 00")
                 body = (bytes.fromhex("0303")+bytes(range(32))+bytes.fromhex("00 0002 c02f 0100")
                         + struct.pack("!H", len(ext))+ext)
@@ -225,14 +233,15 @@ def host_profiles():
                     with peer:
                         peer.settimeout(2)
                         check(valid_source(addr, port), "profiles_source")
-                        for part in (data[:2], data[2:pivot], data[pivot:]):
+                        parts = (data[:2], data[2:pivot], data[pivot:]) if segmented else (data,)
+                        for part in parts:
                             client.sendall(part)
                             check(read_exact(peer, len(part)) == part, "profiles_segment")
                         client.shutdown(socket.SHUT_WR)
                         check(peer.recv(1) == b"", "profiles_client_fin")
                         peer.shutdown(socket.SHUT_WR)
                         check(client.recv(1) == b"", "profiles_peer_fin")
-    return "sessions=16 source=ok"
+    return f"sessions={2*sum(len(group) for _, group in sessions)} source=ok"
 
 
 def capture_tcp(is_tls=False, profiles=False):

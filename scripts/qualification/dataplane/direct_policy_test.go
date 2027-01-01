@@ -183,7 +183,33 @@ func TestDirectPolicy(t *testing.T) {
 		}
 		// A later, more specific suffix must not override MAX.
 		policy.Groups = append(policy.Groups, l7.Group{Name: "later", Apps: []string{"Override"}, HostSuffixes: []string{"api.max.ru"}, Action: "allow"})
-		images["profiles"], err = dataplane.CompileVPPHostShadow(dataplane.VPPBinding{Side: "wan", Rule: "profiles", Policy: policy}, 215)
+		compile, revision := dataplane.CompileVPPHostShadow, uint64(215)
+		if order := os.Getenv("GFW_LAB_L7_APPS"); order != "" {
+			compile, revision = dataplane.CompileVPPMixedShadow, 216
+			// A custom local domain wins over Github. For Google, reverse the priority.
+			policy.Groups = append(policy.Groups, l7.Group{Name: "private", Apps: []string{"Internal"}, HostSuffixes: []string{"api.github.com"}, Action: "log"})
+			services := []string{"telegram", "google", "youtube", "whatsapp", "discord", "github"}
+			categories := []string{"media", "chat"}
+			ids := append(services, categories...)
+			if order == "categories" {
+				ids = append(categories, services...)
+			} else if order != "services" {
+				t.Fatal("invalid group order")
+			}
+			choices := map[string]string{"telegram": "drop", "google": "log", "youtube": "drop", "whatsapp": "log", "discord": "allow", "github": "drop", "media": "allow", "chat": "allow"}
+			for _, id := range ids {
+				for _, profile := range profiles {
+					if profile.ID == id {
+						policy.Groups = append(policy.Groups, l7.Group{Name: id, Apps: profile.Apps, Categories: profile.Categories, Action: choices[id]})
+					}
+				}
+			}
+			if len(policy.Groups) != 15 {
+				t.Fatal("missing service profile")
+			}
+			policy.Groups = append(policy.Groups, l7.Group{Name: "late-google", Apps: []string{"Late"}, HostSuffixes: []string{"www.google.com"}, Action: "drop"})
+		}
+		images["profiles"], err = compile(dataplane.VPPBinding{Side: "wan", Rule: "profiles", Policy: policy}, revision)
 		if err != nil {
 			t.Fatal(err)
 		}

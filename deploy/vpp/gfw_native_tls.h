@@ -112,7 +112,7 @@ gfw_tls_feed(gfw_tls_stream *s,const uint8_t *p,unsigned n,uint8_t name[254],uns
 }
 
 typedef struct {
-  unsigned outcome,http,len;
+  unsigned outcome,http,len,split;
   uint8_t name[254];
 } gfw_host_observation;
 
@@ -168,7 +168,8 @@ gfw_host_scan_observed(gfw_tls_table *t,const gfw_dns_index *tls,const gfw_dns_i
     t->tls.outcomes[GT_OTHER]++;
   }
   gfw_host_stats *stats=s->http ? &t->http:&t->tls;
-  unsigned len;
+  if (observed) observed->split=s->http && s->used;
+  unsigned len=0;
   uint8_t local[254];
   uint8_t *name=observed ? observed->name:local;
   s->result=s->http ? gfw_host_feed(http->http_version,s,obs.data,obs.size,name,&len):

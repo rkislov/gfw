@@ -2,6 +2,7 @@
 #define GFW_L7_HOST_SHADOW_H
 
 #include "gfw_l7.h"
+#include "gfw_l7_services.h"
 
 // Shadow only. Suffixes are hashed right to left, so lookup reads each byte
 // once and probes only at label boundaries. The earliest group wins even
@@ -14,7 +15,8 @@ typedef struct {
 
 typedef struct {
   uint64_t revision;
-  uint8_t rule[64],count,unknown;
+  uint8_t rule[64],count,unknown,mixed;
+  gfw_l7_catalog services;
   struct { uint8_t action; char app[64],name[129]; } groups[32];
   uint16_t heads[4096],used;
   gfw_l7h_suffix suffixes[2048];
@@ -48,7 +50,10 @@ gfw_l7h_domain(const uint8_t *p,unsigned n)
 static inline int
 gfw_l7h_build(gfw_l7h_index *db,const uint8_t *p,size_t n)
 {
-  if (!db || db->revision || db->used || !p || n<20 || n>(1u<<20) || memcmp(p,"GFWL7H01",8)) return 0;
+  if (!db || db->revision || db->used || !p || n<20 || n>(1u<<20) || memcmp(p,"GFWL7H0",7) ||
+      (p[7]!='1' && p[7]!='2')) return 0;
+  db->mixed=p[7]=='2';
+  if (db->mixed) gfw_l7_service_prepare(&db->services);
   const uint8_t *end=p+n;
   p+=8;
   for (unsigned j=0;j<8;j++) db->revision=(db->revision<<8)|*p++;
@@ -66,15 +71,15 @@ gfw_l7h_build(gfw_l7h_index *db,const uint8_t *p,size_t n)
     len=gfw_l7_read_string(&p,end,name,128);
     if (!len || !gfw_l7_group_name((const uint8_t *)name,len)) return 0;
     for (unsigned j=0;j<i;j++) if (!strcmp(db->groups[j].name,name)) return 0;
-    len=gfw_l7_read_string(&p,end,app,63);
-    if (!len || !gfw_l7_alnum(app[0]) || app[len-1]==' ' || p==end) return 0;
-    int unknown=len==7;
-    for (int j=0;j<len;j++) {
-      if (!gfw_l7_alnum(app[j]) && !strchr("_ .+()/&:-",app[j])) return 0;
-      if (unknown && gfw_l7_lower(app[j])!="unknown"[j]) unknown=0;
+    if (p==end) return 0;
+    if (db->mixed && !*p) {
+      p++;
+      if (!gfw_l7_service_group(&db->services,&p,end,i+1)) return 0;
+      continue;
     }
+    if (!gfw_l7_service_token(&p,end,app) || p==end) return 0;
     unsigned count=*p++;
-    if (unknown || !count || count>64) return 0;
+    if (!count || count>64) return 0;
     for (unsigned j=0;j<count;j++) {
       uint8_t suffix[254];
       len=gfw_l7_read_string(&p,end,suffix,253);
@@ -95,16 +100,22 @@ gfw_l7h_build(gfw_l7h_index *db,const uint8_t *p,size_t n)
       *head=++db->used;
     }
   }
-  return p==end;
+  return p==end && db->used && (!db->mixed || db->services.tokens);
 }
 
-static inline unsigned
-gfw_l7h_lookup(const gfw_l7h_index *db,const uint8_t *p,unsigned n)
+typedef struct {
+  unsigned ordinal,reason,service;
+} gfw_l7h_result;
+
+static inline gfw_l7h_result
+gfw_l7h_decide(const gfw_l7h_index *db,const uint8_t *p,unsigned n,unsigned http,unsigned split)
 {
-  if (!p || n>254) return 0;
+  gfw_l7h_result result={0};
+  if (!p || n>254 || http>1) return result;
   if (n && p[n-1]=='.') n--;
-  if (!gfw_l7h_domain(p,n)) return 0;
-  unsigned best=33;
+  if (!gfw_l7h_domain(p,n)) return result;
+  unsigned best=33,service=0;
+  const gfw_l7_catalog *c=&db->services;
   uint32_t hash=2166136261u;
   for (unsigned i=n;i--;) {
     hash=(hash^gfw_l7_lower(p[i]))*16777619u;
@@ -116,8 +127,32 @@ gfw_l7h_lookup(const gfw_l7h_index *db,const uint8_t *p,unsigned n)
       while (j<s->len && s->text[j]==gfw_l7_lower(p[i+j])) j++;
       if (j==s->len) best=s->ordinal;
     }
-    if (best==1) return 1;
+    if (db->mixed) {
+      for (unsigned k=c->heads[(hash^(hash>>16))&127];k;k=c->next[k-1]) {
+        const char *name=gfw_l7_services[k-1].suffix;
+        if (strlen(name)!=n-i) continue;
+        unsigned j=0;
+        while (j<n-i && (uint8_t)name[j]==gfw_l7_lower(p[i+j])) j++;
+        if (j==n-i) { service=k;break; }
+      }
+    }
   }
-  return best==33 ? 0:best;
+  if (best<33) result=(gfw_l7h_result){best,GFW_SUFFIX,0};
+  if (service) {
+    gfw_l7_choice choice=c->choice[service-1][http];
+    if (choice.ordinal && choice.ordinal<best) {
+      // The reference HTTP classifier may not see a segmented request.
+      // Keep that ambiguity explicit and never fall through to a later group.
+      if (http && split) return (gfw_l7h_result){0,GFW_SPLIT,0};
+      result=(gfw_l7h_result){choice.ordinal,choice.reason,service};
+    }
+  }
+  return result;
+}
+
+static inline unsigned
+gfw_l7h_lookup(const gfw_l7h_index *db,const uint8_t *p,unsigned n)
+{
+  return gfw_l7h_decide(db,p,n,0,0).ordinal;
 }
 #endif

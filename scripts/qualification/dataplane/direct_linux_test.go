@@ -289,6 +289,8 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 			case rule == "dns-lan" && dport == 8044:
 				fields = "GFW-IOC\tIP 192.0.2.43/32\tlog\t1"
 				once = true
+			case rule == "profiles" && l7 == "sni":
+				fields = "GFW-TLS\t" + profileTLSAlert(sport) + "\tlog\t1"
 			case rule == "tls" && l7 == "sni":
 				sids := "4000000111"
 				if sport == 8070 {
@@ -348,6 +350,17 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 			}
 			add("profiles", "wan", 6, port, 8444, "egress", "", false)
 			add("web-reply", "lan", 6, 8444, port, "egress", "", false)
+		}
+		if os.Getenv("GFW_LAB_L7_APPS") != "" {
+			for _, base := range []int{8120, 8140} {
+				for port := base; port < base+12; port++ {
+					add("profiles", "wan", 6, port, 8444, "egress", "", false)
+					if profileTLSAlert(port) != "" {
+						add("profiles", "wan", 6, port, 8444, "egress", "sni", true)
+					}
+					add("web-reply", "lan", 6, 8444, port, "egress", "", false)
+				}
+			}
 		}
 		verifyHostProfiles(t, ctx, d, st.Run)
 	}

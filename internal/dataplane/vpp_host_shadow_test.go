@@ -43,6 +43,40 @@ func TestVPPHostShadow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	verifyVPPHostImage(t, image)
+}
+
+func TestVPPMixedShadow(t *testing.T) {
+	b := VPPBinding{Side: "wan", Rule: "mixed", Policy: l7.Policy{Unknown: "drop", Groups: []l7.Group{
+		{Name: "private", Apps: []string{"Internal"}, HostSuffixes: []string{"api.github.com"}, Action: "log"},
+		{Name: "media", Apps: []string{"YouTube"}, Categories: []string{"media"}, Action: "drop"},
+		{Name: "docs", Apps: []string{"googledocs", "GoogleHangoutDuo"}, Action: "allow"},
+		{Name: "work", Categories: []string{"Collaborative"}, Action: "log"},
+		{Name: "browser", Apps: []string{"HTTP"}, Action: "drop"},
+		{Name: "late", Apps: []string{"Override"}, HostSuffixes: []string{"youtube.com"}, Action: "allow"},
+	}}}
+	if _, err := CompileVPPHostShadow(b, 216); err == nil {
+		t.Fatal("mixed selectors in host-only image")
+	}
+	if _, err := CompileVPPL7([]VPPBinding{b}); err == nil {
+		t.Fatal("accepted as enforcement")
+	}
+	image, err := CompileVPPMixedShadow(b, 216)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifyVPPHostImage(t, image)
+	for _, groups := range [][]l7.Group{b.Policy.Groups[:1], b.Policy.Groups[1:4]} {
+		sub := b
+		sub.Policy.Groups = groups
+		if _, err := CompileVPPMixedShadow(sub, 216); err == nil {
+			t.Fatal("missing host or app groups")
+		}
+	}
+}
+
+func verifyVPPHostImage(t *testing.T, image []byte) {
+	t.Helper()
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("requires dlfcn.h")
 	}

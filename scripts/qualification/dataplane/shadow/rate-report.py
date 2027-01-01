@@ -183,6 +183,37 @@ def source_evidence(source, stages):
               f"ответы в окне {f['live_mbps']}, с ожиданием {f['rx_mbps']} Мбит/с.")
 
 
+def mixed_wal_evidence(text, trials, total, buffers):
+    """Separate the producer ring (head-tail) from unconfirmed work
+    (head-acked), including data already handed to the WAL uploaders.
+    """
+    lines = re.findall(r"^GFW WAL async acked .*", text, re.M)
+    if len(lines) != len(trials)+2 or not trials or not buffers:
+        raise ValueError("нет всех снимков WAL до, после нагрузки и после выгрузки")
+    observed = []
+    for line in lines:
+        match = re.fullmatch(r"GFW WAL async acked (\d+) pending (\d+) lost 0 uncertain 0 errors 0 "
+                             r"peak \d+ capacity (\d+) high-water (\d+)", line)
+        if not match:
+            raise ValueError("неверный снимок WAL")
+        ack, pending, capacity, high = map(int, match.groups())
+        if not 0 <= high <= capacity or not capacity or (observed and (
+                ack < observed[-1][0] or capacity != observed[-1][2] or high < observed[-1][3])):
+            raise ValueError("сброс счётчиков или изменение размера кольца")
+        observed.append((ack, pending, capacity, high))
+    if (observed[0][:2] != (0, 0) or observed[0][3] or observed[-1][:2] != (total, 0)
+            or observed[-1][3] != max(int(worker[4]) for worker in buffers)):
+        raise ValueError("не совпали границы испытаний WAL и счётчики потоков")
+    expected = total - 2*sum(count for _, count in trials)
+    for (stage, count), (ack, pending, capacity, high) in zip(trials, observed[1:-1]):
+        expected += 2*count
+        if ack+pending != expected:
+            raise ValueError("не совпало число поступивших записей на границе нагрузки " + stage)
+        print(f"{stage} сразу после нагрузки ожидали подтверждения {pending} из {expected} записей. "
+              f"Пик заполнения кольца к этому моменту {high} из {capacity}.")
+    print(f"После выгрузки подтверждено {total}, остаток 0.")
+
+
 def audit_interval(samples, controls=0, total=None):
     """Longest continuous interval with new VPP rows on every poll.
 
@@ -408,8 +439,25 @@ def l7_evidence(text):
         raise ValueError("отсутствуют или повторяются подтверждения L7 из ClickHouse")
 
 
-def host_profile_evidence(text):
+def mixed_profiles(text):
+    return any(s in text for s in ("GFW L7 priority=", "GFW L7 service selectors=",
+                                    "host shadow receipts revision=216", "test=profiles status=ok sessions=40"))
+
+
+def host_profile_evidence(text, order=None):
     single(r"^GFW L7 host shadow [0-9a-f]{64}$", text)
+    if order or mixed_profiles(text):
+        single(r"^GFW L7 service selectors=21 unmapped=3$", text)
+        priority = single(r"^GFW L7 priority=(services|categories)$", text)
+        frames = int(single(r"^test=profiles status=ok sessions=40 source=ok frames=(\d+) capture_loss=0$", text))
+        reference = int(single(r"Linux nDPI host reference frames=(\d+) flows=40 matched=31$", text))
+        receipts, actual = single(r"host shadow receipts revision=216 frames=(\d+) flows=40 http=15 tls=16 "
+                                  r"negative=8 deferred=1 differences=0 order=(services|categories)$", text)
+        if priority != actual or (order and priority != order) or not 240 <= frames == reference == int(receipts) <= 2048:
+            raise ValueError("расхождение смешанных групп L7, порядка или журнала")
+        print(f"Группы L7 ({priority}). Проверено {frames} кадров, 31 совпадение, 8 без совпадений, "
+              "1 отложенное решение. Три селектора без детектора.")
+        return frames
     frames = int(single(r"^test=profiles status=ok sessions=16 source=ok frames=(\d+) capture_loss=0$", text))
     reference = int(single(r"Linux nDPI host reference frames=(\d+) flows=16 matched=10$", text))
     receipts = int(single(r"host shadow receipts revision=215 frames=(\d+) flows=16 http=5 tls=5 "
@@ -423,8 +471,12 @@ def host_profile_evidence(text):
 
 def tls_evidence(text, catalogs, profiles=False):
     names, ech, other = (11, 2, 12) if profiles else (4, 1, 4)
+    counts = "matched=2 alerts=3 multiple=1"
+    if profiles and mixed_profiles(text):
+        names, other = 23, 24
+        counts = "matched=4 alerts=6 multiple=2"
     total, excluded = map(int, single(
-        rf"^GFW TLS indexed=(\d+) unsupported=(\d+) names={names} matched=2 alerts=3 multiple=1 "
+        rf"^GFW TLS indexed=(\d+) unsupported=(\d+) names={names} {counts} "
         rf"omitted=0 tcp_errors=0 incomplete=0 invalid=0 limited=0 ech={ech} no_name=1 other={other}$", text))
     inv = catalogs[1]
     if not (inv["active"] == catalogs[0]["active"] == total+excluded and inv["indexed"] == total
@@ -440,6 +492,8 @@ def tls_evidence(text, catalogs, profiles=False):
 
 def host_evidence(text, catalogs, profiles=False):
     names, missing = (11, 1) if profiles else (4, 0)
+    if profiles and mixed_profiles(text):
+        names = 23
     version, indexed, excluded, matched, alerts, multiple = map(int, single(
         rf"^GFW Host version=([78]) indexed=(\d+) unsupported=(\d+) names={names} matched=(\d+) "
         rf"alerts=(\d+) multiple=(\d+) omitted=0 incomplete=0 invalid=0 limited=0 no_name={missing} other=0 extra=0$", text))
@@ -596,7 +650,7 @@ def runtime_profile(text, queries, replies):
 
 
 def report(text, hour=False, measurements=False, require_windows=False, source=None, reference=None,
-           profile=False, l7_compare=False, l7_hosts=False):
+           profile=False, l7_compare=False, l7_hosts=False, l7_apps=None):
     errors = []
 
     def check(ok, detail):
@@ -702,7 +756,7 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
         check((n, left, right) == (ch, lan, wan) and passed + deny == n, "не совпали решения VPP")
         native = "GFW engine=native DNS=GFW IPS=GFW NAT=VPP" in text.splitlines()
         remote = native and ("Placement external=" in text or "relay_tx=" in text)
-        profiles = l7_hosts or any(marker in text for marker in (
+        profiles = bool(l7_apps) or mixed_profiles(text) or l7_hosts or any(marker in text for marker in (
             "GFW L7 host shadow", "test=profiles ", "Linux nDPI host reference", "host shadow receipts"))
         if profiles or l7_compare or re.search(r"^L7 (?:serial|rejected|missing)|\bdirect L7 ", text, re.M):
             if not (native and not remote and len(lines) == len(tags) == 1
@@ -795,7 +849,7 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
                     check(summary == ([("4","2","200704")] if captured else [("1","0","4096")]),
                           "не совпали счётчики сборки файлов")
                 if captured:
-                    extra = host_profile_evidence(text) if profiles else 0
+                    extra = host_profile_evidence(text, l7_apps) if profiles else 0
                     frames_tls = tls_evidence(text, catalogs, profiles) if tls else 0
                     version = host_evidence(text, catalogs, profiles) if host else 0
                     frames_http = http_evidence(text, reference, n-frames_tls-extra, queries, version)
@@ -880,6 +934,8 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
         else:
             check(f"checked input={n} deny={deny} ips={passed} blocked=2 returned={passed-2}" in text.splitlines(),
                   "нет финальной проверки входа и IPS")
+        if native and profiles and mixed_profiles(text) and direct:
+            mixed_wal_evidence(text, trials, n, buffers)
         check(int(one(r"^Collector drained .*confirmed=(\d+)\b")) == n, "нет подтверждения выгрузки")
         for t in re.findall(r"^ClickHouse load_and_verify_s=([0-9.]+)$", text, re.M):
             print(f"Нагрузка и проверка ClickHouse заняли {t} с")
@@ -920,6 +976,7 @@ if __name__ == "__main__":
     parser.add_argument("--profile", action="store_true", help="сверить show runtime с нагрузкой AF_PACKET")
     parser.add_argument("--windows", action="store_true", help="требовать секундные счётчики генератора")
     parser.add_argument("--l7-compare", action="store_true", help="требовать сверку выборки DNS с nDPI и ClickHouse")
+    parser.add_argument("--l7-apps", choices=["services", "categories"], help="проверить смешанные группы L7 и их порядок")
     parser.add_argument("--l7-hosts", action="store_true", help="требовать сверку групп HTTP Host и TLS SNI с Linux и ClickHouse")
     parser.add_argument("--source", type=Path, help="протокол внешней ВМ с метками тех же прогонов")
     parser.add_argument("--reference", type=Path, help="протокол http-reference.py для того же захвата")
@@ -927,6 +984,6 @@ if __name__ == "__main__":
     try:
         sys.exit(report(args.log.read_text(), args.hour, args.telemetry, args.windows,
                         args.source.read_text() if args.source else None,
-                        args.reference.read_text() if args.reference else None, args.profile, args.l7_compare, args.l7_hosts))
+                        args.reference.read_text() if args.reference else None, args.profile, args.l7_compare, args.l7_hosts, args.l7_apps))
     except (OSError, UnicodeError) as exc:
         sys.exit(str(exc))

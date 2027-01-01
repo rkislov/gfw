@@ -31,7 +31,12 @@ func TestVPPHostReference(t *testing.T) {
 	if err = policy.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	d := prepare(Binding{ID: "profiles", Revision: 215, Policy: &policy})
+	mixed := os.Getenv("GFW_LAB_L7_APPS") != ""
+	revision, flows, expected := 215, 16, 10
+	if mixed {
+		revision, flows, expected = 216, 40, 31
+	}
+	d := prepare(Binding{ID: "profiles", Revision: int64(revision), Policy: &policy})
 	s := shard{Engine: &Engine{}, cache: map[flowKey]*list.Element{}}
 	defer func() {
 		if s.worker != nil {
@@ -71,7 +76,9 @@ func TestVPPHostReference(t *testing.T) {
 		if reply {
 			client, server = dst, src
 		}
-		if server != 8444 || client < 8100 || client > 8117 || client%10 > 7 || hdr < 20 || hdr > len(tcp) {
+		base := client >= 8100 && client <= 8117 && client%10 <= 7
+		service := mixed && (client >= 8120 && client <= 8131 || client >= 8140 && client <= 8151)
+		if server != 8444 || !(base || service) || hdr < 20 || hdr > len(tcp) {
 			t.Fatal("bad profile tuple")
 		}
 		trace := traffic.HeaderTrace(ip)
@@ -81,8 +88,9 @@ func TestVPPHostReference(t *testing.T) {
 		if !reply && len(tcp) > hdr {
 			last[client] = trace
 		}
-		f := frame{label: 215, packet: ip, reply: reply, event: traffic.Event{Protocol: 6, FlowID: strconv.Itoa(client)}}
-		pass := s.handle(f, d, now)
+		f := frame{label: uint64(revision), packet: ip, reply: reply, event: traffic.Event{Protocol: 6, FlowID: strconv.Itoa(client)}}
+		var class Class
+		pass := s.handleObserved(f, d, now, &class)
 		v := s.cache[flowKey{f.label, f.event.FlowID}].Value.(*entry)
 		if v.done && pass != (v.result.action != "drop") || s.faults.Load() != 0 {
 			t.Fatal("classifier failure")
@@ -93,7 +101,21 @@ func TestVPPHostReference(t *testing.T) {
 		if v.done && v.result.name != "" && !matched[client] {
 			for i, g := range policy.Groups {
 				if v.result.name == g.Name {
-					proposal = fmt.Sprintf("%d|%d|%s|%s", i+1, map[string]int{"allow": 1, "log": 2, "drop": 3}[v.result.action], g.Apps[0], g.Name)
+					proposal = fmt.Sprintf("%d|%d|%s|%s", i+1, map[string]int{"allow": 1, "log": 2, "drop": 3}[v.result.action], class.App, g.Name)
+					if mixed {
+						switch {
+						case len(g.HostSuffixes) != 0:
+							proposal += "|1|-|-"
+						case matches(g.Apps, class.App):
+							proposal += "|2|" + class.Master + "|" + class.Category
+						case matches(g.Apps, class.Master):
+							proposal += "|4|" + class.Master + "|" + class.Category
+						case matches(g.Categories, class.Category):
+							proposal += "|3|" + class.Master + "|" + class.Category
+						default:
+							t.Fatal("selected group without an application, category or domain")
+						}
+					}
 				}
 			}
 			if reply || proposal == "-" || last[client] != trace {
@@ -103,7 +125,7 @@ func TestVPPHostReference(t *testing.T) {
 		}
 		frames = append(frames, fmt.Sprintf("%d|%d|%s|%s", src, dst, trace, proposal))
 	}
-	if len(last) != 16 || len(matched) != 10 || s.buffered != 0 {
+	if len(last) != flows || len(matched) != expected || s.buffered != 0 {
 		t.Fatalf("host coverage streams=%d matches=%d buffered=%d", len(last), len(matched), s.buffered)
 	}
 	out, err := json.Marshal(struct {
@@ -116,5 +138,5 @@ func TestVPPHostReference(t *testing.T) {
 	if err = os.WriteFile("/run/gfw-fast/linux-hosts.json", out, 0600); err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("Linux nDPI host reference frames=%d flows=16 matched=10", len(frames))
+	t.Logf("Linux nDPI host reference frames=%d flows=%d matched=%d", len(frames), flows, expected)
 }
