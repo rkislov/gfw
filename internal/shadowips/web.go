@@ -17,7 +17,7 @@ type WebInventory struct {
 // WebCandidates interleaves raw stream records at their original policy
 // positions. Keep the existing URI projection for matching older Feed images.
 func WebCandidates(src io.Reader, home netip.Prefix) ([]byte, WebInventory, error) {
-	return webCandidates(src, home, true)
+	return webCandidates(src, home, true, nil)
 }
 
 const streamRecord = 32 // an invalid URI term count before GFUC

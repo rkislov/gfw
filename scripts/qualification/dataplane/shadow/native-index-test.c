@@ -528,6 +528,54 @@ static void test_compound_uri(void)
   gfw_dns_index_free(&h);
 }
 
+static void test_flowbits(void)
+{
+  uint8_t bytes[4097],ip[256]={0x45};
+  gfw_dns_index h={0};
+  gfw_uri_index d={0};
+  size_t n=read_image("hostD",bytes);
+  assert(gfw_name_build(&h,bytes,n,GFW_NAME_HTTP));
+  n=read_image("uriD",bytes);
+  assert(!memcmp(bytes,"GFUD",4));
+  for (size_t j=0;j<n;j++) assert(!gfw_uri_build(&d,bytes,j,&h));
+  bytes[17]=0;
+  assert(!gfw_uri_build(&d,bytes,n,&h));
+  bytes[17]=1;
+  bytes[n-3]=64;
+  assert(!gfw_uri_build(&d,bytes,n,&h));
+  bytes[n-3]=1;
+  assert(!gfw_uri_build(&d,bytes,n,&h)); // missing writer for bit 0
+  bytes[n-3]=0;
+  assert(gfw_uri_build(&d,bytes,n,&h));
+  assert(d.readers==1 && d.writers==1 && d.reads==1 && d.sets==1);
+  assert(d.rules[d.reply_ids[0]].sid==20);
+  gfw_dns_hits hits={0};
+  gfw_uri_stats stats={0};
+  memcpy(ip+12,(uint8_t[]){198,51,100,2,192,0,2,43},8);
+  const char *tests[]={
+    "Content-Length: 4\r\nContent-Length: 4","Content-Length: 04",
+    "Transfer-Encoding: chunked","Content-Length: 2049",
+    "Content-Length: 4\r\nContent-Encoding: gzip","Content-Length: 3",
+    "Content-Length: 4\r\nTransfer-Encoding: chunked","Content-Length : 4",
+    "Content-Length: 4"
+  };
+  for (unsigned j=0;j<sizeof tests/sizeof *tests;j++) {
+    gfw_tls_stream s={.bits=1,.http=1,.result=GT_NAME};
+    unsigned size=snprintf((char *)ip+40,sizeof ip-40,"HTTP/1.1 200 OK\r\n%s\r\n\r\nLamp",tests[j]);
+    assert(size<sizeof ip-40);
+    ip[3]=40+size;
+    int good=j==8;
+    assert(gfw_flow_response(&d,&s,ip,size,&hits,&stats)==(unsigned)good);
+    assert(s.reply_done && stats.deferred==j+!good);
+    assert(!gfw_flow_response(&d,&s,ip,size,&hits,&stats));
+  }
+  gfw_tls_stream s={.bits=1,.http=1,.result=GT_NAME,.used=GT_MAX-1};
+  assert(!gfw_flow_response(&d,&s,ip,2,&hits,&stats));
+  assert(stats.deferred==9 && stats.reply_alerts==1);
+  gfw_uri_free(&d);
+  gfw_dns_index_free(&h);
+}
+
 static void test_stream_window(void)
 {
   uint8_t bytes[4097],ip[100]={0x45};
@@ -663,6 +711,7 @@ int main(void)
   test_request_line();
   test_compound_uri();
   test_stream_window();
+  test_flowbits();
   test_old_segment();
   test_host_constraints();
   test_uri();

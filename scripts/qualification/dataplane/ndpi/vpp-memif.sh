@@ -270,6 +270,7 @@ while read -r -a args;do
             if [[ ${GFW_LAB_URI:-0} == 1 ]];then
               opt=--uri-shadow-8
               if [[ ${GFW_LAB_TCP_WEB:-0} == 1 ]];then opt=--web-shadow-8;fi
+              if [[ ${GFW_LAB_FLOWBITS:-0} == 1 ]];then opt=--flow-shadow-8;fi
               web_rules | /lab/linux-compiler "$opt" "$home_net" >policy-uri
             fi
           fi
@@ -633,6 +634,9 @@ if [[ $native == 1 ]];then
      if [[ $GFW_LAB_HOST == 8 ]];then host_counts='matched=3 alerts=5 multiple=2';fi
      if [[ ${GFW_LAB_URI:-0} == 1 ]];then
        if [[ ${GFW_LAB_TCP_WEB:-0} == 1 ]];then
+         if [[ ${GFW_LAB_FLOWBITS:-0} == 1 ]];then
+           grep -Eq '^GFW Flowbits bits=[1-9][0-9]* setters=[1-9][0-9]* readers=[0-9]+ sets=0 alerts=0 deferred=0 incomplete=0$' index-stats
+         fi
          grep -Eq '^GFW TCP web indexed=[1-9][0-9]* window=2560 scanned=[0-9]+ bytes=[0-9]+ replays=[0-9]+ alerts=0 overlap=0 deferred=0$' index-stats
        fi
        grep -Eq '^GFW URI indexed=[1-9][0-9]* unsupported=[0-9]+ checked=[1-9][0-9]* skipped=0 matched=3 alerts=5 overlap=1$' index-stats

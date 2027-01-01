@@ -53,11 +53,13 @@ func run(args []string, src io.Reader, dst io.Writer) error {
 	case len(args) == 4 && args[0] == "--feed-shadow-8",
 		len(args) == 5 && (args[0] == "--feed-merge-8" || args[0] == "--feed-fetch-8"):
 		return compileFeed(args, src, dst, feed.NewClient().VPPSnapshot)
-	case len(args) == 2 && (args[0] == "--dns-shadow" || args[0] == "--tls-shadow" || args[0] == "--http-shadow-7" || args[0] == "--http-shadow-8" || args[0] == "--uri-shadow-8" || args[0] == "--web-shadow-8"):
+	case len(args) == 2 && (args[0] == "--dns-shadow" || args[0] == "--tls-shadow" || args[0] == "--http-shadow-7" || args[0] == "--http-shadow-8" || args[0] == "--uri-shadow-8" || args[0] == "--web-shadow-8" || args[0] == "--flow-shadow-8"):
 		var report any
 		var prefix netip.Prefix
 		if prefix, err = netip.ParsePrefix(args[1]); err == nil {
 			switch args[0] {
+			case "--flow-shadow-8":
+				image, report, err = shadowips.FlowCandidates(src, prefix)
 			case "--web-shadow-8":
 				image, report, err = shadowips.WebCandidates(src, prefix)
 			case "--uri-shadow-8":
@@ -98,7 +100,7 @@ func run(args []string, src io.Reader, dst io.Writer) error {
 	case len(args) == 0:
 		image, err = shadowips.Compile(src)
 	default:
-		return errors.New("usage: shadowcompile [--coverage | --dns-shadow HOME_CIDR | --tls-shadow HOME_CIDR | --http-shadow-{7,8} HOME_CIDR | --uri-shadow-8 HOME_CIDR | --web-shadow-8 HOME_CIDR | --feed-shadow-8 HOME_CIDR LOCAL_POLICY_SHA256 ZIP_SHA256 | --pin-et-open | --feed-merge-8 HOME_CIDR PINNED_GZIP LOCAL_RULES ZIP_SHA256 | --feed-fetch-8 HOME_CIDR PINNED_GZIP LOCAL_RULES ET_SOURCE_SHA256 | --ioc | --expressions]")
+		return errors.New("usage: shadowcompile [--coverage | --dns-shadow HOME_CIDR | --tls-shadow HOME_CIDR | --http-shadow-{7,8} HOME_CIDR | --uri-shadow-8 HOME_CIDR | --web-shadow-8 HOME_CIDR | --flow-shadow-8 HOME_CIDR | --feed-shadow-8 HOME_CIDR LOCAL_POLICY_SHA256 ZIP_SHA256 | --pin-et-open | --feed-merge-8 HOME_CIDR PINNED_GZIP LOCAL_RULES ZIP_SHA256 | --feed-fetch-8 HOME_CIDR PINNED_GZIP LOCAL_RULES ET_SOURCE_SHA256 | --ioc | --expressions]")
 	}
 	if err != nil {
 		return err

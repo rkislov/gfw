@@ -151,6 +151,7 @@ typedef struct {
   u64 packed,stored_bytes,allocated_bytes,grows,sync_retries;
   unsigned fence_error;
   u8 *scratch; // private to the single WAL encoder, never sent or persisted by reference
+  unsigned packed_hint; // bytes per row, owned by that same encoder
   u64 extended_groups,group_wait_ns;
   char run[33];
   pthread_t http[2];
@@ -603,6 +604,15 @@ gw_run_valid (const char *id)
   return id[32]==0 && strspn(id,"0123456789abcdef")==32;
 }
 
+// Learn from a published block only. Leave space for variation between
+// batches but never reserve an entire raw block on a compressed workload.
+static inline unsigned
+gw_packed_hint(size_t stored, unsigned count)
+{
+  size_t avg=(stored+count-1)/count;
+  return clib_min(192u,clib_max(24u,avg+(avg+3)/4));
+}
+
 // A WAL file contains one immutable flight. The hash includes the metadata
 // (with digest zeroed) and all the encoded bytes. Only linkat publishes it.
 static int
@@ -618,7 +628,8 @@ gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *na
   size_t len=GW_DATA+count*GW_ROW_LIMIT+overhead;
   size_t prefault=GW_DATA+overhead+clib_min(count*GW_ROW_LIMIT,count*288u+GW_ROW_LIMIT);
   int pack=gw.pack && gw.native_format && count>=128;
-  if (pack) prefault=GW_DATA+overhead+count*24u;
+  size_t minimum=GW_DATA+overhead+count*24u;
+  if (pack) prefault=gw.packed_hint ? GW_DATA+overhead+count*gw.packed_hint : minimum;
   size_t allocated=gw.native_format && !pack ? len : prefault;
   // An incomplete file never appears in the replay directory.
   int f=openat(gw.dir,".",O_RDWR|O_TMPFILE|O_CLOEXEC,0600);
@@ -626,7 +637,13 @@ gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *na
   int ok=0;
   size_t encoded=0,stored=0;
   int compressed=0, grew=0;
-  if (posix_fallocate(f,0,allocated)) goto done;
+  int alloc_error=posix_fallocate(f,0,allocated);
+  if (alloc_error) {
+    // A previous large batch must not prevent a smaller one from fitting.
+    if (!pack || allocated<=minimum || (alloc_error!=ENOSPC && alloc_error!=EDQUOT) ||
+        posix_fallocate(f,0,minimum)) goto done;
+    prefault=allocated=minimum;
+  }
   u8 *base=mmap(NULL,len,PROT_READ|PROT_WRITE,MAP_SHARED,f,0);
   if (base==MAP_FAILED) goto done;
   // Only pre-fault space already reserved on disk. Never touch the
@@ -749,6 +766,7 @@ done:
       __atomic_fetch_add(&gw.row_bytes,encoded,__ATOMIC_RELAXED);
       __atomic_fetch_add(&gw.stored_bytes,stored,__ATOMIC_RELAXED);
       __atomic_fetch_add(&gw.allocated_bytes,allocated,__ATOMIC_RELAXED);
+      if (pack) gw.packed_hint=gw_packed_hint(stored,count);
       if (grew) __atomic_fetch_add(&gw.grows,1,__ATOMIC_RELAXED);
       if (compressed) __atomic_fetch_add(&gw.packed,1,__ATOMIC_RELAXED);
     }

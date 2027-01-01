@@ -877,7 +877,14 @@ def uri_evidence(text, host, inv, requests):
                             r"replays=[0-9]+ alerts=0 overlap=0 deferred=0$", text))
         if actual != stream:
             raise ValueError("расхождение состава TCP-индекса")
-    if not (host["active"] == inv["active"] == excluded+indexed+inv["hosts"]+stream
+    readers = inv.get("readers", 0)
+    if "bits" in inv or "GFW Flowbits " in text:
+        actual = tuple(map(int, single(
+            r"^GFW Flowbits bits=([1-9][0-9]*) setters=([1-9][0-9]*) readers=([0-9]+) "
+            r"sets=0 alerts=0 deferred=0 incomplete=0$", text)))
+        if actual != (inv.get("bits"), inv.get("setters"), readers):
+            raise ValueError("расхождение состава правил flowbits")
+    if not (host["active"] == inv["active"] == excluded+indexed+inv["hosts"]+stream+readers
             and host["http"] == inv["http"] and host["indexed"] == inv["hosts"]
             and 2 < indexed == inv["uris"] <= inv["http"]-inv["hosts"] and inv["unsupported"] == excluded):
         raise ValueError("расхождение состава индексов URI и Host")
@@ -932,7 +939,7 @@ def http_evidence(text, reference, total, queries, host=0):
             r"^URI reference pcap=([0-9a-f]{64}) frames=(\d+) indexed=(\d+) uri=5 host=5 differences=0$", reference)
         uri_catalog = [json.loads(row) for row in re.findall(r'^\{"active":.*"uris":.*\}$', text, re.M)]
         if ((ref_hash, ref_count) != (digest, count) or len(uri_catalog) != 1
-                or int(rules) != uri_catalog[0]["hosts"]+uri_catalog[0]["uris"]+uri_catalog[0].get("stream", 0)):
+                or int(rules) != uri_catalog[0]["hosts"]+uri_catalog[0]["uris"]+uri_catalog[0].get("stream", 0)+uri_catalog[0].get("readers", 0)):
             raise ValueError("не совпали захваты или индексы HTTP URI")
         print("Suricata и GFW сопоставили все десять срабатываний URI и Host с одними и теми же кадрами.")
     offsets = single(r"^HTTP alert frame delta 8060=(-?\d+) 8061=(-?\d+) 8063=(-?\d+)$", reference)

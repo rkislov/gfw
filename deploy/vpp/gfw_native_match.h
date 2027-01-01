@@ -304,6 +304,15 @@ native_report(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
       const gfw_uri_stats *v=&native_second->uri;
       u.checked+=v->checked;u.skipped+=v->skipped;u.matched+=v->matched;
       u.alerts+=v->alerts;u.overlap+=v->overlap;
+      u.sets+=v->sets;u.reply_alerts+=v->reply_alerts;u.deferred+=v->deferred;
+    }
+    if (native_uri.sets) {
+      uint64_t incomplete=native_primary.sni->http.reply_incomplete;
+      if (native_second && native_second->sni) incomplete+=native_second->sni->http.reply_incomplete;
+      vlib_cli_output(vm,"GFW Flowbits bits=%u setters=%u readers=%u sets=%llu alerts=%llu deferred=%llu incomplete=%llu",
+        (unsigned)__builtin_popcountll(native_uri.writers),native_uri.sets,native_uri.reads,
+        (unsigned long long)u.sets,(unsigned long long)u.reply_alerts,
+        (unsigned long long)u.deferred,(unsigned long long)incomplete);
     }
     vlib_cli_output(vm,"GFW URI indexed=%u unsupported=%u checked=%llu skipped=%llu matched=%llu alerts=%llu overlap=%llu",
       native_uri.mp.count,native_uri.unsupported,(unsigned long long)u.checked,(unsigned long long)u.skipped,

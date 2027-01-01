@@ -112,6 +112,17 @@ alert http $HTTP_SERVERS any -> $EXTERNAL_NET any (msg:"hex"; flow:established,t
 	if err != nil || wc.Stream != 2 || wc.Unsupported != 0 {
 		t.Fatal(wc, err)
 	}
+	flowPolicy := webPolicy + `
+alert http $EXTERNAL_NET any -> $HOME_NET any (msg:"reply"; flow:established,to_client; flowbits:isset,A; http.stat_code; content:"200"; file.data; content:"lamp"; nocase; sid:20; rev:1;)
+alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"set"; flow:established,to_server; flowbits:set,A; http.uri; content:"/unit"; sid:21; rev:1;)`
+	hostD, _, err := shadowips.HTTPCandidates(strings.NewReader(flowPolicy), lab, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uriD, wd, err := shadowips.FlowCandidates(strings.NewReader(flowPolicy), lab)
+	if err != nil || wd.Readers != 1 || wd.Setters != 1 || wd.Unsupported != 0 {
+		t.Fatal(wd, err)
+	}
 	sha := strings.Repeat("ab", 32)
 	ioc, err := shadowips.CompileIOC(shadowips.Indicators{
 		Action:  "log",
@@ -132,7 +143,7 @@ alert http $HTTP_SERVERS any -> $EXTERNAL_NET any (msg:"hex"; flow:established,t
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, b := range map[string][]byte{"dns": dns, "filtered": filtered, "tls": tls, "host": host, "ioc": ioc, "rx": rx, "uri": uri, "hostA": hostA, "uriA": uriA, "hostB": hostB, "uriB": uriB, "hostC": hostC, "uriC": uriC} {
+	for name, b := range map[string][]byte{"dns": dns, "filtered": filtered, "tls": tls, "host": host, "ioc": ioc, "rx": rx, "uri": uri, "hostA": hostA, "uriA": uriA, "hostB": hostB, "uriB": uriB, "hostC": hostC, "uriC": uriC, "uriD": uriD, "hostD": hostD} {
 		if err := os.WriteFile(filepath.Join(dir, name), b, 0600); err != nil {
 			t.Fatal(err)
 		}

@@ -23,12 +23,16 @@ typedef struct {
   uint8_t head[5], have, records, result;
   uint8_t http, extra,uri_wait,headers,uri_pending;
   gfw_web_stream raw;
+  // GFUD owns the unused tail of payload for the first marked response.
+  uint64_t bits;
+  uint16_t reply_used,reply_line,reply_header,reply_length,reply_status;
+  uint8_t reply_done;
   uint8_t payload[GT_MAX];
 } gfw_tls_stream;
 #include "gfw_native_host.h"
 
 typedef struct {
-  uint64_t outcomes[GT_LIMIT+1], matches, alerts, multiple, incomplete, extra, omitted;
+  uint64_t outcomes[GT_LIMIT+1], matches, alerts, multiple, incomplete, extra, omitted, reply_incomplete;
 } gfw_host_stats;
 
 typedef struct {
@@ -132,7 +136,7 @@ typedef struct {
   // Zero means the TCP observer could not certify this packet. Preserve
   // lifecycle metadata for both directions even without new payload.
   unsigned slot_plus_one,created,closed;
-  unsigned fresh,replay;
+  unsigned fresh,replay,reply_size;
   uint8_t name[254];
 } gfw_host_observation;
 
@@ -173,7 +177,7 @@ gfw_host_scan_observed(gfw_tls_table *t,const gfw_dns_index *tls,const gfw_dns_i
               unsigned *is_http,gfw_host_observation *observed)
 {
   if (observed) { observed->outcome=GT_MORE; observed->slot_plus_one=0; observed->line_end=0;
-                  observed->fresh=observed->replay=0; }
+                  observed->fresh=observed->replay=observed->reply_size=0; }
   *is_http=0;
   hits->count=0;
   memset(hits->used,0,sizeof hits->used);
@@ -186,9 +190,11 @@ gfw_host_scan_observed(gfw_tls_table *t,const gfw_dns_index *tls,const gfw_dns_i
     observed->closed=obs.closed;
     observed->fresh=obs.size;
     observed->replay=obs.replay;
+    observed->reply_size=obs.reply_size;
   }
   gfw_tls_stream *s=t->stream+obs.slot;
   if (obs.created || obs.closed) {
+    if (s->reply_used && !s->reply_done) t->http.reply_incomplete++;
     if (!s->result && (s->used || s->have || s->remaining)) {
       if (s->http) t->http.incomplete++;
       else t->tls.incomplete++;

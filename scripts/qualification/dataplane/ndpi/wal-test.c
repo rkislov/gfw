@@ -48,7 +48,7 @@ static int lab_fdatasync(int fd) {
 }
 // Restrict directory faults and insufficient allocation to this process.
 // Returning an error after the namespace change catches an unsafe retry.
-static unsigned interrupt_fence,io_error,fail_growth;
+static unsigned interrupt_fence,io_error,fail_growth,fail_hint;
 static int lab_fsync(int fd) {
   if (interrupt_fence) {
     errno=interrupt_fence--==2 ? EINTR:EAGAIN;
@@ -58,6 +58,7 @@ static int lab_fsync(int fd) {
   return fsync(fd);
 }
 static int lab_allocate(int fd,off_t pos,off_t len) {
+  if (!pos && fail_hint) { int err=fail_hint; fail_hint=0; return err; }
   if (pos && fail_growth) { fail_growth=0; return ENOSPC; }
   return posix_fallocate(fd,pos,len);
 }
@@ -336,7 +337,16 @@ static void packed_replay(const u8 *rows,const u64 *at,unsigned n) {
   assert(gw_recover() && gw.recovered==recovered+n && gw.inserted==inserted+n);
   // Recover the same block again after INSERT but before acknowledgement.
   gw.pack=1;
+  assert(gw_packed_hint(1,128)==24 && gw_packed_hint(47*128,128)==59 &&
+         gw_packed_hint(768*128,128)==192);
+  gw.packed_hint=59;
+  u64 previous=gw.stored_bytes;
+  fail_hint=EIO;
+  assert(!gw_freeze(rows,at,n,1000,name) && !fail_hint && gw.packed_hint==59);
+  fail_hint=ENOSPC;
   assert(gw_freeze(rows,at,n,1000,name) && gw.packed==1);
+  assert(!fail_hint && gw.packed_hint==gw_packed_hint(gw.stored_bytes-previous,n));
+  puts("WAL packed hint EIO=held ENOSPC=retry");
   assert(gw_recover() && gw.recovered==recovered+2*n && gw.inserted==inserted+n);
   assert(gw_freeze(rows,at,n,1000,name));
   int f=openat(gw.dir,name,O_RDWR|O_NOFOLLOW);

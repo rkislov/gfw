@@ -71,6 +71,8 @@ host_index=${GFW_LAB_HOST:-0}
 uri_index=${GFW_LAB_URI:-0}
 feed=${GFW_LAB_FEED:-}
 tcp_web=${GFW_LAB_TCP_WEB:-0}
+flowbits=${GFW_LAB_FLOWBITS:-0}
+[[ $flowbits == 0 || ( $flowbits == 1 && $tcp_web == 1 ) ]]
 # A different image would invalidate byte-for-byte Feed qualification.
 [[ $tcp_web == 0 || ( $tcp_web == 1 && $uri_index == 1 && $capture == 1 && -z $feed ) ]]
 if [[ -n $feed ]];then
@@ -269,7 +271,7 @@ if [[ ${GFW_LAB_REMOTE:-0} == 1 ]];then lab_name=(--name gfw-hp25);fi
 if [[ $capture == 1 ]];then
  pcap=$(mktemp "$stage/http.XXXXXXXX.pcap")
  echo "GFW HTTP evidence=${pcap##*/}"
- engine_args+=(-e GFW_LAB_HTTP_CAPTURE=1 -e GFW_LAB_FEED="$feed" -e GFW_LAB_HOST="$host_index" -e GFW_LAB_URI="$uri_index" -e GFW_LAB_TCP_WEB="$tcp_web" -v "$pcap:/tmp/gfw-http.pcap:rw")
+ engine_args+=(-e GFW_LAB_HTTP_CAPTURE=1 -e GFW_LAB_FEED="$feed" -e GFW_LAB_HOST="$host_index" -e GFW_LAB_URI="$uri_index" -e GFW_LAB_TCP_WEB="$tcp_web" -e GFW_LAB_FLOWBITS="$flowbits" -v "$pcap:/tmp/gfw-http.pcap:rw")
 fi
 memlock=$((1024*1024*1024))
 if [[ ${GFW_LAB_BURST:-0} == 1 ]];then

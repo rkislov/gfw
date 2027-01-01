@@ -1,6 +1,6 @@
 #ifndef GFW_NATIVE_WEB_H
 #define GFW_NATIVE_WEB_H
-#include "gfw_native_uri.h"
+#include "gfw_native_flow.h"
 
 // Observation only. A single pass over newly accepted client bytes advances
 // the two-root AC cursor. Each SID needs only the latest occurrence start
@@ -110,6 +110,8 @@ gfw_web_match(const gfw_uri_index *d,gfw_tls_table *table,const gfw_host_observa
 {
   if (!o->slot_plus_one) return 0;
   gfw_tls_stream *s=table->stream+o->slot_plus_one-1;
+  if (o->reply_size && d->reads)
+    return gfw_flow_response(d,s,ip,o->reply_size,&w->combined,uri)!=0;
   int parsed=o->line_end || (hits->count && http);
   if (parsed) gfw_uri_match(d,o->line_end?s:NULL,ip,hits,w,uri);
   if (!d->raw.ready || (!o->fresh && !o->replay) ||

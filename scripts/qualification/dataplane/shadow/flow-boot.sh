@@ -1,0 +1,55 @@
+#!/bin/bash
+# Called only by flow-audit.sh in a disposable, disconnected VPP container.
+set -euo pipefail
+[[ -f /run/.containerenv && ${GFW_AUDIT_LAB:-} == isolated ]]
+umask 077
+mkdir -p /run/gfw-fast
+cd /run/gfw-fast
+cp /tmp/gfwinput/gfw_audit_plugin.so /usr/lib/x86_64-linux-gnu/vpp_plugins/
+cp /tmp/gfwinput/smoke/policy-* .
+chmod 600 policy-*
+sha256sum -c /tmp/gfwinput/smoke/hashes
+cat >vpp.conf <<'EOF'
+unix { nodaemon cli-listen /run/gfw-fast/cli.sock runtime-dir /run/gfw-fast }
+cpu { main-core 1 corelist-workers 2,3 }
+buffers { buffers-per-numa 8192 page-size default }
+plugins { plugin default { disable } plugin gfw_audit_plugin.so { enable } }
+EOF
+vpp -c "$PWD/vpp.conf" >vpp.log 2>&1 &
+vpid=$!
+trap 'kill "$vpid" 2>/dev/null || true; tail -10 vpp.log' EXIT
+for i in {1..100}; do test ! -S cli.sock || break; kill -0 "$vpid"; sleep .05; done
+ctl() { timeout 85 vppctl -s /run/gfw-fast/cli.sock "$@" | tr -d '\r'; }
+ctl show version
+ctl create loopback interface
+ctl create loopback interface
+ctl gfw audit loop0 loop1
+ctl gfw policy wan
+ctl gfw policy lan
+ctl gfw l7-load | grep '^GFW L7 '
+ctl gfw shadow-load
+ctl gfw native-index tls host uri |tee loaded
+for i in dns tls host uri;do
+ grep -Fxq "GFW loaded image $i $(sha256sum policy-$i|cut -d' ' -f1)" loaded
+done
+wal=/var/lib/gfw-vpp-wal
+if [[ ${GFW_LAB_WAL_DISK:-0} == 1 ]]; then
+  [[ $(stat -c '%u:%a' "$wal") == 0:700 && -z $(ls -A "$wal") ]]
+  awk '$5=="/var/lib/gfw-vpp-wal" && / - ext4 / {ok=1} END{exit !ok}' /proc/self/mountinfo
+  (( $(stat -f -c %a "$wal") * $(stat -f -c %S "$wal") >= 7*1024*1024*1024 ))
+  touch volume-wal
+else
+  mkdir -m 700 "$wal"
+fi
+touch native-format pack-wal bounded-wal measure-wal
+printf '%032d' 238 >wal-run
+ctl gfw wal-async backlog 524288 | grep '^GFW WAL async'
+ctl gfw test-flow-replay "$GFW_FILE_MBPS" | tee replay.log
+grep -q '^GFW replay rows=' replay.log
+ctl show gfw native-index | tee after.log
+grep -q 'tcp_errors=0 ' after.log
+grep -q 'GFW Flowbits .* alerts=[1-9][0-9]* deferred=0 incomplete=0' after.log
+ctl show gfw wal stats
+ctl show gfw wal timing
+find /var/lib/gfw-vpp-wal -mindepth 1 | grep . && exit 1
+echo "GFW VPP smoke verified"

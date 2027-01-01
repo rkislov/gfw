@@ -69,7 +69,12 @@ static int replay(const gfw_dns_index *d,int http,const gfw_uri_index *uri)
             uri->raw.count,GFW_WEB_WINDOW,(unsigned long long)raw.scanned,(unsigned long long)raw.bytes,
             (unsigned long long)raw.replays,(unsigned long long)raw.alerts,(unsigned long long)raw.overlap,
             (unsigned long long)raw.deferred);
-  if (raw.deferred) return 1;
+  if (uri && uri->sets)
+    fprintf(stderr,"Flowbits bits=%u setters=%u readers=%u sets=%llu alerts=%llu deferred=%llu incomplete=%llu\n",
+            (unsigned)__builtin_popcountll(uri->writers),uri->sets,uri->reads,
+            (unsigned long long)stats_uri.sets,(unsigned long long)stats_uri.reply_alerts,
+            (unsigned long long)stats_uri.deferred,(unsigned long long)stats->reply_incomplete);
+  if (raw.deferred || stats_uri.deferred || stats->reply_incomplete) return 1;
   if (uri && (stats_uri.skipped || stats_uri.checked!=stats->outcomes[GT_NAME])) return 1;
   return stats->extra || table.tcp.stats.unsupported || stats->incomplete || table.tcp.stats.checked!=index ||
     stats->outcomes[GT_NAME]!=table.tcp.stats.rst || !index || !feof(stdin) || ferror(stdin) || fflush(stdout) || ferror(stdout);

@@ -8,7 +8,7 @@
 // Only matching anchor candidates consult the sparse condition table.
 typedef struct {
   gfw_rx suffix;
-  const uint8_t *header,*hosts;
+  const uint8_t *header,*hosts,*setter;
   unsigned within;
 } gfw_uri_condition;
 
@@ -93,8 +93,10 @@ typedef struct {
   gfw_dns_predicate *rules;
   gfw_uri_condition **conditions;
   uint32_t count,unsupported,home,mask,extensions;
+  uint64_t writers,readers;
+  unsigned sets,reads,reply_ids[64];
 } gfw_uri_index;
-typedef struct { uint64_t checked,skipped,matched,alerts,overlap; } gfw_uri_stats;
+typedef struct { uint64_t checked,skipped,matched,alerts,overlap,sets,reply_alerts,deferred; } gfw_uri_stats;
 typedef struct { uint64_t scanned,bytes,replays,alerts,overlap,deferred; } gfw_web_stats;
 typedef struct { gfw_dns_hits candidates,combined; uint8_t scratch[GT_MAX]; } gfw_uri_work;
 
@@ -126,13 +128,14 @@ static inline int
 gfw_uri_build(gfw_uri_index *d,const uint8_t *image,size_t n,const gfw_dns_index *host)
 {
   if (!d || d->image || !host || !host->rules || host->http_version!=8 ||
-      !image || n<20 || n>(16u<<20) || (memcmp(image,"GFU8",4) && memcmp(image,"GFU9",4) && memcmp(image,"GFUA",4) && memcmp(image,"GFUB",4) && memcmp(image,"GFUC",4)) ||
-      !image[16] || image[16]>32 || image[17]) return 0;
+      !image || n<20 || n>(16u<<20) || (memcmp(image,"GFU8",4) && memcmp(image,"GFU9",4) && memcmp(image,"GFUA",4) && memcmp(image,"GFUB",4) && memcmp(image,"GFUC",4) && memcmp(image,"GFUD",4)) ||
+      !image[16] || image[16]>32 || image[17]>64 || (image[3]!='D' && image[17])) return 0;
   unsigned streams=gfw_shadow_u16(image+18);
-  if ((image[3]=='C')!=!!streams) return 0;
+  unsigned readers=image[17];
+  if (image[3]!='D' && (image[3]=='C')!=!!streams) return 0;
   unsigned count=gfw_shadow_u32(image+4),unsupported=gfw_shadow_u32(image+8);
   unsigned hosts=host->mp.count;
-  if (count<=hosts+streams || count>GFW_MP_MAX_IDS ||
+  if (count<=hosts+streams+readers || count>GFW_MP_MAX_IDS ||
       (uint64_t)count+unsupported!=(uint64_t)hosts+host->unsupported ||
       gfw_shadow_u32(image+12)!=host->home || (UINT32_MAX<<(32-image[16]))!=host->mask) return 0;
   uint32_t *sids=calloc(count,sizeof *sids);
@@ -141,7 +144,7 @@ gfw_uri_build(gfw_uri_index *d,const uint8_t *image,size_t n,const gfw_dns_index
   d->host_ids=calloc(hosts,sizeof *d->host_ids);
   d->image=malloc(n);
   if (!sids || !d->rules || !d->offset || !d->host_ids || !d->image ||
-      !gfw_mp_init(&d->mp,count-hosts-streams) ||
+      !gfw_mp_init(&d->mp,count-hosts-streams-readers) ||
       (streams && !gfw_mp_init(&d->raw,streams))) goto fail;
   d->count=count;
   if (image[3]>='B' && !(d->conditions=calloc(count,sizeof *d->conditions))) goto fail;
@@ -172,7 +175,21 @@ gfw_uri_build(gfw_uri_index *d,const uint8_t *image,size_t n,const gfw_dns_index
       p+=8+p[6];
       continue;
     }
-    unsigned parts=p[5]&63,compound=p[5]&128;
+    if (p[5]==33) {
+      // Response predicate. Retain its exact position even if it precedes
+      // the request setter in the policy.
+      if (d->reads>=readers || end-p<11 || p[0]>3 || p[6]>=64 ||
+          gfw_shadow_u16(p+7)<200 || gfw_shadow_u16(p+7)>599 ||
+          p[9]>1 || (!p[10] && p[9]) || p[10]>128 || end-p<11+p[10]) goto fail;
+      for (unsigned j=0;j<p[10];j++) if (p[11+j]<32 || p[11+j]>126) goto fail;
+      d->readers|=UINT64_C(1)<<p[6];
+      d->reply_ids[d->reads++]=id;
+      d->offset[id]=p-d->image;
+      p+=11+p[10];
+      continue;
+    }
+    unsigned parts=p[5]&15,compound=p[5]&128,setter=p[5]&16;
+    if ((p[5]&32) || (setter && image[3]!='D')) goto fail;
     if (!parts || parts>8 || ((p[5]&192) && image[3]<'B') ||
         ((p[5]&64) && (p[0]&3)!=2)) goto fail;
     d->offset[id]=p-d->image;
@@ -216,8 +233,19 @@ gfw_uri_build(gfw_uri_index *d,const uint8_t *image,size_t n,const gfw_dns_index
       p=gfw_uri_load_condition(d->conditions[id],p,end,sids[id],parts,criteria,prior);
       if (!p) goto fail;
     }
+    if (setter) {
+      if (end-p<3 || p[0]>=64 || p[1]>2 || !!p[1]!=!!p[2] ||
+          p[2]>128 || end-p<3+p[2] || (d->rules[id].length&GFW_URI_RAW_LINE)) goto fail;
+      for (unsigned j=0;j<p[2];j++) if (p[3+j]<33 || p[3+j]>126) goto fail;
+      if (!compound && !(d->conditions[id]=calloc(1,sizeof *d->conditions[id]))) goto fail;
+      d->conditions[id]->setter=p;
+      d->writers|=UINT64_C(1)<<p[0];
+      d->sets++;
+      p+=3+p[2];
+    }
     if (!anchor || !gfw_mp_add(&d->mp,anchor+4,anchor[0],anchor[1],id)) goto fail;
   }
+  if (d->reads!=readers || (d->readers&~d->writers) || (image[3]=='D' && !d->sets)) goto fail;
   if (k!=hosts || p!=end || !gfw_mp_finish(&d->mp) || (streams && !gfw_mp_finish(&d->raw))) goto fail;
   // Small single-alphabet sets fit a closed table of at most 128 KiB.
   // Cache case folding, failure links and the output bit outside the worker.
@@ -336,7 +364,7 @@ gfw_uri_spaces(const uint8_t *left,const uint8_t *right,const uint8_t *uri,unsig
 static inline int
 gfw_uri_verify(const uint8_t *r,const uint8_t *uri,unsigned n,unsigned within)
 {
-  unsigned prev=0,count=r[5]&63;
+  unsigned prev=0,count=r[5]&15;
   const uint8_t *p=r+6;
   for (unsigned i=0;i<count;i++) {
     unsigned dist=gfw_shadow_u16(p+2);
@@ -369,6 +397,32 @@ static inline void gfw_uri_candidate(void *arg,uint32_t id,uint64_t end)
 {
   (void)end;
   gfw_dns_record((gfw_dns_hits *)arg,id);
+}
+
+// The URI already matched. Test the final sticky buffer of a flowbit
+// setter only after the complete, validated request is available.
+static inline int gfw_flow_headers(const uint8_t *setter,const gfw_tls_stream *s)
+{
+  if (!setter[1]) return 1;
+  if (setter[1]==1) {
+    uint8_t name[254];
+    unsigned n;
+    return gfw_host_request(8,s->payload,s->used,name,&n,0,NULL)==GT_NAME &&
+           (n<=setter[2] || memcmp(name+n-setter[2],setter+3,setter[2]));
+  }
+  for (unsigned at=s->line_end;at<s->used && s->payload[at]!='\r';) {
+    unsigned start=at;
+    while (at<s->used && s->payload[at]!='\r') at++;
+    if (at-start>=7 && gfw_header_is(s->payload+start,7,"cookie:")) {
+      for (unsigned j=start+7;j+setter[2]<=at;j++) {
+        unsigned n=0;
+        while (n<setter[2] && gfw_fold(s->payload[j+n])==gfw_fold(setter[3+n])) n++;
+        if (n==setter[2]) return 1;
+      }
+    }
+    at+=2;
+  }
+  return 0;
 }
 
 // Re-evaluate only requests that matched a header-dependent URI before
@@ -422,7 +476,8 @@ gfw_uri_match(const gfw_uri_index *d,gfw_tls_stream *s,const uint8_t *ip,
         unsigned verb=r[0]&12;
         unsigned absent=d->rules[id].flags;
         const gfw_uri_condition *condition=(r[5]&128)?d->conditions[id]:NULL;
-        unsigned headers=absent || (condition && (condition->hosts || condition->header));
+        const uint8_t *setter=(r[5]&16)?d->conditions[id]->setter:NULL;
+        unsigned headers=absent || (condition && (condition->hosts || condition->header)) || (setter && setter[1]);
         if (pending && !headers) continue;
         unsigned ext=d->rules[id].length,scope=(r[5]&64)?5:(ext&GFW_URI_EXTERNAL_ANY)?4:(r[0]&3);
         if (!(scopes&(1u<<scope)) || (verb && verb!=method) || n<=d->rules[id].size) continue;
@@ -436,7 +491,9 @@ gfw_uri_match(const gfw_uri_index *d,gfw_tls_stream *s,const uint8_t *ip,
           if (!s->result) s->uri_pending=1;
           if (s->result!=GT_NAME || (s->headers&absent)) continue;
           if (condition && !gfw_uri_exclusions(condition,s)) continue;
+          if (setter && !gfw_flow_headers(setter,s)) continue;
         }
+        if (setter) { s->bits|=UINT64_C(1)<<setter[0]; stats->sets++; }
         gfw_dns_record(out,id);
       }
     }

@@ -60,17 +60,26 @@ func uriVersion(version byte, rec []byte) byte {
 // scope (bits 0-1), method (2-3), startswith (4) and endswith (5).
 // Keep GFU8 for policies that don't use any new constraints.
 func URICandidates(src io.Reader, home netip.Prefix) ([]byte, URIInventory, error) {
-	image, r, err := webCandidates(src, home, false)
+	image, r, err := webCandidates(src, home, false, nil)
 	return image, r.URIInventory, err
 }
 
-func webCandidates(src io.Reader, home netip.Prefix, raw bool) ([]byte, WebInventory, error) {
-	var count, streams int
+func webCandidates(src io.Reader, home netip.Prefix, raw bool, flow *flowProgram) ([]byte, WebInventory, error) {
+	var count, streams, readers int
 	version := byte('8')
 	image, r, err := hostCandidates(src, home, "http", "GFU8", func(line string) (uint32, []byte) {
 		if raw && strings.HasPrefix(line, "alert") {
 			if sid, rec := webStreamLiteral(line); sid != 0 {
 				streams++
+				return sid, rec
+			}
+		}
+		if flow != nil && strings.Contains(line, "flowbits") {
+			sid, rec := flow.record(line)
+			if sid != 0 && rec[5] != 33 {
+				count++
+			}
+			if sid != 0 {
 				return sid, rec
 			}
 		}
@@ -93,8 +102,13 @@ func webCandidates(src io.Reader, home netip.Prefix, raw bool) ([]byte, WebInven
 			image[3] = 'C'
 			binary.BigEndian.PutUint16(image[18:], uint16(streams))
 		}
+		if flow != nil && flow.setters > 0 {
+			image[3] = 'D'
+			image[17] = byte(flow.readers)
+			readers = flow.readers
+		}
 	}
-	return image, WebInventory{URIInventory{r.Active, r.Protocol, r.Indexed - count - streams, count, r.Unsupported}, streams}, err
+	return image, WebInventory{URIInventory{r.Active, r.Protocol, r.Indexed - count - streams - readers, count, r.Unsupported}, streams}, err
 }
 
 // On printable origin-form URIs a chain of literals separated by .+ or .*

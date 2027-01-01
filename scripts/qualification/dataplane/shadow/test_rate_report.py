@@ -467,6 +467,14 @@ class RateTests(unittest.TestCase):
                  "GFW TCP web indexed=4 window=2560 scanned=0 bytes=0 replays=0 alerts=0 overlap=0 deferred=0\n")
         with redirect_stdout(io.StringIO()):
             run(mixed, host, raw, 28)
+        state = dict(raw, unsupported=47761, bits=19, setters=26, readers=5)
+        note = (mixed.replace("unsupported=47766", "unsupported=47761") +
+                "GFW Flowbits bits=19 setters=26 readers=5 sets=0 alerts=0 deferred=0 incomplete=0\n")
+        with redirect_stdout(io.StringIO()):
+            run(note, host, state, 28)
+        for key in ("bits=19", "readers=5", "setters=26", "sets=0", "incomplete=0"):
+            with self.assertRaises(ValueError):
+                run(note.replace(key, key+"1"), host, state, 28)
         for key in ("deferred=0", "alerts=0", "indexed=4", "window=2560"):
             with self.assertRaises(ValueError):
                 run(mixed.replace(key, key+"1"), host, raw, 28)

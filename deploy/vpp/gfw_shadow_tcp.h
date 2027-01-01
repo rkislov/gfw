@@ -110,7 +110,7 @@ typedef struct {
   unsigned slot, size, created, closed;
   // Verified initiator retransmissions never re-enter application parsers.
   // 1 repeats the latest segment, 2 has older, byte-identical history.
-  unsigned replay;
+  unsigned replay,reply_size;
 } gfw_tcp_observation;
 
 // Optional application-owned history. 'back' counts from the next
@@ -253,7 +253,7 @@ gfw_shadow_tcp_observe_history (gfw_shadow_tcp_table *table, const gfw_shadow_po
       if (obs && dir==f->initiator) {
         obs->data=tcp+head;
         obs->size=size;
-      }
+      } else if (obs) obs->reply_size=size;
       if (result < 0) s->prefilter_errors++;
     }
     d->last_size = size;

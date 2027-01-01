@@ -11,13 +11,16 @@ CONFIG = tls["CONFIG"].replace("tls:", "http:").replace(
 
 
 STREAM = 1 << 40
+REPLY = 1 << 41
 
 
 class Terms(list):
     condition = None
+    setter = None
 
     def __eq__(self, other):
-        return self.condition == getattr(other, "condition", None) and super().__eq__(other)
+        return (self.condition == getattr(other, "condition", None) and self.setter == getattr(other, "setter", None)
+                and super().__eq__(other))
 
     def __ne__(self, other):
         return not self == other
@@ -84,19 +87,21 @@ def suffix_example(dfa):
 def inventory(image, magic):
     ident, count, skipped, home, bits = struct.unpack_from("!4sII4sI", image)
     streams = bits & 65535
-    if bool(streams) != (ident == b"GFUC"):
+    readers = (bits >> 16) & 255
+    writers, active = set(), set()
+    if readers > 64 or ident != b"GFUD" and (readers or bool(streams) != (ident == b"GFUC")):
         raise ValueError("unexpected stream count")
-    if ident not in (b"GFU8", b"GFU9", b"GFUA", b"GFUB", b"GFUC") or ident != magic or not 1 <= count <= 65536 or home != dns["HOME"] or bits != (24 << 24) | streams:
-        raise ValueError("expected GFU8, GFU9, GFUA, GFUB or GFUC for the reference network")
+    if ident not in (b"GFU8", b"GFU9", b"GFUA", b"GFUB", b"GFUC", b"GFUD") or ident != magic or not 1 <= count <= 65536 or home != dns["HOME"] or bits != (24 << 24) | (readers << 16) | streams:
+        raise ValueError("expected GFU8, GFU9, GFUA, GFUB, GFUC or GFUD for the reference network")
     rows, pos = {}, 20
     for _ in range(count):
         scope, sid = struct.unpack_from("!BI", image, pos)
         pos += 5
-        if (not sid or sid in rows or scope > {b"GFU8": 2, b"GFU9": 127, b"GFUA": 255, b"GFUB": 255, b"GFUC": 255}[ident]
+        if (not sid or sid in rows or scope > {b"GFU8": 2, b"GFU9": 127, b"GFUA": 255, b"GFUB": 255, b"GFUC": 255, b"GFUD": 255}[ident]
                 or scope and not scope & 3):
             raise ValueError("ambiguous SID or scope")
         parts = Terms()
-        compound = False
+        compound = setter = False
         if scope:
             if image[pos] == 32:
                 size, fold = struct.unpack_from("!BB", image, pos+1)
@@ -108,8 +113,22 @@ def inventory(image, magic):
                 rows[sid] = scope | STREAM, [(word, fold, 0)]
                 pos += 3+size
                 continue
-            n, compound = image[pos] & 63, image[pos] & 128
-            if image[pos] & 192 and ident not in (b"GFUB", b"GFUC"):
+            if image[pos] == 33:
+                bit, code, fold, size = struct.unpack_from("!BHBB", image, pos+1)
+                word = image[pos+6:pos+6+size]
+                if (not readers or scope > 3 or bit >= 64 or not 200 <= code <= 599 or fold > 1
+                        or fold and not size or len(word) != size or size > 128 or any(c < 32 or c > 126 for c in word)):
+                    raise ValueError("invalid response predicate")
+                rows[sid] = scope | REPLY, (bit, code, fold, word)
+                active.add(bit)
+                readers -= 1
+                pos += 6+size
+                continue
+            setter = image[pos] & 16
+            if setter and ident != b"GFUD" or image[pos] & 32:
+                raise ValueError("invalid flowbit marker")
+            n, compound = image[pos] & 15, image[pos] & 128
+            if image[pos] & 192 and ident not in (b"GFUB", b"GFUC", b"GFUD"):
                 raise ValueError("unexpected GFUB flag")
             if image[pos] & 64:
                 if scope & 3 != 2:
@@ -154,8 +173,19 @@ def inventory(image, magic):
                 scope |= minimum << 24
         if compound:
             pos = read_condition(image, pos, sid, scope, parts)
+        if setter:
+            bit, kind, size = struct.unpack_from("!BBB", image, pos)
+            word = image[pos+3:pos+3+size]
+            if (bit >= 64 or kind > 2 or bool(kind) != bool(size) or size > 128 or len(word) != size
+                    or any(c < 33 or c > 126 for c in word) or scope & (1 << 16)):
+                raise ValueError("invalid flowbit setter")
+            parts.setter = bit, kind, word
+            writers.add(bit)
+            pos += 3+size
         rows[sid] = scope, parts
-    if streams or pos != len(image) or not any(scope and not scope & STREAM for scope, _ in rows.values()):
+    if readers or not active <= writers or bool(writers) != (ident == b"GFUD"):
+        raise ValueError("incomplete flowbit dependencies")
+    if streams or pos != len(image) or not any(scope and not scope & (STREAM | REPLY) for scope, _ in rows.values()):
         raise ValueError("trailing bytes or no URI rules")
     return rows, skipped
 
@@ -222,7 +252,7 @@ def fixtures(rows, stream, hosts=None):
         ext = (criteria >> 16) & 15
         minimum = criteria >> 24
         method = (None, b"GET", b"HEAD", b"POST")[(criteria >> 2) & 3]
-        if not scope:
+        if not scope or criteria & REPLY:
             continue
         if criteria & STREAM:
             flows = stream_fixtures(sid, scope, parts[0], stream, checks, flows)
@@ -242,7 +272,8 @@ def fixtures(rows, stream, hosts=None):
             return out
         target, varied = build(), build(True, b"%20%20")
         condition = getattr(parts, "condition", None)
-        need_headers = bool(criteria & 64)
+        setter = getattr(parts, "setter", None)
+        need_headers = bool(criteria & 64 or setter and setter[1])
         if condition:
             within, word, exclusions, dfa = condition
             need_headers |= bool(word or exclusions)
@@ -317,6 +348,36 @@ def fixtures(rows, stream, hosts=None):
             negative.add(len(cases))
             headers[len(cases)] = field
             cases.append(target)
+        replies = {}
+        if setter:
+            bit, kind, extra = setter
+            for rid, (flags, spec) in rows.items():
+                if not flags & REPLY or spec[0] != bit:
+                    continue
+                _, code, fold, word = spec
+                for variation in range(5 if word else 4):
+                    body = b"unit-"+(word.swapcase() if fold else word)+b"-end"
+                    status = code if variation != 2 else (404 if code != 404 else 403)
+                    if variation == 4:
+                        body = b"unrelated"
+                    header = (f"HTTP/1.1 {status} Lab\r\nContent-Length: {len(body)}\r\n"
+                              "Content-Type: text/plain\r\n\r\n").encode()
+                    replies[len(cases)] = (rid, header, body, variation, len(word))
+                    if variation == 3:
+                        negative.add(len(cases))
+                        cases.append(b"/unrelated")
+                    else:
+                        required.add(len(cases))
+                        cases.append(target)
+            if kind:
+                negative.add(len(cases))
+                if kind == 1:
+                    names[len(cases)] = b"demo"+extra.upper()+b":8080"
+                else:
+                    for case in range(len(cases)):
+                        headers[case] = headers.get(case, b"")+b"Cookie: "+extra.swapcase()+b"yes\r\n"
+                    headers[len(cases)] = b"X-Note: "+extra+b"\r\n"
+                cases.append(target)
         for case, uri in enumerate(cases):
             client = 10000+flows % 54000
             src, dst = (tcp["WAN"], tcp["LAN"]) if scope in (1, 3) else (tcp["LAN"], tcp["WAN"])
@@ -390,6 +451,23 @@ def fixtures(rows, stream, hosts=None):
                 data = data[cut:]
             send(0, 24, data, complete=not emitted, final=True)
             send(1, 16)
+            if case in replies:
+                rid, header, body, variant, width = replies[case]
+                expect = rid if variant < 2 else -rid
+                slices = [header+body]
+                if variant == 1:
+                    # First header byte follows an already split status line.
+                    edge = header.index(b"\r\n")+2
+                    cut = 5+width//2
+                    slices = [header[:10], header[10:edge], header[edge:], body[:cut], body[cut:]]
+                for i, block in enumerate(slices):
+                    send(1, 24, block)
+                    anchor = not variant or i == (4 if width else 2)
+                    checks[-1] = (expect, False, expect > 0 and anchor)
+                    if variant == 1:
+                        send(1, 24, block, repeat=True)
+                        checks[-1] = (-rid, False, False)
+                    send(0, 16)
             send(0, 20)
     if hosts is not None:
         if list(hosts) != [sid for sid, (scope, _) in rows.items() if not scope]:
@@ -408,8 +486,10 @@ def verify(rows, corpus, native, eve, generated=None):
     if not positives or positives != rows.keys():
         raise ValueError("incomplete URI or Host corpus")
     raw_count = sum(bool(scope & STREAM) for scope, _ in rows.values())
-    uri_count = sum(bool(scope) for scope, _ in rows.values())-raw_count
-    return dict(result, uri_positive=uri_count, stream_positive=raw_count, host_positive=len(rows)-uri_count-raw_count,
+    reply_count = sum(bool(scope & REPLY) for scope, _ in rows.values())
+    uri_count = sum(bool(scope) for scope, _ in rows.values())-raw_count-reply_count
+    return dict(result, uri_positive=uri_count, stream_positive=raw_count, host_positive=len(rows)-uri_count-raw_count-reply_count,
+                reader_positive=reply_count, setter_positive=sum(bool(getattr(p, "setter", None)) for _, p in rows.values()),
                 method_negative=sum(bool(k & 12) for k, _ in rows.values()),
                 prefix_negative=sum(bool(k & 16) for k, _ in rows.values()),
                 suffix_negative=sum(bool(k & 32) for k, _ in rows.values()),
@@ -445,7 +525,7 @@ if __name__ == "__main__":
             if any(latest.get(sid) != row for sid, row in former.items()):
                 raise ValueError("old corpus has a changed or missing rule")
         hosts = old_hosts
-    if magic == b"GFUC":
+    if magic in (b"GFUC", b"GFUD"):
         CONFIG = CONFIG.split("vars:", 1)[0]+dns["ET_VARS"]+"default-rule-path:"+CONFIG.split("default-rule-path:", 1)[1]
     if args.fixed_window:
         CONFIG = CONFIG.replace("depth: 1mb", "depth: 1mb\n    randomize-chunk-size: no\n    toserver-chunk-size: 2560")
