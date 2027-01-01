@@ -270,11 +270,40 @@ def pacing_credit(credit, elapsed, rate):
     return min(MAX_CREDIT, credit + elapsed * rate * 11 // 10)
 
 
-def transmit(state, sockets, tag, rate, seconds, count):
+def segmented_send(sock, payloads, sent, n):
+    # One atomic send, one pacing burst at most. Preserve
+    # the exact sequence and never move a packet to another connected lane.
+    require(1 <= n <= min(len(payloads), BURST_PACKETS) and sent//16 == (sent+n-1)//16,
+            "invalid_gso_group")
+    for i in range(n):
+        stamp(payloads[i], sent+i)
+    control = [(socket.IPPROTO_UDP, getattr(socket, "UDP_SEGMENT", 103), struct.pack("=H", SIZE))]
+    require(sock.sendmsg(payloads[:n], control) == SIZE*n, "short_gso_send")
+
+
+def source_group(rate, seconds, lanes):
+    value = os.getenv("GFW_SOURCE_GSO", "0")
+    require(value == "0" or (value in ("4", "8", "auto") and PAIR == "gateway-debian" and lanes == 4
+                             and rate == 1000 and seconds in (5, 30)
+                             and os.getenv("GFW_SOURCE_PACED") == "1"), "gso_profile")
+    return value if value == "auto" else int(value)
+
+
+def combine_groups(sent, due):
+    # Two four-packet groups may share one send only if both are
+    # already due and belong to the same connected socket.
+    return due-sent >= BURST_PACKETS and sent % 16 <= 16-BURST_PACKETS
+
+
+def transmit(state, sockets, tag, rate, seconds, count, group):
     payload = dns(tag, False)
     send = [s.send for s in sockets]
     mask = len(send)-1
     paced = os.environ.get("GFW_SOURCE_PACED") == "1"
+    adaptive = group == "auto"
+    width = 4 if adaptive else group
+    batch = [bytearray(payload) for _ in range(8 if adaptive else width)]
+    calls = merged = 0
     if paced:
         # Only the pacing thread, after fork. Watchdog and receiver keep
         # their original kernel timer slack. No scheduler priority change.
@@ -285,6 +314,7 @@ def transmit(state, sockets, tag, rate, seconds, count):
         slack = libc.prctl(30, 0, 0, 0, 0)
         require(slack == min(old_slack, 5000), "timer_slack_readback")
     start = state.start = clock()
+    cpu_start = time.process_time_ns()
     # Allow one scheduling stall at the very end. Keep the packet limit
     # fixed and include the actual overrun in the reported sending rate.
     deadline = start + seconds * NS + NS // 100
@@ -305,10 +335,13 @@ def transmit(state, sockets, tag, rate, seconds, count):
                 if cap < due:
                     limited += 1
                     due = cap
-            if due <= sent:
-                delay = start + sent * BITS * 1000 // rate - now
+            # Wait until even the LAST packet of a group is due. No extra
+            # credit, burst tolerance, rate or time is granted to GSO.
+            n = min(width, count-sent) if batch else 1
+            if due < sent+n:
+                delay = start + (sent+n-1) * BITS * 1000 // rate - now
                 if paced:
-                    delay = max(delay, (BITS * 1000-credit) * 10 // (11*rate))
+                    delay = max(delay, (n * BITS * 1000-credit) * 10 // (11*rate))
                 if delay > 90_000:
                     time.sleep((delay - 40_000) / NS)
                 elif delay > 7_000:
@@ -316,30 +349,41 @@ def transmit(state, sockets, tag, rate, seconds, count):
                     # Recompute the absolute schedule on each wake-up.
                     time.sleep(delay / (2 * NS))
                 continue
-            while sent < due and not state.stop:
-                stamp(payload, sent)
+            if adaptive and combine_groups(sent, due):
+                n = BURST_PACKETS
+            while sent+n <= due and not state.stop:
                 try:
                     lane = (sent >> 4) & mask
-                    accepted = send[lane](payload)
+                    if batch:
+                        segmented_send(sockets[lane], batch, sent, n)
+                    else:
+                        stamp(payload, sent)
+                        require(send[lane](payload) == SIZE, "short_send")
                 except BlockingIOError:
                     # The kernel has accepted no bytes. Re-check the guard
                     # and the hard deadline before offering this ID again.
                     waits += 1
                     select.select([], [sockets[lane]], [], 0.001)
                     break
-                require(accepted == SIZE, "short_send")
-                sent += 1
+                sent += n
+                calls += 1
+                if adaptive and n == BURST_PACKETS:
+                    merged += 1
                 if paced:
-                    credit -= BITS * 1000
+                    credit -= n * BITS * 1000
     finally:
         state.sent = sent
         state.finish = clock()
+        cpu_us = (time.process_time_ns()-cpu_start)//1000
         if paced:
             require(libc.prctl(29, old_slack, 0, 0, 0) == 0, "timer_slack_restore")
             print(f"pacing slack_ns={slack} old_ns={old_slack} limited={limited} max_gap_us={max_gap//1000}",
                   flush=True)
         print(f"socket_waits={waits} sndbuf={sockets[0].getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)}",
               flush=True)
+        if batch:
+            detail = f" merged={merged}" if adaptive else ""
+            print(f"source_gso group={group} datagrams={sent} calls={calls} cpu_us={cpu_us}{detail}", flush=True)
 
 
 def report_windows(state, duration_ns):
@@ -353,6 +397,7 @@ def report_windows(state, duration_ns):
 
 
 def run(sockets, baseline, tag, rate, seconds):
+    group = source_group(rate, seconds, len(sockets))
     count = rate * seconds * 1_000_000 // BITS
     require((rate, seconds) in PROFILES and count <= FLOWS * 65536, "unsupported_profile")
     state = State.from_buffer(mmap.mmap(-1, ctypes.sizeof(State)))
@@ -387,7 +432,7 @@ def run(sockets, baseline, tag, rate, seconds):
             require(not state.stop and clock() < limit, "startup")
             time.sleep(0.001)
         try:
-            transmit(state, sockets, tag, rate, seconds, count)
+            transmit(state, sockets, tag, rate, seconds, count, group)
         except (OSError, GuardError) as error:
             stop()
             print("guard=stop transmit", error, file=sys.stderr, flush=True)

@@ -11,6 +11,42 @@ relay = runpy.run_path(str(ndpi/"relay.py"))
 
 
 class LinuxQueues(unittest.TestCase):
+    def test_external_segmented_datagrams(self):
+        tag = b'123400ab'
+        sock = Mock()
+        buffers = [source["dns"](tag, False) for _ in range(8)]
+        for start, n in [(0, 4), (12, 4), (16, 4), (64, 4), (72, 8), (437672, 3), (2626048, 2)]:
+            sock.sendmsg.return_value = n * 1400
+            source["segmented_send"](sock, buffers, start, n)
+            parts, ctl = sock.sendmsg.call_args.args
+            self.assertEqual(len(parts), n)
+            self.assertEqual(ctl, [(17, 103, struct.pack("=H", 1400))])
+            for i, p in enumerate(parts):
+                expected = source["dns"](tag, False)
+                source["stamp"](expected, start+i)
+                self.assertEqual(p, expected)
+        for start, n in [(15, 2), (60, 5), (0, 0), (0, 4)]:
+            with self.assertRaises(source["GuardError"]):
+                sock.sendmsg.return_value = 1400
+                source["segmented_send"](sock, buffers, start, n)
+
+    def test_batch_keeps_gateway_limits(self):
+        with patch.dict(os.environ, GFW_LAB_PAIR="gateway-debian", GFW_SOURCE_PACED="1", GFW_SOURCE_GSO="8"):
+            sender = runpy.run_path(str(ndpi/"source.py"))
+            self.assertEqual(sender["source_group"](1000, 30, 4), 8)
+            for args in ((1000, 60, 4), (1000, 30, 1), (250, 5, 4)):
+                with self.assertRaises(sender["GuardError"]):
+                    sender["source_group"](*args)
+            for patch_ in ({"GFW_SOURCE_GSO": "16"}, {"GFW_SOURCE_PACED": "0"}):
+                with patch.dict(os.environ, **patch_), self.assertRaises(sender["GuardError"]):
+                    sender["source_group"](1000, 30, 4)
+
+    def test_combine_only_due_datagrams_with_same_socket(self):
+        for start in range(0, 256, 4):
+            for available in range(9):
+                self.assertEqual(source["combine_groups"](start, start+available),
+                                 available == 8 and start//16 == (start+7)//16)
+
     def test_socket_drops_by_inode(self):
         rows = [f"1: local peer 01 q t r uid timer {i} 2 ptr {drops}"
                 for i, drops in [(11, 0), (12, 3), (13, 1674)]]

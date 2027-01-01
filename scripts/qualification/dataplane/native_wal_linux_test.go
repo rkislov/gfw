@@ -4,8 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -87,9 +90,55 @@ func TestNativeWAL(t *testing.T) {
 			}
 			st.Audit = traffic.AuditStats{RingRows: n, VPPEgress: n - denied, VPPDenied: denied, WorkerDetails: map[int]traffic.WorkerStats{2: {LAN: lan, WAN: n - lan, Denied: denied}}}
 			t.Logf("direct drained elapsed_ms=%d confirmed=%d peak_ram_rows=%d", time.Since(start).Milliseconds(), acked, a["high_water"])
+			if _, err := os.Stat("/lab/require-wal-stall"); err == nil {
+				verifyStalledRows(t, ctx, d, st)
+			} else if !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
 			verifyDirectRows(t, ctx, d, st)
 			return
 		}
 		time.Sleep(time.Second)
 	}
+}
+
+// Each ring position i becomes serial i+1. Read the interval that arrived
+// while the private disk thread was asleep, without relying on WAL timestamps.
+func verifyStalledRows(t *testing.T, ctx context.Context, d traffic.Destination, st traffic.Status) {
+	line, err := os.ReadFile("/tmp/gfw-stall-stats")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`^GFW WAL test-stall tag=([a-f0-9]{8}) hold_us=([0-9]+) tail=([0-9]+) written=([0-9]+) head_before=([0-9]+) head_after=([0-9]+) ack_before=([0-9]+) ack_after=([0-9]+) wan=([0-9]+) lan=([0-9]+) bad=0 advanced=0 sync_error=0$`).FindStringSubmatch(strings.TrimSpace(string(line)))
+	if m == nil {
+		t.Fatalf("invalid WAL hold evidence %.512q", line)
+	}
+	n := func(i int) uint64 {
+		v, err := strconv.ParseUint(m[i], 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	before, after, wan, lan := n(5), n(6), n(9), n(10)
+	if n(2) < 500000 || n(3) < 131072 || n(4) == 0 || n(7) > n(8) || n(8) > n(3) ||
+		n(3) >= before || before >= after || after > st.Audit.RingRows || after-n(3) > 524288 ||
+		wan == 0 || lan == 0 || wan > after-before || lan != after-before-wan {
+		t.Fatalf("inconsistent WAL hold counters %.512q", line)
+	}
+	query := fmt.Sprintf(`WITH '%s-v-' AS prefix,
+ toUInt64OrZero(substring(event_id, length(prefix)+1)) AS serial,
+ splitByChar('|', flow_id)[13] AS identity_tag
+ SELECT count(), groupBitmap(serial), countIf(direction='wan'), countIf(direction='lan'),
+ countIf(action!='egress' OR length(identity_tag)!=16 OR NOT startsWith(identity_tag,'%s'))
+ FROM gfw_traffic_v1 WHERE kind='vpp' AND startsWith(event_id,prefix)
+ AND serial BETWEEN %d AND %d FORMAT TabSeparated`, st.Run, m[1], before+1, after)
+	body := directQuery(t, ctx, d, query)
+	defer body.Close()
+	got, err := io.ReadAll(io.LimitReader(body, 4096))
+	want := fmt.Sprintf("%d\t%d\t%d\t%d\t0", after-before, after-before, wan, lan)
+	if err != nil || strings.TrimSpace(string(got)) != want {
+		t.Fatalf("WAL hold ClickHouse readback got %q want %q: %v", got, want, err)
+	}
+	t.Logf("direct hold tag=%s first=%d last=%d unique=%d wan=%d lan=%d mismatches=0", m[1], before+1, after, after-before, wan, lan)
 }

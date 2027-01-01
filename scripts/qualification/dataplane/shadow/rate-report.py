@@ -120,6 +120,49 @@ def external_log(engine, sender, relay, status):
     return f"Trial {rate}\n{sender.rstrip()}\n{line}\n{kernel}\n{status.strip()}\n"
 
 
+def port_evidence(source, gateway, debian, exits):
+    """Validate independent Linux tap observations against the original trial."""
+    target = fields(single(r"^(target=.*)$", source))
+    tag = target["tag"]
+    n = number(target["planned"])
+    duration = number(target["seconds"])
+    if (not re.fullmatch(r"[a-f0-9]{8}", tag) or target.get("outer_flows") != "4"
+            or not isinstance(n, int) or not 1 <= n <= 64 * 65536
+            or n != number(target["target"]) * 1000000 * duration // BITS
+            or exits.splitlines() != ["eth1_exit 0 eth2_exit 0"]):
+        raise ValueError("нет согласованных результатов двух счётчиков LAN")
+    for dev, raw in (("eth1", gateway), ("eth2", debian)):
+        lines = raw.splitlines()
+        start = f"port_ready dev={dev} tag={tag} planned={n}"
+        ids = [f"port_ids direction={d} unique={n} missing=0 repeats=0 first_missing=- first_repeat=-1"
+               for d in ("query", "reply")]
+        if (len(lines) != (6 if dev == "eth1" else 5) or lines[:3] != [start, *ids]
+                or lines[-1] != "port_ok"):
+            raise ValueError(f"{dev} не подтверждён каждый ID в двух направлениях")
+        # A partial final block, even with no kernel drops, is not a pass.
+        end = re.fullmatch(
+            rf"port_end dev={dev} tag={tag} planned={n} frames=(\d+) joined=(\d+) invalid=0 "
+            r"captured=(\d+) filtered=(\d+) dropped=0 seconds=(\d+\.\d+)", lines[-2])
+        if not end:
+            raise ValueError(f"{dev} нет полного протокола захвата")
+        frames, joined, captured, filtered, seconds = map(number, end.groups())
+        if (not 0 < frames == captured == filtered or frames + joined != n*2
+                or seconds < duration):
+            raise ValueError(f"{dev} расходятся счётчики захвата")
+        if dev == "eth1":
+            timing = re.fullmatch(rf"port_rtt samples={n} reversed=0 p50_us=(\d+) "
+                                  r"p99_us=(\d+) max_us=(\d+)", lines[3])
+            if not timing:
+                raise ValueError("неполная выборка внешнего RTT")
+            p50, p99, peak = map(int, timing.groups())
+            if not 0 <= p50 <= p99 <= min(100000, peak):
+                raise ValueError("неверный внешний RTT")
+    def quantile(us):
+        return "≥100" if us == 100000 else f"{us/1000:.3f}"
+    print(f"LAN {tag} на eth1 и eth2 сверено по {n} запросов и ответов без потерь и повторов. "
+          f"RTT на eth1, мс, p50 {quantile(p50)}, p99 {quantile(p99)}, максимум {peak/1000:.3f}.")
+
+
 def source_evidence(source, stages):
     """Only the external sender can confirm receipt on the original VM."""
     if not source or not stages or "guard=stop" in source:
@@ -155,6 +198,17 @@ def source_evidence(source, stages):
                 or any(f[k] for k in ("missing", "dup", "invalid", "extra", "stopped"))
                 or not 0 <= f["live_replies"] <= planned or not 0 < f["send_ms"] <= f["total_ms"]):
             raise ValueError(f"{rate} внешняя доставка не подтверждена")
+        if "source_gso " in block:
+            mode, datagrams, calls, cpu, extra = single(
+                r"^source_gso group=([48]|auto) datagrams=(\d+) calls=(\d+) cpu_us=(\d+)(?: merged=(\d+))?$", block)
+            datagrams, calls, cpu = map(int, (datagrams, calls, cpu))
+            group, merged = (4, int(extra or "0")) if mode == "auto" else (int(mode), 0)
+            if ((mode == "auto") != bool(extra) or merged > planned//8
+                    or datagrams != planned or calls+merged != (planned+group-1)//group or f["outer_flows"] != 4
+                    or rate not in ("1000:5", "1000:30") or not 0 < cpu <= f["send_ms"]*1000+1000):
+                raise ValueError(f"{rate} неверный объём групповой отправки")
+            print(f"Генератор {rate} UDP GSO, {datagrams} дейтаграмм, {calls} успешных вызовов, "
+                  f"CPU процесса отправки {cpu/1e6:.3f} с.")
         for k, count, duration in (("tx_mbps", planned, "send_ms"),
                                    ("live_mbps", f["live_replies"], "send_ms"),
                                    ("rx_mbps", planned, "total_ms")):
@@ -747,6 +801,43 @@ def http_evidence(text, reference, total, queries, host=0):
     return frames
 
 
+def failed_ports(source, gateway, debian, exits):
+    """Keep capture loss distinct from loss observed on the network."""
+    try:
+        target = fields(single(r"^(target=.*)$", source))
+        tag, n = target["tag"], int(target["planned"])
+        if not re.fullmatch(r"[a-f0-9]{8}", tag) or not 1 <= n <= 64 * 65536:
+            return
+        counters = []
+        for dev, raw in (("eth1", gateway), ("eth2", debian)):
+            end = fields(single(r"^(port_end .*)$", raw))
+            if (end["tag"] != tag or end["dev"] != dev or int(end["planned"]) != n
+                    or not 0 < int(end["frames"]) == int(end["captured"]) == int(end["filtered"])
+                    or int(end["dropped"]) or int(end["invalid"])):
+                print(f"{dev} захват неполный. Локализация потерь по портам невозможна.")
+                return
+            pair = []
+            total = 0
+            for d in ("query", "reply"):
+                ids = fields(single(rf"^(port_ids direction={d} .*)$", raw))
+                unique, missing, repeats = (int(ids[k]) for k in ("unique", "missing", "repeats"))
+                if min(unique, missing, repeats) < 0 or unique + missing != n:
+                    return
+                pair.append(unique)
+                total += unique + repeats
+                if missing or repeats:
+                    print(f"{dev} {d} отсутствует {missing}, повторов {repeats}, "
+                          f"первые пропуски {ids['first_missing']}, первый повтор {ids['first_repeat']}.")
+            if total != int(end["frames"]) + int(end["joined"]):
+                return
+            counters.append(pair)
+        a, b = counters
+        print(f"LAN {tag} уникальных номеров по точкам наблюдения. "
+              f"Запросы eth1 → eth2 {a[0]} → {b[0]}, ответы eth2 → eth1 {b[1]} → {a[1]}.")
+    except (ValueError, KeyError):
+        return
+
+
 def failed_delivery(source):
     """Localise missing datagrams even when final admission was refused.
 
@@ -874,9 +965,45 @@ def acl_evidence(text, extra, native, tls, profiles):
         raise ValueError("не совпало число загруженных правил VPP")
 
 
+def stall_evidence(text, tags, total):
+    line = fields(single(r"^(GFW WAL test-stall .+)$", text))
+    # Earlier runners printed this same readback both explicitly and via
+    # their "mismatch" filter. Never merge inconsistent records.
+    receipts = re.findall(r"^ *\S+\.go:\d+: (direct hold .+)$", text, re.M)
+    if len(receipts) not in (1, 2) or len(set(receipts)) != 1:
+        raise ValueError("нет однозначного подтверждения диапазона WAL")
+    readback = fields(receipts[0])
+    tag = line.pop("tag")
+    if list(tags) != [tag] or readback.pop("tag") != tag:
+        raise ValueError("измерение задержки WAL относится к другому прогону")
+    f = {k: int(v) for k, v in line.items()}
+    start, end, tail = f["head_before"], f["head_after"], f["tail"]
+    count = end - start
+    wan, lan = f["wan"], f["lan"]
+    if (f["hold_us"] < 500000 or not 0 <= f["ack_before"] <= f["ack_after"] <= tail
+            or not 131072 <= tail < start < end <= total or not 0 < f["written"] <= tail
+            or min(wan, lan) <= 0 or count != wan + lan
+            or any(f[k] for k in ("bad", "advanced", "sync_error"))):
+        raise ValueError("нарушена граница записи WAL или остановлена обработка пакетов")
+    if {k: int(v) for k, v in readback.items()} != dict(
+            first=start+1, last=end, unique=count, wan=wan, lan=lan, mismatches=0):
+        raise ValueError("не совпали записи за время задержки WAL")
+    counters = re.findall(r"^GFW WAL async acked (\d+) pending 0 lost 0 uncertain 0 errors 0 "
+                          r"peak \d+ capacity (\d+) high-water (\d+)$", text, re.M)
+    if not counters:
+        raise ValueError("нет итоговых счётчиков кольца")
+    acked, capacity, high = map(int, counters[-1])
+    if acked != total or not end-tail <= high <= capacity == 524288:
+        raise ValueError("не согласуется заполнение кольца при задержке WAL")
+    print(f"Задержка WAL {f['hold_us']/1000:.3f} мс. "
+          f"За паузу в кольцо поступило {wan} WAN и {lan} LAN. "
+          f"Ранних подтверждений нет. ClickHouse подтвердил диапазон {start+1}–{end}.")
+
+
 def report(text, hour=False, measurements=False, require_windows=False, source=None, reference=None,
            profile=False, l7_compare=False, l7_hosts=False, l7_apps=None, l7_cache=False, l7_defaults=False, uri=False,
-           feed_local=None, feed_sha=None, acl_extra=0, wal_allocation=False, decisions=False):
+           feed_local=None, feed_sha=None, acl_extra=0, wal_allocation=False, decisions=False, ports=None,
+           wal_stall=False):
     errors = []
 
     def check(ok, detail):
@@ -889,6 +1016,14 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
             raise ValueError(f"нет однозначного подтверждения {pattern.split('(')[0]}")
         return found.pop()
 
+    if ports is not None:
+        if not source or len(ports) != 3:
+            raise ValueError("нет журналов источника или обоих портов")
+        try:
+            port_evidence(source, *ports)
+        except (ValueError, KeyError) as exc:
+            failed_ports(source, *ports)
+            errors.append(str(exc))
     try:
         if wal_allocation and "GFW WAL backend=VPP " not in text:
             raise ValueError("нет прямой записи VPP для проверки WAL")
@@ -1030,7 +1165,11 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
                 check(re.findall(r"^Placement external=1 (.*) collector=.+$", text, re.M) == [placement],
                       "не совпала привязка ядер ретранслятора")
                 print("Привязка потоков Linux", placement)
-            source_evidence(source, tags)
+            try:
+                source_evidence(source, tags)
+            except (ValueError, KeyError) as exc:
+                # Still require WAL, ClickHouse and rule checks for all received IDs.
+                errors.append(str(exc))
         elif source is not None:
             raise ValueError("протокол внешней ВМ не относится к этой серии")
         if reference is not None and (not native or "GFW HTTP evidence=" not in text):
@@ -1193,6 +1332,10 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
             print(f"Нагрузка и проверка ClickHouse заняли {t} с")
         wal = re.findall(r"^GFW WAL .*acked (\d+) pending 0 lost 0 uncertain 0 errors 0 ", text, re.M)
         check(wal and int(wal[-1]) == n, "нет чистого завершения WAL")
+        if wal_stall or "GFW WAL test-stall " in text or "direct hold tag=" in text:
+            if not (native and remote and decisions and ports is not None):
+                raise ValueError("для задержки WAL требуются внешние порты и сверка решений")
+            stall_evidence(text, tags, n)
         if profile:
             check(native, "для профиля требуется собственный движок")
             runtime_profile(text, totals["q"][0], totals["r"][0])
@@ -1237,10 +1380,13 @@ if __name__ == "__main__":
     parser.add_argument("--uri", action="store_true", help="требовать сверку решений HTTP URI вместе с Host и журналом")
     parser.add_argument("--l7-hosts", action="store_true", help="требовать сверку групп HTTP Host и TLS SNI с Linux и ClickHouse")
     parser.add_argument("--wal-allocation", action="store_true", help="требовать подтверждения резерва WAL и fsync каталога")
+    parser.add_argument("--wal-stall", action="store_true", help="проверить поступление в кольцо при задержке fdatasync и чтение того же диапазона")
     sources = parser.add_mutually_exclusive_group()
     sources.add_argument("--external-logs", type=Path, nargs=3, metavar=("SENDER", "RELAY", "EXIT"),
                          help="исходные протоколы одной ступени и коды завершения процессов")
     sources.add_argument("--source", type=Path, help="протокол внешней ВМ с метками тех же прогонов")
+    parser.add_argument("--external-ports", type=Path, nargs=3, metavar=("ETH1", "ETH2", "EXIT"),
+                        help="потребовать независимую сверку меток на обоих портах LAN")
     parser.add_argument("--feed-local", type=Path, help="журнал независимой сборки с GFW_LAB_FEED=local")
     parser.add_argument("--feed-zip", type=Path, help="проверенный архив Feed для сопоставления SHA-256")
     parser.add_argument("--reference", type=Path, help="протокол http-reference.py для того же захвата")
@@ -1250,10 +1396,14 @@ if __name__ == "__main__":
         source = args.source.read_text() if args.source else None
         if args.external_logs:
             source = external_log(engine, *(path.read_text() for path in args.external_logs))
+        if args.external_ports and not args.external_logs:
+            raise ValueError("для --external-ports нужны --external-logs того же прогона")
+        ports = [path.read_text() for path in args.external_ports] if args.external_ports else None
         sys.exit(report(engine, args.hour, args.telemetry, args.windows, source,
                         args.reference.read_text() if args.reference else None, args.profile, args.l7_compare,
                         args.l7_hosts, args.l7_apps, args.l7_cache, args.l7_defaults, args.uri,
                         args.feed_local.read_text() if args.feed_local else None,
-                        hashlib.sha256(args.feed_zip.read_bytes()).hexdigest() if args.feed_zip else None, args.acl_extra, args.wal_allocation, args.decisions))
+                        hashlib.sha256(args.feed_zip.read_bytes()).hexdigest() if args.feed_zip else None,
+                        args.acl_extra, args.wal_allocation, args.decisions, ports, args.wal_stall))
     except (OSError, ValueError, KeyError) as exc:
         sys.exit(str(exc))

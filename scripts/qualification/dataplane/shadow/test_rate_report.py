@@ -41,6 +41,103 @@ checked input={n} deny=9691 ips={n-9691} blocked=2 returned={n-9693}
 """ + identity
 
 
+class PortTests(unittest.TestCase):
+    def setUp(self):
+        source = "target=100 seconds=5 tag=45fee4be planned=43767 outer_flows=4"
+        def tap(dev):
+            ids = "".join(f"port_ids direction={d} unique=43767 missing=0 repeats=0 "
+                          "first_missing=- first_repeat=-1\n" for d in ("query", "reply"))
+            rtt = ("port_rtt samples=43767 reversed=0 p50_us=204 p99_us=2139 max_us=7117\n"
+                   if dev == "eth1" else "")
+            return (f"port_ready dev={dev} tag=45fee4be planned=43767\n{ids}{rtt}"
+                    f"port_end dev={dev} tag=45fee4be planned=43767 frames=87534 joined=0 "
+                    "invalid=0 captured=87534 filtered=87534 dropped=0 seconds=20.022\nport_ok\n")
+        self.trial = [source, tap("eth1"), tap("eth2"), "eth1_exit 0 eth2_exit 0\n"]
+
+    def test_both_ports(self):
+        with redirect_stdout(io.StringIO()) as out:
+            module["port_evidence"](*self.trial)
+        self.assertIn("p99 2.139", out.getvalue())
+
+    def test_isolate_failed_observation(self):
+        trial = self.trial.copy()
+        trial[2] = trial[2].replace("dropped=0", "dropped=1")
+        with redirect_stdout(io.StringIO()) as out:
+            module["failed_ports"](*trial)
+        self.assertIn("захват неполный", out.getvalue())
+        self.assertNotIn("eth1 → eth2", out.getvalue())
+        trial[2] = self.trial[2].replace("87534", "87533").replace(
+            "unique=43767 missing=0", "unique=43766 missing=1", 1).replace("first_missing=-", "first_missing=45", 1)
+        with redirect_stdout(io.StringIO()) as out:
+            module["failed_ports"](*trial)
+        self.assertIn("43767 → 43766", out.getvalue())
+        self.assertIn("пропуски 45", out.getvalue())
+
+    def test_incomplete(self):
+        for i, orig, replacement in (
+                (0, "target=100", "target=99"), (0, "45fee4be", "45fee4bf"),
+                (1, "unique=43767", "unique=43766"), (1, "missing=0", "missing=1"),
+                (1, "samples=43767", "samples=43766"), (1, "p50_us=204", "p50_us=8000"),
+                (1, "reversed=0", "reversed=1"), (1, "eth1", "eth2"),
+                (2, "reply", "query"), (2, "repeats=0", "repeats=1"),
+                (2, "invalid=0", "invalid=1"), (2, "dropped=0", "dropped=1"),
+                (2, "filtered=87534", "filtered=87535"), (2, "captured=87534", "captured=87533"),
+                (2, "joined=0", "joined=1"), (2, "port_ok", ""), (2, "45fee4be", "45fee4bf"),
+                (3, "eth1_exit 0", "eth1_exit 1"), (3, "eth2_exit 0", "eth2_exit 1")):
+            args = list(self.trial)
+            args[i] = args[i].replace(orig, replacement, 1)
+            with self.subTest(field=orig), self.assertRaises(ValueError):
+                module["port_evidence"](*args)
+
+    def test_external_gso_ledger(self):
+        trial = dict(mbps=1000, seconds=5, planned=437675, relay_tx=437675, outer_flows=4)
+        sender = """Trial 1000:5
+guard=ok queue=0
+source_gso group=4 datagrams=437675 calls=109419 cpu_us=4096894
+rx_window=1 from_ms=0 window_ms=5000 unique=437675 window_mbps=1000.000
+target=1000 seconds=5 tag=00000abc planned=437675 sent=437675 received=437675 outer_flows=4 missing=0 dup=0 invalid=0 extra=0 stopped=0 live_replies=437675 send_ms=5000 total_ms=5000 tx_mbps=1000.000 live_mbps=1000.000 rx_mbps=1000.000
+guard=ok queue=0
+sender_exit 0 relay_exit 0
+"""
+        with redirect_stdout(io.StringIO()):
+            source_evidence(sender, {"00000abc": trial})
+            adaptive = sender.replace("group=4", "group=auto").replace(
+                "109419 cpu_us=4096894", "108419 cpu_us=4096894 merged=1000")
+            source_evidence(adaptive, {"00000abc": trial})
+            for new in ("", " merged=999", " merged=1001"):
+                with self.assertRaises(ValueError):
+                    source_evidence(adaptive.replace(" merged=1000", new), {"00000abc": trial})
+            for old, new in (("109419", "109418"), ("group=4", "group=8"),
+                             ("4096894", "7000000"), ("datagrams=437675", "datagrams=437674")):
+                with self.assertRaises(ValueError):
+                    source_evidence(sender.replace(old, new), {"00000abc": trial})
+
+
+class StallTests(unittest.TestCase):
+    log = """GFW WAL test-stall tag=d2d3e197 hold_us=500079 tail=139070 written=29 head_before=179345 head_after=267788 ack_before=139070 ack_after=139070 wan=43933 lan=44510 bad=0 advanced=0 sync_error=0
+    native_wal_linux_test.go:143: direct hold tag=d2d3e197 first=179346 last=267788 unique=88443 wan=43933 lan=44510 mismatches=0
+GFW WAL async acked 886357 pending 0 lost 0 uncertain 0 errors 0 peak 0 capacity 524288 high-water 129056
+"""
+
+    def test_stalled_readback(self):
+        with redirect_stdout(io.StringIO()) as out:
+            module["stall_evidence"](self.log, {"d2d3e197": {}}, 886357)
+        self.assertIn("179346–267788", out.getvalue())
+
+    def test_reject_early_ack_or_incomplete_delivery(self):
+        for orig, replacement in (
+                ("ack_after=139070", "ack_after=139071"), ("tail=139070", "tail=130000"),
+                ("advanced=0", "advanced=1"), ("sync_error=0", "sync_error=1"),
+                ("500079", "499999"), ("high-water 129056", "high-water 128717"),
+                ("bad=0", "bad=1"), ("wan=43933", "wan=43934"),
+                ("head_after=267788", "head_after=267789"), ("pending 0", "pending 1"),
+                ("first=179346", "first=179345"), ("unique=88443", "unique=88442"),
+                ("mismatches=0", "mismatches=1"), ("tag=d2d3e197", "tag=d2d3e196"),
+                ("acked 886357", "acked 886356"), ("direct hold", "partial hold")):
+            with self.subTest(field=orig), self.assertRaises((ValueError, KeyError)):
+                module["stall_evidence"](self.log.replace(orig, replacement, 1), {"d2d3e197": {}}, 886357)
+
+
 class DecisionTests(unittest.TestCase):
     def test_exact_barrier(self):
         verify = module["decision_evidence"]

@@ -634,6 +634,10 @@ for ((i=1;i<=polls;i++)); do
  sleep .1
 done
 cat stats
+if [[ -f /lab/require-wal-stall ]];then
+ ctl show gfw test-stall | tee /tmp/gfw-stall-stats
+ grep -q '^GFW WAL test-stall ' /tmp/gfw-stall-stats || result=1
+fi
 if [[ $audit_test == TestNativeWAL ]];then ctl show gfw wal timing;fi
 if [[ $native == 1 ]];then ctl show gfw wal buffers;fi
 grep -q 'pending 0 lost 0 uncertain 0 errors 0 ' stats || result=1
@@ -653,6 +657,9 @@ if [[ $pair == 1 ]];then ctl show gfw pair | tee pair-stats;fi
 touch /tmp/direct-stop
 wait "$agent" || result=1
 agent=
+if [[ -f /lab/require-wal-stall ]];then
+ [[ $(grep -c 'direct hold tag=' /tmp/audit) == 1 ]] || result=1
+fi
 sed -nE 's/.*direct (rows=.*) workers=.*/Collector \1/p;s/.*direct (drained .*)/Collector \1/p' /tmp/audit
 if [[ -n ${started:-} ]];then
  awk -v t="$started" '{printf "ClickHouse load_and_verify_s=%.2f\n",$1-t}' /proc/uptime
