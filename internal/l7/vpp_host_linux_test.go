@@ -1,17 +1,76 @@
 package l7
 
 import (
+	"bufio"
+	"bytes"
 	"container/list"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/rkislov/gfw/internal/traffic"
 )
+
+// A LAN capture can see the next outgoing segment before the preceding
+// inbound ACK. Replay the two FIFO streams in gateway order. Require every
+// trace, including exact repetitions, and reject any same-side reordering.
+type profilePacket struct {
+	key string
+	ip  []byte
+	now time.Time
+}
+
+func gatewayOrder(p []profilePacket, keys []string) (int, error) {
+	if len(p) == 0 || len(p) != len(keys) {
+		return 0, fmt.Errorf("pcap=%d journal=%d", len(p), len(keys))
+	}
+	var streams [2][]profilePacket
+	for _, f := range p {
+		side := 0
+		if strings.HasPrefix(f.key, "8444|") {
+			side = 1
+		}
+		streams[side] = append(streams[side], f)
+	}
+	moved := 0
+	for i, key := range keys {
+		side := 0
+		if strings.HasPrefix(key, "8444|") {
+			side = 1
+		}
+		q := streams[side]
+		if len(q) == 0 || q[0].key != key {
+			return 0, fmt.Errorf("unexpected packet %d key=%s", i, key)
+		}
+		if p[i].key != key {
+			moved++
+		}
+		// Keep the capture clock monotonic while interleaving directions.
+		p[i].key, p[i].ip = key, q[0].ip
+		streams[side] = q[1:]
+	}
+	return moved, nil
+}
+
+func TestGatewayOrder(t *testing.T) {
+	f := func(k string, n byte) profilePacket { return profilePacket{k, []byte{n}, time.Unix(int64(n), 0)} }
+	a, b, c := "8115|8444|a", "8115|8444|b", "8444|8115|c"
+	frames := []profilePacket{f(a, 1), f(b, 2), f(c, 3), f(c, 4)}
+	for _, keys := range [][]string{{a, c, b}, {b, a, c, c}, {a, c, c, c}, {a, c, b, "extra"}} {
+		if _, err := gatewayOrder(append([]profilePacket(nil), frames...), keys); err == nil {
+			t.Fatalf("accepted %v", keys)
+		}
+	}
+	n, err := gatewayOrder(frames, []string{a, c, b, c})
+	if err != nil || n != 2 || frames[1].ip[0] != 3 || frames[1].now.Unix() != 2 || frames[2].ip[0] != 2 || frames[3].ip[0] != 4 {
+		t.Fatalf("bad interleave %v %v %d", frames, err, n)
+	}
+}
 
 // TestVPPHostReference is run only in the isolated lab by vpp-memif.sh.
 // Drive the real Linux shard and nDPI worker on the LAN capture. Preserve
@@ -36,8 +95,17 @@ func TestVPPHostReference(t *testing.T) {
 	if mixed {
 		revision, flows, expected = 216, 40, 31
 	}
-	d := prepare(Binding{ID: "profiles", Revision: int64(revision), Policy: &policy})
+	cacheMode := os.Getenv("GFW_LAB_L7_CACHE") == "1"
+	if cacheMode {
+		revision = 217
+	}
 	s := shard{Engine: &Engine{}, cache: map[flowKey]*list.Element{}}
+	current := uint64(revision)
+	binding := Binding{ID: "profiles", Revision: int64(revision), Policy: &policy}
+	s.Sync(map[uint64]Binding{current: binding})
+	labels := map[int]uint64{}
+	// One metadata item per captured frame in the same order as Frames.
+	var cache [][4]int
 	defer func() {
 		if s.worker != nil {
 			s.worker.close()
@@ -54,8 +122,9 @@ func TestVPPHostReference(t *testing.T) {
 	var frames []string
 	last := map[int]string{}
 	matched := map[int]bool{}
+	var packets []profilePacket
 	for p := b[24:]; len(p) > 0; {
-		if len(p) < 16 || len(frames) >= 2048 {
+		if len(p) < 16 || len(packets) >= 2048 {
 			t.Fatal("invalid packet count or header")
 		}
 		size := int(le.Uint32(p[8:]))
@@ -68,6 +137,29 @@ func TestVPPHostReference(t *testing.T) {
 			t.Fatal("not a TCP frame")
 		}
 		p = p[16+size:]
+		key := fmt.Sprintf("%d|%d|%s", be.Uint16(ip[20:]), be.Uint16(ip[22:]), traffic.HeaderTrace(ip))
+		packets = append(packets, profilePacket{key, ip, now})
+	}
+	if cacheMode {
+		input := bufio.NewScanner(os.Stdin)
+		var keys []string
+		for input.Scan() {
+			if len(keys) >= 2048 {
+				t.Fatal("too many journal keys")
+			}
+			keys = append(keys, input.Text())
+		}
+		if err := input.Err(); err != nil {
+			t.Fatal(err)
+		}
+		moved, err := gatewayOrder(packets, keys)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("Linux replay order=wal frames=%d moved=%d", len(keys), moved)
+	}
+	for _, p := range packets {
+		now, ip := p.now, p.ip
 		tcp := ip[20:]
 		hdr := int(tcp[12]>>4) * 4
 		src, dst := int(be.Uint16(tcp)), int(be.Uint16(tcp[2:]))
@@ -85,10 +177,49 @@ func TestVPPHostReference(t *testing.T) {
 		if trace == "" {
 			t.Fatal("missing packet trace")
 		}
-		if !reply && len(tcp) > hdr {
+		payload := tcp[hdr:]
+		continuation := cacheMode && !reply && (bytes.HasPrefix(payload, []byte("HEAD /again ")) || bytes.Equal(payload, []byte{23, 3, 3, 0, 3, 0x44, 0x55, 0x66}))
+		if !reply && len(payload) > 0 && !continuation {
 			last[client] = trace
 		}
-		f := frame{label: uint64(revision), packet: ip, reply: reply, event: traffic.Event{Protocol: 6, FlowID: strconv.Itoa(client)}}
+		syn := tcp[13]&0x12 == 2
+		if syn {
+			labels[client] = current
+		}
+		if labels[client] == 0 {
+			t.Fatal("flow without initial SYN")
+		}
+		if client == 8142 && continuation && current == 217 {
+			next, err := os.ReadFile("/run/gfw-fast/policy-linux-profiles-next")
+			var replacement Policy
+			if err != nil || json.Unmarshal(next, &replacement) != nil || replacement.Validate() != nil {
+				t.Fatal("invalid next policy")
+			}
+			staged := Binding{ID: "profiles", Revision: 218, Policy: &replacement}
+			// Mirror staging and retirement in agent.syncL7. A packet with
+			// the retired label can no longer hit the old Linux entry.
+			s.Sync(map[uint64]Binding{217: binding, 218: staged})
+			current = 218
+			s.Sync(map[uint64]Binding{current: staged})
+		}
+		f := frame{label: labels[client], packet: ip, reply: reply, event: traffic.Event{Protocol: 6, FlowID: strconv.Itoa(client)}}
+		data, start := 0, 0
+		if len(payload) > 0 {
+			data = 1
+		}
+		if syn {
+			start = 1
+		}
+		d := (*s.table.Load())[f.label]
+		if d == nil {
+			if !cacheMode || client != 8142 || current != 218 || !matched[client] {
+				t.Fatal("unexpected retired label")
+			}
+			cache = append(cache, [4]int{int(current), 4, data, start})
+			frames = append(frames, fmt.Sprintf("%d|%d|%s|-", src, dst, trace))
+			continue
+		}
+		wasMatched := matched[client]
 		var class Class
 		pass := s.handleObserved(f, d, now, &class)
 		v := s.cache[flowKey{f.label, f.event.FlowID}].Value.(*entry)
@@ -99,7 +230,7 @@ func TestVPPHostReference(t *testing.T) {
 		// if nDPI recognizes a generic protocol or its sample budget expires.
 		proposal := "-"
 		if v.done && v.result.name != "" && !matched[client] {
-			for i, g := range policy.Groups {
+			for i, g := range d.Policy.Groups {
 				if v.result.name == g.Name {
 					proposal = fmt.Sprintf("%d|%d|%s|%s", i+1, map[string]int{"allow": 1, "log": 2, "drop": 3}[v.result.action], class.App, g.Name)
 					if mixed {
@@ -123,15 +254,34 @@ func TestVPPHostReference(t *testing.T) {
 			}
 			matched[client] = true
 		}
+		if cacheMode {
+			phase := 0
+			switch {
+			case wasMatched:
+				if !v.done || v.result.name == "" || class.App != "" {
+					t.Fatal("Linux cache was not reused")
+				}
+				phase = 2
+			case matched[client]:
+				phase = 1
+			case v.probe.finished:
+				phase = 3 // only absence of a group is compared
+			}
+			cache = append(cache, [4]int{int(current), phase, data, start})
+		}
 		frames = append(frames, fmt.Sprintf("%d|%d|%s|%s", src, dst, trace, proposal))
 	}
 	if len(last) != flows || len(matched) != expected || s.buffered != 0 {
 		t.Fatalf("host coverage streams=%d matches=%d buffered=%d", len(last), len(matched), s.buffered)
 	}
+	if cacheMode && (current != 218 || len(cache) != len(frames)) {
+		t.Fatal("missing policy switch or replay frames")
+	}
 	out, err := json.Marshal(struct {
 		Frames []string
 		Last   map[int]string
-	}{frames, last})
+		Cache  [][4]int
+	}{frames, last, cache})
 	if err != nil {
 		t.Fatal(err)
 	}

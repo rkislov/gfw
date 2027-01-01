@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <stdio.h>
-#include "gfw_l7_host_shadow.h"
+#include "gfw_native_tls.h"
+#include "gfw_l7_flow.h"
 
 static gfw_l7h_index index_data;
 static uint8_t input[4096];
@@ -11,10 +12,88 @@ static int load(size_t n)
   return gfw_l7h_build(&index_data,input,n);
 }
 
+static gfw_shadow_tcp_table connections;
+static gfw_l7_flow flows[GFW_TCP_BUCKETS*GFW_TCP_WAYS];
+static unsigned serial,clock_ms;
+static gfw_l7_flow_result step(unsigned side,unsigned flags,unsigned seq,unsigned ack,
+                              const char *data,unsigned bound,unsigned expect)
+{
+  uint8_t ip[128]={0x45};
+  unsigned n=strlen(data);
+  assert(n<=sizeof ip-40);
+  ip[3]=40+n;ip[9]=6;
+  ip[15]=side?2:1;ip[19]=side?1:2;
+  ip[21]=side?80:33;ip[23]=side?33:80;
+  ip[27]=seq;ip[31]=ack;
+  ip[32]=0x50;ip[33]=flags;
+  memcpy(ip+40,data,n);
+  uint64_t hits=0;
+  gfw_tcp_observation o;
+  assert(gfw_shadow_tcp_observe(&connections,NULL,ip,n+40,side,++clock_ms,0,NULL,NULL,&hits,&o)==1);
+  gfw_l7_flow_result result={0};
+  gfw_l7h_result match={0};
+  if (o.size) match=gfw_l7h_decide(&index_data,o.data,o.size,1,0);
+  assert(gfw_l7_flow_observe(flows+o.slot,&index_data,bound,side,o.created,o.closed,
+         ++serial,o.size,match,&result)==(expect!=99));
+  if (expect!=99) assert(result.phase==expect);
+  return result;
+}
+
+static void handshake(unsigned start)
+{
+  step(0,2,start,0,"",1,GFW_L7_WAIT);
+  step(1,18,30,start+1,"",0,GFW_L7_WAIT);
+  step(0,16,start+1,31,"",1,GFW_L7_WAIT);
+}
+
+static void flow_cases(void)
+{
+  static gfw_l7h_index next;
+  next=index_data;
+  assert(!gfw_l7_flow_successor(&index_data,&next));
+  next.revision++;
+  assert(gfw_l7_flow_successor(&index_data,&next));
+  next.rule[0]^=1;
+  assert(!gfw_l7_flow_successor(&index_data,&next));
+
+  handshake(1);
+  gfw_l7_flow_result first=step(0,24,2,31,"youtube.com",1,GFW_L7_FIRST);
+  assert(first.action==3 && first.ordinal==2 && first.birth==1 && first.origin==4);
+  // Same data retransmitted, then new bytes in the original and reply directions.
+  assert(step(0,24,2,31,"youtube.com",1,GFW_L7_HIT).origin==4);
+  assert(step(1,24,31,13,"reply",0,GFW_L7_HIT).action==3);
+  assert(step(0,24,13,36,"docs.google.com",1,GFW_L7_HIT).ordinal==2);
+  assert(step(0,20,28,36,"",1,GFW_L7_HIT).action==3); // RST consumes the final cached decision
+  handshake(41);
+  first=step(0,24,42,31,"docs.google.com",1,GFW_L7_FIRST);
+  assert(first.action==1 && first.birth==9 && first.origin==12);
+  index_data.revision++;
+  first=step(1,16,31,57,"",0,GFW_L7_STALE);
+  assert(!first.action && !first.origin && !first.ordinal && first.revision==217);
+  step(0,20,57,31,"",1,GFW_L7_STALE);
+  handshake(61);
+  first=step(0,24,62,31,"youtube.com",1,GFW_L7_FIRST);
+  assert(first.revision==217 && first.action==3);
+  clock_ms+=GFW_TCP_IDLE_MS;
+  handshake(81);
+  assert(step(0,24,82,31,"docs.google.com",1,GFW_L7_FIRST).action==1);
+  assert(!step(0,16,97,31,"",0,GFW_L7_STALE).action);
+  step(0,20,97,31,"",1,GFW_L7_STALE);
+  handshake(101);
+  for(unsigned j=0;j<8;j++) step(0,16,102,31,"",1,GFW_L7_WAIT);
+  step(0,16,102,31,"",1,GFW_L7_BUDGET);
+  assert(!step(0,24,102,31,"youtube.com",1,GFW_L7_BUDGET).action);
+  clock_ms+=GFW_TCP_IDLE_MS;
+  step(0,2,1,0,"",0,99);
+  step(1,18,30,2,"",0,99);
+  index_data.revision--;
+}
+
 static int mixed(size_t n)
 {
   assert(index_data.mixed && index_data.count==6 && index_data.services.tokens==6);
   assert(index_data.services.unmapped==1);
+  flow_cases();
   static const struct { const char *name;unsigned http,split,ordinal,reason;const char *app; } cases[]={
     {"api.github.com",1,0,1,GFW_SUFFIX,NULL},
     {"API.GITHUB.COM.",0,0,1,GFW_SUFFIX,NULL},

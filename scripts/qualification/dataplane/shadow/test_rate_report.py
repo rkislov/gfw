@@ -68,6 +68,37 @@ test=profiles status=ok sessions=40 source=ok frames=392 capture_loss=0
                 with self.assertRaises(ValueError):
                     check(controls.replace(old, new, 1))
             self.assertEqual(report(fixture(), l7_apps="services"), 1)
+            with self.assertRaises(ValueError):
+                check(controls, "categories", True)
+
+    def test_bidirectional_cache_shadow(self):
+        controls = f"""GFW L7 host shadow {'e'*64}
+GFW L7 service selectors=21 unmapped=3
+GFW L7 priority=services
+GFW L7 cache old=217 rejected=1 new=218 sha256={'f'*64}
+test=profiles status=ok sessions=40 source=ok frames=512 capture_loss=0
+    Linux replay order=wal frames=512 moved=2
+    Linux nDPI host reference frames=512 flows=40 matched=31
+    cache receipts frames=512 syn=40 closed=40 first=31 wait=192 no_group=72 expired=4 hits_out=121 hits_in=92 payload_out=30 payload_in=31 differences=0
+    host shadow receipts revision=217 frames=512 flows=40 http=15 tls=16 negative=8 deferred=1 differences=0 order=services
+"""
+        check = module["host_profile_evidence"]
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(check(controls), 512)
+            self.assertEqual(check(controls, "services", True), 512)
+            self.assertEqual(report(fixture(), l7_cache=True), 1)
+            for line in controls.splitlines(keepends=True):
+                for replacement in ("", line + line):
+                    with self.assertRaises(ValueError):
+                        check(controls.replace(line, replacement))
+            for old, new in (("f"*64, "e"*64), ("rejected=1", "rejected=0"), ("new=218", "new=217"),
+                             ("wal frames=512", "wal frames=511"), ("moved=2", "moved=513"),
+                             ("receipts frames=512", "receipts frames=513"), ("closed=40", "closed=39"),
+                             ("expired=4", "expired=0"), ("wait=192", "wait=191"), ("hits_in=92", "hits_in=91"),
+                             ("payload_in=31", "payload_in=30"), ("payload_out=30", "payload_out=29"),
+                             ("differences=0", "differences=1"), ("revision=217", "revision=216")):
+                with self.assertRaises(ValueError, msg=old):
+                    check(controls.replace(old, new, 1))
 
     def test_ring_and_confirmation_are_distinct(self):
         def sample(acked, pending, high):

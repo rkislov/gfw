@@ -193,6 +193,30 @@ def tls():
     return "sessions=6 source=ok"
 
 
+def rotate_profiles():
+    # The disconnected container has its own VPP socket and tmpfs. First
+    # try the old policy. An invalid replacement must leave the session live.
+    import hashlib
+    import subprocess
+    from pathlib import Path
+    root = Path("/run/gfw-fast")
+    def command():
+        return subprocess.check_output(
+            ["vppctl", "-s", str(root / "cli.sock"), "gfw", "l7-rotate"],
+            text=True, timeout=5).strip()
+
+    target = root / "policy-profiles-next"
+    image = target.read_bytes()
+    target.write_bytes((root / "policy-profiles").read_bytes())
+    try:
+        check("invalid replacement, active image unchanged" in command(), "stale_policy_accepted")
+    finally:
+        target.write_bytes(image)
+    digest = hashlib.sha256(image).hexdigest()
+    check(command() == f"GFW L7 rotated from=217 to=218 sha256={digest}", "policy_rotation")
+    print(f"GFW L7 cache old=217 rejected=1 new=218 sha256={digest}", flush=True)
+
+
 def host_profiles():
     # Traffic stays between the two private namespaces. No DNS resolution.
     for mode in ("http", "tls"):
@@ -237,6 +261,21 @@ def host_profiles():
                         for part in parts:
                             client.sendall(part)
                             check(read_exact(peer, len(part)) == part, "profiles_segment")
+                        if os.getenv("GFW_LAB_L7_CACHE") == "1":
+                            # Exercise both payload directions after classification,
+                            # including an unrelated Host on the same connection.
+                            response = (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok" if mode == "http"
+                                        else bytes.fromhex("17 03 03 00 03 11 22 33"))
+                            again = (b"HEAD /again HTTP/1.1\r\nHost: example.test\r\n\r\n" if mode == "http"
+                                     else bytes.fromhex("17 03 03 00 03 44 55 66"))
+                            client.setsockopt(socket.IPPROTO_TCP, socket.TCP_QUICKACK, 1)
+                            peer.sendall(response)
+                            check(read_exact(client, len(response)) == response, "profile_response")
+                            if port == 8142:
+                                time.sleep(.2)
+                                rotate_profiles()
+                            client.sendall(again)
+                            check(read_exact(peer, len(again)) == again, "profile_continuation")
                         client.shutdown(socket.SHUT_WR)
                         check(peer.recv(1) == b"", "profiles_client_fin")
                         peer.shutdown(socket.SHUT_WR)

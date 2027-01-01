@@ -113,6 +113,9 @@ gfw_tls_feed(gfw_tls_stream *s,const uint8_t *p,unsigned n,uint8_t name[254],uns
 
 typedef struct {
   unsigned outcome,http,len,split;
+  // Zero means the TCP observer could not certify this packet. Preserve
+  // lifecycle metadata for both directions even without new payload.
+  unsigned slot_plus_one,created,closed;
   uint8_t name[254];
 } gfw_host_observation;
 
@@ -141,13 +144,18 @@ gfw_host_scan_observed(gfw_tls_table *t,const gfw_dns_index *tls,const gfw_dns_i
               const uint8_t *ip,size_t n,unsigned side,uint64_t now,gfw_dns_hits *hits,
               unsigned *is_http,gfw_host_observation *observed)
 {
-  if (observed) observed->outcome=GT_MORE;
+  if (observed) { observed->outcome=GT_MORE; observed->slot_plus_one=0; }
   *is_http=0;
   hits->count=0;
   memset(hits->used,0,sizeof hits->used);
   gfw_tcp_observation obs;
   uint64_t ignored;
   if (!gfw_shadow_tcp_observe(&t->tcp,NULL,ip,n,side,now,0,NULL,NULL,&ignored,&obs)) return 0;
+  if (observed) {
+    observed->slot_plus_one=obs.slot+1;
+    observed->created=obs.created;
+    observed->closed=obs.closed;
+  }
   gfw_tls_stream *s=t->stream+obs.slot;
   if (obs.created || obs.closed) {
     if (!s->result && (s->used || s->have || s->remaining)) {

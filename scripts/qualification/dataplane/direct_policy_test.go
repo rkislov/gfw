@@ -209,6 +209,10 @@ func TestDirectPolicy(t *testing.T) {
 			}
 			policy.Groups = append(policy.Groups, l7.Group{Name: "late-google", Apps: []string{"Late"}, HostSuffixes: []string{"www.google.com"}, Action: "drop"})
 		}
+		cache := os.Getenv("GFW_LAB_L7_CACHE") == "1"
+		if cache {
+			revision = 217
+		}
 		images["profiles"], err = compile(dataplane.VPPBinding{Side: "wan", Rule: "profiles", Policy: policy}, revision)
 		if err != nil {
 			t.Fatal(err)
@@ -216,6 +220,25 @@ func TestDirectPolicy(t *testing.T) {
 		images["linux-profiles"], err = json.Marshal(policy)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if cache {
+			for i := range policy.Groups {
+				if g := &policy.Groups[i]; g.Name == "youtube" || g.Name == "media" {
+					if g.Action == "allow" {
+						g.Action = "drop"
+					} else {
+						g.Action = "allow"
+					}
+				}
+			}
+			images["profiles-next"], err = compile(dataplane.VPPBinding{Side: "wan", Rule: "profiles", Policy: policy}, revision+1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			images["linux-profiles-next"], err = json.Marshal(policy)
+			if err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	if lcp {
