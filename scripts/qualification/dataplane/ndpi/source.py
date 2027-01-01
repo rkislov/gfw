@@ -163,7 +163,58 @@ class State(ctypes.Structure):
     _fields_ = [(k, ctypes.c_uint64) for k in (
         "stop", "armed", "checked", "start", "finish", "sent", "received", "last",
         "live", "duplicates", "invalid", "unexpected", "done")] + [
-        ("windows", ctypes.c_uint64 * WINDOWS)]
+        ("windows", ctypes.c_uint64 * WINDOWS)] + [(k, ctypes.c_uint64) for k in (
+            "tx_calls", "rx_calls", "waits", "limited", "max_gap", "credit", "tick",
+            "quiet", "highest", "rx_cpu")]
+
+
+def native_mode(lanes, profile=None):
+    value = os.getenv("GFW_SOURCE_NATIVE", "0")
+    if value == "0":
+        return False
+    require(value == "1" and PAIR == "gateway-debian" and lanes == 4
+            and os.getenv("GFW_SOURCE_PACED") == "1" and os.getenv("GFW_SOURCE_GSO", "0") == "0"
+            and profile in (None, (100, 5), (500, 2), (1000, 5), (1000, 30)), "native_profile")
+    return True
+
+
+class Native:
+    """Keep control, signal handling, preflight and independent counters in Python."""
+    def __init__(self, sockets, profile):
+        self.lib = ctypes.CDLL(str(Path(__file__).with_name("source-native.so")), use_errno=True)
+        uint = ctypes.c_uint
+        fds = ctypes.POINTER(ctypes.c_int)
+        common = [ctypes.POINTER(State), fds, ctypes.c_void_p]
+        self.lib.gfw_check.argtypes = [ctypes.c_size_t, fds, uint, uint]
+        self.lib.gfw_tx.argtypes = common + [uint, uint]
+        self.lib.gfw_rx.argtypes = common + [ctypes.c_void_p, uint]
+        self.fds = (ctypes.c_int * 4)(*(sock.fileno() for sock in sockets))
+        require(self.lib.gfw_check(ctypes.sizeof(State), self.fds if profile else None,
+                                   *(profile or (0, 0))) == 0, "native_endpoints_or_abi")
+
+    def receive(self, state, tag, count, parent):
+        os.sched_setaffinity(0, {2})
+        expected = (ctypes.c_ubyte * SIZE).from_buffer(dns(tag, True))
+        seen = (ctypes.c_ubyte * count)()
+        start = time.process_time_ns()
+        state.armed = 1
+        while os.getppid() == parent:
+            more = self.lib.gfw_rx(ctypes.byref(state), self.fds, expected, seen, count)
+            require(more >= 0, "native_receive")
+            if not more:
+                break
+        if state.highest > state.sent:
+            state.unexpected = sum(memoryview(seen).cast("B")[state.sent:])
+        state.rx_cpu = (time.process_time_ns() - start) // 1000
+        state.done = clock()
+
+    def transmit(self, state, payload, rate, seconds):
+        packet = (ctypes.c_ubyte * SIZE).from_buffer(payload)
+        while True:
+            more = self.lib.gfw_tx(ctypes.byref(state), self.fds, packet, rate, seconds)
+            require(more >= 0, "native_send")
+            if not more:
+                return
 
 
 def watch(state, baseline, parent):
@@ -295,7 +346,7 @@ def combine_groups(sent, due):
     return due-sent >= BURST_PACKETS and sent % 16 <= 16-BURST_PACKETS
 
 
-def transmit(state, sockets, tag, rate, seconds, count, group):
+def transmit(state, sockets, tag, rate, seconds, count, group, native=None):
     payload = dns(tag, False)
     send = [s.send for s in sockets]
     mask = len(send)-1
@@ -313,7 +364,9 @@ def transmit(state, sockets, tag, rate, seconds, count, group):
                 "timer_slack")
         slack = libc.prctl(30, 0, 0, 0, 0)
         require(slack == min(old_slack, 5000), "timer_slack_readback")
-    start = state.start = clock()
+    start = clock()
+    if not native:
+        state.start = start
     cpu_start = time.process_time_ns()
     # Allow one scheduling stall at the very end. Keep the packet limit
     # fixed and include the actual overrun in the reported sending rate.
@@ -321,6 +374,9 @@ def transmit(state, sockets, tag, rate, seconds, count, group):
     sent = waits = 0
     last, credit, limited, max_gap = start, MAX_CREDIT, 0, 0
     try:
+        if native:
+            native.transmit(state, payload, rate, seconds)
+            return
         while sent < count and not state.stop:
             now = clock()
             if now >= deadline or now - state.checked > NS // 2 or now - (state.last or start) > NS:
@@ -372,8 +428,12 @@ def transmit(state, sockets, tag, rate, seconds, count, group):
                 if paced:
                     credit -= n * BITS * 1000
     finally:
-        state.sent = sent
-        state.finish = clock()
+        if native:
+            waits, limited, max_gap = state.waits, state.limited, state.max_gap
+        else:
+            state.sent = sent
+        if not state.finish:
+            state.finish = clock()
         cpu_us = (time.process_time_ns()-cpu_start)//1000
         if paced:
             require(libc.prctl(29, old_slack, 0, 0, 0) == 0, "timer_slack_restore")
@@ -381,6 +441,8 @@ def transmit(state, sockets, tag, rate, seconds, count, group):
                   flush=True)
         print(f"socket_waits={waits} sndbuf={sockets[0].getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)}",
               flush=True)
+        if native:
+            print(f"source_native datagrams={state.sent} tx_calls={state.tx_calls} tx_cpu_us={cpu_us}", flush=True)
         if batch:
             detail = f" merged={merged}" if adaptive else ""
             print(f"source_gso group={group} datagrams={sent} calls={calls} cpu_us={cpu_us}{detail}", flush=True)
@@ -396,7 +458,7 @@ def report_windows(state, duration_ns):
               f" unique={unique} window_mbps={unique * BITS * 1000 / width:.3f}", flush=True)
 
 
-def run(sockets, baseline, tag, rate, seconds):
+def run(sockets, baseline, tag, rate, seconds, native=None):
     group = source_group(rate, seconds, len(sockets))
     count = rate * seconds * 1_000_000 // BITS
     require((rate, seconds) in PROFILES and count <= FLOWS * 65536, "unsupported_profile")
@@ -411,7 +473,8 @@ def run(sockets, baseline, tag, rate, seconds):
         signal.signal(sig, stop)
     signal.alarm(seconds + 68)
     try:
-        for target, args in ((watch, (baseline,)), (receive, (sockets, tag, count))):
+        receiver = (native.receive, (tag, count)) if native else (receive, (sockets, tag, count))
+        for target, args in ((watch, (baseline,)), receiver):
             pid = os.fork()
             if not pid:
                 try:
@@ -419,7 +482,7 @@ def run(sockets, baseline, tag, rate, seconds):
                     target(state, *args, parent)
                 except BaseException as e:
                     stop()
-                    if target is receive:
+                    if target is not watch:
                         state.done = 1
                     print("guard=stop", type(e).__name__, str(e) if isinstance(e, GuardError) else "",
                           file=sys.stderr, flush=True)
@@ -432,9 +495,11 @@ def run(sockets, baseline, tag, rate, seconds):
             require(not state.stop and clock() < limit, "startup")
             time.sleep(0.001)
         try:
-            transmit(state, sockets, tag, rate, seconds, count, group)
+            transmit(state, sockets, tag, rate, seconds, count, group, native)
         except (OSError, GuardError) as error:
             stop()
+            if not state.finish:
+                state.finish = clock()
             print("guard=stop transmit", error, file=sys.stderr, flush=True)
         success = True
         while children:
@@ -443,6 +508,10 @@ def run(sockets, baseline, tag, rate, seconds):
                 state.done = 1
                 stop()
             success &= status == 0
+        require(state.start > 0 and state.finish >= state.start, "no_send_interval")
+        if native:
+            print(f"receiver_native datagrams={state.received} rx_calls={state.rx_calls} rx_cpu_us={state.rx_cpu}",
+                  flush=True)
         elapsed = max(1, state.finish - state.start)
         received = state.received - state.unexpected
         missing = state.sent - received
@@ -487,6 +556,8 @@ def main(args):
         require(re.fullmatch(rb"[0-9a-f]{8}", tag), "expected_8_lowercase_hex_chars")
     lanes = os.environ.get("GFW_OUTER_FLOWS", "1")
     require(lanes in ("1", "4"), "outer_flows")
+    profile = None if preflight else (rate, seconds)
+    use_native = native_mode(int(lanes), profile)
     with ExitStack() as stack:
         sockets = []
         for lane in range(int(lanes)):
@@ -495,6 +566,8 @@ def main(args):
             sockets.append(sock)
         baseline = guard(access=True)
         if preflight:
+            if use_native:
+                Native(sockets, None)
             return
         for sock in sockets:
             # The gateway trial caps each private receive socket at 4 MiB
@@ -513,7 +586,7 @@ def main(args):
         budget = sum(sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF) for sock in sockets)
         first = qdisc()
         try:
-            run(sockets, baseline, tag, rate, seconds)
+            run(sockets, baseline, tag, rate, seconds, Native(sockets, profile) if use_native else None)
         finally:
             last = qdisc()
             drops = dropped()

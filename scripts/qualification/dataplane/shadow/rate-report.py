@@ -163,7 +163,7 @@ def port_evidence(source, gateway, debian, exits):
           f"RTT на eth1, мс, p50 {quantile(p50)}, p99 {quantile(p99)}, максимум {peak/1000:.3f}.")
 
 
-def source_evidence(source, stages):
+def source_evidence(source, stages, require_native=False):
     """Only the external sender can confirm receipt on the original VM."""
     if not source or not stages or "guard=stop" in source:
         raise ValueError("нет полного протокола внешнего генератора")
@@ -198,6 +198,19 @@ def source_evidence(source, stages):
                 or any(f[k] for k in ("missing", "dup", "invalid", "extra", "stopped"))
                 or not 0 <= f["live_replies"] <= planned or not 0 < f["send_ms"] <= f["total_ms"]):
             raise ValueError(f"{rate} внешняя доставка не подтверждена")
+        if require_native or "source_native" in block or "receiver_native" in block:
+            tx, calls, cpu = map(int, single(
+                r"^source_native datagrams=(\d+) tx_calls=(\d+) tx_cpu_us=(\d+)$", block))
+            rx, batches, time_us = map(int, single(
+                r"^receiver_native datagrams=(\d+) rx_calls=(\d+) rx_cpu_us=(\d+)$", block))
+            if ("source_gso" in block or f.get("outer_flows") != 4
+                    or (p["mbps"], p["seconds"]) not in ((100, 5), (500, 2), (1000, 5), (1000, 30))
+                    or not tx == rx == planned or not calls <= tx <= 8*calls or not batches <= rx <= 16*batches
+                    or not 0 < cpu <= f["send_ms"]*1000 + 10000
+                    or not 0 < time_us <= f["total_ms"]*1000 + 1100000
+                    or f["send_ms"] > p["seconds"]*1000 + 10):
+                raise ValueError(f"{rate} не подтверждён пакетный режим внешнего генератора")
+            print(f"{rate} sendmmsg {calls}, recvmmsg {batches}, время CPU {cpu/1e6:.3f} и {time_us/1e6:.3f} с.")
         if "source_gso " in block:
             mode, datagrams, calls, cpu, extra = single(
                 r"^source_gso group=([48]|auto) datagrams=(\d+) calls=(\d+) cpu_us=(\d+)(?: merged=(\d+))?$", block)
@@ -1003,7 +1016,7 @@ def stall_evidence(text, tags, total):
 def report(text, hour=False, measurements=False, require_windows=False, source=None, reference=None,
            profile=False, l7_compare=False, l7_hosts=False, l7_apps=None, l7_cache=False, l7_defaults=False, uri=False,
            feed_local=None, feed_sha=None, acl_extra=0, wal_allocation=False, decisions=False, ports=None,
-           wal_stall=False):
+           wal_stall=False, source_native=False):
     errors = []
 
     def check(ok, detail):
@@ -1166,7 +1179,7 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
                       "не совпала привязка ядер ретранслятора")
                 print("Привязка потоков Linux", placement)
             try:
-                source_evidence(source, tags)
+                source_evidence(source, tags, source_native)
             except (ValueError, KeyError) as exc:
                 # Still require WAL, ClickHouse and rule checks for all received IDs.
                 errors.append(str(exc))
@@ -1385,6 +1398,7 @@ if __name__ == "__main__":
     sources.add_argument("--external-logs", type=Path, nargs=3, metavar=("SENDER", "RELAY", "EXIT"),
                          help="исходные протоколы одной ступени и коды завершения процессов")
     sources.add_argument("--source", type=Path, help="протокол внешней ВМ с метками тех же прогонов")
+    parser.add_argument("--source-native", action="store_true", help="требовать подтверждения sendmmsg и recvmmsg")
     parser.add_argument("--external-ports", type=Path, nargs=3, metavar=("ETH1", "ETH2", "EXIT"),
                         help="потребовать независимую сверку меток на обоих портах LAN")
     parser.add_argument("--feed-local", type=Path, help="журнал независимой сборки с GFW_LAB_FEED=local")
@@ -1396,6 +1410,8 @@ if __name__ == "__main__":
         source = args.source.read_text() if args.source else None
         if args.external_logs:
             source = external_log(engine, *(path.read_text() for path in args.external_logs))
+        if args.source_native and not args.external_ports:
+            raise ValueError("для --source-native требуется сверка --external-ports")
         if args.external_ports and not args.external_logs:
             raise ValueError("для --external-ports нужны --external-logs того же прогона")
         ports = [path.read_text() for path in args.external_ports] if args.external_ports else None
@@ -1404,6 +1420,6 @@ if __name__ == "__main__":
                         args.l7_hosts, args.l7_apps, args.l7_cache, args.l7_defaults, args.uri,
                         args.feed_local.read_text() if args.feed_local else None,
                         hashlib.sha256(args.feed_zip.read_bytes()).hexdigest() if args.feed_zip else None,
-                        args.acl_extra, args.wal_allocation, args.decisions, ports, args.wal_stall))
+                        args.acl_extra, args.wal_allocation, args.decisions, ports, args.wal_stall, args.source_native))
     except (OSError, ValueError, KeyError) as exc:
         sys.exit(str(exc))

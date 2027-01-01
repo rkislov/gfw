@@ -11,6 +11,23 @@ relay = runpy.run_path(str(ndpi/"relay.py"))
 
 
 class LinuxQueues(unittest.TestCase):
+    def test_native_gateway_only(self):
+        opts = dict(GFW_LAB_PAIR="gateway-debian", GFW_SOURCE_PACED="1",
+                    GFW_SOURCE_GSO="0", GFW_SOURCE_NATIVE="1")
+        with patch.dict(os.environ, opts):
+            sender = runpy.run_path(str(ndpi/"source.py"))
+            for profile in (None, (100, 5), (500, 2), (1000, 5), (1000, 30)):
+                self.assertTrue(sender["native_mode"](4, profile))
+            for lanes, profile in ((1, (100, 5)), (4, (1000, 60)), (4, (1000, 1))):
+                with self.assertRaises(sender["GuardError"]):
+                    sender["native_mode"](lanes, profile)
+            for bad in (dict(GFW_LAB_PAIR="default"), dict(GFW_LAB_PAIR="ubuntu-debian"),
+                        dict(GFW_SOURCE_PACED="0"), dict(GFW_SOURCE_GSO="4"), dict(GFW_SOURCE_NATIVE="2")):
+                with patch.dict(os.environ, bad):
+                    other = runpy.run_path(str(ndpi/"source.py"))
+                    with self.assertRaises(other["GuardError"]):
+                        other["native_mode"](4)
+
     def test_external_segmented_datagrams(self):
         tag = b'123400ab'
         sock = Mock()

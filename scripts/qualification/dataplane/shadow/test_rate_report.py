@@ -101,6 +101,18 @@ sender_exit 0 relay_exit 0
 """
         with redirect_stdout(io.StringIO()):
             source_evidence(sender, {"00000abc": trial})
+            native = sender.replace("source_gso group=4 datagrams=437675 calls=109419 cpu_us=4096894",
+                "source_native datagrams=437675 tx_calls=70001 tx_cpu_us=1023456\n"
+                "receiver_native datagrams=437675 rx_calls=80001 rx_cpu_us=923456")
+            source_evidence(native, {"00000abc": trial}, True)
+            with self.assertRaises(ValueError):
+                source_evidence(sender, {"00000abc": trial}, True)
+            for old, new in (("tx_calls=70001", "tx_calls=50000"), ("80001", "10000"),
+                             ("1023456", "0"), ("923456", "9000000"), ("receiver_native", "missing"),
+                             ("datagrams=437675", "datagrams=437674"), ("rx_calls", "lost"),
+                             ("source_native", "source_gso group=4\nsource_native")):
+                with self.subTest(field=old), self.assertRaises(ValueError):
+                    source_evidence(native.replace(old, new), {"00000abc": trial}, True)
             adaptive = sender.replace("group=4", "group=auto").replace(
                 "109419 cpu_us=4096894", "108419 cpu_us=4096894 merged=1000")
             source_evidence(adaptive, {"00000abc": trial})
