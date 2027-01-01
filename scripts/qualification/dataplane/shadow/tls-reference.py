@@ -28,6 +28,48 @@ def hello(name, split=False):
     return b"".join(struct.pack("!BHH", 22, 769, len(x))+x for x in parts)
 
 
+def header_controls(mask):
+    fields = (b"rEfErEr", b"uSeR-AgEnT", b"AcCeptAny", b"ACCEPT-Extra", b"Accept", b"Content-TYPE")
+    return [word+b": control\r\n" for i, word in enumerate(fields) if mask & (1 << i)]
+
+
+def extended_hosts(spec):
+    """Build matching and intentionally nonmatching names for each extra condition."""
+    literal, flags, size, exclusions, *choices = spec
+    word = literal.removeprefix(b".") if flags & 2 else literal
+    mode, branches = choices[0] if choices else (0, (b"",))
+
+    def join(left, right):
+        # Merge a shared suffix/prefix unless /R requires disjoint matches.
+        n = 0 if mode & 1 else min(len(left), len(right))
+        while n and not left.endswith(right[:n]):
+            n -= 1
+        return left+right[n:]
+
+    def name(buf):
+        if buf.startswith(b"."):
+            buf = b"x"+buf
+        if buf.endswith((b"-", b".")):
+            buf += b"x"
+        return buf
+
+    positives = [name(join(word, x)) for x in branches]
+    negatives = []
+    if choices:
+        negatives.append(name(word+b"absent.invalid"))
+        if mode & 1:
+            negatives.append(name(branches[0]+b".x"+word+b"absent.invalid"))
+        if mode & 2:
+            negatives.append(positives[0]+b".invalid")
+    for excluded, bits, depth in exclusions:
+        if bits & 8:
+            candidate = join(positives[0], excluded)
+        else:
+            candidate = join(excluded, join(word, branches[0]))
+        negatives.append(name(candidate))
+    return positives, negatives
+
+
 def fixtures(rows, stream, http=False, prior=None):
     if prior is None:
         stream.write(dns["PCAP"])
@@ -35,7 +77,9 @@ def fixtures(rows, stream, http=False, prior=None):
     else:
         checks, flows = prior
     for sid, spec in rows.items():
-        name = dns["positive"](sid, *spec)
+        mask = spec[3] if http and spec[1] & 128 else 0
+        extra, forbidden = (extended_hosts(spec) if http and not mask and len(spec)>3 else ([], []))
+        name = extra[0] if extra else dns["positive"](sid, *spec[:3])
         if name.endswith(b"-"):
             name += b"x"
         if name.startswith(b"-"):
@@ -43,6 +87,12 @@ def fixtures(rows, stream, http=False, prior=None):
         cases = (name, name, name, name.swapcase(), b"x."+name, name+b".invalid", name)
         if http:
             cases += (name.swapcase(),)
+        positive_at = len(cases)
+        cases += tuple(extra[1:])
+        negative_at = len(cases)
+        cases += tuple(forbidden)
+        controls = header_controls(mask)
+        cases += (name,)*len(controls)
         for case, value in enumerate(cases):
             if not dns["valid"](value):
                 continue
@@ -73,7 +123,8 @@ def fixtures(rows, stream, http=False, prior=None):
             send(0, 16)
             if http:
                 host = value+b":8080" if case in (6, 7) else value
-                data = (b"GET /audit HTTP/1.1\r\nhOsT: "+host+b"\r\nConnection: close\r\n\r\n")
+                fields = controls[case-negative_at] if controls and case >= negative_at else b""
+                data = (b"GET /audit HTTP/1.1\r\nhOsT: "+host+b"\r\n"+fields+b"Connection: close\r\n\r\n")
             else:
                 data = hello(value, split=case == 6)
             if case == 0:
@@ -83,6 +134,10 @@ def fixtures(rows, stream, http=False, prior=None):
                 send(1, 16)
                 data = data[cut:]
             send(0, 24, data, complete=True)
+            if case >= negative_at:
+                checks[-1] = (-sid, False, False)
+            elif case >= positive_at:
+                checks[-1] = (sid, False, True)
             if case == 2 and spec[1] & 16:
                 # A non-EXTERNAL signature may legitimately match this name.
                 checks[-1] = (-sid, False, False)
@@ -95,7 +150,7 @@ def verify(rows, corpus, native, eve):
     checks, flows = corpus
     for (sid, _, _), line in zip(checks, native.splitlines()):
         if sid < 0 and -sid in map(int, line.split()[1:]):
-            raise ValueError(f"HOME_NET destination matched external-only SID {-sid}")
+            raise ValueError(f"negative fixture matched SID {-sid}")
     result = dns["compare"](rows, checks, native, eve)
     return dict(result, flows=flows)
 

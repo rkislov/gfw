@@ -27,12 +27,17 @@ def inventory(image, magic_expected=b"GFD1"):
         sid, length, flags, size = struct.unpack_from("!IBBH", image, offset)
         offset += 8
         literal = image[offset:offset+length]
-        if (not sid or sid in rows or not 1 <= length <= 254 or len(literal) != length or flags > (63 if magic_expected == b"GFD1" else 31)
+        if (not sid or sid in rows or not 1 <= length <= 254 or len(literal) != length or flags > (255 if magic_expected == b"GFH8" else 63 if magic_expected == b"GFD1" else 31)
                 or magic_expected in (b"GFH7", b"GFH8") and (flags & 1 or literal.lower() != literal)
                 or (size and not length <= size <= 254)):
             raise ValueError("ambiguous or invalid index")
         rows[sid] = literal, flags, size
         offset += length
+        if flags & 128:
+            if flags & 96 or offset >= len(image) or not 1 <= image[offset] <= 63:
+                raise ValueError("invalid Host header mask")
+            rows[sid] += (image[offset],)
+            offset += 1
         if flags & 32:
             if offset >= len(image) or not 1 <= image[offset] <= 4:
                 raise ValueError("invalid exclusion count")
@@ -43,11 +48,31 @@ def inventory(image, magic_expected=b"GFD1"):
                 n, mode, depth = struct.unpack_from("!BBB", image, offset)
                 offset += 3
                 if (not 1 <= n <= 253 or offset+n > len(image) or mode & ~9
+                        or magic_expected == b"GFH8" and mode & 1
                         or depth and (depth < n or mode & 8)):
                     raise ValueError("invalid exclusion")
                 terms.append((image[offset:offset+n], mode, depth))
                 offset += n
             rows[sid] += (tuple(terms),)
+        if flags & 64:
+            mode, count_alt = struct.unpack_from("!BB", image, offset)
+            offset += 2
+            if (not 2 <= count_alt <= 16 or mode > 3 or flags & 14 or size
+                    or mode & 1 and flags & 32):
+                raise ValueError("invalid Host alternative mode")
+            words = []
+            for _ in range(count_alt):
+                length, = struct.unpack_from("!B", image, offset)
+                offset += 1
+                word = image[offset:offset+length]
+                if (not 1 <= length <= 253 or len(word) != length or b".." in word
+                        or not re.fullmatch(rb"[a-z0-9.-]+", word)):
+                    raise ValueError("invalid Host alternative")
+                words.append(word)
+                offset += length
+            if not flags & 32:
+                rows[sid] += ((),)
+            rows[sid] += ((mode, tuple(words)),)
     if offset != len(image):
         raise ValueError("trailing bytes in index")
     return rows, skipped

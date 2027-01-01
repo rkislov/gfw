@@ -51,7 +51,7 @@ gfw_uri_build(gfw_uri_index *d,const uint8_t *image,size_t n,const gfw_dns_index
   const uint8_t *p=d->image+20,*end=d->image+n;
   unsigned k=0;
   for (unsigned id=0;id<count;id++) {
-    if (end-p<5 || (image[3]=='8' ? p[0]>2 : p[0]>63 || (p[0] && !(p[0]&3))) ||
+    if (end-p<5 || (image[3]=='8' ? p[0]>2 : p[0]>127 || (p[0] && !(p[0]&3))) ||
         !(sids[id]=gfw_shadow_u32(p+1))) goto fail;
     d->rules[id].sid=sids[id];
     if (!p[0]) {
@@ -79,6 +79,10 @@ gfw_uri_build(gfw_uri_index *d,const uint8_t *image,size_t n,const gfw_dns_index
       if (!anchor || p[0]>anchor[0]) anchor=p;
       prior=p;
       p+=4+p[0];
+    }
+    if (criteria&64) {
+      if (p==end || !*p || *p>63) goto fail;
+      d->rules[id].flags=*p++;
     }
     if (!anchor || !gfw_mp_add(&d->mp,anchor+4,anchor[0],anchor[1],id)) goto fail;
   }
@@ -213,10 +217,11 @@ static inline void gfw_uri_candidate(void *arg,uint32_t id,uint64_t end)
   gfw_dns_record((gfw_dns_hits *)arg,id);
 }
 
-// Supply the slot only on the segment completing the request line. Preserve
-// Host matches even when the URI needs normalization outside this engine.
+// Re-evaluate only requests that matched a header-dependent URI before
+// the headers were complete. Retain one bit per stream instead of per-flow
+// SID lists. Plain URI matches belong exclusively to the first pass.
 static inline unsigned
-gfw_uri_match(const gfw_uri_index *d,const gfw_tls_stream *s,const uint8_t *ip,
+gfw_uri_match(const gfw_uri_index *d,gfw_tls_stream *s,const uint8_t *ip,
               const gfw_dns_hits *hosts,gfw_uri_work *w,gfw_uri_stats *stats)
 {
   gfw_dns_hits *out=&w->combined,*c=&w->candidates;
@@ -231,7 +236,9 @@ gfw_uri_match(const gfw_uri_index *d,const gfw_tls_stream *s,const uint8_t *ip,
   const uint8_t *uri;
   unsigned n=gfw_uri_bytes(s,&uri,w->scratch);
   if (!n) { stats->skipped++;return out->count; }
-  stats->checked++;
+  unsigned pending=s->uri_pending;
+  s->uri_pending=0;
+  if (!pending) stats->checked++;
   int from_home=(gfw_shadow_u32(ip+12)&d->mask)==d->home;
   int to_home=(gfw_shadow_u32(ip+16)&d->mask)==d->home;
   if (!from_home && !to_home) return out->count;
@@ -248,8 +255,14 @@ gfw_uri_match(const gfw_uri_index *d,const gfw_tls_stream *s,const uint8_t *ip,
         unsigned id=64*word+__builtin_ctzll(b);
         const uint8_t *r=d->image+d->offset[id];
         unsigned verb=r[0]&12;
-        if ((scopes&(1u<<(r[0]&3))) && (!verb || verb==method) && gfw_uri_verify(r,uri,n))
-          gfw_dns_record(out,id);
+        unsigned absent=d->rules[id].flags;
+        if (pending && !absent) continue;
+        if (!(scopes&(1u<<(r[0]&3))) || (verb && verb!=method) || !gfw_uri_verify(r,uri,n)) continue;
+        if (absent) {
+          if (!s->result) s->uri_pending=1;
+          if (s->result!=GT_NAME || (s->headers&absent)) continue;
+        }
+        gfw_dns_record(out,id);
       }
     }
   if (out->count>hosts->count) {

@@ -54,10 +54,10 @@ func URICandidates(src io.Reader, home netip.Prefix) ([]byte, URIInventory, erro
 	return image, URIInventory{r.Active, r.Protocol, r.Indexed - count, count, r.Unsupported}, err
 }
 
-// URI expressions are restricted to an unanchored pair of nonempty ASCII
-// literals with a single gap. The worker only sees normalized, printable
-// ASCII (no newlines). For .+ and .* the earliest end and a lower bound
-// suffice. \s+ needs an actual run of spaces and a separate verifier.
+// On printable origin-form URIs a chain of literals separated by .+ or .*
+// is an ordered sequence with minimum gaps. The earliest match of each
+// literal leaves the largest remaining suffix. Whitespace is a separate
+// terminal pair: the gap must be made entirely of spaces.
 func uriGap(v string) ([]uriPart, bool) {
 	if len(v) < 7 || !strings.HasPrefix(v, `"/`) {
 		return nil, false
@@ -67,27 +67,56 @@ func uriGap(v string) ([]uriPart, bool) {
 		return nil, false
 	}
 	fold := mod == `i"`
-	for _, op := range []struct {
-		sep string
-		gap int
-	}{
-		{".+", 1}, {".*", 0}, {`\s+`, 65534}, // 0xffff on wire = whitespace run
-	} {
-		a, b, ok := strings.Cut(expr, op.sep)
-		if !ok {
-			continue
-		}
-		left, ok := uriPCREText(a)
-		if !ok {
+	if a, b, ok := strings.Cut(expr, `\s+`); ok {
+		left, l := uriPCREText(a)
+		right, r := uriPCREText(b)
+		if !l || !r {
 			return nil, false
 		}
-		right, ok := uriPCREText(b)
-		if !ok {
-			return nil, false
-		}
-		return []uriPart{{left, fold, -1}, {right, fold, op.gap}}, true
+		return []uriPart{{left, fold, -1}, {right, fold, 65534}}, true
 	}
-	return nil, false
+	// The first literal cannot contain a slash. A leading .+ is therefore
+	// satisfied by at least the initial slash on every supported request.
+	if strings.HasPrefix(expr, ".+") || strings.HasPrefix(expr, ".*") {
+		expr = expr[2:]
+	}
+	var parts []uriPart
+	gap, begin := -1, 0
+	for i := 0; i <= len(expr); i++ {
+		if i < len(expr) {
+			if expr[i] == '\\' {
+				if i+1 == len(expr) {
+					return nil, false
+				}
+				i++
+				continue
+			}
+			if expr[i] != '.' {
+				continue
+			}
+			if i+1 == len(expr) || (expr[i+1] != '+' && expr[i+1] != '*') {
+				return nil, false
+			}
+		}
+		text, ok := uriPCREText(expr[begin:i])
+		if !ok || len(parts) >= 7 {
+			return nil, false
+		}
+		parts = append(parts, uriPart{text, fold, gap})
+		if i == len(expr) {
+			break
+		}
+		gap = 0
+		if expr[i+1] == '+' {
+			gap = 1
+		}
+		i++
+		begin = i + 1
+	}
+	if len(parts) < 2 {
+		return nil, false
+	}
+	return parts, true
 }
 
 func uriPCREText(s string) (string, bool) {
@@ -126,7 +155,11 @@ func uriLiteral(line string) (uint32, []byte) {
 	var parts []uriPart
 	var sid uint32
 	seen := map[string]bool{}
-	rest := strings.TrimSpace(h[2])
+	options, absent, ok := headerAbsence(h[2])
+	if !ok {
+		return 0, nil
+	}
+	rest := strings.TrimSpace(options)
 	for rest != "" {
 		token, tail, end := strings.Cut(rest, ";")
 		if !end {
@@ -211,7 +244,7 @@ func uriLiteral(line string) (uint32, []byte) {
 				return 0, nil
 			}
 			gap, ok := uriGap(v)
-			if !ok {
+			if !ok || len(parts)+len(gap) > 8 {
 				return 0, nil
 			}
 			parts = append(parts, gap...)
@@ -271,6 +304,10 @@ func uriLiteral(line string) (uint32, []byte) {
 		// 0 is an absolute search. 1 means distance:0.
 		rec = binary.BigEndian.AppendUint16(rec, uint16(p.distance+1))
 		rec = append(rec, p.text...)
+	}
+	if absent != 0 {
+		rec[0] |= 64
+		rec = append(rec, absent)
 	}
 	return sid, rec
 }

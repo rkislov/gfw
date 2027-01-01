@@ -178,6 +178,13 @@ func tcpReceipts(pcap []byte, tls bool) (map[string]int, int, error) {
 				!bytes.HasSuffix(s.payload[:s.high], []byte("\r\n\r\n")) {
 				return nil, 0, fmt.Errorf("unexpected HTTP request for port %d", client+i-4)
 			}
+			if uri {
+				if req.Header.Get("Accept-Language") != []string{"", "en", "", ""}[i-4] ||
+					req.Header.Get("User-Agent") != []string{"", "", "lab", ""}[i-4] ||
+					req.Header.Get("X-Test") != []string{"", "", "", "User-Agent: lab"}[i-4] {
+					return nil, 0, fmt.Errorf("unexpected HTTP headers for port %d", client+i-4)
+				}
+			}
 			if uri && (s.lineEnd == "" || (s.lineEnd == s.final) != (i == 4)) {
 				return nil, 0, fmt.Errorf("wrong URI segment at port %d", client+i-4)
 			}

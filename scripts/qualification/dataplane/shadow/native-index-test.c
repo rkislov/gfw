@@ -240,8 +240,8 @@ static void test_http_host(void)
   }
   assert(d.http_version==8);
   const char zero[]="POST / HTTP/1.1\r\nHost: bad.example\r\nContent-Length:\t0 \r\n\r\n";
-  assert(gfw_host_request(8,(const uint8_t *)zero,sizeof zero-1,host,&len,0)==GT_NAME);
-  assert(gfw_host_request(7,(const uint8_t *)zero,sizeof zero-1,host,&len,0)==GT_LIMIT);
+  assert(gfw_host_request(8,(const uint8_t *)zero,sizeof zero-1,host,&len,0,NULL)==GT_NAME);
+  assert(gfw_host_request(7,(const uint8_t *)zero,sizeof zero-1,host,&len,0,NULL)==GT_LIMIT);
   const char rooted[]="GET / HTTP/1.1\r\nHost: API.Max.Ru.:8080\r\n\r\n";
   gfw_tls_stream rooted_http={.http=1};
   gfw_host_observation observation={0};
@@ -292,6 +292,40 @@ static void test_http_host(void)
   full.used=GT_MAX-1;
   assert(gfw_host_feed(d.http_version,&full,get,2,host,&len)==GT_LIMIT && !len);
   gfw_dns_index_free(&d);
+}
+
+static void test_host_constraints(void)
+{
+  uint8_t bytes[128]={'G','F','H','8',0,0,0,1,0,0,0,0,192,0,2,0,24,0,0,0,
+    0,0,0,9,4,64,0,0,'t','e','s','t',3,2,3,'.','o','n',4,'.','o','f','f'};
+  const uint8_t home[]={192,0,2,4},away[]={198,51,100,2};
+  gfw_dns_hits hits;
+  gfw_dns_index h={0};
+  size_t end=43;
+  for (size_t j=0;j<end;j++) assert(!gfw_name_build(&h,bytes,j,GFW_NAME_HTTP));
+  bytes[3]='7';
+  assert(!gfw_name_build(&h,bytes,end,GFW_NAME_HTTP));
+  bytes[3]='8';
+  bytes[33]=17;
+  assert(!gfw_name_build(&h,bytes,end,GFW_NAME_HTTP));
+  bytes[33]=2;
+  assert(gfw_name_build(&h,bytes,end,GFW_NAME_HTTP));
+  static const char *names[]={".test.on",".test.mid.off",".on.test",".test.off.test",".test.off.x"};
+  for (unsigned i=0;i<5;i++)
+    assert(gfw_name_match(&h,home,away,(const uint8_t *)names[i],strlen(names[i]),&hits)==(i<2?9u:0u));
+  gfw_dns_index_free(&h);
+  bytes[25]=128;
+  bytes[32]=0;
+  assert(!gfw_name_build(&h,bytes,33,GFW_NAME_HTTP));
+  bytes[32]=64;
+  assert(!gfw_name_build(&h,bytes,33,GFW_NAME_HTTP));
+  bytes[32]=4;
+  assert(gfw_name_build(&h,bytes,33,GFW_NAME_HTTP));
+  const uint8_t test[]=".test";
+  assert(!gfw_name_match(&h,home,away,test,5,&hits));
+  assert(gfw_name_match_headers(&h,home,away,test,5,&hits,0)==9);
+  assert(!gfw_name_match_headers(&h,home,away,test,5,&hits,4));
+  gfw_dns_index_free(&h);
 }
 
 static void test_uri(void)
@@ -390,6 +424,30 @@ static void test_uri(void)
   bytes[3]='9';
   bytes[20]=64|2;
   assert(!gfw_uri_build(&d,bytes,n,&h));
+  // A rule with a missing-header predicate cannot fire on the first
+  // segment, even when the full URI is already known. Other URI rules
+  // must not repeat after the header block arrives.
+  memmove(bytes+44,bytes+43,n-43);
+  bytes[43]=4;
+  assert(gfw_uri_build(&d,bytes,n+1,&h));
+  const char *fields[]={"Host: lab.example\r\nX-Note: Accept\r\n\r\n",
+                       "Host: lab.example\r\nacCEPT-Language: en\r\n\r\n",
+                       "Host: lab.example\r\nAccept: x\r\n\r\n"};
+  uint8_t masks[]={0,12,20};
+  for (unsigned k=0;k<3;k++) {
+    gfw_tls_stream s={.http=1};
+    const uint8_t head[]="GET /left~right HTTP/1.1\r\n";
+    assert(gfw_host_feed(8,&s,head,sizeof head-1,host,&len)==GT_MORE);
+    gfw_dns_hits none={0};
+    assert(gfw_uri_match(&d,&s,ip,&none,&work,&stats)==1 && s.uri_pending);
+    assert(work.combined.words[0]==4);
+    s.result=gfw_host_feed(8,&s,(const uint8_t *)fields[k],strlen(fields[k]),host,&len);
+    assert(s.result==GT_NAME && s.headers==masks[k]);
+    assert(gfw_uri_match(&d,&s,ip,&none,&work,&stats)==(unsigned)(k==0));
+    assert(!s.uri_pending);
+  }
+  gfw_uri_free(&d);
+  memmove(bytes+43,bytes+44,n-43);
   bytes[20]=12;
   assert(!gfw_uri_build(&d,bytes,n,&h));
   bytes[20]=2|12|16|32;
@@ -421,6 +479,7 @@ static void test_uri(void)
 
 int main(void)
 {
+  test_host_constraints();
   test_uri();
   test_client_hello();
   test_http_host();

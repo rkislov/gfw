@@ -68,6 +68,42 @@ class ReferenceTests(unittest.TestCase):
         self.assertIn(b"POST /test HTTP/1.1", stream.getvalue())
         self.assertTrue(any(sid == -22 for sid, _, _ in checks))
 
+    def test_header_mask_and_negative_segment(self):
+        image = struct.pack("!4sII4sI", b"GFU9", 1, 0, bytes((192,0,2,0)), 24 << 24)
+        image += struct.pack("!BIBBBH", 2|64, 21, 1, 4, 1, 0)+b"test"
+        for bad in (image, image+b"\0", image+b"\x40"):
+            with self.assertRaises((ValueError, struct.error)):
+                uri["inventory"](bad, b"GFU9")
+        rows, _ = uri["inventory"](image+b"\x05", b"GFU9")
+        data = io.BytesIO()
+        checks, flows = uri["fixtures"](rows, data)
+        self.assertEqual(flows, 14)
+        self.assertEqual(sum(hit for _, _, hit in checks), 7)
+        self.assertIn(b"rEfErEr: control", data.getvalue())
+        self.assertIn(b"AcCeptAny: control", data.getvalue())
+        self.assertEqual(checks[-3], (-21, False, False))
+
+    def test_host_choices_and_header_bounds(self):
+        header = struct.pack("!4sII4sI", b"GFH8", 1, 0, bytes((192,0,2,0)), 24 << 24)
+
+        def parse(flags, extra):
+            image = header+struct.pack("!IBBH", 51, 4, flags, 0)+b"demo"+extra
+            return uri["dns"]["inventory"](image, b"GFH8")[0]
+
+        choices = b"\x03\x02\x03.on\x04.off"
+        rows = parse(64, choices)
+        self.assertEqual(rows[51][4], (3, (b".on", b".off")))
+        names, negatives = uri["tls"]["extended_hosts"](rows[51])
+        self.assertEqual(names, [b"demo.on", b"demo.off"])
+        self.assertIn(b"demo.on.invalid", negatives)
+        for i in range(len(choices)):
+            with self.assertRaises((ValueError, struct.error)):
+                parse(64, choices[:i])
+        for flags, extra in ((128, b"\x00"), (128, b"\x80"), (128|64, b"\1"+choices),
+                             (64, b"\x04"+choices[1:]), (64, choices.replace(b"on", b"ON"))):
+            with self.assertRaises(ValueError):
+                parse(flags, extra)
+
     def test_space_pair_boundaries(self):
         header = struct.pack("!4sII4sI", b"GFU8", 1, 0, bytes((192,0,2,0)), 24 << 24)
         def term(word, fold=1, dist=0):

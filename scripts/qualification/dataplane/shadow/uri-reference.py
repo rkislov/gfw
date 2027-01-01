@@ -18,7 +18,7 @@ def inventory(image, magic):
     for _ in range(count):
         scope, sid = struct.unpack_from("!BI", image, pos)
         pos += 5
-        if (not sid or sid in rows or scope > (2 if ident == b"GFU8" else 63)
+        if (not sid or sid in rows or scope > (2 if ident == b"GFU8" else 127)
                 or scope and not scope & 3):
             raise ValueError("ambiguous SID or scope")
         parts = []
@@ -43,6 +43,11 @@ def inventory(image, magic):
                     raise ValueError("invalid origin-form prefix")
                 parts.append((literal, fold, dist))
                 pos += size
+        if scope & 64:
+            if pos >= len(image) or not 1 <= image[pos] <= 63:
+                raise ValueError("invalid URI header mask")
+            scope |= image[pos] << 8
+            pos += 1
         rows[sid] = scope, parts
     if pos != len(image) or not any(scope for scope, _ in rows.values()):
         raise ValueError("trailing bytes or no URI rules")
@@ -89,6 +94,11 @@ def fixtures(rows, stream, hosts=None):
             cases.append(target+b"~")
         if b"?q=" in target and target.startswith(b"/gfw~?q="):
             cases.append(target.replace(b"?q=", b"", 1)+b"tail")
+        headers = {}
+        for field in tls["header_controls"](criteria >> 8):
+            negative.add(len(cases))
+            headers[len(cases)] = field
+            cases.append(target)
         for case, uri in enumerate(cases):
             client = 10000+flows % 54000
             src, dst = (tcp["WAN"], tcp["LAN"]) if scope in (1, 3) else (tcp["LAN"], tcp["WAN"])
@@ -107,7 +117,7 @@ def fixtures(rows, stream, hosts=None):
             ports = (client, 80)
             seq = [100000+client, 800000+client]
 
-            def send(side, flags, data=b"", repeat=False, complete=False):
+            def send(side, flags, data=b"", repeat=False, complete=False, final=False):
                 number = len(checks)+1
                 wire = tcp["frame"](number & 65535, side, ports[side], ports[1-side],
                                     seq[side]-(len(data) if repeat else 0),
@@ -120,8 +130,9 @@ def fixtures(rows, stream, hosts=None):
                 # or with a less restrictive address or anchor condition.
                 forbidden = case in negative or case == 4 or (case == 2 and scope != 3)
                 positive = case in (0, 1, 6, 8, 9, 10, 11) or (scope == 3 and case == 2)
-                checks.append((-sid if forbidden else sid, not complete or case == 7,
-                               complete and positive))
+                ready = final if criteria & 64 else complete
+                checks.append((-sid if forbidden else sid, not (complete or final) or case == 7,
+                               ready and positive))
 
             send(0, 2)
             send(1, 18)
@@ -129,7 +140,7 @@ def fixtures(rows, stream, hosts=None):
             verb = method or (b"HEAD" if case in (1, 9) else b"GET")
             if case == wrong_method:
                 verb = b"HEAD" if verb == b"GET" else b"GET"
-            data = verb+b" "+uri+b" HTTP/1.1\r\nHost: unit.invalid\r\n\r\n"
+            data = verb+b" "+uri+b" HTTP/1.1\r\nHost: unit.invalid\r\n"+headers.get(case, b"")+b"\r\n"
             if 8 <= case <= 11:
                 first = 3 if case == 11 else 7
                 cut = data.index(b"Host:")+int(case == 10)
@@ -145,7 +156,7 @@ def fixtures(rows, stream, hosts=None):
                 send(0, 24, data[:cut], repeat=True)
                 send(1, 16)
                 data = data[cut:]
-            send(0, 24, data, complete=case not in (6, 10, 11))
+            send(0, 24, data, complete=case not in (6, 10, 11), final=True)
             send(1, 16)
             send(0, 20)
     if hosts is not None:
@@ -155,9 +166,11 @@ def fixtures(rows, stream, hosts=None):
     return checks, flows
 
 
-def verify(rows, corpus, native, eve):
+def verify(rows, corpus, native, eve, generated=None):
     checks, flows = corpus
     result = tls["verify"](rows, corpus, native, eve)
+    if generated is not None:
+        rows = generated
     positives = {sid for sid, _, exact in checks if exact}
     if not positives or positives != rows.keys():
         raise ValueError("incomplete URI or Host corpus")
@@ -176,10 +189,22 @@ if __name__ == "__main__":
     parser.add_argument("replay", type=Path)
     parser.add_argument("--suricata", default="suricata")
     parser.add_argument("--full-et", action="store_true", help="compare against all pinned rules, exit 2 for uncovered alerts")
+    parser.add_argument("--corpus", nargs=2, type=Path, metavar=("HOST", "URI"),
+                        help="generate the old corpus and check ALL current SIDs against it")
     args = parser.parse_args()
     hosts, _ = dns["inventory"](args.host.read_bytes(), b"GFH8")
     with args.uri.open("rb") as stream:
         magic = stream.read(4)
+    old = None
+    if args.corpus:
+        host_image, uri_image = (p.read_bytes() for p in args.corpus)
+        old_hosts, _ = dns["inventory"](host_image, b"GFH8")
+        old, _ = inventory(uri_image, uri_image[:4])
+        current, _ = inventory(args.uri.read_bytes(), magic)
+        for former, latest in ((old_hosts, hosts), (old, current)):
+            if any(latest.get(sid) != row for sid, row in former.items()):
+                raise ValueError("old corpus has a changed or missing rule")
+        hosts = old_hosts
     dns["run"](args.rules, args.uri, args.replay, args.suricata, proto="http", magic=magic,
-               config=CONFIG, generate=lambda rows, stream: fixtures(rows, stream, hosts),
-               verify=verify, full_et=args.full_et, decode=inventory, companion=args.host)
+               config=CONFIG, generate=lambda rows, stream: fixtures(old or rows, stream, hosts),
+               verify=lambda *a: verify(*a, generated=old), full_et=args.full_et, decode=inventory, companion=args.host)

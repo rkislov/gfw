@@ -13,7 +13,7 @@ enum { GT_MAX=8192, GT_RECORDS=32 };
 typedef struct {
   uint16_t used, remaining,first_size,line_end;
   uint8_t head[5], have, records, result;
-  uint8_t http, extra,uri_wait;
+  uint8_t http, extra,uri_wait,headers,uri_pending;
   uint8_t payload[GT_MAX];
 } gfw_tls_stream;
 #include "gfw_native_host.h"
@@ -138,7 +138,7 @@ gfw_host_project(gfw_host_observation *o,const gfw_tls_stream *s,unsigned len,un
        s->payload[1] || gfw_shadow_u16(s->payload+2)+4!=s->used)) {
     o->outcome=GT_LIMIT;
   } else if (s->result==GT_BAD) {
-    o->outcome=s->http ? gfw_host_request(version,s->payload,s->used,o->name,&len,1):
+    o->outcome=s->http ? gfw_host_request(version,s->payload,s->used,o->name,&len,1,NULL):
                          gfw_tls_hello_mode(s->payload+4,s->used-4,o->name,&len,1);
   }
   o->len=o->outcome==GT_NAME ? len:0;
@@ -191,7 +191,7 @@ gfw_host_scan_observed(gfw_tls_table *t,const gfw_dns_index *tls,const gfw_dns_i
   unsigned prior=s->line_end && !s->uri_wait;
   s->result=s->http ? gfw_host_feed(http->http_version,s,obs.data,obs.size,name,&len):
                       gfw_tls_feed(s,obs.data,obs.size,name,&len);
-  if (observed && !prior && !s->uri_wait) observed->line_end=s->line_end;
+  if (observed && (!prior || (s->uri_pending && s->result==GT_NAME)) && !s->uri_wait) observed->line_end=s->line_end;
   if (s->result) stats->outcomes[s->result]++;
   if (observed && s->result)
     gfw_host_project(observed,s,len,http ? http->http_version:0);
@@ -199,7 +199,7 @@ gfw_host_scan_observed(gfw_tls_table *t,const gfw_dns_index *tls,const gfw_dns_i
   *is_http=s->http;
   const gfw_dns_index *db=s->http ? http:tls;
   if (!db) return 0;
-  uint32_t sid=gfw_name_match(db,ip+12,ip+16,name,len,hits);
+  uint32_t sid=gfw_name_match_headers(db,ip+12,ip+16,name,len,hits,s->headers);
   stats->alerts+=hits->count;
   stats->matches+=!!sid;
   stats->multiple+=hits->count>1;

@@ -52,9 +52,10 @@ gfw_http_method(const uint8_t *p,unsigned n)
 
 static inline int
 gfw_host_request(unsigned version,const uint8_t *p,unsigned n,uint8_t name[254],unsigned *len,
-                 int strip_root)
+                 int strip_root,uint8_t *headers)
 {
   *len=0;
+  if (headers) *headers=0;
   if (version!=7 && version!=8) return GT_BAD;
   unsigned line=0,bytes=0,port_present=0,length_seen=0;
   const uint8_t *host=NULL;
@@ -95,6 +96,17 @@ gfw_host_request(unsigned version,const uint8_t *p,unsigned n,uint8_t name[254],
     if (colon==start || colon==end) return GT_BAD;
     const uint8_t *key=p+start;
     unsigned k=colon-start;
+    // Same bit layout as headerAbsence in the Go compiler. Match only
+    // names, never values, and preserve the distinction between prefix and exact.
+    if (headers && k>=6) {
+      if (gfw_header_is(key,6,"accept")) {
+        *headers|=4;
+        if (k==6) *headers|=16;
+        else if (key[6]=='-') *headers|=8;
+      } else if (gfw_header_is(key,k,"referer")) *headers|=1;
+      else if (gfw_header_is(key,k,"user-agent")) *headers|=2;
+      else if (gfw_header_is(key,k,"content-type")) *headers|=32;
+    }
     if (gfw_header_is(key,k,"transfer-encoding") || gfw_header_is(key,k,"upgrade")) return GT_LIMIT;
     // Accept one unambiguous declaration of an empty body only.
     if (gfw_header_is(key,k,"content-length")) {
@@ -152,7 +164,7 @@ gfw_host_feed(unsigned version,gfw_tls_stream *s,const uint8_t *p,unsigned n,uin
   // Include delimiters split across multiple TCP segments without rescanning.
   for (unsigned i=at<3?3:at;i<s->used;i++) {
     if (s->payload[i]=='\n' && !memcmp(s->payload+i-3,"\r\n\r\n",4))
-      return gfw_host_request(version,s->payload,s->used,name,len,0);
+      return gfw_host_request(version,s->payload,s->used,name,len,0,&s->headers);
   }
   return s->used==GT_MAX ? GT_LIMIT:GT_MORE;
 }

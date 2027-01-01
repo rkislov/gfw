@@ -22,13 +22,19 @@ func TestURIGap(t *testing.T) {
 			t.Errorf("wrong encoding %q: %x", tt.re, rec)
 		}
 	}
+	for _, expr := range []string{`"/.+one.+two.*three/i"`, `"/one.+two.*three/i"`} {
+		terms, ok := uriGap(expr)
+		if !ok || len(terms) != 3 || terms[0] != (uriPart{"one", true, -1}) || terms[1] != (uriPart{"two", true, 1}) || terms[2] != (uriPart{"three", true, 0}) {
+			t.Fatalf("%s: %+v", expr, terms)
+		}
+	}
 	parts, ok := uriGap(`"/one\(.+two/i"`)
 	if !ok || parts[0].text != "one(" {
 		t.Fatal(parts)
 	}
 	for _, bad := range []string{
 		`pcre:"/^one.+two/";`, `pcre:"/one.+two$/";`, `pcre:"/one.+two/Ri";`, `pcre:"/one.+two/ism";`,
-		`pcre:"/one.+two.+three/";`, `pcre:"/one\s*two/";`, `pcre:"/one\w+two/";`, `pcre:"/one\.+two/";`,
+		`pcre:"/one.+two.+three\\/";`, `pcre:"/a.*b.*c.*d.*e.*f.*g.*h/";`, `pcre:"/one\s*two/";`, `pcre:"/one\w+two/";`, `pcre:"/one\.+two/";`,
 		`pcre:"/one.+(two|three)/";`, `pcre:"/one.+two/"; content:"x";`, `pcre:"/one.+two/"; nocase;`,
 		`pcre:"/one.+two/"; distance:0;`, `pcre:"/one.+two/"; fast_pattern;`, `pcre:!"/one.+two/";`,
 		`pcre:"/one.+two/"; pcre:"/one.*two/";`, `pcre:"/one.+/";`, `pcre:"/.+two/";`,

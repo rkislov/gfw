@@ -64,9 +64,12 @@ func dnsLiteral(line string) (uint32, []byte) {
 	if h[1] == "$EXTERNAL_NET" {
 		flags = 16
 	}
-	options := h[2]
+	return nameWithExclusions(h[2], "dns.query", flags)
+}
+
+func nameWithExclusions(options, buffer string, flags byte) (uint32, []byte) {
 	if !strings.Contains(options, "content:!") {
-		return hostLiteral(options, "dns.query", flags)
+		return hostLiteral(options, buffer, flags)
 	}
 	// Leave the ordinary options to the same strict single-buffer parser.
 	// The negative terms may occur only together after the positive content.
@@ -87,7 +90,7 @@ func dnsLiteral(line string) (uint32, []byte) {
 				return 0, nil
 			}
 			literal := v[2 : len(v)-1]
-			if len(literal) > 253 || !hostPattern.MatchString(literal) || strings.Contains(literal, "..") {
+			if len(literal) > 253 || (buffer == "http.host" && strings.ToLower(literal) != literal) || !hostPattern.MatchString(literal) || strings.Contains(literal, "..") {
 				return 0, nil
 			}
 			at = len(extra)
@@ -102,6 +105,9 @@ func dnsLiteral(line string) (uint32, []byte) {
 			}
 			switch k {
 			case "nocase", "endswith":
+				if k == "nocase" && buffer == "http.host" {
+					return 0, nil
+				}
 				bit := byte(1)
 				if k == "endswith" {
 					bit = 8
@@ -133,7 +139,7 @@ func dnsLiteral(line string) (uint32, []byte) {
 	if count == 0 {
 		return 0, nil
 	}
-	sid, rec := hostLiteral(base.String(), "dns.query", flags|32)
+	sid, rec := hostLiteral(base.String(), buffer, flags|32)
 	if sid == 0 {
 		return 0, nil
 	}
@@ -146,10 +152,6 @@ var hostPattern = regexp.MustCompile(`^[A-Za-z0-9.-]+$`)
 
 func tlsLiteral(line string) (uint32, []byte) {
 	return tcpHostLiteral(line, tlsHeader, "tls.sni")
-}
-
-func httpLiteral(line string) (uint32, []byte) {
-	return tcpHostLiteral(line, httpHeader, "http.host")
 }
 
 func tcpHostLiteral(line string, header *regexp.Regexp, buffer string) (uint32, []byte) {
@@ -297,7 +299,11 @@ func HTTPCandidates(src io.Reader, home netip.Prefix, version int) ([]byte, HTTP
 	if version != 7 && version != 8 {
 		return nil, HTTPInventory{}, errors.New("HTTP shadow requires reference version 7 or 8")
 	}
-	b, r, err := hostCandidates(src, home, "http", "GFH"+strconv.Itoa(version), httpLiteral)
+	parse := httpLiteral
+	if version == 7 {
+		parse = func(line string) (uint32, []byte) { return tcpHostLiteral(line, httpHeader, "http.host") }
+	}
+	b, r, err := hostCandidates(src, home, "http", "GFH"+strconv.Itoa(version), parse)
 	return b, HTTPInventory{Active: r.Active, HTTP: r.Protocol, Indexed: r.Indexed, Unsupported: r.Unsupported}, err
 }
 

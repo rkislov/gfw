@@ -564,7 +564,7 @@ native_check(const uint8_t *ip,unsigned n,uint64_t now,uint8_t *r,native_shard *
     const gfw_dns_hits *labels=&hits;
     const gfw_dns_predicate *rules=http?native_host.rules:native_tls.rules;
     if (native_uri.rules && (obs.line_end || (sid && http))) {
-      const gfw_tls_stream *s=obs.line_end?native_sni->stream+obs.slot_plus_one-1:NULL;
+      gfw_tls_stream *s=obs.line_end?native_sni->stream+obs.slot_plus_one-1:NULL;
       gfw_uri_match(&native_uri,s,ip,&hits,&shard->uri_work,&shard->uri);
       labels=&shard->uri_work.combined;
       rules=native_uri.rules;
