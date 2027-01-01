@@ -172,3 +172,12 @@ button:hover,select:hover{border-color:var(--teal);color:var(--teal);background:
 .reading figure,.related{margin:28px 0}
 .reading img{display:block;width:100%;height:auto}
 .related{display:grid;gap:12px}
+.base-news{display:grid;grid-template-columns:1.04fr 1fr;gap:clamp(24px,5vw,70px);align-items:center;padding:56px 0;border-bottom:1px solid var(--line)}
+.base-news p:not(.over){margin:12px 0 0;color:var(--muted)}
+.base-news h2{margin-bottom:16px}
+.base-news aside{background:#f1f8f8;padding:26px 30px;border-radius:12px;border-left:4px solid var(--teal);font-size:15px}
+.base-news h3{margin:0;font-size:19px;line-height:1.35}
+.base-news strong{color:var(--ink)}
+.base-news a{color:var(--teal);text-decoration:underline;text-underline-offset:3px}
+.base-news + .topics{padding-top:56px}
+@media(max-width:850px){.base-news{grid-template-columns:1fr;padding:36px 0}.base-news aside{padding:20px}.base-news + .topics{padding-top:36px}}
