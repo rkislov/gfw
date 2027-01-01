@@ -343,6 +343,71 @@ class TimelineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             measure(lines, stats, dict(lane=0, unlink_ns=4))
 
+    def test_merge_progress_excludes_drain_and_does_not_double_count_edges(self):
+        measure = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["merge_progress"]
+        blocks = [(1, 10, 11, 12, 14), (3, 12, 14, 15, 20), (4, 15, 16, 16, 22), (2, 17, 20, 23, 24)]
+        windows = [dict(end_ns=10, wal_rows=8, ack_rows=4)]
+        history = {"intervals": [(6, 12), (14, 16), (18, 30)]}
+        proof = measure(history, blocks, windows)
+        self.assertEqual(proof["busy"], dict(ns=6, wal_rows=8, ack_rows=3))
+        self.assertEqual(proof["idle"], dict(ns=4, wal_rows=0, ack_rows=1))
+        self.assertEqual(measure({"intervals": []}, blocks, windows)["idle"],
+                         dict(ns=10, wal_rows=8, ack_rows=4))
+        for key in ("end_ns", "wal_rows", "ack_rows"):
+            with self.assertRaises(ValueError):
+                measure(history, blocks, [dict(windows[0], **{key: 1})])
+
+    def test_part_io_reconciles_every_completion_and_excludes_deferred_work(self):
+        check = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["part_io"]
+        stats = {"residence": [(4, 1000, 4000, 4500, 5000)]}
+        windows = [dict(end_ns=1500, wal_rows=0, ack_rows=0), dict(end_ns=3000, wal_rows=0, ack_rows=0)]
+        parts = dict(enabled=1, created=2, finished=1, active=1, active_rows=4, input_rows=4,
+                     input_bytes=500, merged_bytes=410, output_rows=4, sources=2)
+        def record(at, kind, *fields):
+            return "GFW file db_io\t"+"\t".join(map(str, (at, kind)+fields))
+        profile = "GFW file merge_io=compact-limited direct=0 bandwidth=25165824"
+        algorithm = "GFW file db_algorithm\t1\t1\t0"
+        layout = "GFW file db_layout\t1073741824\t0\t1\t0\t0\t4\t0"
+        first = record(2, "new", 0, 2, 240, 0, 0, 0, 0, 13, 2, 6, 8, 0, 0, 0, 0, 0)
+        second = record(3, "new", 0, 2, 260, 0, 0, 0, 0, 13, 2, 7, 9, 0, 0, 0, 0, 0)
+        label = "GFW file db_merge\t1\t1\t4\t6\t0"
+        done = record(6, "merge", 2, 4, 410, 0, 0, 490, 20, 13, 1, 150, 8, 0, 380, 0, 10, 4)
+        lines = [profile, algorithm, layout, first, second, label, done]
+
+        def result(data):
+            costs = dict(insert=dict(file_syncs=26, dir_syncs=4, file_sync_us=13, dir_sync_us=17))
+            return check(data, parts, {"offset_ns": 0, "intervals": [(4000, 6000)]}, stats, windows, costs)
+
+        proof = result(lines)
+        self.assertEqual(proof["merge"]["sleep_us"], 20)
+        self.assertEqual(proof["new"]["file_syncs"], 26)
+        self.assertEqual(proof["windows"], [1, 2])
+        self.assertEqual((proof["at_ack"], proof["post_ack_ns"], proof["peak"]), (2, 1000, 2))
+        self.assertEqual(proof["layout"]["compact_rows"], 4)
+        self.assertIsNone(result([]))
+        paced = [profile.replace("compact-limited", "paced").replace("25165824", "100663296"),
+                 algorithm, layout.replace("1073741824", "67108864")]+lines[3:]
+        self.assertEqual(result(paced)["bandwidth"], 96 << 20)
+        high = [paced[0].replace("paced", "paced192").replace("100663296", "201326592")]+paced[1:]
+        self.assertEqual(result(high)["bandwidth"], 192 << 20)
+        with self.assertRaises(ValueError):
+            result([paced[0].replace("100663296", "25165824")]+paced[1:])
+        for index, old, new in ((0, "direct=0", "direct=1"), (0, "25165824", "0"),
+                                (1, "1\t1\t0", "1\t0\t0"), (2, "1073741824", "67108864"),
+                                (2, "4\t0", "2\t0"), (3, "240", "230"), (3, "13", "0"),
+                                (3, "13", "12"), (3, "6\t8", "7\t8"),
+                                (4, "3\tnew", "1\tnew"), (5, "\t6\t", "\t5\t"),
+                                (6, "410", "409"), (6, "490", "0"), (6, "0\t490", "1\t490"),
+                                (6, "2\t4\t410", "3\t4\t410"), (6, "13\t1", "13\t0")):
+            bad = lines.copy()
+            bad[index] = bad[index].replace(old, new)
+            with self.assertRaises(ValueError):
+                result(bad)
+        for bad in (lines[1:], lines[:-1], lines+lines[:1], lines+[done], lines[:1]+lines[3:],
+                    [profile.replace("compact-limited", "limited")]+lines[3:]):
+            with self.assertRaises(ValueError):
+                result(bad)
+
     def test_merge_alignment_coalesces_and_clips_both_sender_timelines(self):
         flow = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))
         history, cost = flow["merge_history"], flow["merge_cost"]

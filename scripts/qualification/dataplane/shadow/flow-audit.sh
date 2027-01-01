@@ -12,6 +12,29 @@ merges=${GFW_LAB_DB_MERGES:-0}
 large=${GFW_LAB_WAL_LARGE:-0}
 reuse=${GFW_LAB_WAL_REUSE:-0}
 [[ $reuse =~ ^[01]$ ]]
+# Opt-in experiment, never set server-wide limits on an installed DB.
+merge_io=${GFW_LAB_DB_MERGE_IO:-}
+bandwidth=0
+direct=0
+wide=67108864
+vertical=1
+server_args=()
+case "$merge_io" in
+  ""|buffered) ;;
+  direct) direct=1 ;;
+  limited) bandwidth=25165824 ;;
+  paced) bandwidth=100663296 ;;
+  paced192) bandwidth=201326592 ;;
+  horizontal) vertical=0 ;;
+  horizontal-limited) vertical=0; bandwidth=25165824 ;;
+  compact) wide=1073741824 ;;
+  compact-limited) wide=1073741824; bandwidth=25165824 ;;
+  *) exit 2 ;;
+esac
+if [[ -n $merge_io ]]; then
+  [[ $merges == 1 ]]
+  server_args=(-- "--max_merges_bandwidth_for_server=$bandwidth")
+fi
 merge_base=${GFW_LAB_DB_MERGE_BASE:-12}
 # Keep the same durable DDL in an explicit no-merge control as in
 # observed runs. Only the disposable container sees SYSTEM STOP MERGES.
@@ -25,7 +48,7 @@ fi
 (cd smoke && sha256sum -c hashes) >&2
 db_cpus=4,5
 if [[ ${GFW_LAB_DB_SPREAD:-0} == 1 ]]; then db_cpus=4,5,7; fi
-db=$(podman run -d --rm --network none --pull=never --memory=2g --cpuset-cpus="$db_cpus" docker.io/clickhouse/clickhouse-server:25.8)
+db=$(podman run -d --rm --network none --pull=never --memory=2g --cpuset-cpus="$db_cpus" docker.io/clickhouse/clickhouse-server:25.8 "${server_args[@]}")
 [[ $db =~ ^[0-9a-f]{64}$ ]]
 wal_dir=
 profile=()
@@ -52,12 +75,22 @@ for i in {1..100}; do
 done
 if [[ ${GFW_LAB_DB_FULL:-0} == 1 ]]; then
   # Apply the durable lab layout only to this new table.
-  sql "$(<ddl.sql), merge_selector_base=$merge_base,min_bytes_for_wide_part=67108864,
-       fsync_after_insert=1,fsync_part_directory=1,min_rows_to_fsync_after_merge=1"
+  layout=
+  if [[ -n $merge_io ]]; then
+    [[ $(sql "SELECT value FROM system.server_settings WHERE name='max_merges_bandwidth_for_server'") == "$bandwidth" ]]
+    layout=",min_merge_bytes_to_use_direct_io=$direct,enable_vertical_merge_algorithm=$vertical"
+  fi
+  sql "$(<ddl.sql), merge_selector_base=$merge_base,min_bytes_for_wide_part=$wide,
+       fsync_after_insert=1,fsync_part_directory=1,min_rows_to_fsync_after_merge=1$layout"
   schema=$(sql "SHOW CREATE TABLE gfw_traffic_v1 FORMAT TSVRaw")
-  for option in merge_selector_base="$merge_base" min_bytes_for_wide_part=67108864 fsync_after_insert=1 fsync_part_directory=1 min_rows_to_fsync_after_merge=1; do
+  for option in merge_selector_base="$merge_base" min_bytes_for_wide_part="$wide" fsync_after_insert=1 fsync_part_directory=1 min_rows_to_fsync_after_merge=1; do
     [[ "${schema// /}," == *"$option,"* ]]
   done
+  if [[ -n $merge_io ]]; then
+    [[ "${schema// /}," == *"min_merge_bytes_to_use_direct_io=$direct,"* ]]
+    [[ "${schema// /}," == *"enable_vertical_merge_algorithm=$vertical,"* ]]
+    echo "GFW file merge_io=$merge_io direct=$direct bandwidth=$bandwidth" >&2
+  fi
   echo 'GFW file db_full=1' >&2
   echo "GFW file merge_base=$merge_base" >&2
 else
@@ -92,9 +125,15 @@ if [[ ${GFW_LAB_DB_COSTS:-0} == 1 ]]; then
   if [[ $merges == 1 ]]; then
     # Freeze a stable view after WAL drain. Do not count post-test merges
     # as concurrent. Interrupted or incomplete merges invalidate the run.
-    for i in {1..100}; do
-      [[ $(sql "SELECT count() FROM system.merges WHERE database='default' AND table='gfw_traffic_v1'") == 0 ]] && break
-      sleep .2
+    deadline=$((SECONDS+90))
+    while true; do
+      pending=$(sql "SELECT count() FROM system.merges WHERE database='default' AND table='gfw_traffic_v1'")
+      [[ $pending == 0 ]] && break
+      if (( SECONDS >= deadline )); then
+        echo "GFW file merge timeout pending=$pending" >&2
+        exit 1
+      fi
+      sleep .5
     done
     sql "SYSTEM STOP MERGES gfw_traffic_v1"
     [[ $(sql "SELECT count() FROM system.merges WHERE database='default' AND table='gfw_traffic_v1'") == 0 ]]
@@ -126,6 +165,30 @@ if [[ ${GFW_LAB_DB_COSTS:-0} == 1 ]]; then
          FROM system.part_log WHERE database='default' AND table='gfw_traffic_v1'
            AND event_type IN ('MergePartsStart','MergeParts')
          GROUP BY part_name ORDER BY 4 FORMAT TSVRaw" >&2
+    if [[ -n $merge_io ]]; then
+      sql "SELECT 'GFW file db_algorithm', $vertical,
+             countIf(merge_algorithm='Horizontal'), countIf(merge_algorithm='Vertical')
+           FROM system.part_log WHERE database='default' AND table='gfw_traffic_v1'
+             AND event_type='MergeParts' FORMAT TSVRaw" >&2
+      sql "SELECT 'GFW file db_layout', $wide,
+             countIf(level=0), countIf(level>0 AND part_type='Compact'),
+             countIf(level>0 AND part_type='Wide'), sumIf(rows, level=0),
+             sumIf(rows, level>0 AND part_type='Compact'), sumIf(rows, level>0 AND part_type='Wide')
+           FROM system.parts WHERE database='default' AND table='gfw_traffic_v1' AND active FORMAT TSVRaw" >&2
+      # Neither a setting nor an INSERT latency alone attests the I/O
+      # path. Export per-part costs and timestamps, never part names.
+      sql "SELECT 'GFW file db_io', toUnixTimestamp64Micro(event_time_microseconds),
+           if(event_type='NewPart','new','merge'), length(merged_from), rows, size_in_bytes,
+           ProfileEvents['CreatedReadBufferDirectIO'],ProfileEvents['CreatedReadBufferDirectIOFailed'],
+           ProfileEvents['MergesThrottlerBytes'],ProfileEvents['MergesThrottlerSleepMicroseconds'],
+           ProfileEvents['FileSync'],ProfileEvents['DirectorySync'],
+           ProfileEvents['FileSyncElapsedMicroseconds'],ProfileEvents['DirectorySyncElapsedMicroseconds'],
+           ProfileEvents['OSReadBytes'],ProfileEvents['OSWriteBytes'],ProfileEvents['OSIOWaitMicroseconds'],
+           ProfileEvents['UserTimeMicroseconds'],ProfileEvents['SystemTimeMicroseconds']
+           FROM system.part_log WHERE database='default' AND table='gfw_traffic_v1'
+             AND event_type IN ('NewPart','MergeParts')
+           ORDER BY event_time_microseconds, event_type='MergeParts', part_name FORMAT TSVRaw" >&2
+    fi
   fi
   sql "SELECT 'GFW file db_cost', if(query_kind='Insert','insert','verify') stage,
     count(), sum(if(query_kind='Insert',written_rows,result_rows)), sum(query_duration_ms),

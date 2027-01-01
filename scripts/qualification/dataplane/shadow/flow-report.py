@@ -94,8 +94,132 @@ def merge_history(lines, stats, parts):
         else:
             merged.append((a, b))
     require(elapsed == parts["elapsed_ms"], "merge duration mismatch")
-    return dict(clock_spread_ns=drift, window_ns=end-begin, intervals=merged,
+    return dict(offset_ns=offset, clock_spread_ns=drift, window_ns=end-begin, intervals=merged,
                 active_ns=sum(max(0, min(b, end)-max(a, begin)) for a, b in merged))
+
+
+IO_MODES = {
+    # Min bytes to use direct I/O, merge read limit, min bytes for Wide.
+    "buffered": (0, 0, 64 << 20),
+    "limited": (0, 24 << 20, 64 << 20),
+    "paced": (0, 96 << 20, 64 << 20),
+    "paced192": (0, 192 << 20, 64 << 20),
+    "direct": (1, 0, 64 << 20),
+    "horizontal": (0, 0, 64 << 20),
+    "horizontal-limited": (0, 24 << 20, 64 << 20),
+    "compact": (0, 0, 1024 << 20),
+    "compact-limited": (0, 24 << 20, 1024 << 20),
+}
+
+
+def merge_progress(history, blocks, windows):
+    """Count block completions during input only. These are rates, not service times."""
+    from bisect import bisect_right
+    start, stop = blocks[0][1], blocks[-1][2]
+    spans = [(max(a, start), min(b, stop)) for a, b in history["intervals"]
+             if a < stop and b > start]
+    starts = [a for a, b in spans]
+    active = sum(b-a for a, b in spans)
+    require(stop-start == windows[-1]["end_ns"] and 0 <= active <= stop-start,
+            "inconsistent input clock")
+    out = {"idle": dict(ns=stop-start-active), "busy": dict(ns=active)}
+    for index, field in ((3, "wal_rows"), (4, "ack_rows")):
+        totals = [0, 0]
+        for block in blocks:
+            t = block[index]
+            if t > stop:
+                continue
+            # Treat intervals as (start, end] to match queue_history's cuts.
+            pos = bisect_right(starts, t-1)-1
+            totals[pos >= 0 and t <= spans[pos][1]] += block[0]
+        require(sum(totals) == sum(w[field] for w in windows), "incomplete merge receipts")
+        out["idle"][field], out["busy"][field] = totals
+    return out
+
+
+def part_io(lines, parts, history, stats, windows, costs):
+    """Check all part events against totals and only then attribute merge I/O."""
+    profile = [s for s in lines if s.startswith("GFW file merge_io")]
+    layout = [s for s in lines if s.startswith("GFW file db_layout")]
+    data = [s for s in lines if s.startswith("GFW file db_io")]
+    algorithm = [s for s in lines if s.startswith("GFW file db_algorithm")]
+    if not (profile or data or layout or algorithm):
+        return None  # dev.245 and non-profiled replays
+    require(history and parts and parts["enabled"] and len(profile) == 1 and
+            len(data) == parts["created"] + parts["finished"], "incomplete part I/O profile")
+    name = profile[0].split("=", 1)[-1].split(" ")[0]
+    require(name in IO_MODES, "unexpected merge I/O mode")
+    direct, limit, wide = IO_MODES[name]
+    require(profile[0] == f"GFW file merge_io={name} direct={direct} bandwidth={limit}",
+            "inconsistent merge settings")
+    require(len(algorithm) == 1 and re.fullmatch(r"GFW file db_algorithm\t[01](?:\t[0-9]{1,20}){2}", algorithm[0]),
+            "missing merge algorithm")
+    allowed, horizontal, vertical = map(int, algorithm[0].split("\t")[1:])
+    require(allowed == int(not name.startswith("horizontal")) and
+            horizontal+vertical == parts["finished"] and (allowed or vertical == 0),
+            "merge algorithm mismatch")
+    require(len(layout) == 1 and re.fullmatch(r"GFW file db_layout(?:\t[0-9]{1,20}){7}", layout[0]),
+            "invalid part layout")
+    threshold, fresh, compact, columnar, raw_rows, packed_rows, wide_rows = map(int, layout[0].split("\t")[1:])
+    require(threshold == wide and fresh+compact+columnar == parts["active"]
+            and raw_rows+packed_rows+wide_rows == parts["active_rows"]
+            and all((n == r == 0) or (0 < n <= r) for n, r in
+                    ((fresh, raw_rows), (compact, packed_rows), (columnar, wide_rows))),
+            "part layout mismatch")
+    shape = dict(horizontal_merges=horizontal, vertical_merges=vertical, fresh=fresh, compact=compact, wide=columnar,
+                 fresh_rows=raw_rows, compact_rows=packed_rows, wide_rows=wide_rows)
+    keys = ("sources", "rows", "bytes", "direct_buffers", "direct_failed", "limited_bytes",
+            "sleep_us", "file_syncs", "dir_syncs", "file_sync_us", "dir_sync_us",
+            "read_bytes", "write_bytes", "io_wait_us", "user_us", "system_us")
+    sums = {k: dict.fromkeys(keys, 0) for k in ("new", "merge")}
+    first = stats["residence"][0][1]
+    ack = max(b[4] for b in stats["residence"])
+    cuts = [first+w["end_ns"] for w in windows]+[ack]
+    levels = []
+    peak = live = created = finished = last = max_sync = 0
+    merge_ends = sorted(int(s.split("\t")[4]) for s in lines if s.startswith("GFW file db_merge\t"))
+    for line in data:
+        fields = line.split("\t")
+        require(len(fields) == len(keys)+3 and fields[0] == "GFW file db_io" and fields[2] in sums and
+                all(re.fullmatch(r"[0-9]{1,20}", x) for x in fields[1:2]+fields[3:]), "invalid part I/O record")
+        when, kind = int(fields[1]), fields[2]
+        stamp = when*1000-history["offset_ns"]
+        require(stamp >= first and stamp >= last, "part time out of order")
+        last = stamp
+        while len(levels) < len(cuts) and stamp > cuts[len(levels)]:
+            levels.append(live)
+        item = dict(zip(keys, map(int, fields[3:])))
+        require(item["rows"] and item["bytes"] and item["file_syncs"] and item["dir_syncs"],
+                "missing durable part I/O")
+        if kind == "merge":
+            require(finished < len(merge_ends) and when == merge_ends[finished]
+                    and 2 <= item["sources"] <= live, "inconsistent merge inputs")
+            require(not item["direct_failed"] and bool(item["direct_buffers"]) == bool(direct)
+                    and bool(item["limited_bytes"]) == bool(limit) and (limit or not item["sleep_us"]),
+                    "unverified merge I/O path")
+            max_sync = max(max_sync, item["file_sync_us"])
+            live -= item["sources"]
+            finished += 1
+        else:
+            require(not item["sources"] and stamp <= ack, "unexpected part creation")
+            created += 1
+        live += 1
+        peak = max(peak, live)
+        for key in keys:
+            sums[kind][key] += item[key]
+    levels += [live]*(len(cuts)-len(levels))
+    require((created, finished, live) == (parts["created"], parts["finished"], parts["active"])
+            and sums["new"]["rows"] == parts["input_rows"] and sums["new"]["bytes"] == parts["input_bytes"]
+            and sums["merge"]["rows"] == parts["output_rows"] and sums["merge"]["bytes"] == parts["merged_bytes"]
+            and sums["merge"]["sources"] == parts["sources"], "part I/O totals mismatch")
+    # Query-level and part-level records must agree for inserts even if
+    # a request created several parts. Background merges are separate.
+    syncs = ("file_syncs", "dir_syncs", "file_sync_us", "dir_sync_us")
+    require(costs and all(sums["new"][k] == costs["insert"].get(k) for k in syncs),
+            "insert sync counters mismatch")
+    return dict(mode=name, layout=shape, bandwidth=limit, threshold=wide, peak=peak, windows=levels[:-1],
+                input=merge_progress(history, stats["residence"], windows),
+                at_ack=levels[-1], post_ack_ns=max(0, last-ack), max_file_sync_us=max_sync, **sums)
 
 
 def merge_cost(history, intervals):
@@ -189,7 +313,7 @@ def release_breakdown(lines, stats, drain, history=None):
              for key, vals in stages.items()}
     merges = None
     if history is not None:
-        merges = {k: v for k, v in history.items() if k != "intervals"}
+        merges = {k: v for k, v in history.items() if k not in ("intervals", "offset_ns")}
         merges.update({k: merge_cost(history, v) for k, v in intervals.items()})
     return dict(reuse=reuse, requests=requests, hits=hits, allocated=allocated, merges=merges,
                 retained_bytes=sum(map(sum, capacities)), stages=costs)
@@ -235,7 +359,8 @@ def part_counts(lines, rows, requests):
             len(fields) == len(keys)+1 and all(re.fullmatch(r"[0-9]+", v) for v in fields[1:]),
             "malformed part history")
     p = dict(zip(keys, map(int, fields[1:])))
-    require(p["enabled"] in (0, 1) and not p["errors"] and p["input_bytes"] and
+    require(not p["errors"], "failed or interrupted part operations: %d" % p["errors"])
+    require(p["enabled"] in (0, 1) and p["input_bytes"] and
             0 < requests <= p["created"] <= rows and p["input_rows"] == rows == p["active_rows"],
             "physical insert count mismatch")
     done = p["finished"]
@@ -381,7 +506,8 @@ def result(log, audit, reference, encoders, full):
     history = merge_history(lines, stats, parts)
     release = release_breakdown(lines, stats, drain, history)
     require(not history or release, "missing release timestamps")
-    return dict(native=native_checks(lines, r["blocks"], n), db=costs, upload=upload,
+    io = part_io(lines, parts, history, stats, windows, costs)
+    return dict(native=native_checks(lines, r["blocks"], n), db=costs, upload=upload, io=io,
                 passes=passes, parts=parts, large=bool(large), pressure=pressure, replay=r, work=work, cpu=cpu, full=full,
                 spread=spread, merge_base=merge_base, latency=latency, mean_ms=mean,
                 wal=counters("GFW WAL mapped "), stages=counters("GFW WAL time "),
@@ -405,6 +531,7 @@ if __name__ == "__main__":
     parser.add_argument("--full", action="store_true")
     parser.add_argument("--costs", action="store_true")
     parser.add_argument("--tag", choices=("baseline", "sha"), help="require Native counters and check the tag encoder")
+    parser.add_argument("--merge-io", choices=tuple(IO_MODES))
     parser.add_argument("--merge-timing", action="store_true")
     parser.add_argument("--release", choices=("fresh", "reuse"))
     parser.add_argument("--join", choices=("all", "small", "adjacent", "adjacent-read"))
@@ -422,6 +549,8 @@ if __name__ == "__main__":
         require(parts and parts["enabled"] == int(args.merges != "paused"), "missing or wrong merge mode")
         if args.merges == "observed":
             require(parts["concurrent"] > 0, "no merge during write and readback")
+    if args.merge_io:
+        require(proof["io"] and proof["io"]["mode"] == args.merge_io, "missing requested I/O profile")
     if args.merge_timing:
         require(proof["release"] and proof["release"]["merges"], "missing merge timings")
     if args.release:
