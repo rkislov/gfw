@@ -419,9 +419,9 @@ def queue_delta(first, last):
     return last["ram"]-first["ram"], last["wal"]-first["wal"]
 
 
-def device_interval(a, b):
+def device_interval(a, b, field="wal_device"):
     """Use complete Linux block statistic intervals only, never infer missing I/O."""
-    first, last = a.get("wal_device"), b.get("wal_device")
+    first, last = a.get(field), b.get(field)
     seconds = b["monotonic_s"] - a["monotonic_s"]
     if not first or not last or not 0 < seconds <= 3:
         return None
@@ -1137,6 +1137,85 @@ def delivery_evidence(text, total, expected=None):
     return result
 
 
+def volume_evidence(text):
+    allocated = int(single(r"^GFW WAL reserve bytes=8589934592 allocated=(\d+)$", text))
+    parent, loop = single(r"^GFW WAL volume ext4 backing=(\d+:\d+) loop=(7:\d+) direct=1$", text)
+    if allocated < 8589934592 or loop == parent or "Retained lab WAL" in text:
+        raise ValueError("резерв WAL не подтверждён или остались файлы")
+    single(r"^GFW WAL volume detached$", text)
+    return parent, loop
+
+
+DB_LAYOUTS = {"base": (5, 10485760, 0), "batch": (12, 10485760, 0),
+              "compact": (12, 67108864, 0), "sync": (12, 67108864, 1), "full": (12, 67108864, 1)}
+
+
+def part_evidence(text, total, expected):
+    name, base, wide, fence = single(r"^GFW DB layout=(\w+) base=(\d+) wide=(\d+) fsync=([01])$", text)
+    if name != expected or DB_LAYOUTS.get(name) != (int(base), int(wide), int(fence)):
+        raise ValueError("настройки MergeTree отличаются от выбранных")
+    if name == "full" or "GFW DB merge_fsync_rows=" in text:
+        if int(single(r"^GFW DB merge_fsync_rows=([01])$", text)) != int(name == "full"):
+            raise ValueError("профиль синхронизации слияний не подтверждён")
+    starts, ends, created = {}, {}, {}
+    for line in re.findall(r"^GFW part\t(.+)$", text, re.M):
+        kind, part, clock, duration, rows, size, error = line.split("\t")
+        when, elapsed, count, nbytes = map(int, (clock, duration, rows, size))
+        if error != "0" or when <= 0 or min(elapsed, count, nbytes) < 0:
+            raise ValueError("ошибка создания или объединения частей ClickHouse")
+        if kind == "MergePartsStart" and part not in starts:
+            starts[part] = when
+        elif kind == "MergeParts" and part in starts and part not in ends and starts[part] <= when:
+            ends[part] = when, count, nbytes
+        elif kind == "NewPart" and part not in created and count and nbytes:
+            created[part] = count, nbytes
+        else:
+            raise ValueError("ошибка последовательности в system.part_log")
+    inserted = sum(x[0] for x in created.values())
+    merged = sum(x[1] for x in ends.values())
+    active = re.findall(r"^GFW active\t(Compact|Wide)\t(\d+)\t(\d+)\t(\d+)$", text, re.M)
+    if not inserted or inserted != total or sum(int(x[2]) for x in active) != total:
+        raise ValueError("сумма строк в частях ClickHouse не совпадает с аудитом")
+    for event, count, rows in (("NewPart", len(created), inserted), ("MergeParts", len(ends), merged)):
+        if count and tuple(map(int, single(r"^ClickHouse parts\t"+event+r"\t(\d+)\t(\d+)\t\d+\t\d+$", text))) != (count, rows):
+            raise ValueError("неполный журнал частей ClickHouse")
+    return dict(new=len(created), merges=len(ends), unfinished=len(starts)-len(ends),
+                created_bytes=sum(x[1] for x in created.values()), merged_bytes=sum(x[2] for x in ends.values()),
+                merged_rows=merged, active=sum(int(x[1]) for x in active),
+                spans=[(starts[part], end[0]) for part, end in ends.items()])
+
+
+def storage_evidence(text, total, layout, volume):
+    if volume:
+        volume_evidence(text)
+    parts = part_evidence(text, total, layout)
+    samples = [json.loads(row) for row in re.findall(r"^GFW load (.*)$", text, re.M)]
+    if len(samples) < 2:
+        raise ValueError("нет замеров записи на диск")
+    offsets = []
+    for s in samples:
+        if type(s.get("wall_us")) is not int or not s.get("db_wbytes") or not s.get("wal_device"):
+            raise ValueError("неполный замер записи на диск")
+        offsets.append(s["wall_us"] - round(s["monotonic_s"] * 1e6))
+    if max(offsets)-min(offsets) > 25000:
+        raise ValueError("часы ClickHouse и WAL расходятся")
+    intervals = []
+    for a, b in zip(samples, samples[1:]):
+        wal = device_interval(a, b)
+        backing = device_interval(a, b, "backing_device") if volume else wal
+        db, db2 = a["db_wbytes"], b["db_wbytes"]
+        if (not wal or not backing or not db.keys() <= db2.keys() or b["wall_us"] <= a["wall_us"]
+                or any(type(v) is not int or v < 0 for v in [*db.values(), *db2.values()])
+                or any(db2[k] < v for k, v in db.items())):
+            raise ValueError("пропуск или сброс счётчиков I/O")
+        speed = (sum(db2.values())-sum(db.values())) / (1048576*(b["monotonic_s"]-a["monotonic_s"]))
+        merges = sum(x < b["wall_us"] and y > a["wall_us"] for x, y in parts["spans"])
+        intervals.append(dict(end=b["elapsed_s"], mb=backing[0], depth=backing[1], db=speed,
+                              wal=wal[0], merges=merges))
+    parts["intervals"] = intervals
+    return parts
+
+
 def wal_timeline(text, total):
     """Validate immutable per-block timings. Uploaders can finish out of order."""
     disk = "GFW requested WAL ext4" in text or "GFW WAL mount=" in text
@@ -1157,7 +1236,7 @@ def wal_timeline(text, total):
     series = {key: [] for key in phases}
     rows = previous = newest = 0
     lanes = [0, 0]
-    pending, older = [], []
+    pending, older, residence = [], [], []
     for i, line in enumerate(lines):
         if not re.fullmatch(r"\d+(?: \d+){13}", line):
             raise ValueError("неверный формат времён WAL")
@@ -1176,6 +1255,7 @@ def wal_timeline(text, total):
             raise ValueError("слишком много одновременных сегментов WAL")
         older.append(sum(n for _, n in pending))
         pending.append((times[-1], count))
+        residence.append((count, first, final, times[4], times[-1]))
         for key, begin, end in zip(phases, [first, final]+times, [final]+times):
             series[key].append((end-begin)/1e6)
     if blocks <= 512:
@@ -1184,7 +1264,26 @@ def wal_timeline(text, total):
     elif not blocks-512 <= total-rows <= (blocks-512)*65536:
         raise ValueError("неверный остаток за пределами выборки WAL")
     return dict(blocks=blocks, sampled=len(lines), wal_ms=(durable-last)/1e6,
-                ack_ms=(confirmed-last)/1e6, phases=series, older=older, ext4=disk)
+                ack_ms=(confirmed-last)/1e6, phases=series, older=older, ext4=disk, residence=residence)
+
+
+def durable_occupancy(stats, controls):
+    """Time-weighted WAL backlog. Each durable block counts until its own ACK."""
+    if controls < 0 or stats["sampled"] != stats["blocks"]:
+        return None
+    blocks, start, seen = stats["residence"], None, 0
+    for count, first, _, _, _ in blocks:
+        if seen >= controls:
+            start = first
+            break
+        seen += count
+    if start is None or blocks[-1][2]-start < 3:
+        return None
+    # Ignore the open tail after the last packet. Keep overlapping, earlier
+    # blocks even if they contain controls and ACK after data starts.
+    cuts = [start + (blocks[-1][2]-start)*i//3 for i in range(4)]
+    return [sum(n*max(0, min(ack, hi)-max(durable, lo)) for n, _, _, durable, ack in blocks)/(hi-lo)
+            for lo, hi in zip(cuts, cuts[1:])]
 
 
 def print_timeline(stats):
@@ -1238,7 +1337,8 @@ def stall_evidence(text, tags, total):
 def report(text, hour=False, measurements=False, require_windows=False, source=None, reference=None,
            profile=False, l7_compare=False, l7_hosts=False, l7_apps=None, l7_cache=False, l7_defaults=False, uri=False,
            feed_local=None, feed_sha=None, acl_extra=0, wal_allocation=False, decisions=False, ports=None,
-           wal_stall=False, source_native=False, dispatch=None, tx_ring=False, delivery=None, wal_disk=False):
+           wal_stall=False, source_native=False, dispatch=None, tx_ring=False, delivery=None, wal_disk=False,
+           wal_volume=False, db_layout=None):
     errors = []
 
     def check(ok, detail):
@@ -1355,8 +1455,23 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
               "расхождение VPP и ClickHouse")
         delays = delivery_evidence(text, vpp, delivery)
         timeline = wal_timeline(text, vpp)
-        if wal_disk and not (timeline and timeline["ext4"] and delays):
+        if (wal_disk or wal_volume or db_layout) and not (timeline and timeline["ext4"] and delays):
             raise ValueError("нет подтверждения записи WAL на ext4")
+        if db_layout:
+            disk = storage_evidence(text, vpp, db_layout, wal_volume)
+            mean = durable_occupancy(timeline, vpp-totals["q"][0]-totals["r"][0])
+            if mean and len(lines) == 1:
+                print("Средняя по времени очередь от записи WAL до подтверждения по третям прогона, строк " +
+                      " / ".join(f"{value:.0f}" for value in mean))
+            busiest = max(disk["intervals"], key=lambda x: x["depth"])
+            print(f"ClickHouse создал частей {disk['new']}, завершил слияний {disk['merges']}, "
+                  f"обработал повторно {disk['merged_rows']} строк. Активных частей {disk['active']}.")
+            print(f"Пик глубины очереди основного диска {busiest['depth']:.2f}. "
+                  f"За этот интервал диск записывал {busiest['mb']:.2f} МиБ/с, "
+                  f"cgroup ClickHouse {busiest['db']:.2f} МиБ/с. "
+                  f"Пересечений с завершёнными слияниями {busiest['merges']}.")
+        elif wal_volume:
+            volume_evidence(text)
         if timeline:
             print_timeline(timeline)
         if delays:
@@ -1645,6 +1760,8 @@ if __name__ == "__main__":
                          help="исходные протоколы одной ступени и коды завершения процессов")
     sources.add_argument("--source", type=Path, help="протокол внешней ВМ с метками тех же прогонов")
     parser.add_argument("--wal-disk", action="store_true", help="требовать хронологию блоков и отдельный каталог WAL на ext4")
+    parser.add_argument("--wal-volume", action="store_true", help="проверить резерв и отключение тома WAL")
+    parser.add_argument("--db-layout", choices=DB_LAYOUTS, help="проверить настройки MergeTree, запись и слияния")
     parser.add_argument("--delivery", choices=("measure", "bounded", "adaptive"), help="сверить ожидание WAL и задержки всех записей")
     parser.add_argument("--dispatch", choices=("wan", "both"), help="проверить вывод через поток совместной проверки")
     parser.add_argument("--tx-ring", action="store_true", help="требовать подтверждения обоих счётчиков кольца TX")
@@ -1671,6 +1788,6 @@ if __name__ == "__main__":
                         args.feed_local.read_text() if args.feed_local else None,
                         hashlib.sha256(args.feed_zip.read_bytes()).hexdigest() if args.feed_zip else None,
                         args.acl_extra, args.wal_allocation, args.decisions, ports, args.wal_stall, args.source_native,
-                        args.dispatch, args.tx_ring, args.delivery, args.wal_disk))
+                        args.dispatch, args.tx_ring, args.delivery, args.wal_disk, args.wal_volume, args.db_layout))
     except (OSError, ValueError, KeyError) as exc:
         sys.exit(str(exc))

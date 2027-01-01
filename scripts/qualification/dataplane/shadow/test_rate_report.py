@@ -41,6 +41,60 @@ checked input={n} deny=9691 ips={n-9691} blocked=2 returned={n-9693}
 """ + identity
 
 
+class StorageTests(unittest.TestCase):
+    def setUp(self):
+        self.data = """GFW WAL reserve bytes=8589934592 allocated=8589938688
+GFW WAL volume ext4 backing=254:2 loop=7:0 direct=1
+GFW DB layout=sync base=12 wide=67108864 fsync=1
+GFW part\tNewPart\ta\t1000000\t5\t20\t1800\t0
+GFW part\tNewPart\tb\t1150000\t4\t10\t950\t0
+GFW part\tMergePartsStart\tc\t1250000\t0\t0\t0\t0
+GFW part\tMergeParts\tc\t1650000\t400\t30\t2300\t0
+ClickHouse parts\tNewPart\t2\t30\t9\t5
+ClickHouse parts\tMergeParts\t1\t30\t400\t400
+GFW active\tCompact\t1\t30\t2300
+GFW WAL volume detached
+"""
+        for i in range(3):
+            def stats(depth):
+                return dict(writes=i, sectors=i*2048, write_ms=3*i, weighted_ms=1000*i*depth)
+            row = dict(wall_us=(i+1)*1000000, monotonic_s=i, elapsed_s=i, wal_device=stats(1),
+                       backing_device=stats(4), db_wbytes={"254:0": (1 << 20)*i})
+            self.data += "GFW load " + json.dumps(row) + "\n"
+
+    def test_weighted_backlog(self):
+        occupancy = module["durable_occupancy"]
+        data = dict(blocks=4, sampled=4, residence=[
+            (5, 1, 5, 6, 14), (20, 10, 11, 15, 35),
+            (10, 11, 20, 21, 33), (8, 29, 40, 42, 44)])
+        # [10,20) includes the old control block for 4 ticks.
+        self.assertEqual(occupancy(data, 5), [12, 29, 13])
+        self.assertIsNone(occupancy(data, 43))
+        self.assertIsNone(occupancy(dict(data, sampled=3), 5))
+
+    def test_attribution(self):
+        data = module["storage_evidence"](self.data, 30, "sync", True)
+        self.assertEqual((data["active"], data["merges"], data["merged_rows"], data["new"]), (1, 1, 30, 2))
+        self.assertEqual(data["intervals"][0], dict(end=1, mb=1, depth=4, db=1, wal=1, merges=1))
+        self.assertEqual(data["intervals"][1]["merges"], 0)
+
+    def test_full_requires_merge_confirmation(self):
+        full = self.data.replace("layout=sync", "layout=full")
+        for marker in ("", "GFW DB merge_fsync_rows=0\n"):
+            with self.assertRaises(ValueError):
+                module["part_evidence"](full+marker, 30, "full")
+        self.assertEqual(module["part_evidence"](full+"GFW DB merge_fsync_rows=1\n", 30, "full")["new"], 2)
+
+    def test_invalid_entire_run(self):
+        for a,b in (("allocated=8589938688","allocated=32"), ("loop=7:0","loop=254:2"), ("direct=1","direct=0"),
+                    ("volume detached","still mounted"), ("fsync=1","fsync=0"), ("MergePartsStart","NewPart"),
+                    ("Compact\t1\t30","Wide\t1\t29"), ("\t1800\t0","\t1800\t1"),
+                    ("\t400\t30\t2300","\t400\t40\t2300"), ('"wall_us": 2000000', '"wall_us": 2600000'),
+                    ('"254:0": 2097152','"254:0": 0'), ("backing_device","absent")):
+            with self.subTest(field=a), self.assertRaises(ValueError):
+                module["storage_evidence"](self.data.replace(a,b), 30, "sync", True)
+
+
 class PortTests(unittest.TestCase):
     def setUp(self):
         source = "target=100 seconds=5 tag=45fee4be planned=43767 outer_flows=4"

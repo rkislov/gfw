@@ -232,6 +232,24 @@ def device_sample(path):
         return None
 
 
+def cgroup_write(path):
+    """Keep devices separate. A missing io.stat or a reset is not a zero."""
+    data = {}
+    try:
+        for line in path.read_text().splitlines():
+            dev, *parts = line.split()
+            if not re.fullmatch(r"[0-9]+:[0-9]+", dev) or dev in data:
+                return None
+            pairs = dict(item.split("=", 1) for item in parts)
+            value = pairs["wbytes"]
+            if len(pairs) != len(parts) or not re.fullmatch(r"[0-9]{1,20}", value) or int(value) >= 1 << 64:
+                return None
+            data[dev] = int(value)
+    except (OSError, KeyError, ValueError):
+        return None
+    return data or None
+
+
 def main(pids):
     native = os.getenv("GFW_LAB_NATIVE") == "1"
     names = ("vpp", "collector") if native else ("vpp", "ips", "collector")
@@ -246,12 +264,22 @@ def main(pids):
     page = Path("/run/gfw-fast/ips.credits")
     stop = Path("/tmp/gfw-load.stop")
     disk = wal_device(Path("/var/lib/gfw-vpp-wal")) if os.getenv("GFW_LAB_WAL_DISK") == "1" else None
+    parent = os.getenv("GFW_LAB_WAL_BACKING")
+    if parent and not re.fullmatch(r"[0-9]+:[0-9]+", parent):
+        raise SystemExit("invalid WAL backing device")
+    db_io = os.getenv("GFW_LAB_DB_IO") == "1"
     start = deadline = time.monotonic()
     while True:
         now = time.monotonic()
         row = dict(monotonic_s=round(now, 6), elapsed_s=round(now - start, 3))
         if disk is not None:
             row["wal_device"] = device_sample(disk)
+            if parent:
+                row["backing_device"] = device_sample(Path("/sys/dev/block") / parent / "stat")
+            if db_io:
+                row["wall_us"] = time.time_ns() // 1000
+                row["db_wbytes"] = cgroup_write(Path("/run/gfw-db-stat"))
+                row["engine_wbytes"] = cgroup_write(Path("/sys/fs/cgroup/io.stat"))
         row.update({name: proc.sample(now) for name, proc in procs.items()})
         row["vpp_workers"] = workers.sample(now, row["vpp"] is not None)
         row.update(credits=None if native else credits(page), audit=audit.sample(now))

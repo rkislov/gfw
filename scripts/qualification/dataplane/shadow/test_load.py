@@ -15,6 +15,16 @@ class LoadTests(unittest.TestCase):
         self.addCleanup(root.cleanup)
         self.file = Path(root.name) / "sample"
 
+    def test_isolated_db_bytes(self):
+        read = sampler["cgroup_write"]
+        self.assertIsNone(read(self.file))
+        for bad in ("", "254:1 rios=1", "disk wbytes=9", "8:0 wbytes=-1", "8:0 wbytes=1 wbytes=2",
+                    "8:0 wbytes=18446744073709551616", "7:1 wbytes=1\n7:1 wbytes=2"):
+            self.file.write_text(bad)
+            self.assertIsNone(read(self.file))
+        self.file.write_text("254:0 rbytes=0 wbytes=3145728 wios=6\n7:0 wbytes=4096\n")
+        self.assertEqual(read(self.file), {"254:0": 3145728, "7:0": 4096})
+
     def test_wal_device_sample(self):
         read = sampler["device_sample"]
         self.assertIsNone(read(self.file))

@@ -145,6 +145,11 @@ done
 source "$(dirname "$0")/hugepages.sh"
 wal_disk=${GFW_LAB_WAL_DISK:-0}
 [[ $wal_disk == 0 || ( $wal_disk == 1 && $delivery != off ) ]]
+volume=${GFW_LAB_WAL_VOLUME:-0}
+layout=${GFW_LAB_DB_LAYOUT:-off}
+[[ $volume == 0 || ( $volume == 1 && $wal_disk == 1 ) ]]
+[[ $layout == off || ( $layout =~ ^(base|batch|compact|sync|full)$ && $wal_disk == 1 ) ]]
+if [[ $volume == 1 ]];then source "$(dirname "$0")/wal-volume.sh";fi
 wal_dir=
 run_dir=$(mktemp -d /run/gfw-memif.XXXXXXXX)
 cleanup() {
@@ -165,6 +170,8 @@ cleanup() {
    # Only an empty lab WAL may disappear. Leave unconfirmed segments intact.
    rmdir -- "$wal_dir" || { echo "Retained lab WAL $wal_dir" >&2;rc=1; }
  fi
+ if [[ $volume == 1 ]];then wal_volume_close || rc=1;fi
+ if [[ -f $run_dir/merge.xml ]];then unlink "$run_dir/merge.xml" || rc=1;fi
  rmdir -- "$run_dir" || rc=1
  hp_cleanup || rc=1
  exit "$rc"
@@ -172,7 +179,13 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 if [[ $wal_disk == 1 ]];then
- wal_dir=$(mktemp -d /var/tmp/gfw-native-wal.XXXXXXXX)
+ if [[ $volume == 1 ]];then
+   wal_volume_open
+   wal_dir=$(mktemp -d "$wal_mount/gfw-native-wal.XXXXXXXX")
+   engine_args+=(-e GFW_LAB_WAL_BACKING="$wal_backing")
+ else
+   wal_dir=$(mktemp -d /var/tmp/gfw-native-wal.XXXXXXXX)
+ fi
  [[ $(findmnt -no FSTYPE -T "$wal_dir") == ext4 ]]
  engine_args+=(-e GFW_LAB_WAL_DISK=1 -v "$wal_dir:/var/lib/gfw-vpp-wal:rw")
  echo 'GFW requested WAL ext4'
@@ -198,6 +211,25 @@ elif [[ ${GFW_LAB_SHARE:-0} == 1 ]];then
  if [[ $db_spread == weighted ]];then db_args+=(--cpu-shares=128);fi
 fi
 echo "ClickHouse cores=$db_cpu"
+if [[ $layout != off ]];then
+ # Only this disposable DB. Keep merges and exact readback on for every variant.
+ base=5 wide=10485760 fence=0 merge_sync=0
+ if [[ $layout != base ]];then base=12;fi
+ if [[ $layout =~ ^(compact|sync|full)$ ]];then wide=67108864;fi
+ if [[ $layout == sync || $layout == full ]];then fence=1;fi
+ if [[ $layout == full ]];then merge_sync=1;fi
+ cat >"$run_dir/merge.xml" <<XML
+<clickhouse><merge_tree>
+  <merge_selector_base>$base</merge_selector_base>
+  <min_bytes_for_wide_part>$wide</min_bytes_for_wide_part>
+  <fsync_after_insert>$fence</fsync_after_insert>
+  <fsync_part_directory>$fence</fsync_part_directory>
+  <min_rows_to_fsync_after_merge>$merge_sync</min_rows_to_fsync_after_merge>
+</merge_tree></clickhouse>
+XML
+ chmod 644 "$run_dir/merge.xml"
+ db_args+=(-v "$run_dir/merge.xml:/etc/clickhouse-server/config.d/gfw-merge.xml:ro")
+fi
 if [[ $lcp == 1 ]];then
   # Only the blank network namespace shared by the test engine and DB.
   db_args+=(--sysctl net.ipv4.ip_forward=0 --sysctl net.ipv6.conf.default.addr_gen_mode=1)
@@ -206,6 +238,18 @@ db=$(podman run --cidfile "$run_dir/database" --pull=never --network none --cpus
 sql(){ podman exec "$db" clickhouse-client -q "$1"; }
 for i in {1..100}; do if sql "SELECT 1" >/dev/null 2>&1;then break; fi; sleep .3;done
 sql "SELECT 1" >/dev/null
+if [[ $layout != off ]];then
+ settings=$(sql "SELECT countIf((name,value) IN (('merge_selector_base','$base'),('min_bytes_for_wide_part','$wide'),
+   ('fsync_after_insert','$fence'),('fsync_part_directory','$fence'),
+   ('min_rows_to_fsync_after_merge','$merge_sync'))) FROM system.merge_tree_settings")
+ [[ $settings == 5 ]]
+ pid=$(podman inspect -f '{{.State.Pid}}' "$db")
+ cg=$(awk -F: '$1=="0"{print $3}' "/proc/$pid/cgroup")
+ [[ $cg == /*"$db"* && -r /sys/fs/cgroup$cg/io.stat ]]
+ engine_args+=(-v "/sys/fs/cgroup$cg/io.stat:/run/gfw-db-stat:ro" -e GFW_LAB_DB_IO=1)
+ echo "GFW DB layout=$layout base=$base wide=$wide fsync=$fence"
+ echo "GFW DB merge_fsync_rows=$merge_sync"
+fi
 if [[ $db_spread != 0 ]];then
  actual=$(podman exec "$db" awk '/^Cpus_allowed_list:/{print $2}' /proc/self/status)
  [[ $actual == 4-5,7 ]]
@@ -253,6 +297,14 @@ if [[ $native == 1 ]];then
    sql "SELECT 'ClickHouse parts',toString(event_type),count(),sum(rows),sum(duration_ms),max(duration_ms)
      FROM system.part_log WHERE database='default' AND table='gfw_traffic_v1'
      AND event_type IN ('NewPart','MergeParts') GROUP BY event_type ORDER BY event_type"
+   if [[ $layout != off ]];then
+     sql "SELECT 'GFW part', toString(event_type), part_name, toUnixTimestamp64Micro(event_time_microseconds),
+       duration_ms,rows,size_in_bytes,error
+       FROM system.part_log WHERE database='default' AND table='gfw_traffic_v1'
+       AND event_type IN ('NewPart','MergePartsStart','MergeParts') ORDER BY event_time_microseconds"
+     sql "SELECT 'GFW active',part_type,count(),sum(rows),sum(bytes_on_disk)
+       FROM system.parts WHERE database='default' AND table='gfw_traffic_v1' AND active GROUP BY part_type ORDER BY part_type"
+   fi
  fi
  sql "SELECT 'ClickHouse query', multiIf(query_kind='Insert','insert',position(query,'vpp_ids')!=0,'sparse',position(query,'startsWith(event_id,')!=0,'range','other') stage,
  count(), sum(read_rows),sum(written_rows),sum(query_duration_ms),max(query_duration_ms)
