@@ -155,6 +155,53 @@ class DeliveryTests(unittest.TestCase):
                 verify(bad, 100, "bounded")
 
 
+class TimelineTests(unittest.TestCase):
+    def test_trace_with_independent_uploaders(self):
+        verify = module["wal_timeline"]
+        # The second lane confirms first. Drain must include the first lane.
+        text = ("GFW drain last=11 durable=16 confirmed=24 segments=2 limit=512\n"
+                "GFW segment 0 2 1 4 5 6 7 8 9 10 11 12 23 24\n"
+                "GFW segment 1 3 6 11 12 13 14 15 16 17 18 19 20 21\n")
+        self.assertIsNone(verify("", 5))
+        stats = verify(text, 5)
+        self.assertEqual(stats["older"], [0, 2])
+        self.assertEqual(stats["phases"]["набор блока"], [3e-6, 5e-6])
+        self.assertEqual(stats["phases"]["ожидание после набора"], [1e-6, 1e-6])
+        self.assertEqual(stats["ack_ms"], 13e-6)
+        disk = "GFW requested WAL ext4\nGFW WAL mount=ext4\n"
+        self.assertTrue(verify(disk+text, 5)["ext4"])
+        with self.assertRaises(ValueError):
+            verify(disk.replace("mount=ext4", "mount=overlay")+text, 5)
+        self.assertEqual(stats["wal_ms"], 5e-6)
+        self.assertEqual(stats["phases"]["сверка"], [11e-6, 1e-6])
+        for bad in (text+text, text.split("GFW segment 1")[0], text.replace(" 23 ", " 25 "),
+                    text.replace("confirmed=24", "confirmed=21"), text.replace("last=11", "last=10"),
+                    text.replace("1 3 6", "0 3 6"), text.replace("1 3 6", "1 4 6"),
+                    text.replace("16 17 18", "16 15 18"), text.replace("segments=2", "segments=3")):
+            with self.assertRaises(ValueError):
+                verify(bad, 5)
+
+    def test_device_interval(self):
+        measure = module["device_interval"]
+        stats = dict(writes=4, sectors=512, write_ms=10, weighted_ms=1000)
+        end = dict(writes=6, sectors=2560, write_ms=18, weighted_ms=4000)
+        a = dict(monotonic_s=1, wal_device=stats)
+        b = dict(monotonic_s=3, wal_device=end)
+        self.assertEqual(measure(a, b), (0.5, 1.5, 4))
+        self.assertEqual(measure(a, dict(b, wal_device=stats)), (0, 0, None))
+        for bad in (dict(b, wal_device=None), dict(b, monotonic_s=1),
+                    dict(b, wal_device=dict(end, writes=1))):
+            self.assertIsNone(measure(a, bad))
+
+    def test_queue_delta(self):
+        delta = module["queue_delta"]
+        a = dict(rows=44647, confirmed=11002, ram=33645, wal=0, flight=0)
+        b = dict(rows=5142021, confirmed=5072401, ram=36395, wal=33225, flight=33225)
+        self.assertEqual(delta(a, b), (2750, 33225))
+        with self.assertRaises(ValueError):
+            delta(a, dict(b, wal=66450))
+
+
 class StallTests(unittest.TestCase):
     log = """GFW WAL test-stall tag=d2d3e197 hold_us=500079 tail=139070 written=29 head_before=179345 head_after=267788 ack_before=139070 ack_after=139070 wan=43933 lan=44510 bad=0 advanced=0 sync_error=0
     native_wal_linux_test.go:143: direct hold tag=d2d3e197 first=179346 last=267788 unique=88443 wan=43933 lan=44510 mismatches=0

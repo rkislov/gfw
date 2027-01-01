@@ -15,6 +15,18 @@ class LoadTests(unittest.TestCase):
         self.addCleanup(root.cleanup)
         self.file = Path(root.name) / "sample"
 
+    def test_wal_device_sample(self):
+        read = sampler["device_sample"]
+        self.assertIsNone(read(self.file))
+        for bad in ("", "1 2 3", "0 "*10+"-1", "0 "*10+"?"):
+            self.file.write_text(bad)
+            self.assertIsNone(read(self.file))
+        self.file.write_text(" ".join(map(str, range(1, 18))))
+        self.assertEqual(read(self.file), dict(writes=5, sectors=7, write_ms=8, inflight=9,
+                                               busy_ms=10, weighted_ms=11))
+        dev = self.file.stat().st_dev
+        self.assertEqual(sampler["wal_device"](self.file).parent.name, f"{os.major(dev)}:{os.minor(dev)}")
+
     def test_partial_and_stale(self):
         audit = sampler["Audit"](self.file)
         self.file.write_bytes(b"log: direct rows=20 ram=3 wal=7 flight=0 elapsed_ms=1200 confirmed=10")

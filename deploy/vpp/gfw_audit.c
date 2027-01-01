@@ -260,6 +260,27 @@ show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
     vlib_cli_output(vm,"GFW WAL HugeTLB=%llu KiB",(unsigned long long)(gw.huge_bytes/1024));
     return 0;
   }
+  if (async_enabled && gw.clock && unformat(input,"timeline")) {
+    gw_clock *c=gw.clock;
+    u64 a=GFW_READ(c->last_ack[0]),b=GFW_READ(c->last_ack[1]);
+    vlib_cli_output(vm,"GFW drain last=%llu durable=%llu confirmed=%llu segments=%llu limit=%u",
+       (unsigned long long)GFW_READ(c->last_input), (unsigned long long)GFW_READ(c->last_sync),
+       (unsigned long long)(a>b?a:b),(unsigned long long)GFW_READ(gw.written),GW_TRACE_LIMIT);
+    for (unsigned i=0;i<GW_TRACE_LIMIT;i++) {
+      const gw_trace *t=c->trace+i;
+      u64 ack=GFW_READ(t->acknowledged);
+      if (!ack) continue;
+      // Absolute monotonic nanoseconds, in pipeline order. Read only once
+      // published. Never dump a payload, identifier or user address.
+      vlib_cli_output(vm,"GFW segment %u %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+        i,(unsigned long long)t->count,(unsigned long long)t->oldest,(unsigned long long)t->newest,
+        (unsigned long long)t->start,(unsigned long long)t->encode,(unsigned long long)t->sync,
+        (unsigned long long)t->publish,(unsigned long long)t->durable,(unsigned long long)t->taken,
+        (unsigned long long)t->insert,(unsigned long long)t->verify,(unsigned long long)t->remove,
+        (unsigned long long)ack);
+    }
+    return 0;
+  }
   if (async_enabled && unformat(input,"timing")) {
     vlib_cli_output(vm,"GFW WAL SHA256=%s",gw_sha?"libcrypto":"clib");
     vlib_cli_output(vm,"GFW WAL prefault bytes=%llu time_us=%llu fallback=%llu",
@@ -342,7 +363,7 @@ show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
   return 0;
 }
 VLIB_CLI_COMMAND(gfw_wal_show,static) = {
-  .path="show gfw wal", .short_help="show gfw wal [stats|buffers]", .function=show_wal,
+  .path="show gfw wal", .short_help="show gfw wal [stats|buffers|format|direct|memory|timing|timeline]", .function=show_wal,
 };
 
 // The reverse ACL still runs for every packet. The direct topology commits

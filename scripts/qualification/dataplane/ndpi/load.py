@@ -214,6 +214,24 @@ class Audit:
                     confirmed_s=rate, drained=self.drained)
 
 
+def wal_device(path, sysfs=Path("/sys/dev/block")):
+    dev = path.stat().st_dev
+    return sysfs / f"{os.major(dev)}:{os.minor(dev)}" / "stat"
+
+
+def device_sample(path):
+    # Linux block stat fields 5,7,8,9,10,11. Includes all writers to the
+    # filesystem's block device, not just the temporary WAL directory.
+    try:
+        fields = [int(x) for x in path.read_text().split()]
+        if len(fields) < 11 or min(fields) < 0:
+            return None
+        return dict(writes=fields[4], sectors=fields[6], write_ms=fields[7],
+                    inflight=fields[8], busy_ms=fields[9], weighted_ms=fields[10])
+    except (OSError, ValueError):
+        return None
+
+
 def main(pids):
     native = os.getenv("GFW_LAB_NATIVE") == "1"
     names = ("vpp", "collector") if native else ("vpp", "ips", "collector")
@@ -227,10 +245,13 @@ def main(pids):
     audit = Audit(Path("/tmp/audit"))
     page = Path("/run/gfw-fast/ips.credits")
     stop = Path("/tmp/gfw-load.stop")
+    disk = wal_device(Path("/var/lib/gfw-vpp-wal")) if os.getenv("GFW_LAB_WAL_DISK") == "1" else None
     start = deadline = time.monotonic()
     while True:
         now = time.monotonic()
         row = dict(monotonic_s=round(now, 6), elapsed_s=round(now - start, 3))
+        if disk is not None:
+            row["wal_device"] = device_sample(disk)
         row.update({name: proc.sample(now) for name, proc in procs.items()})
         row["vpp_workers"] = workers.sample(now, row["vpp"] is not None)
         row.update(credits=None if native else credits(page), audit=audit.sample(now))

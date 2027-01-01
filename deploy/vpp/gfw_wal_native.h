@@ -42,7 +42,16 @@ enum { GW_LAT_MAX=4096, GW_SHORT_ROWS=16384, GW_SHORT_MS=96, GW_MID_ROWS=24576, 
 typedef struct {
   u64 bins[GW_LAT_MAX+1], maximum_us, invalid;
 } gw_latency;
+// One immutable record per segment in the short qualification window.
+// Disk publishes through gw.written, then one uploader publishes through
+// acknowledged. No per-packet timers or locks are added to the graph.
+enum { GW_TRACE_LIMIT=512 };
 typedef struct {
+  u64 count,oldest,newest,start,encode,sync,publish,durable,taken,insert,verify,remove,acknowledged;
+} gw_trace;
+typedef struct {
+  gw_trace trace[GW_TRACE_LIMIT];
+  u64 last_input,last_sync,last_ack[2];
   gw_latency durable, confirmed[2];
   u64 segment[GW_FILES][GW_MAX_ROWS];
   u64 stamp[];
@@ -145,6 +154,12 @@ typedef struct {
   char names[GW_FILES][64];
 } gw_journal;
 static gw_journal gw;
+
+static inline gw_trace *
+gw_trace_at(u64 idx)
+{
+  return gw.clock && idx<GW_TRACE_LIMIT ? gw.clock->trace+idx : NULL;
+}
 _Static_assert(sizeof(gw_header)+32<=GW_DATA,"WAL expected decoded digest");
 
 // Optional for writing. Reading an existing compressed segment requires
@@ -610,7 +625,9 @@ gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *na
   h->low_ms=h->high_ms=times[0];
   clib_memcpy(h->run,gw.run,33);
   u8 *p=base+GW_DATA;
+  gw_trace *trace=gw.clock ? gw_trace_at(GFW_READ(gw.written)):NULL;
   u64 encoding=gw_time_ns();
+  if (trace) trace->encode=encoding;
   for (unsigned i=0;i<count;i++) {
     if (!gw.native_format && (size_t)(p-base)+GW_ROW_LIMIT>allocated) {
       size_t extra=clib_min(len-allocated,1ul<<20);
@@ -679,9 +696,16 @@ gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *na
   gw_hash(base,p-base,hash);
   clib_memcpy(h->digest,hash,32);
   u64 syncing=gw_time_ns();
+  if (trace) trace->sync=syncing;
   __atomic_fetch_add(&gw.encode_ns,syncing-encoding,__ATOMIC_RELAXED);
-  ok=!msync(base,p-base,MS_SYNC) && !ftruncate(f,p-base) && !fdatasync(f);
-  __atomic_fetch_add(&gw.sync_ns,gw_time_ns()-syncing,__ATOMIC_RELAXED);
+  // Finalize the size before flushing so data and truncation can share
+  // one commit. No mapped bytes are accessed past this point. Keep both
+  // barriers: on a stacked filesystem the shared VMA and file descriptor
+  // may take different paths. Publication still needs a directory fsync.
+  ok=!ftruncate(f,p-base) && !msync(base,p-base,MS_SYNC) && !fdatasync(f);
+  u64 synced=gw_time_ns();
+  if (trace) trace->publish=synced;
+  __atomic_fetch_add(&gw.sync_ns,synced-syncing,__ATOMIC_RELAXED);
 unmap:
   munmap(base,len);
 done:
@@ -704,7 +728,7 @@ done:
 // Do not release space or advance the durable frontier on a short read,
 // mismatch or ambiguous INSERT. Before replay, verify with the same SELECT.
 static int
-gw_deliver (const char *name, int replay)
+gw_deliver_timed (const char *name, int replay, gw_trace *trace)
 {
   if (GFW_READ(gw.fence_error)) return 0;
   int f=openat(gw.dir,name,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
@@ -750,8 +774,15 @@ gw_deliver (const char *name, int replay)
   __atomic_fetch_add(&gw.flight,h->count,__ATOMIC_RELAXED);
   int answer=replay ? gw_http(wire,h,data,GW_REPLAY) : GW_EMPTY;
   if (answer==GW_EMPTY && replay) answer=gw_http(wire,h,NULL,GW_COUNT);
-  if (answer==GW_EMPTY)
-    answer=gw_http(wire,h,data,GW_INSERT)==GW_MATCH ? gw_http(wire,h,data,GW_READBACK) : GW_FAILED;
+  if (answer==GW_EMPTY) {
+    if (trace) trace->insert=gw_time_ns();
+    answer=gw_http(wire,h,data,GW_INSERT);
+    if (answer==GW_MATCH) {
+      if (trace) trace->verify=gw_time_ns();
+      answer=gw_http(wire,h,data,GW_READBACK);
+    } else answer=GW_FAILED;
+  }
+  if (trace) trace->remove=gw_time_ns();
   __atomic_fetch_sub(&gw.flight,h->count,__ATOMIC_RELAXED);
   if (answer!=GW_MATCH) goto unmap;
   if (GFW_READ(gw.fence_error) || unlinkat(gw.dir,name,0) || !gw_directory_fence()) goto unmap;
@@ -763,6 +794,12 @@ unmap:
 done:
   close(f);
   return ok;
+}
+
+static int
+gw_deliver (const char *name, int replay)
+{
+  return gw_deliver_timed(name,replay,NULL);
 }
 
 static void
@@ -787,7 +824,9 @@ gw_upload (void *arg)
   while (!GFW_READ(q->stopping) && !GFW_READ(gw.fence_error)) {
     u64 idx=GFW_READ(gw.next[stream]);
     if (idx>=GFW_READ(gw.written)) { gw_sleep(5); continue; }
-    int n=gw_deliver(gw.names[idx%GW_FILES],retry!=0);
+    gw_trace *trace=gw_trace_at(idx);
+    if (trace && !retry) trace->taken=gw_time_ns();
+    int n=gw_deliver_timed(gw.names[idx%GW_FILES],retry!=0,trace);
     if (!n) {
       __atomic_fetch_add(&gw.retries,1,__ATOMIC_RELAXED);
       if (retry<5) retry++;
@@ -796,8 +835,12 @@ gw_upload (void *arg)
     }
     retry=0;
     // The disk thread cannot recycle this slot before next[stream] advances.
-    if (gw.clock) gw_latency_add(gw.clock->confirmed+stream,
-                                 gw.clock->segment[idx%GW_FILES],n,gw_time_ns());
+    if (gw.clock) {
+      u64 now=gw_time_ns();
+      if (trace) GFW_WRITE(trace->acknowledged,now);
+      GFW_WRITE(gw.clock->last_ack[stream],now);
+      gw_latency_add(gw.clock->confirmed+stream,gw.clock->segment[idx%GW_FILES],n,now);
+    }
     __atomic_fetch_add(&q->acked,n,__ATOMIC_RELEASE);
     GFW_WRITE(gw.next[stream],idx+2);
   }
@@ -887,6 +930,13 @@ gw_disk (void *arg)
       // lane must not read the stamps of the next generation of packets.
       u64 *saved=gw.clock->segment[idx%GW_FILES];
       clib_memcpy(saved,gw.clock->stamp+off,n*sizeof(*saved));
+      gw_trace *trace=gw_trace_at(idx);
+      if (trace) {
+        trace->count=n; trace->oldest=saved[0]; trace->newest=saved[n-1];
+        trace->start=start; trace->durable=durable;
+      }
+      GFW_WRITE(gw.clock->last_input,saved[n-1]);
+      GFW_WRITE(gw.clock->last_sync,durable);
       gw_latency_add(&gw.clock->durable,saved,n,durable);
     }
     GFW_WRITE(q->tail,tail+n);

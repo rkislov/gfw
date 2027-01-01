@@ -30,13 +30,19 @@ static int async_enabled, l7_enabled=1;
 
 // Hold just one durability fence in this test process. Always perform the
 // underlying syscall, without changing the filesystem or the packet graph.
-static unsigned delay_enabled,delay_entered,delay_release;
+static unsigned delay_enabled,delay_entered,delay_release,fail_data_sync,fail_map_sync;
+static int lab_msync(void *addr,size_t length,int flags) {
+  assert(flags==MS_SYNC);
+  if (fail_map_sync) { fail_map_sync=0;errno=EIO;return -1; }
+  return msync(addr,length,flags);
+}
 static int lab_fdatasync(int fd) {
   if (GFW_READ(delay_enabled)) {
     GFW_WRITE(delay_enabled,0);
     GFW_WRITE(delay_entered,1);
     while (!GFW_READ(delay_release)) usleep(1000);
   }
+  if (fail_data_sync) { fail_data_sync=0;errno=EIO;return -1; }
   return fdatasync(fd);
 }
 // Restrict directory faults and insufficient allocation to this process.
@@ -56,9 +62,11 @@ static int lab_allocate(int fd,off_t pos,off_t len) {
 }
 #define posix_fallocate lab_allocate
 #define fsync lab_fsync
+#define msync lab_msync
 #define fdatasync lab_fdatasync
 #include "gfw_wal_native.h"
 #undef fdatasync
+#undef msync
 #undef fsync
 #undef posix_fallocate
 
@@ -72,6 +80,14 @@ static void open_dir(void) {
 static void directory_faults(const u8 *rows,const u64 *at) {
   char name[64];
   u64 inserted=gw.inserted, retries=gw.sync_retries;
+  fail_map_sync=1;
+  assert(!gw_freeze(rows,at,2,1,name) && !fail_map_sync);
+  assert(faccessat(gw.dir,name,F_OK,0)<0 && errno==ENOENT);
+  fail_data_sync=1;
+  assert(!gw_freeze(rows,at,2,1,name) && !fail_data_sync);
+  assert(faccessat(gw.dir,name,F_OK,0)<0 && errno==ENOENT);
+  assert(!gw.fence_error && gw.inserted==inserted);
+  puts("WAL data errors msync=held fdatasync=held published=0");
   interrupt_fence=2;
   assert(gw_freeze(rows,at,2,1,name) && gw.sync_retries==retries+2);
   interrupt_fence=2;
@@ -419,6 +435,19 @@ static void slow_sync(const u8 *rows,u64 at) {
   if (bounded) {
     gw_percentiles wal=gw_latency_read(&gw.clock->durable,1), ch=gw_latency_read(gw.clock->confirmed,2);
     assert(wal.rows==TOTAL && ch.rows==TOTAL && !wal.invalid && !ch.invalid);
+    assert(!gw_trace_at(GW_TRACE_LIMIT));
+    u64 sum=0;
+    for (u64 i=0;i<gw.written;i++) {
+      const gw_trace *t=gw_trace_at(i);
+      assert(t && t->count && t->oldest && t->oldest<=t->newest && t->newest<=t->start &&
+             t->start<=t->encode && t->encode<=t->sync && t->sync<=t->publish &&
+             t->publish<=t->durable && t->durable<=t->taken && t->taken<=t->insert &&
+             t->insert<=t->verify && t->verify<=t->remove && t->remove<=t->acknowledged);
+      sum+=t->count;
+    }
+    assert(sum==TOTAL && gw.clock->trace[0].publish>=resume &&
+           gw.clock->last_input==gw.clock->trace[gw.written-1].newest &&
+           gw.clock->last_sync==gw.clock->trace[gw.written-1].durable);
     assert(wal.maximum_us>=(resume-start)/1000 && ch.maximum_us>=wal.maximum_us &&
            ch.p50>=wal.p50 && ch.p95>=wal.p95 && ch.p99>=wal.p99);
     printf("WAL latency durable_p99_ms=%u confirmed_p99_ms=%u rows=%u\n",wal.p99,ch.p99,TOTAL);

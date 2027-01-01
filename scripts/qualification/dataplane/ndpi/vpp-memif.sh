@@ -91,7 +91,14 @@ elif [[ ${GFW_LAB_SHARE:-0} == 1 ]];then
 fi
 audit_test=TestDirectAudit
 if [[ $native == 1 && ${GFW_LAB_WAL:-collector} == sendfile ]];then
- mkdir -m700 /var/lib/gfw-vpp-wal
+ if [[ ${GFW_LAB_WAL_DISK:-0} == 1 ]];then
+   wal=/var/lib/gfw-vpp-wal
+   [[ $(stat -c '%u:%a' "$wal") == 0:700 && -z $(ls -A "$wal") ]]
+   awk '$5=="/var/lib/gfw-vpp-wal" && / - ext4 / {ok=1} END{exit !ok}' /proc/self/mountinfo
+   echo 'GFW WAL mount=ext4'
+ else
+   mkdir -m700 /var/lib/gfw-vpp-wal
+ fi
  audit_test=TestNativeWAL
  encoding=RowBinary
  if [[ ${GFW_LAB_NATIVE_WAL:-0} == 1 ]];then
@@ -665,7 +672,10 @@ if [[ -f /lab/require-wal-stall ]];then
  ctl show gfw test-stall | tee /tmp/gfw-stall-stats
  grep -q '^GFW WAL test-stall ' /tmp/gfw-stall-stats || result=1
 fi
-if [[ $audit_test == TestNativeWAL ]];then ctl show gfw wal timing;fi
+if [[ $audit_test == TestNativeWAL ]];then
+ ctl show gfw wal timing
+ if [[ ${GFW_LAB_DELIVERY:-off} != off ]];then ctl show gfw wal timeline;fi
+fi
 if [[ $native == 1 ]];then ctl show gfw wal buffers;fi
 grep -q 'pending 0 lost 0 uncertain 0 errors 0 ' stats || result=1
 if [[ $native == 0 ]];then

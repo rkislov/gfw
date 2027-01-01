@@ -143,6 +143,9 @@ for f in audit.test gfw_audit_plugin.so vpp-memif.sh rate.c direct.py "${extra[@
  [[ -s "$stage/$f" ]] || { echo "Missing $stage/$f" >&2;exit 1; }
 done
 source "$(dirname "$0")/hugepages.sh"
+wal_disk=${GFW_LAB_WAL_DISK:-0}
+[[ $wal_disk == 0 || ( $wal_disk == 1 && $delivery != off ) ]]
+wal_dir=
 run_dir=$(mktemp -d /run/gfw-memif.XXXXXXXX)
 cleanup() {
  local rc=$? file id
@@ -158,12 +161,22 @@ cleanup() {
    fi
    if [[ -e $file ]];then unlink "$file" 2>/dev/null || [[ ! -e $file ]] || rc=1;fi
  done
+ if [[ -n $wal_dir ]];then
+   # Only an empty lab WAL may disappear. Leave unconfirmed segments intact.
+   rmdir -- "$wal_dir" || { echo "Retained lab WAL $wal_dir" >&2;rc=1; }
+ fi
  rmdir -- "$run_dir" || rc=1
  hp_cleanup || rc=1
  exit "$rc"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
+if [[ $wal_disk == 1 ]];then
+ wal_dir=$(mktemp -d /var/tmp/gfw-native-wal.XXXXXXXX)
+ [[ $(findmnt -no FSTYPE -T "$wal_dir") == ext4 ]]
+ engine_args+=(-e GFW_LAB_WAL_DISK=1 -v "$wal_dir:/var/lib/gfw-vpp-wal:rw")
+ echo 'GFW requested WAL ext4'
+fi
 hp_prepare
 db_cpu=1
 db_args=()

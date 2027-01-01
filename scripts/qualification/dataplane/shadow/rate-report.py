@@ -344,7 +344,7 @@ def mixed_wal_evidence(text, trials, total, buffers):
     print(f"После выгрузки подтверждено {total}, остаток 0.")
 
 
-def audit_interval(samples, controls=0, total=None):
+def audit_window(samples, controls=0, total=None):
     """Longest continuous interval with new VPP rows on every poll.
 
     Compare cumulative counters on the same collector clock. Exclude
@@ -381,7 +381,7 @@ def audit_interval(samples, controls=0, total=None):
                 start = cur
             elapsed = cur["elapsed_ms"]-start["elapsed_ms"]
             if elapsed >= 5000 and (not longest or elapsed > longest[0]):
-                longest = elapsed, cur["rows"]-start["rows"], cur["confirmed"]-start["confirmed"]
+                longest = elapsed, start, cur
         else:
             start = cur
         prev = cur
@@ -402,6 +402,56 @@ def active_samples(samples, controls, total):
             span = after["monotonic_s"]-before["monotonic_s"]
             if 0 < span <= 3:
                 yield span, after
+
+
+def audit_interval(samples, controls=0, total=None):
+    window = audit_window(samples, controls, total)
+    if window:
+        elapsed, start, end = window
+        return elapsed, end["rows"]-start["rows"], end["confirmed"]-start["confirmed"]
+
+
+def queue_delta(first, last):
+    # In-flight rows already belong to the durable backlog.
+    for row in (first, last):
+        if (min(row["ram"], row["wal"]) < 0 or row["ram"]+row["wal"] != row["rows"]-row["confirmed"]):
+            raise ValueError("изменение очереди расходится со счётчиками")
+    return last["ram"]-first["ram"], last["wal"]-first["wal"]
+
+
+def device_interval(a, b):
+    """Use complete Linux block statistic intervals only, never infer missing I/O."""
+    first, last = a.get("wal_device"), b.get("wal_device")
+    seconds = b["monotonic_s"] - a["monotonic_s"]
+    if not first or not last or not 0 < seconds <= 3:
+        return None
+    diff = {}
+    for key in ("writes", "sectors", "write_ms", "weighted_ms"):
+        if (type(first.get(key)) is not int or type(last.get(key)) is not int
+                or not 0 <= first[key] <= last[key]):
+            return None
+        diff[key] = last[key] - first[key]
+    return (diff["sectors"] / (2048*seconds), diff["weighted_ms"] / (1000*seconds),
+            diff["write_ms"] / diff["writes"] if diff["writes"] else None)
+
+
+def device_pressure(samples, controls, total):
+    rows = []
+    for a, b in zip(samples, samples[1:]):
+        left, right = a.get("audit") or {}, b.get("audit") or {}
+        if not controls < left.get("rows", 0) < right.get("rows", 0) < total:
+            continue
+        data = device_interval(a, b)
+        if data:
+            rows.append((*data, right["ram"] + right["wal"]))
+    if not rows:
+        return
+    speed, depth, delay, pending = max(rows, key=lambda x: x[1])
+    median = statistics.median(row[1] for row in rows)
+    wait = f"{delay:.2f} мс" if delay is not None else "нет данных"
+    print(f"Раздел WAL, все процессы, интервалов {len(rows)}. Медиана глубины очереди I/O {median:.2f}. "
+          f"При пике {depth:.2f} запись {speed:.2f} МиБ/с, среднее время записи {wait}. "
+          f"Ближайшая выборка аудита на конец интервала содержит {pending} неподтверждённых строк.")
 
 
 def load_intervals(samples, controls, total):
@@ -485,12 +535,18 @@ def telemetry(text, trials, returned, confirmed, native=False, remote=False):
     if native:
         # Native ACL, deny and HTTP controls all run before the DNS load.
         controls = confirmed-2*sum(count for _, count in trials)
-        interval = audit_interval(samples, controls, confirmed)
-        if interval:
-            elapsed, arrived, acked = interval
+        device_pressure(samples, controls, confirmed)
+        window = audit_window(samples, controls, confirmed)
+        if window:
+            elapsed, start, end = window
+            arrived, acked = end["rows"]-start["rows"], end["confirmed"]-start["confirmed"]
             print(f"Аудит за {elapsed/1000:.2f} с непрерывного поступления по выборке. "
                   f"VPP {arrived*1000/elapsed:.0f} строк/с, подтверждено {acked*1000/elapsed:.0f} строк/с, "
                   f"изменение очереди {arrived-acked:+d} строк.")
+            if "ram" in start and "ram" in end:
+                ram, wal = queue_delta(start, end)
+                print(f"Изменение в RAM {ram:+d}, в WAL до подтверждения {wal:+d}. "
+                      "Разница двух замеров зависит от границ блоков.")
         active = list(load_intervals(samples, controls, confirmed))
         if len(active) >= 9:
             duration = sum(s for s, _, _ in active)
@@ -1081,6 +1137,69 @@ def delivery_evidence(text, total, expected=None):
     return result
 
 
+def wal_timeline(text, total):
+    """Validate immutable per-block timings. Uploaders can finish out of order."""
+    disk = "GFW requested WAL ext4" in text or "GFW WAL mount=" in text
+    if disk:
+        single(r"^GFW requested WAL ext4$", text)
+        single(r"^GFW WAL mount=ext4$", text)
+    if not disk and "GFW drain " not in text and "GFW segment " not in text:
+        return None  # earlier plugins
+    last, durable, confirmed, blocks = map(int, single(
+        r"^GFW drain last=(\d+) durable=(\d+) confirmed=(\d+) segments=(\d+) limit=512$", text))
+    lines = re.findall(r"^GFW segment (.+)$", text, re.M)
+    if (not 0 < last <= durable <= confirmed or not 1 <= blocks <= total
+            or len(lines) != min(512, blocks) or text.count("GFW segment ") != len(lines)
+            or text.count("GFW drain ") != 1):
+        raise ValueError("неполная хронология WAL")
+    phases = ("набор блока", "ожидание после набора", "подготовка", "кодирование", "синхронизация", "публикация",
+              "ожидание выгрузки", "распаковка и проверка", "INSERT", "сверка", "удаление")
+    series = {key: [] for key in phases}
+    rows = previous = newest = 0
+    lanes = [0, 0]
+    pending, older = [], []
+    for i, line in enumerate(lines):
+        if not re.fullmatch(r"\d+(?: \d+){13}", line):
+            raise ValueError("неверный формат времён WAL")
+        idx, count, first, final, *times = map(int, line.split())
+        if (idx != i or not 1 <= count <= 65536 or not 0 < first <= final <= last
+                or first < newest or times[0] < max(final, previous) or times[4] > durable
+                or times[5] < lanes[i % 2] or times[-1] > confirmed or times != sorted(times)):
+            raise ValueError("нарушена последовательность этапов WAL")
+        rows += count
+        newest, previous, lanes[i % 2] = final, times[4], times[-1]
+        # Always sample at the same phase, immediately before counting
+        # this newly durable segment. Exclude the open batch and avoid
+        # counting concurrent HTTP requests twice.
+        pending = [(ack, n) for ack, n in pending if ack > times[4]]
+        if len(pending) >= 16:
+            raise ValueError("слишком много одновременных сегментов WAL")
+        older.append(sum(n for _, n in pending))
+        pending.append((times[-1], count))
+        for key, begin, end in zip(phases, [first, final]+times, [final]+times):
+            series[key].append((end-begin)/1e6)
+    if blocks <= 512:
+        if (rows, newest, previous, max(lanes)) != (total, last, durable, confirmed):
+            raise ValueError("итог очереди расходится с сегментами WAL")
+    elif not blocks-512 <= total-rows <= (blocks-512)*65536:
+        raise ValueError("неверный остаток за пределами выборки WAL")
+    return dict(blocks=blocks, sampled=len(lines), wal_ms=(durable-last)/1e6,
+                ack_ms=(confirmed-last)/1e6, phases=series, older=older, ext4=disk)
+
+
+def print_timeline(stats):
+    print(f"От последней строки до завершения WAL {stats['wal_ms']:.3f} мс, "
+          f"до последнего подтверждения ClickHouse {stats['ack_ms']:.3f} мс.")
+    print(f"Замеры по первым {stats['sampled']} из {stats['blocks']} блоков, мс.")
+    older = stats["older"]
+    print(f"Блоков с неподтверждёнными предыдущими записями {sum(bool(v) for v in older)}. "
+          f"Максимальный остаток предыдущих блоков {max(older)} строк.")
+    for label, delays in stats["phases"].items():
+        ordered = sorted(delays)
+        p95 = ordered[math.ceil(0.95*len(ordered))-1]
+        print(f"{label} · p50 {statistics.median(ordered):.3f}, p95 {p95:.3f}, максимум {ordered[-1]:.3f}")
+
+
 def stall_evidence(text, tags, total):
     line = fields(single(r"^(GFW WAL test-stall .+)$", text))
     # Earlier runners printed this same readback both explicitly and via
@@ -1119,7 +1238,7 @@ def stall_evidence(text, tags, total):
 def report(text, hour=False, measurements=False, require_windows=False, source=None, reference=None,
            profile=False, l7_compare=False, l7_hosts=False, l7_apps=None, l7_cache=False, l7_defaults=False, uri=False,
            feed_local=None, feed_sha=None, acl_extra=0, wal_allocation=False, decisions=False, ports=None,
-           wal_stall=False, source_native=False, dispatch=None, tx_ring=False, delivery=None):
+           wal_stall=False, source_native=False, dispatch=None, tx_ring=False, delivery=None, wal_disk=False):
     errors = []
 
     def check(ok, detail):
@@ -1235,6 +1354,11 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
         check(vpp == ch == lan+wan and lan >= int(f["lan_logged"]) and wan >= int(f["wan_logged"]),
               "расхождение VPP и ClickHouse")
         delays = delivery_evidence(text, vpp, delivery)
+        timeline = wal_timeline(text, vpp)
+        if wal_disk and not (timeline and timeline["ext4"] and delays):
+            raise ValueError("нет подтверждения записи WAL на ext4")
+        if timeline:
+            print_timeline(timeline)
         if delays:
             single(r"^GFW WAL backend=VPP encoding=Native upload=sendfile$", text)
             for phase, values in delays.items():
@@ -1409,6 +1533,7 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
                       and all(z[k] == n for k in ("rows", "durable", "confirmed", "inserted"))
                       and z["lan"] == lan and z["denied"] == deny and z["send_bytes"] > 0
                       and z["calls"] >= z["blocks"] > 0 and extended <= z["blocks"]
+                      and (not timeline or timeline["blocks"] == z["blocks"])
                       and not any(z[k] for k in ("flight", "retries", "recovered", "disk_errors", "lost")),
                       "расхождение прямой записи VPP")
                 print(f"VPP записал {z['durable']} строк в WAL, подтвердил {z['confirmed']} в ClickHouse. "
@@ -1519,6 +1644,7 @@ if __name__ == "__main__":
     sources.add_argument("--external-logs", type=Path, nargs=3, metavar=("SENDER", "RELAY", "EXIT"),
                          help="исходные протоколы одной ступени и коды завершения процессов")
     sources.add_argument("--source", type=Path, help="протокол внешней ВМ с метками тех же прогонов")
+    parser.add_argument("--wal-disk", action="store_true", help="требовать хронологию блоков и отдельный каталог WAL на ext4")
     parser.add_argument("--delivery", choices=("measure", "bounded", "adaptive"), help="сверить ожидание WAL и задержки всех записей")
     parser.add_argument("--dispatch", choices=("wan", "both"), help="проверить вывод через поток совместной проверки")
     parser.add_argument("--tx-ring", action="store_true", help="требовать подтверждения обоих счётчиков кольца TX")
@@ -1545,6 +1671,6 @@ if __name__ == "__main__":
                         args.feed_local.read_text() if args.feed_local else None,
                         hashlib.sha256(args.feed_zip.read_bytes()).hexdigest() if args.feed_zip else None,
                         args.acl_extra, args.wal_allocation, args.decisions, ports, args.wal_stall, args.source_native,
-                        args.dispatch, args.tx_ring, args.delivery))
+                        args.dispatch, args.tx_ring, args.delivery, args.wal_disk))
     except (OSError, ValueError, KeyError) as exc:
         sys.exit(str(exc))
