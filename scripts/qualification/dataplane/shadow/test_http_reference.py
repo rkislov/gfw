@@ -50,6 +50,27 @@ class ReferenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             uri["verify"](rows, corpus, native, [dict(events[0],pcap_cnt=1)]+events[1:])
 
+    def test_space_pair_boundaries(self):
+        header = struct.pack("!4sII4sI", b"GFU8", 1, 0, bytes((192,0,2,0)), 24 << 24)
+        def term(word, fold=1, dist=0):
+            return struct.pack("!BBH", len(word), fold, dist)+word
+
+        left, right = term(b"left"), term(b"right", dist=65535)
+
+        def parse(*parts):
+            image = header+struct.pack("!BIB", 1, 22, len(parts))+b"".join(parts)
+            return uri["inventory"](image, b"GFU8")[0]
+
+        for invalid in [(left, right), (left, left, right, left), (left, term(b"x", 0), right),
+                        (left, term(b"x", dist=2), right), (left, left, term(b"x", dist=65534))]:
+            with self.assertRaises(ValueError):
+                parse(*invalid)
+        stream = io.BytesIO()
+        _, flows = uri["fixtures"](parse(term(b"test"), left, right), stream)
+        self.assertEqual(flows, 15)
+        for value in (b"left%20right", b"LEFT%20%20RIGHT", b"left%20~%20right", b"leftright"):
+            self.assertIn(value, stream.getvalue())
+
     def test_wrong_uri_packet_is_not_a_match(self):
         engine = ref["compare_web"]
         event = dict(event_type="alert", src_port=8061, dest_port=8080, src_ip="192.0.2.2",

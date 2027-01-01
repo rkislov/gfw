@@ -167,7 +167,7 @@ func tcpReceipts(pcap []byte, tls bool) (map[string]int, int, error) {
 			target := "/audit"
 			uri := os.Getenv("GFW_LAB_URI") == "1"
 			if uri {
-				target = "/GFW-portal?mode=" + []string{"left~right", "left~right", "leftright", "right~left"}[i-4]
+				target = "/GFW-portal?mode=" + []string{"left%20riGht", "left~left%20%20RIGHT", "left%20~%20right", "leftright"}[i-4]
 			}
 			if err != nil || req.Method != "GET" || req.RequestURI != target ||
 				req.Host != expected[i-4] || req.ContentLength != 0 || input.Buffered() > 0 ||

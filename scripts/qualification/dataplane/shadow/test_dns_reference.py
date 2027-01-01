@@ -31,6 +31,17 @@ class DNSProof(unittest.TestCase):
         self.eve.append({"event_type": "stats", "stats": {"decoder": {"pkts": 10}}})
         self.native = b"1 71 3\n2\n3 71 3\n4 71\n5\n6 71 3\n7\n8 71 3\n9 71\n10\n"
 
+    def test_full_snapshot_never_loses_unindexed_alerts(self):
+        actual = self.eve + [event(3, 92), event(7, 92), event(7, 90)]
+        outside = {}
+        selected = dns["indexed_events"](actual, self.rows, len(self.cases), outside)
+        self.assertEqual(list(selected), self.eve)
+        self.assertEqual(outside, {92: dict(count=2, first=3), 90: dict(count=1, first=7)})
+        for bad in (event(11, 92), event(0, 92), event(3, 0), event(1, 0x100000000),
+                    dict(event(1, 92), alert=dict(signature_id=92, action="blocked"))):
+            with self.assertRaises(ValueError):
+                list(dns["indexed_events"]([bad], self.rows, len(self.cases), {}))
+
     def test_compare(self):
         self.assertEqual(dns["compare"](self.rows, self.cases, self.native, self.eve),
                          dict(packets=10, alerts=10, multiple=4, clean=4))

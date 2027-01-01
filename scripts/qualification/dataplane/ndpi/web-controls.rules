@@ -1,4 +1,4 @@
-alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"GFW URI ordered"; flow:established,to_server; http.uri; content:"/gfw-portal?"; nocase; content:"left"; nocase; content:"right"; distance:0; nocase; sid:4000000131; rev:1;)
+alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"GFW URI ordered"; flow:established,to_server; http.uri; content:"/gfw-portal?"; nocase; pcre:"/left.+right/i"; sid:4000000131; rev:2;)
 alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"GFW Host suffix"; flow:established,to_server; http.host; dotprefix; content:".web.audit.example"; endswith; sid:4000000121; rev:1;)
-alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"GFW URI gap"; flow:established,to_server; http.uri; content:"/gfw-portal?"; nocase; content:"left"; content:"right"; distance:1; sid:4000000132; rev:1;)
+alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"GFW URI gap"; flow:established,to_server; http.uri; content:"/gfw-portal?"; nocase; pcre:"/left\s+right/i"; sid:4000000132; rev:2;)
 alert http $HOME_NET any -> any any (msg:"GFW Host exact"; flow:established,to_server; http.host; content:"web.audit.example"; startswith; endswith; sid:4000000122; rev:1;)

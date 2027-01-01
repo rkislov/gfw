@@ -30,7 +30,12 @@ def inventory(image, magic):
                 size, fold, dist = struct.unpack_from("!BBH", image, pos)
                 pos += 4
                 literal = image[pos:pos+size]
-                if (not size or len(literal) != size or fold > 1 or dist > (8193 if j else 0)
+                if dist == 65535:
+                    if j < 2 or j+1 != n or parts[-1][1:] != (fold, 0):
+                        raise ValueError("invalid whitespace pair")
+                elif dist > (8193 if j else 0):
+                    raise ValueError("invalid distance")
+                if (not size or len(literal) != size or fold > 1
                         or any(c < 33 or c > 126 or c in b'%+#|\\\"' for c in literal)):
                     raise ValueError("invalid URI term")
                 parts.append((literal, fold, dist))
@@ -49,11 +54,17 @@ def fixtures(rows, stream, hosts=None):
     for sid, (scope, parts) in rows.items():
         if not scope:
             continue
-        target = b"/gfw~" + b"".join(b"~" * max(1, dist-1) + term for term, _, dist in parts)
-        varied = b"/gfw~" + b"".join(b"~" * max(1, dist-1) + (term.swapcase() if fold else term)
-                                    for term, fold, dist in parts)
-        for case, uri in enumerate((target, varied, target, b"/gfw~", target, target[::-1],
-                                    target, target, target, varied, target, target)):
+        def build(swap=False, space=b"%20"):
+            return b"/gfw~" + b"".join((space if dist == 65535 else b"~"*max(1, dist-1)) +
+                                        (term.swapcase() if swap and fold else term)
+                                        for term, fold, dist in parts)
+        target, varied = build(), build(True, b"%20%20")
+        cases = [target, varied, target, b"/gfw~", target, target[::-1],
+                 target, target, target, varied, target, target]
+        if parts[-1][2] == 65535:
+            # Preserve both literals while changing only the separator.
+            cases.extend([build(space=b""), build(space=b"~"), build(space=b"%20~%20")])
+        for case, uri in enumerate(cases):
             client = 10000+flows
             flows += 1
             src, dst = (tcp["WAN"], tcp["LAN"]) if scope == 1 else (tcp["LAN"], tcp["WAN"])
@@ -65,7 +76,7 @@ def fixtures(rows, stream, hosts=None):
             if case == 7:
                 src, dst = tcp["WAN"], bytes((203, 0, 113, 9))
             if case == 5:
-                uri = b"/gfw~"+uri
+                uri = b"/gfw~"+uri.replace(b"02%", b"%20")
             ports = (client, 80)
             seq = [100000+client, 800000+client]
 
@@ -129,8 +140,9 @@ if __name__ == "__main__":
     parser.add_argument("uri", type=Path)
     parser.add_argument("replay", type=Path)
     parser.add_argument("--suricata", default="suricata")
+    parser.add_argument("--full-et", action="store_true", help="compare against all pinned rules, exit 2 for uncovered alerts")
     args = parser.parse_args()
     hosts, _ = dns["inventory"](args.host.read_bytes(), b"GFH8")
     dns["run"](args.rules, args.uri, args.replay, args.suricata, proto="http", magic=b"GFU8",
                config=CONFIG, generate=lambda rows, stream: fixtures(rows, stream, hosts),
-               verify=verify, decode=inventory, companion=args.host)
+               verify=verify, full_et=args.full_et, decode=inventory, companion=args.host)

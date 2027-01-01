@@ -6,6 +6,7 @@ The original rules and the generated packet bodies stay in a private directory.
 import argparse
 import gzip
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
@@ -174,12 +175,60 @@ app-layer:
 """
 
 
+# Address and port groups of the GFW lab (internal/ids/runtime_linux.go).
+ET_VARS = """vars:
+  address-groups:
+    HOME_NET: "[192.0.2.0/24]"
+    HTTP_SERVERS: "$HOME_NET"
+    EXTERNAL_NET: "!$HOME_NET"
+    DNS_SERVERS: "$HOME_NET"
+    SMTP_SERVERS: "$HOME_NET"
+    SQL_SERVERS: "$HOME_NET"
+    TELNET_SERVERS: "$HOME_NET"
+    DNP3_SERVER: "$HOME_NET"
+    DNP3_CLIENT: "$HOME_NET"
+    MODBUS_CLIENT: "$HOME_NET"
+    MODBUS_SERVER: "$HOME_NET"
+    ENIP_CLIENT: "$HOME_NET"
+    ENIP_SERVER: "$HOME_NET"
+  port-groups:
+    HTTP_PORTS: "[80,8080]"
+    SHELLCODE_PORTS: "!80"
+    ORACLE_PORTS: 1521
+    SSH_PORTS: 22
+    DNP3_PORTS: 20000
+    MODBUS_PORTS: 502
+    FILE_DATA_PORTS: "[$HTTP_PORTS,110,143]"
+"""
+
+
+def indexed_events(events, rows, frames, outside):
+    """Report unrepresented alerts separately. They always fail full equivalence."""
+    for event in events:
+        if event["event_type"] != "alert" or event["alert"]["signature_id"] in rows:
+            yield event
+            continue
+        sid = event["alert"]["signature_id"]
+        frame = event.get("pcap_cnt", 0)
+        if not (0 < sid <= 0xffffffff and 1 <= frame <= frames and event["alert"]["action"] == "allowed"):
+            raise ValueError("invalid unrepresented alert")
+        item = outside.setdefault(sid, dict(count=0, first=frame))
+        item["count"] += 1
+
+
 def run(rules, image, replay, suricata, *, proto="dns", magic=b"GFD1", config=CONFIG,
-        generate=fixtures, verify=compare, decode=inventory, companion=None):
+        generate=fixtures, verify=compare, decode=inventory, companion=None, full_et=False):
     data = image.read_bytes()
     rows, skipped = decode(data, magic)
     with gzip.open(rules, "rb") as stream:
-        chosen = select(stream, rows, skipped, proto.encode())
+        if full_et:
+            chosen = stream.read((128 << 20)+1)
+            if len(chosen) > 128 << 20:
+                raise ValueError("oversized ET snapshot")
+            select(io.BytesIO(chosen), rows, skipped, proto.encode())
+            config = config.split("vars:", 1)[0]+ET_VARS+"default-rule-path:"+config.split("default-rule-path:", 1)[1]
+        else:
+            chosen = select(stream, rows, skipped, proto.encode())
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
         pcap = base/f"{proto}.pcap"
@@ -193,15 +242,30 @@ def run(rules, image, replay, suricata, *, proto="dns", magic=b"GFD1", config=CO
                 args.insert(1, companion.resolve())
             native = subprocess.run(args, stdin=stream, cwd=base,
                                     stdout=subprocess.PIPE, timeout=60, check=True).stdout
-        subprocess.run([suricata, "-c", f"{proto}.yaml", "-S", f"{proto}.rules", "-l", ".",
-                        "--init-errors-fatal", "--runmode", "single", "-r", pcap],
-                       cwd=base, timeout=180, check=True)
+        proc = subprocess.run(
+            [suricata, "-c", f"{proto}.yaml", "-S", f"{proto}.rules", "-l", ".",
+             "--init-errors-fatal", "--runmode", "single", "-r", pcap],
+            cwd=base, timeout=300, check=True, stdout=subprocess.PIPE if full_et else None,
+            stderr=subprocess.STDOUT if full_et else None)
+        outside = {}
+        if full_et:
+            loaded = f"1 rule files processed. {len(rows)+skipped} rules successfully loaded, 0 rules failed, 0 rules skipped"
+            if proc.stdout.count(loaded.encode()) != 1:
+                raise ValueError("incomplete ET load")
         with (base/"eve.json").open() as stream:
-            result = verify(rows, checks, native, (json.loads(row) for row in stream))
+            events = (json.loads(row) for row in stream)
+            if full_et:
+                events = indexed_events(events, rows, len(checks[0]) if companion or proto != "dns" else len(checks), outside)
+            result = verify(rows, checks, native, events)
+        if full_et:
+            result.update(loaded=len(rows)+skipped, outside=outside,
+                          outside_alerts=sum(item["count"] for item in outside.values()))
         print(json.dumps(dict(**result, indexed=len(rows), unsupported=skipped,
                               pcap=hashlib.sha256(pcap.read_bytes()).hexdigest(),
                               rules=hashlib.sha256(chosen).hexdigest(),
                               index=hashlib.sha256(data).hexdigest()), sort_keys=True))
+        if outside:
+            raise SystemExit(2)
 
 
 if __name__ == "__main__":
@@ -210,5 +274,6 @@ if __name__ == "__main__":
     parser.add_argument("image", type=Path)
     parser.add_argument("replay", type=Path)
     parser.add_argument("--suricata", default="suricata")
+    parser.add_argument("--full-et", action="store_true", help="compare against all pinned rules, exit 2 for uncovered alerts")
     args = parser.parse_args()
-    run(args.rules, args.image, args.replay, args.suricata)
+    run(args.rules, args.image, args.replay, args.suricata, full_et=args.full_et)

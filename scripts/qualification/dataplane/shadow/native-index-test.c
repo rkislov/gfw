@@ -307,10 +307,20 @@ static void test_uri(void)
   bytes[24]=17;
   assert(!gfw_uri_build(&d,bytes,n,&h));
   bytes[24]=31;
+  // A whitespace marker is only valid on the last member of an independent pair.
+  bytes[n-7]=254;
+  assert(!gfw_uri_build(&d,bytes,n,&h));
+  bytes[n-7]=255;
+  bytes[n-8]=0;
+  assert(!gfw_uri_build(&d,bytes,n,&h));
+  bytes[n-8]=1;
+  bytes[n-14]=1;
+  assert(!gfw_uri_build(&d,bytes,n,&h));
+  bytes[n-14]=0;
   assert(gfw_uri_build(&d,bytes,n,&h));
   memset(bytes,0,n);
-  assert(d.count==5 && d.mp.count==3 && d.rules[0].sid==31 &&
-         d.rules[1].sid==17 && d.rules[2].sid==11 && d.rules[3].sid==16 && d.rules[4].sid==51);
+  assert(d.count==6 && d.mp.count==4 && d.rules[0].sid==31 &&
+         d.rules[1].sid==17 && d.rules[2].sid==11 && d.rules[3].sid==16 && d.rules[4].sid==51 && d.rules[5].sid==52);
   gfw_dns_hits names={0};
   gfw_uri_work work;
   gfw_uri_stats stats={0};
@@ -321,7 +331,10 @@ static void test_uri(void)
     {"/LEFT~right",15}, {"/LEFTright",14}, {"/right~left",14},
     {"/left~RIGHT",10}, {"/left",10}, {"/left~right~left~right",15},
     {"/a?arg=LEFT~right",15}, {"/left~right%31",10}, {"/left//right",10},
-    {"/left/../right",10}, {"/left+right",10}
+    {"/left/../right",10}, {"/left+right",10},
+    {"/left%20right",47}, {"/left%20%20RIGHT",42}, {"/left%20~%20right",15},
+    {"/q?arg=left~left%20right",47}, {"/left%20right%20",47}, {"/%20",10},
+    {"/left%20right%2",10}, {"/left%20right%",10}, {"/left%09right",10}
   };
   for (unsigned i=0;i<sizeof cases/sizeof *cases;i++) {
     gfw_tls_stream s={0};
@@ -343,7 +356,7 @@ static void test_uri(void)
       assert(gfw_uri_match(&d,NULL,ip,&names,&work,&stats)==2 && work.combined.words[0]==10);
     }
   }
-  assert(stats.skipped==4);
+  assert(stats.skipped==7);
   // The method is recognized in an earlier read only after the space.
   // Exercise every possible first split including a split CRLF.
   const char *methods[]={"GET","HEAD"};

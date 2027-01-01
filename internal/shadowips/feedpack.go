@@ -92,7 +92,7 @@ func BindFeed(src io.Reader, home netip.Prefix, policySHA, zipSHA string) (map[s
 		return nil, err
 	}
 	var m feedManifest
-	if json.Unmarshal(encoded, &m) != nil || m.Format != "gfw-vpp-shadow-v1" || m.Compiler != "gfw-dev219-et8-v1" || m.Mode != "shadow" || m.Source != "et-open" || m.Home != "bind-ipv4-locally" || m.PolicySHA256 != policySHA || len(m.Files) != len(kinds) ||
+	if json.Unmarshal(encoded, &m) != nil || m.Format != "gfw-vpp-shadow-v1" || (m.Compiler != "gfw-dev219-et8-v1" && m.Compiler != "gfw-dev221-et8-v1") || m.Mode != "shadow" || m.Source != "et-open" || m.Home != "bind-ipv4-locally" || m.PolicySHA256 != policySHA || len(m.Files) != len(kinds) ||
 		m.Active < 1 || m.SourceRules < m.Active || m.SourceRules > 1<<24 || m.Excluded != m.SourceRules-m.Active || m.Indexed < 1 || m.Indexed > m.Active || m.Unsupported != m.Active-m.Indexed {
 		return nil, errors.New("incompatible GFW snapshot or local policy mismatch")
 	}

@@ -107,9 +107,10 @@ if __name__ == "__main__":
     parser.add_argument("replay", type=Path)
     parser.add_argument("--suricata", default="suricata")
     parser.add_argument("--http-host", choices=["7", "8"])
+    parser.add_argument("--full-et", action="store_true", help="compare against all pinned rules, exit 2 for uncovered alerts")
     args = parser.parse_args()
     http = args.http_host
     dns["run"](args.rules, args.image, args.replay, args.suricata,
                proto="http" if http else "tls", magic=("GFH"+http).encode() if http else b"GFT1",
                config=CONFIG.replace("tls:", "http:") if http else CONFIG,
-               generate=lambda rows, stream: fixtures(rows, stream, http), verify=verify)
+               generate=lambda rows, stream: fixtures(rows, stream, http), verify=verify, full_et=args.full_et)

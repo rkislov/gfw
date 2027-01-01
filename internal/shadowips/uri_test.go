@@ -7,6 +7,38 @@ import (
 	"testing"
 )
 
+func TestURIGap(t *testing.T) {
+	const prefix = `alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"lab"; flow:established,to_server; http.uri; content:"/"; `
+	const end = ` sid:9; rev:1;)`
+	for _, tt := range []struct {
+		re   string
+		dist uint16
+		fold byte
+	}{{`/one.+two/`, 2, 0}, {`/one.*two/i`, 1, 1}, {`/one\s+two/i`, 65535, 1}} {
+		sid, rec := uriLiteral(prefix + `pcre:"` + tt.re + `";` + end)
+		if sid != 9 || len(rec) != 25 || rec[5] != 3 || rec[12] != tt.fold || rec[19] != tt.fold ||
+			binary.BigEndian.Uint16(rec[13:]) != 0 || binary.BigEndian.Uint16(rec[20:]) != tt.dist ||
+			string(rec[15:18]) != "one" || string(rec[22:]) != "two" {
+			t.Errorf("wrong encoding %q: %x", tt.re, rec)
+		}
+	}
+	parts, ok := uriGap(`"/one\(.+two/i"`)
+	if !ok || parts[0].text != "one(" {
+		t.Fatal(parts)
+	}
+	for _, bad := range []string{
+		`pcre:"/^one.+two/";`, `pcre:"/one.+two$/";`, `pcre:"/one.+two/Ri";`, `pcre:"/one.+two/ism";`,
+		`pcre:"/one.+two.+three/";`, `pcre:"/one\s*two/";`, `pcre:"/one\w+two/";`, `pcre:"/one\.+two/";`,
+		`pcre:"/one.+(two|three)/";`, `pcre:"/one.+two/"; content:"x";`, `pcre:"/one.+two/"; nocase;`,
+		`pcre:"/one.+two/"; distance:0;`, `pcre:"/one.+two/"; fast_pattern;`, `pcre:!"/one.+two/";`,
+		`pcre:"/one.+two/"; pcre:"/one.*two/";`, `pcre:"/one.+/";`, `pcre:"/.+two/";`,
+	} {
+		if sid, b := uriLiteral(prefix + bad + end); sid != 0 || b != nil {
+			t.Errorf("partial predicate %q", bad)
+		}
+	}
+}
+
 func TestURIProjection(t *testing.T) {
 	home := netip.MustParsePrefix("192.0.2.0/24")
 	const a = `alert http $EXTERNAL_NET any -> $HTTP_SERVERS any (msg:"lab"; flow:established,to_server; http.uri; content:"left"; nocase; content:"right"; distance:0; fast_pattern; sid:17; rev:1;)`

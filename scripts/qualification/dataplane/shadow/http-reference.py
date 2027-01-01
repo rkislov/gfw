@@ -202,30 +202,7 @@ app-layer:
           response-body-limit: 1mb
 """
         if web:
-            yaml = (yaml.replace("outputs:", """vars:
-  address-groups:
-    HOME_NET: "[192.0.2.0/24]"
-    HTTP_SERVERS: "$HOME_NET"
-    EXTERNAL_NET: "!$HOME_NET"
-    DNS_SERVERS: "$HOME_NET"
-    SMTP_SERVERS: "$HOME_NET"
-    SQL_SERVERS: "$HOME_NET"
-    TELNET_SERVERS: "$HOME_NET"
-    DNP3_SERVER: "$HOME_NET"
-    DNP3_CLIENT: "$HOME_NET"
-    MODBUS_CLIENT: "$HOME_NET"
-    MODBUS_SERVER: "$HOME_NET"
-    ENIP_CLIENT: "$HOME_NET"
-    ENIP_SERVER: "$HOME_NET"
-  port-groups:
-    HTTP_PORTS: "[80,8080]"
-    SHELLCODE_PORTS: "!80"
-    ORACLE_PORTS: 1521
-    SSH_PORTS: 22
-    DNP3_PORTS: 20000
-    MODBUS_PORTS: 502
-    FILE_DATA_PORTS: "[$HTTP_PORTS,110,143]"
-stream:
+            yaml = (yaml.replace("outputs:", ref["dns"]["ET_VARS"]+"""stream:
   inline: yes
 outputs:""").replace("        - alert", "        - stats\n        - alert"))
         config.write_text(yaml)

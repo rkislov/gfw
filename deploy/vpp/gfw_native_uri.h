@@ -12,7 +12,7 @@ typedef struct {
   uint32_t count,unsupported,home,mask;
 } gfw_uri_index;
 typedef struct { uint64_t checked,skipped,matched,alerts,overlap; } gfw_uri_stats;
-typedef struct { gfw_dns_hits candidates,combined; } gfw_uri_work;
+typedef struct { gfw_dns_hits candidates,combined; uint8_t scratch[GT_MAX]; } gfw_uri_work;
 
 static inline void gfw_uri_free(gfw_uri_index *d)
 {
@@ -61,17 +61,21 @@ gfw_uri_build(gfw_uri_index *d,const uint8_t *image,size_t n,const gfw_dns_index
     }
     if (end-p<6 || !p[5] || p[5]>8) goto fail;
     d->offset[id]=p-d->image;
-    const uint8_t *anchor=NULL;
+    const uint8_t *anchor=NULL,*prior=NULL;
     unsigned parts=p[5];
     p+=6;
     for (unsigned j=0;j<parts;j++) {
-      if (end-p<4 || !p[0] || end-p<4+p[0] || p[1]>1 ||
-          gfw_shadow_u16(p+2)>(j?8193:0)) goto fail;
+      if (end-p<4 || !p[0] || end-p<4+p[0] || p[1]>1) goto fail;
+      unsigned distance=gfw_shadow_u16(p+2);
+      if (distance==UINT16_MAX) {
+        if (j<2 || j+1!=parts || !prior || gfw_shadow_u16(prior+2) || p[1]!=prior[1]) goto fail;
+      } else if (distance>(j?8193:0)) goto fail;
       for (unsigned z=0;z<p[0];z++) {
         unsigned c=p[4+z];
         if (c<33 || c>126 || c=='|' || c=='%' || c=='+' || c=='#' || c=='\\' || c=='"') goto fail;
       }
       if (!anchor || p[0]>anchor[0]) anchor=p;
+      prior=p;
       p+=4+p[0];
     }
     if (!anchor || !gfw_mp_add(&d->mp,anchor+4,anchor[0],anchor[1],id)) goto fail;
@@ -86,20 +90,21 @@ fail:
   free(sids);gfw_uri_free(d);return 0;
 }
 
-// Only accept origin-form request targets for which the byte sequence
-// already is the normalized URI. Defer ambiguous transformations to libhtp.
+// Leave plain targets in place. For a target containing %20 decode only
+// spaces into per-worker scratch, never the TCP buffer or packet itself.
+// Defer dot segments, other escapes and ambiguous forms to the full parser.
 static inline unsigned
-gfw_uri_bytes(const gfw_tls_stream *s,const uint8_t **uri)
+gfw_uri_bytes(const gfw_tls_stream *s,const uint8_t **uri,uint8_t scratch[GT_MAX])
 {
   if (!s->http || s->used>GT_MAX || s->line_end>s->used || s->line_end<16) return 0;
   const uint8_t *p=s->payload;
   unsigned at=!memcmp(p,"GET /",5)?4:!memcmp(p,"HEAD /",6)?5:0;
   unsigned end=s->line_end-11;
   if (!at || end<=at || (memcmp(p+end," HTTP/1.1\r\n",11) && memcmp(p+end," HTTP/1.0\r\n",11))) return 0;
-  unsigned path=1,seg=at+1;
+  unsigned path=1,seg=at+1,copied=0;
   for (unsigned i=at;i<=end;i++) {
     uint8_t c=p[i];
-    if (c=='%' || c=='+' || c=='\\' || c=='#' || c<32 || c>126) return 0;
+    if (c=='+' || c=='\\' || c=='#' || c<32 || c>126 || (c==' ' && i!=end)) return 0;
     if (path && i>at && (c==' ' || c=='/' || c=='?')) {
       if (i==seg && c=='/') return 0;
       if ((i==seg+1 && p[seg]=='.') ||
@@ -107,7 +112,40 @@ gfw_uri_bytes(const gfw_tls_stream *s,const uint8_t **uri)
       if (c=='?') path=0;
       seg=i+1;
     }
-    if (c==' ') { *uri=p+at;return i==end?i-at:0; }
+    if (i==end) {
+      *uri=copied?scratch:p+at;
+      return copied?copied:end-at;
+    }
+    if (c=='%') {
+      if (end-i<3 || p[i+1]!='2' || p[i+2]!='0') return 0;
+      if (!copied) { copied=i-at;memcpy(scratch,p+at,copied); }
+      scratch[copied++]=' ';
+      i+=2;
+    } else if (copied) scratch[copied++]=c;
+  }
+  return 0;
+}
+
+static inline int
+gfw_uri_equal(const uint8_t *text,const uint8_t *term)
+{
+  if (!term[1]) return !memcmp(text,term+4,term[0]);
+  for (unsigned i=0;i<term[0];i++)
+    if (gfw_fold(text[i])!=gfw_fold(term[4+i])) return 0;
+  return 1;
+}
+
+// Printable ASCII makes space the only possible whitespace. Scan each
+// maximal run once. An earlier unpaired left token must not hide a later hit.
+static inline int
+gfw_uri_spaces(const uint8_t *left,const uint8_t *right,const uint8_t *uri,unsigned n)
+{
+  for (unsigned i=0;i<n;) {
+    if (uri[i]!=' ') {i++;continue;}
+    unsigned b=i;
+    do i++; while (i<n && uri[i]==' ');
+    if (b>=left[0] && n-i>=right[0] && gfw_uri_equal(uri+b-left[0],left) &&
+        gfw_uri_equal(uri+i,right)) return 1;
   }
   return 0;
 }
@@ -122,16 +160,12 @@ gfw_uri_verify(const uint8_t *r,const uint8_t *uri,unsigned n)
   for (unsigned i=0;i<count;i++) {
     unsigned dist=gfw_shadow_u16(p+2);
     unsigned start=dist?prev+dist-1:0,len=p[0];
+    if (i+2==count && gfw_shadow_u16(p+4+len+2)==UINT16_MAX)
+      return gfw_uri_spaces(p,p+4+len,uri,n);
     if (len>n || start>n-len) return 0;
     for (;;start++) {
       if (start>n-len) return 0;
-      if (!p[1]) {
-        if (!memcmp(uri+start,p+4,len)) break;
-      } else {
-        unsigned j=0;
-        while (j<len && gfw_fold(uri[start+j])==gfw_fold(p[4+j])) j++;
-        if (j==len) break;
-      }
+      if (gfw_uri_equal(uri+start,p)) break;
     }
     prev=start+len;
     p+=4+len;
@@ -161,7 +195,7 @@ gfw_uri_match(const gfw_uri_index *d,const gfw_tls_stream *s,const uint8_t *ip,
     }
   if (!s) return out->count;
   const uint8_t *uri;
-  unsigned n=gfw_uri_bytes(s,&uri);
+  unsigned n=gfw_uri_bytes(s,&uri,w->scratch);
   if (!n) { stats->skipped++;return out->count; }
   stats->checked++;
   int from_home=(gfw_shadow_u32(ip+12)&d->mask)==d->home;

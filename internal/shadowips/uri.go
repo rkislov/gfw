@@ -48,6 +48,62 @@ func URICandidates(src io.Reader, home netip.Prefix) ([]byte, URIInventory, erro
 	return image, URIInventory{r.Active, r.Protocol, r.Indexed - count, count, r.Unsupported}, err
 }
 
+// URI expressions are restricted to an unanchored pair of nonempty ASCII
+// literals with a single gap. The worker only sees normalized, printable
+// ASCII (no newlines). For .+ and .* the earliest end and a lower bound
+// suffice. \s+ needs an actual run of spaces and a separate verifier.
+func uriGap(v string) ([]uriPart, bool) {
+	if len(v) < 7 || !strings.HasPrefix(v, `"/`) {
+		return nil, false
+	}
+	expr, mod, found := strings.Cut(v[2:], "/")
+	if !found || (mod != `"` && mod != `i"`) {
+		return nil, false
+	}
+	fold := mod == `i"`
+	for _, op := range []struct {
+		sep string
+		gap int
+	}{
+		{".+", 1}, {".*", 0}, {`\s+`, 65534}, // 0xffff on wire = whitespace run
+	} {
+		a, b, ok := strings.Cut(expr, op.sep)
+		if !ok {
+			continue
+		}
+		left, ok := uriPCREText(a)
+		if !ok {
+			return nil, false
+		}
+		right, ok := uriPCREText(b)
+		if !ok {
+			return nil, false
+		}
+		return []uriPart{{left, fold, -1}, {right, fold, op.gap}}, true
+	}
+	return nil, false
+}
+
+func uriPCREText(s string) (string, bool) {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '\\':
+			i++
+			if i >= len(s) || !strings.ContainsRune("().?[]", rune(s[i])) {
+				return "", false
+			}
+			c = s[i]
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '_', c == '-', c == '=':
+		default:
+			return "", false
+		}
+		b.WriteByte(c)
+	}
+	return b.String(), b.Len() > 0 && b.Len() <= 255
+}
+
 func uriLiteral(line string) (uint32, []byte) {
 	h := uriHeader.FindStringSubmatch(line)
 	if h == nil {
@@ -79,7 +135,7 @@ func uriLiteral(line string) (uint32, []byte) {
 			}
 			if k == "content" {
 				text := v[1 : len(v)-1]
-				if !seen["http.uri"] || len(parts) >= 8 || len(text) > 255 || strings.ContainsAny(text, "|%+#") {
+				if seen["pcre"] || !seen["http.uri"] || len(parts) >= 8 || len(text) > 255 || strings.ContainsAny(text, "|%+#") {
 					return 0, nil
 				}
 				for _, c := range text {
@@ -97,8 +153,17 @@ func uriLiteral(line string) (uint32, []byte) {
 			if has || !seen["flow"] {
 				return 0, nil
 			}
+		case "pcre":
+			if !seen["http.uri"] || len(parts) == 0 || len(parts) > 6 {
+				return 0, nil
+			}
+			gap, ok := uriGap(v)
+			if !ok {
+				return 0, nil
+			}
+			parts = append(parts, gap...)
 		case "nocase", "fast_pattern":
-			if has || len(parts) == 0 {
+			if seen["pcre"] || has || len(parts) == 0 {
 				return 0, nil
 			}
 			if k == "nocase" {
@@ -110,7 +175,7 @@ func uriLiteral(line string) (uint32, []byte) {
 			}
 		case "distance":
 			d, err := strconv.ParseUint(v, 10, 16)
-			if len(parts) < 2 || err != nil || d > 8192 || strconv.FormatUint(d, 10) != v || parts[len(parts)-1].distance >= 0 {
+			if seen["pcre"] || len(parts) < 2 || err != nil || d > 8192 || strconv.FormatUint(d, 10) != v || parts[len(parts)-1].distance >= 0 {
 				return 0, nil
 			}
 			parts[len(parts)-1].distance = int(d)

@@ -44,14 +44,15 @@ alert tls $HOME_NET any -> any any (msg:"two"; flow:established,to_server; tls.s
 alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"one"; flow:established,to_server; http.host; dotprefix; content:".bad.example"; endswith; sid:17; rev:1;)
 alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"uri two"; flow:established,to_server; http.uri; content:"right"; content:"left"; nocase; sid:11; rev:1;)
 alert http $HOME_NET any -> any any (msg:"two"; flow:established,to_server; http.host; content:"bad.example"; bsize:11; sid:16; rev:1;)
-alert http $EXTERNAL_NET any -> $HTTP_SERVERS any (msg:"uri three"; flow:established,to_server; http.uri; content:"left"; nocase; content:"right"; distance:0; sid:51; rev:1;)`
+alert http $EXTERNAL_NET any -> $HTTP_SERVERS any (msg:"uri three"; flow:established,to_server; http.uri; content:"left"; nocase; content:"right"; distance:0; sid:51; rev:1;)
+alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"spacing"; flow:established,to_server; http.uri; content:"/"; pcre:"/left\s+right/i"; sid:52; rev:1;)`
 	host, hs, err := shadowips.HTTPCandidates(strings.NewReader(webRules),
 		netip.MustParsePrefix("192.0.2.0/24"), 8)
 	if err != nil || hs.Indexed != 2 {
 		t.Fatal(hs, err)
 	}
 	uri, us, err := shadowips.URICandidates(strings.NewReader(webRules), netip.MustParsePrefix("192.0.2.0/24"))
-	if err != nil || us.Hosts != 2 || us.URIs != 3 || us.Unsupported != 0 {
+	if err != nil || us.Hosts != 2 || us.URIs != 4 || us.Unsupported != 0 {
 		t.Fatal(us, err)
 	}
 	sha := strings.Repeat("ab", 32)
