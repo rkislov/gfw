@@ -1,0 +1,4 @@
+alert dns $HOME_NET any -> any any (msg:"GFW DNS control"; dns.query; bsize:13; content:"AUDIT.example"; nocase; sid:4000000101; rev:1;)
+alert dns $HOME_NET any -> any any (msg:"GFW overlapping control"; dns.query; dotprefix; content:".audit.example"; startswith; endswith; nocase; sid:4000000105; rev:1;)
+alert tls $HOME_NET any -> $EXTERNAL_NET any (msg:"GFW TLS control"; flow:established,to_server; tls.sni; dotprefix; content:".tls.audit.example"; endswith; nocase; sid:4000000111; rev:1;)
+alert tls $HOME_NET any -> any any (msg:"GFW TLS exact"; flow:established,to_server; tls.sni; content:"tls.audit.example"; startswith; endswith; nocase; sid:4000000112; rev:1;)

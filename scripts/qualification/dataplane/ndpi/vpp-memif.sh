@@ -204,31 +204,50 @@ while read -r -a args;do
        # stays local and is parsed only for observation in the VPP process.
        (
         umask 077;set -C
-        {
-          echo 'alert dns $HOME_NET any -> any any (msg:"GFW DNS control"; dns.query; bsize:13; content:"AUDIT.example"; nocase; sid:4000000101; rev:1;)'
-          echo 'alert dns $HOME_NET any -> any any (msg:"GFW overlapping control"; dns.query; dotprefix; content:".audit.example"; startswith; endswith; nocase; sid:4000000105; rev:1;)'
-          gzip -dc /lab/all.rules.gz
-        } | /lab/linux-compiler --dns-shadow "$home_net" >policy-dns
-        if [[ ${GFW_LAB_TLS:-0} == 1 ]];then
+        if [[ -n ${GFW_LAB_FEED:-} ]];then
+          cat /lab/name-controls.rules /lab/web-controls.rules >local.rules
+          if [[ $GFW_LAB_FEED == local ]];then
+            echo "GFW Feed comparison base=$(gzip -dc /lab/all.rules.gz|sha256sum|cut -d' ' -f1) local=$(sha256sum local.rules|cut -d' ' -f1)"
+            for k in dns tls host uri;do
+              case $k in
+                host) opt=--http-shadow-8;;
+                uri) opt=--uri-shadow-8;;
+                *) opt=--$k-shadow;;
+              esac
+              { cat local.rules; gzip -dc /lab/all.rules.gz; } | /lab/linux-compiler "$opt" "$home_net" >policy-"$k"
+              echo "GFW Feed image $k $(sha256sum "policy-$k"|cut -d' ' -f1)"
+            done
+          else
+            /lab/linux-compiler --feed-merge-8 "$home_net" /lab/all.rules.gz local.rules "$GFW_LAB_FEED" </lab/et-open.zip >indexes.tar
+            tar -xf indexes.tar policy-dns policy-tls policy-host policy-uri
+          fi
+        else
           {
-            echo 'alert tls $HOME_NET any -> $EXTERNAL_NET any (msg:"GFW TLS control"; flow:established,to_server; tls.sni; dotprefix; content:".tls.audit.example"; endswith; nocase; sid:4000000111; rev:1;)'
-            echo 'alert tls $HOME_NET any -> any any (msg:"GFW TLS exact"; flow:established,to_server; tls.sni; content:"tls.audit.example"; startswith; endswith; nocase; sid:4000000112; rev:1;)'
+            echo 'alert dns $HOME_NET any -> any any (msg:"GFW DNS control"; dns.query; bsize:13; content:"AUDIT.example"; nocase; sid:4000000101; rev:1;)'
+            echo 'alert dns $HOME_NET any -> any any (msg:"GFW overlapping control"; dns.query; dotprefix; content:".audit.example"; startswith; endswith; nocase; sid:4000000105; rev:1;)'
             gzip -dc /lab/all.rules.gz
-          } | /lab/linux-compiler --tls-shadow "$home_net" >policy-tls
-        fi
-        if [[ ${GFW_LAB_HOST:-0} != 0 ]];then
-          web_rules() {
+          } | /lab/linux-compiler --dns-shadow "$home_net" >policy-dns
+          if [[ ${GFW_LAB_TLS:-0} == 1 ]];then
+            {
+              echo 'alert tls $HOME_NET any -> $EXTERNAL_NET any (msg:"GFW TLS control"; flow:established,to_server; tls.sni; dotprefix; content:".tls.audit.example"; endswith; nocase; sid:4000000111; rev:1;)'
+              echo 'alert tls $HOME_NET any -> any any (msg:"GFW TLS exact"; flow:established,to_server; tls.sni; content:"tls.audit.example"; startswith; endswith; nocase; sid:4000000112; rev:1;)'
+              gzip -dc /lab/all.rules.gz
+            } | /lab/linux-compiler --tls-shadow "$home_net" >policy-tls
+          fi
+          if [[ ${GFW_LAB_HOST:-0} != 0 ]];then
+            web_rules() {
+              if [[ ${GFW_LAB_URI:-0} == 1 ]];then
+                cat /lab/web-controls.rules
+              else
+                echo 'alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"GFW Host suffix"; flow:established,to_server; http.host; dotprefix; content:".web.audit.example"; endswith; sid:4000000121; rev:1;)'
+                echo 'alert http $HOME_NET any -> any any (msg:"GFW Host exact"; flow:established,to_server; http.host; content:"web.audit.example"; startswith; endswith; sid:4000000122; rev:1;)'
+              fi
+              gzip -dc /lab/all.rules.gz
+            }
+            web_rules | /lab/linux-compiler "--http-shadow-$GFW_LAB_HOST" "$home_net" >policy-host
             if [[ ${GFW_LAB_URI:-0} == 1 ]];then
-              cat /lab/web-controls.rules
-            else
-              echo 'alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"GFW Host suffix"; flow:established,to_server; http.host; dotprefix; content:".web.audit.example"; endswith; sid:4000000121; rev:1;)'
-              echo 'alert http $HOME_NET any -> any any (msg:"GFW Host exact"; flow:established,to_server; http.host; content:"web.audit.example"; startswith; endswith; sid:4000000122; rev:1;)'
+              web_rules | /lab/linux-compiler --uri-shadow-8 "$home_net" >policy-uri
             fi
-            gzip -dc /lab/all.rules.gz
-          }
-          web_rules | /lab/linux-compiler "--http-shadow-$GFW_LAB_HOST" "$home_net" >policy-host
-          if [[ ${GFW_LAB_URI:-0} == 1 ]];then
-            web_rules | /lab/linux-compiler --uri-shadow-8 "$home_net" >policy-uri
           fi
         fi
         /lab/linux-compiler --expressions >policy-rx <<'RX'
@@ -256,6 +275,11 @@ IOC
        if [[ $cache == 1 ]];then native_args+=(cache);fi
        if [[ $defaults == 1 ]];then native_args+=(defaults);fi
        ctl gfw native-index "${native_args[@]}" |tee index-loaded |grep '^GFW MPM literals=2 dns_shadow='
+       if [[ -n ${GFW_LAB_FEED:-} ]];then
+         for k in dns tls host uri;do
+           grep -Fx "GFW loaded image $k $(sha256sum "policy-$k"|cut -d' ' -f1)" index-loaded
+         done
+       fi
        if [[ $profiles == 1 ]];then
          grep -Fx "GFW L7 host shadow $(sha256sum policy-profiles |cut -d' ' -f1)" index-loaded
          if [[ $host_rev != 215 ]];then

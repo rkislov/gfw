@@ -41,6 +41,41 @@ checked input={n} deny=9691 ips={n-9691} blocked=2 returned={n-9693}
 """ + identity
 
 
+class FeedTests(unittest.TestCase):
+    def test_compare_loaded_bytes(self):
+        verify = module["feed_evidence"]
+        sha, base, extra = [c*64 for c in "abc"]
+        inventory = ''.join(json.dumps(dict(active=20, **row))+'\n' for row in
+                            [dict(indexed=4), dict(indexed=3), dict(indexed=2), dict(uris=1)])
+        loaded = ''.join(f'GFW {src} image {key} {str(i)*64}\n'
+                         for src in ('Feed', 'loaded')
+                         for i, key in enumerate(('dns', 'tls', 'host', 'uri')))
+        ids = f'base={base} local={extra}'
+        local = f'GFW Feed comparison {ids}\n'+inventory+loaded
+        feed = f'GFW Feed zip={sha} {ids} active=12 added=8 indexed=10\n'+inventory+loaded
+        ref = f"Full ET {ids} loaded=21 file_ioc=1 failed=0 skipped=0\n"
+        with redirect_stdout(io.StringIO()):
+            self.assertTrue(verify(feed, local, sha, ref))
+            self.assertTrue(verify(local, reference=ref))
+            self.assertFalse(verify("legacy"))
+            self.assertTrue(verify(local))
+            self.assertTrue(verify(feed, local, sha))
+        for args in [(feed, local, sha, ref.replace("loaded=21", "loaded=20")),
+                     (feed, local, sha, ref.replace("skipped=0", "skipped=1")),
+                     (feed, local, sha, ref.replace(base, sha)), (feed, local, sha, ref+ref),
+                     (feed,), (feed, feed, sha), (local, local, sha), ("", local, sha),
+                     (feed, None, sha), (feed, local, None), (feed, local, "f"*64),
+                     (feed, local.replace(base, sha), sha), (feed.replace(extra, sha), local, sha),
+                     (feed, local.replace("1"*64, "9"*64), sha),
+                     (feed.replace("loaded image dns 0", "loaded image dns 1"), local, sha),
+                     (feed.replace("active=12", "active=14"), local, sha),
+                     (feed.replace("indexed=10", "indexed=11"), local, sha),
+                     (feed.replace('"active": 20', '"active": 19', 1), local, sha),
+                     (feed, local+loaded, sha), (feed+loaded, local, sha)]:
+            with self.assertRaises(ValueError):
+                verify(*args)
+
+
 class RateTests(unittest.TestCase):
     def test_uri_companion_and_trace(self):
         digest = "f"*64

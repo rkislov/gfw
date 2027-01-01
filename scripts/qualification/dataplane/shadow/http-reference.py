@@ -5,6 +5,7 @@ import argparse
 import gzip
 import hashlib
 import json
+import io
 import itertools
 from pathlib import Path
 import runpy
@@ -153,7 +154,9 @@ def compare_web(events, expected, frames):
         raise ValueError(f"HTTP request mismatch {expected=} {actual=} {decoded=}")
 
 
-def run(pcap, program, web=None):
+def run(pcap, program, web=None, full_et=False):
+    if full_et and not web:
+        raise ValueError("--full-et requires --web")
     with pcap.open("rb") as stream:
         payload = stream.read(24 + (16+1514)*2048 + 1)
     frames, ends = terminal_frames(payload)
@@ -162,8 +165,17 @@ def run(pcap, program, web=None):
         controls, snapshot, uri = web
         ref = runpy.run_path(str(Path(__file__).with_name("uri-reference.py")))
         rows, skipped = ref["inventory"](uri.read_bytes(), b"GFU8")
-        with controls.open("rb") as first, gzip.open(snapshot, "rb") as other:
-            extra = ref["dns"]["select"](itertools.chain(first, other), rows, skipped, b"http")
+        if full_et:
+            with controls.open("rb") as first, gzip.open(snapshot, "rb") as other:
+                local = first.read((4 << 20)+1)
+                raw = other.read((128 << 20)+1)
+            if len(raw) > 128 << 20 or len(local) > 4 << 20 or not local.endswith(b"\n"):
+                raise ValueError("invalid ET snapshot or controls")
+            ref["dns"]["select"](itertools.chain(io.BytesIO(local), io.BytesIO(raw)), rows, skipped, b"http")
+            extra = local+raw
+        else:
+            with controls.open("rb") as first, gzip.open(snapshot, "rb") as other:
+                extra = ref["dns"]["select"](itertools.chain(first, other), rows, skipped, b"http")
     with tempfile.TemporaryDirectory(prefix="gfw-file-") as work:
         base = Path(work)
         dump = base / "lan.pcap"
@@ -195,6 +207,24 @@ app-layer:
     HOME_NET: "[192.0.2.0/24]"
     HTTP_SERVERS: "$HOME_NET"
     EXTERNAL_NET: "!$HOME_NET"
+    DNS_SERVERS: "$HOME_NET"
+    SMTP_SERVERS: "$HOME_NET"
+    SQL_SERVERS: "$HOME_NET"
+    TELNET_SERVERS: "$HOME_NET"
+    DNP3_SERVER: "$HOME_NET"
+    DNP3_CLIENT: "$HOME_NET"
+    MODBUS_CLIENT: "$HOME_NET"
+    MODBUS_SERVER: "$HOME_NET"
+    ENIP_CLIENT: "$HOME_NET"
+    ENIP_SERVER: "$HOME_NET"
+  port-groups:
+    HTTP_PORTS: "[80,8080]"
+    SHELLCODE_PORTS: "!80"
+    ORACLE_PORTS: 1521
+    SSH_PORTS: 22
+    DNP3_PORTS: 20000
+    MODBUS_PORTS: 502
+    FILE_DATA_PORTS: "[$HTTP_PORTS,110,143]"
 stream:
   inline: yes
 outputs:""").replace("        - alert", "        - stats\n        - alert"))
@@ -206,9 +236,16 @@ outputs:""").replace("        - alert", "        - stats\n        - alert"))
         if web:
             with rules.open("ab") as out:
                 out.write(extra)
-        subprocess.run([program, "-c", config, "-r", dump, "--runmode", "single",
-                        "--init-errors-fatal", "-S", rules, "-l", base], cwd=base,
-                       timeout=60, check=True)
+        result = subprocess.run(
+            [program, "-c", config, "-r", dump, "--runmode", "single", "--init-errors-fatal",
+             "-S", rules, "-l", base], cwd=base, timeout=180 if full_et else 60, check=True,
+            stdout=subprocess.PIPE if full_et else None, stderr=subprocess.STDOUT if full_et else None)
+        if full_et:
+            loaded = f"1 rule files processed. {len(rows)+skipped+1} rules successfully loaded, 0 rules failed, 0 rules skipped"
+            if result.stdout.count(loaded.encode()) != 1:
+                raise ValueError("incomplete ET load")
+            print(f"Full ET base={hashlib.sha256(raw).hexdigest()} local={hashlib.sha256(local).hexdigest()} "
+                  f"loaded={len(rows)+skipped+1} file_ioc=1 failed=0 skipped=0")
         with (base/"eve.json").open() as stream:
             events = [json.loads(row) for row in stream]
             if web:
@@ -229,6 +266,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pcap", type=Path)
     parser.add_argument("--suricata", default="suricata")
+    parser.add_argument("--full-et", action="store_true", help="load the complete pinned ET snapshot for --web")
     parser.add_argument("--web", nargs=3, type=Path, metavar=("CONTROLS", "RULES_GZ", "GFU8"))
     args = parser.parse_args()
-    run(args.pcap, args.suricata, args.web)
+    run(args.pcap, args.suricata, args.web, args.full_et)

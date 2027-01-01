@@ -342,6 +342,17 @@ VLIB_CLI_COMMAND(gfw_native_report,static)={
  .path="show gfw native-index", .short_help="show gfw native-index", .function=native_report,
 };
 
+#ifdef GFW_L7_COMPARE
+// Compute each fingerprint over the bytes actually consumed by the loader.
+// Publish them only if the entire policy was accepted, never on a partial build.
+static inline void native_fingerprint(char *hex,const uint8_t *image,size_t size)
+{
+  uint8_t digest[32];
+  clib_sha256((uint8_t *)image,size,digest);
+  for (unsigned j=0;j<32;j++) snprintf(hex+2*j,3,"%02x",digest[j]);
+}
+#endif
+
 static clib_error_t *
 native_load(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
 {
@@ -364,11 +375,18 @@ native_load(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
   // log-only until full, bounded TCP reassembly and a hold queue exist.
   int ok=d && i && rx && gfw_dns_build(&native_dns,d,nd) &&
     gfw_ioc_build(&native_ioc,i,ni) && gfw_rx_build(&native_rx,rx,nr);
+#ifdef GFW_L7_COMPARE
+  char hashes[4][65]={0};
+  if (ok && uri) native_fingerprint(hashes[0],d,nd);
+#endif
   if (tls && ok) {
     size_t nt=0;
     uint8_t *t=native_image("/run/gfw-fast/policy-tls",16u<<20,&nt);
     ok=t && gfw_name_build(&native_tls,t,nt,GFW_NAME_TLS) && native_tls.home==native_dns.home &&
       native_tls.mask==native_dns.mask && (native_primary.sni=calloc(1,sizeof *native_primary.sni))!=NULL;
+#ifdef GFW_L7_COMPARE
+    if (ok && uri) native_fingerprint(hashes[1],t,nt);
+#endif
     free(t);
   }
   if (host && ok) {
@@ -376,12 +394,18 @@ native_load(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
     uint8_t *h=native_image("/run/gfw-fast/policy-host",16u<<20,&nh);
     ok=h && gfw_name_build(&native_host,h,nh,GFW_NAME_HTTP) &&
       native_host.home==native_dns.home && native_host.mask==native_dns.mask;
+#ifdef GFW_L7_COMPARE
+    if (ok && uri) native_fingerprint(hashes[2],h,nh);
+#endif
     free(h);
   }
   if (uri && ok) {
     size_t nu=0;
     uint8_t *u=native_image("/run/gfw-fast/policy-uri",16u<<20,&nu);
     ok=u && gfw_uri_build(&native_uri,u,nu,&native_host);
+#ifdef GFW_L7_COMPARE
+    if (ok && uri) native_fingerprint(hashes[3],u,nu);
+#endif
     free(u);
   }
 #ifdef GFW_L7_COMPARE
@@ -420,6 +444,12 @@ native_load(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
     gfw_dns_index_free(&native_dns);gfw_ioc_free(&native_ioc);gfw_rx_free(&native_rx);free(i);
     return clib_error_return(0,"invalid index or unsupported file policy (requires SHA256 log)");
   }
+#ifdef GFW_L7_COMPARE
+  if (uri) {
+    const char *names[]={"dns","tls","host","uri"};
+    for (unsigned j=0;j<4;j++) vlib_cli_output(vm,"GFW loaded image %s %s",names[j],hashes[j]);
+  }
+#endif
   return native_report(vm,input,cmd);
 }
 VLIB_CLI_COMMAND(gfw_native_load,static)={

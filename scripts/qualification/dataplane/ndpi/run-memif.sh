@@ -54,6 +54,12 @@ capture=${GFW_LAB_HTTP_CAPTURE:-0}
 tls=${GFW_LAB_TLS:-0}
 host_index=${GFW_LAB_HOST:-0}
 uri_index=${GFW_LAB_URI:-0}
+feed=${GFW_LAB_FEED:-}
+if [[ -n $feed ]];then
+ [[ ( $feed == local || $feed =~ ^[0-9a-f]{64}$ ) && $uri_index == 1 && ${GFW_LAB_L7_COMPARE:-0} == 1 ]]
+ [[ -s $stage/name-controls.rules && -s $stage/web-controls.rules && -s $stage/all.rules.gz ]]
+ [[ $feed == local || -s $stage/et-open.zip ]]
+fi
 [[ $uri_index == 0 || ( $uri_index == 1 && $host_index == 8 ) ]]
 pair=${GFW_LAB_PAIR:-0}
 compare=${GFW_LAB_L7_COMPARE:-0}
@@ -183,7 +189,7 @@ if [[ ${GFW_LAB_REMOTE:-0} == 1 ]];then lab_name=(--name gfw-hp25);fi
 if [[ $capture == 1 ]];then
  pcap=$(mktemp "$stage/http.XXXXXXXX.pcap")
  echo "GFW HTTP evidence=${pcap##*/}"
- engine_args+=(-e GFW_LAB_HTTP_CAPTURE=1 -e GFW_LAB_HOST="$host_index" -e GFW_LAB_URI="$uri_index" -v "$pcap:/tmp/gfw-http.pcap:rw")
+ engine_args+=(-e GFW_LAB_HTTP_CAPTURE=1 -e GFW_LAB_FEED="$feed" -e GFW_LAB_HOST="$host_index" -e GFW_LAB_URI="$uri_index" -v "$pcap:/tmp/gfw-http.pcap:rw")
 fi
 memlock=$((1024*1024*1024))
 if [[ ${GFW_LAB_BURST:-0} == 1 ]];then

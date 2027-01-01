@@ -5,6 +5,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rkislov/gfw/internal/feed"
 	"github.com/rkislov/gfw/internal/ids"
 	"github.com/rkislov/gfw/internal/shadowips"
 )
@@ -68,6 +70,76 @@ func verifyFeed(t *testing.T, policy, raw []byte) {
 		if len(want) != 0 {
 			t.Fatal("missing indexes")
 		}
+	}
+}
+
+func verifyOverlay(t *testing.T, policy, raw []byte) {
+	t.Helper()
+	var controls []byte
+	for _, name := range []string{"name-controls.rules", "web-controls.rules"} {
+		b, err := os.ReadFile("../ndpi/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		controls = append(controls, b...)
+	}
+	for _, cidr := range []string{"192.0.2.0/24", "10.50.0.0/24"} {
+		home := netip.MustParsePrefix(cidr)
+		got, inv, err := shadowips.MergeFeed(bytes.NewReader(raw), bytes.NewReader(policy), bytes.NewReader(controls), home, sum(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if inv.Local != 8 || inv.LocalSHA != sum(controls) || inv.BaseSHA != sum(policy) ||
+			inv.Indexed != inv.DNS.Indexed+inv.TLS.Indexed+inv.Host.Indexed+inv.URI.URIs {
+			t.Fatalf("bad inventory %+v", inv)
+		}
+		for name, want := range projections(t, bytes.Join([][]byte{controls, policy}, nil), home) {
+			if !bytes.Equal(got[name], want) {
+				t.Fatalf("merge differs from local %s %s", cidr, name)
+			}
+		}
+	}
+}
+
+func checkFetchedBundle(t *testing.T, policy, raw []byte) {
+	t.Helper()
+	dir := t.TempDir()
+	pin, local := dir+"/pin.gz", dir+"/local.rules"
+	var gz bytes.Buffer
+	w := gzip.NewWriter(&gz)
+	if _, err := w.Write(policy); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pin, gz.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(local, []byte("# empty\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	home := "192.0.2.0/24"
+	var want, got bytes.Buffer
+	if err := run([]string{"--feed-shadow-8", home, sum(policy), sum(raw)}, bytes.NewReader(raw), &want); err != nil {
+		t.Fatal(err)
+	}
+	fetch := func(_ context.Context, key, digest string) (feed.Entry, error) {
+		if key != "fixture" || digest != sum([]byte("original")) {
+			t.Fatal("wrong fetch arguments")
+		}
+		return feed.Entry{Raw: raw, SHA256: sum(raw)}, nil
+	}
+	args := []string{"--feed-fetch-8", home, pin, local, sum([]byte("original"))}
+	if err := compileFeed(args, strings.NewReader("fixture\n"), &got, fetch); err != nil || !bytes.Equal(got.Bytes(), want.Bytes()) {
+		t.Fatalf("downloaded overlay differs: %v", err)
+	}
+	got.Reset()
+	if err := os.WriteFile(pin, gz.Bytes()[:gz.Len()-1], 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := compileFeed(args, strings.NewReader("fixture\n"), &got, fetch); err == nil || got.Len() != 0 {
+		t.Fatal("emitted partial policy from broken pin")
 	}
 }
 
@@ -133,7 +205,27 @@ alert ip any any -> any any (sid:5; rev:1;)
 		}
 		return buf.Bytes()
 	}
-	verifyFeed(t, policy, build(""))
+	bundle := build("")
+	verifyFeed(t, policy, bundle)
+	verifyOverlay(t, policy, bundle)
+	checkFetchedBundle(t, policy, bundle)
+	home := netip.MustParsePrefix("192.0.2.0/24")
+	first := strings.Split(string(policy), "\n")[0] + "\n"
+	valid := strings.Replace(first, "sid:1;", "sid:50;", 1)
+	for name, local := range map[string]string{
+		"base": first, "unsupported base SID": strings.Replace(first, "sid:1;", "sid:5;", 1),
+		"duplicate": valid + valid, "unsupported after valid": valid + "alert ip any any -> any any (sid:6;)\n",
+		"oversized": valid + strings.Repeat("#", 1<<20), "different base": valid,
+	} {
+		src := string(policy)
+		if name == "different base" {
+			src += "# changed\n"
+		}
+		img, inv, err := shadowips.MergeFeed(bytes.NewReader(bundle), strings.NewReader(src), strings.NewReader(local), home, sum(bundle))
+		if err == nil || img != nil || inv != (shadowips.FeedCoverage{}) {
+			t.Fatal("emitted partial overlay", name)
+		}
+	}
 	for _, bad := range []string{"home", "ipv6", "policy", "zip", "version", "coverage", "mode", "missing", "checksum", "path", "duplicate", "bound"} {
 		raw := build(bad)
 		args := []string{"--feed-shadow-8", "192.0.2.0/24", sum(policy), sum(raw)}
@@ -191,5 +283,6 @@ func TestFeedETOpen(t *testing.T) {
 		t.Fatal(e)
 	}
 	verifyFeed(t, policy, data)
+	verifyOverlay(t, policy, data)
 	t.Logf("%d categories, %d active, %d excluded, policy %s", len(a), sub.Count, cat.Skipped, sum(policy))
 }

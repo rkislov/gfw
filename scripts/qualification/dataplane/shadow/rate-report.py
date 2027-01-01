@@ -4,6 +4,7 @@ failure or incomplete evidence, 2 if hourly aggregates pass but do not
 establish a steady rate. No network or database access.
 """
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -540,7 +541,75 @@ def tls_evidence(text, catalogs, profiles=False):
     return frames
 
 
-def host_evidence(text, catalogs, profiles=False, uri=False):
+def feed_evidence(text, comparison=None, zip_sha=None, reference=None):
+    """Tie both VPP loads to the same pinned snapshot and ordered local rules."""
+    sha = r"[0-9a-f]{64}"
+    digest = f"({sha})"
+
+    def record(data, label, pattern):
+        lines = [row for row in data.splitlines() if row.startswith(label)]
+        match = re.fullmatch(pattern, lines[0]) if len(lines) == 1 else None
+        if not match:
+            raise ValueError(f"нет однозначного подтверждения {label}")
+        return match.groups()
+
+    def images(data):
+        result = []
+        for label in ("GFW Feed image ", "GFW loaded image "):
+            if sum(row.startswith(label) for row in data.splitlines()) != 4:
+                raise ValueError("нужны четыре контрольные суммы Feed и VPP")
+            result.append(tuple(record(data, label+k+" ", label+k+" "+digest)[0]
+                                for k in ("dns", "tls", "host", "uri")))
+        if result[0] != result[1] or len(set(result[0])) != 4:
+            raise ValueError("загружены другие индексы VPP")
+        return result[0]
+
+    def inventory(data):
+        rows = [json.loads(row) for row in data.splitlines() if row.startswith('{"active":')]
+        if len(rows) != 4 or len({r["active"] for r in rows}) != 1:
+            raise ValueError("разные составы правил Feed")
+        return rows
+
+    labels = ("GFW Feed ", "GFW loaded image ")
+    if not any(row.startswith(labels) for row in text.splitlines()):
+        if comparison is not None or zip_sha is not None:
+            raise ValueError("нет результатов проверки Feed")
+        return False
+
+    def baseline(data):
+        if "GFW Feed zip=" in data:
+            raise ValueError("ожидается независимая локальная сборка")
+        return record(data, "GFW Feed comparison ", f"GFW Feed comparison base={digest} local={digest}")
+
+    loaded = images(text)
+    catalogs = inventory(text)
+    if reference is not None:
+        source, controls, loaded_rules = record(
+            reference, "Full ET ", rf"Full ET base={digest} local={digest} loaded=(\d+) file_ioc=1 failed=0 skipped=0")
+        if (int(loaded_rules) != catalogs[0]["active"]+1 or
+                (source, controls) != single(rf"^GFW Feed (?:comparison|zip={sha}) base={digest} local={digest}(?: |$)", text)):
+            raise ValueError("полный набор правил эталона не совпал с политикой GFW")
+        print(f"Эталон для HTTP загрузил {loaded_rules} правил без пропусков.")
+    if comparison is None and zip_sha is None:
+        baseline(text)
+        print("Проверены четыре локальных индекса VPP.")
+        return True
+    if not comparison or not zip_sha or "GFW Feed comparison " in text:
+        raise ValueError("для сверки Feed нужны ZIP и журнал локальной сборки")
+    archive, base, local, active, added, indexed = record(
+        text, "GFW Feed zip=", rf"GFW Feed zip={digest} base={digest} local={digest} active=(\d+) added=(\d+) indexed=(\d+)")
+    n = int(active)+int(added)
+    actual = sum(c["indexed"] for c in catalogs[:3])+catalogs[3]["uris"]
+    if not (zip_sha == archive and baseline(comparison) == (base, local)
+            and images(comparison) == loaded and inventory(comparison) == catalogs
+            and int(active) > 0 and int(added) == 8 and n == catalogs[0]["active"]
+            and 8 <= int(indexed) == actual <= n):
+        raise ValueError("Feed и локальная сборка VPP не совпали")
+    print(f"Feed и локальная сборка совпали по 4 индексам. Покрыто {actual} из {n} правил.")
+    return True
+
+
+def host_evidence(text, catalogs, profiles=False, uri=False, merged=False):
     names, missing = (11, 1) if profiles else (4, 0)
     extra = 20 if profiles and cached_profiles(text) else 0
     if profiles and mixed_profiles(text):
@@ -552,7 +621,9 @@ def host_evidence(text, catalogs, profiles=False, uri=False):
         rf"alerts=(\d+) multiple=(\d+) omitted=0 incomplete=0 invalid=0 limited=0 no_name={missing} other=0 extra={extra}$", text))
     inv = catalogs[2]
     want = (2, 3, 1) if version == 7 else (3, 5, 2)
-    if not (inv["active"] == catalogs[0]["active"]+2*uri == indexed+excluded and inv["indexed"] == indexed
+    # Older standalone runs add two more local controls only to HTTP.
+    expected = catalogs[0]["active"] + (2 if uri and not merged else 0)
+    if not (inv["active"] == expected == indexed+excluded and inv["indexed"] == indexed
             and inv["unsupported"] == excluded and 2 < indexed <= inv["http"] <= inv["active"]
             and (matched, alerts, multiple) == want):
         raise ValueError("расхождение состава или срабатываний HTTP Host")
@@ -730,7 +801,8 @@ def runtime_profile(text, queries, replies):
 
 
 def report(text, hour=False, measurements=False, require_windows=False, source=None, reference=None,
-           profile=False, l7_compare=False, l7_hosts=False, l7_apps=None, l7_cache=False, l7_defaults=False, uri=False):
+           profile=False, l7_compare=False, l7_hosts=False, l7_apps=None, l7_cache=False, l7_defaults=False, uri=False,
+           feed_local=None, feed_sha=None):
     errors = []
 
     def check(ok, detail):
@@ -744,6 +816,9 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
         return found.pop()
 
     try:
+        merged = feed_evidence(text, feed_local, feed_sha, reference)
+        if merged and (not uri or not reference):
+            raise ValueError("для сверки Feed нужны --uri и --reference с полной политикой ET")
         lines = re.findall(r"^mbps=.*$", text, re.M)
         if not lines:
             raise ValueError("генератор не выдал итогов")
@@ -935,7 +1010,7 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
                 if captured:
                     extra = host_profile_evidence(text, l7_apps, l7_cache, l7_defaults) if profiles else 0
                     frames_tls = tls_evidence(text, catalogs, profiles) if tls else 0
-                    version = host_evidence(text, catalogs, profiles, uri) if host else 0
+                    version = host_evidence(text, catalogs, profiles, uri, merged) if host else 0
                     frames_http = http_evidence(text, reference, n-frames_tls-extra, queries, version)
                     if pair:
                         pair_evidence(text, wan, lan, deny, frames_tls+frames_http+extra)
@@ -1070,12 +1145,16 @@ if __name__ == "__main__":
     parser.add_argument("--uri", action="store_true", help="требовать сверку решений HTTP URI вместе с Host и журналом")
     parser.add_argument("--l7-hosts", action="store_true", help="требовать сверку групп HTTP Host и TLS SNI с Linux и ClickHouse")
     parser.add_argument("--source", type=Path, help="протокол внешней ВМ с метками тех же прогонов")
+    parser.add_argument("--feed-local", type=Path, help="журнал независимой сборки с GFW_LAB_FEED=local")
+    parser.add_argument("--feed-zip", type=Path, help="проверенный архив Feed для сопоставления SHA-256")
     parser.add_argument("--reference", type=Path, help="протокол http-reference.py для того же захвата")
     args = parser.parse_args()
     try:
         sys.exit(report(args.log.read_text(), args.hour, args.telemetry, args.windows,
                         args.source.read_text() if args.source else None,
                         args.reference.read_text() if args.reference else None, args.profile, args.l7_compare,
-                        args.l7_hosts, args.l7_apps, args.l7_cache, args.l7_defaults, args.uri))
+                        args.l7_hosts, args.l7_apps, args.l7_cache, args.l7_defaults, args.uri,
+                        args.feed_local.read_text() if args.feed_local else None,
+                        hashlib.sha256(args.feed_zip.read_bytes()).hexdigest() if args.feed_zip else None))
     except (OSError, UnicodeError) as exc:
         sys.exit(str(exc))
