@@ -41,6 +41,20 @@ checked input={n} deny=9691 ips={n-9691} blocked=2 returned={n-9693}
 """ + identity
 
 
+class AllocationTests(unittest.TestCase):
+    def test_wal_directory_and_size(self):
+        verify = module["wal_allocation_evidence"]
+        row = "GFW WAL allocation bytes=16000 grows=1 fence_retries=2 fence_errno=0"
+        with redirect_stdout(io.StringIO()):
+            verify(row, 2, 200, 4096, True)
+            verify("", 2, 200, 4096, False)
+        for bad in ("", row+"\n"+row, row.replace("errno=0", "errno=5"),
+                    row.replace("16000", "12287"), row.replace("16000", "170000"),
+                    row.replace("grows=1", "grows=3")):
+            with self.assertRaises(ValueError):
+                verify(bad, 2, 200, 4096, True)
+
+
 class ACLTests(unittest.TestCase):
     def test_scale_requires_one_matching_native_proof(self):
         verify = module["acl_evidence"]
@@ -356,6 +370,23 @@ L7 rejected=missing,extra,duplicate,order,side,rule,action,ordinal,app,reason,ad
         with self.assertRaises(ValueError):
             module["audit_interval"](samples)
 
+    def test_external_raw_files(self):
+        join = module["external_log"]
+        engine = "mbps=1000 seconds=30 tag=010203ab planned=2626050"
+        relay = "READY 010203ab\n" + engine + "\nkernel 1000:30 iface=eth2"
+        sender = "target=1000 tag=010203ab"
+        status = "sender_exit 0 relay_exit 0\n"
+        self.assertIn("Trial 1000:30\n", join(engine, sender, relay, status))
+        self.assertIn("sender_exit 1", join(engine, sender, relay, status.replace("exit 0", "exit 1")))
+        for bad in (relay + "\nREADY 010203ab", relay.replace("30 iface", "15 iface"),
+                    relay.replace("2626050", "2626051"), relay.replace("010203ab", "deadbeef")):
+            with self.assertRaises(ValueError):
+                join(engine, sender, bad, status)
+        with self.assertRaises(ValueError):
+            join(engine, sender + "\n" + status, relay, "")
+        with self.assertRaises(ValueError):
+            join(engine, sender.replace("ab", "ac"), relay, status)
+
     def test_external_sender(self):
         trial = dict(mbps=10, seconds=1, planned=875, relay_tx=875,
                      udp_gso=1, gso_batches=50, gso_segments=800)
@@ -377,6 +408,14 @@ sender_exit 0 relay_exit 0
                 "processed=", "rx0=432 rx1=448 tx0=875 tx1=2 processed=")
             stage = {"00000abc": dict(tuned["00000abc"], outer_flows=4)}
             source_evidence(multi, stage)
+            debian = multi.replace("kernel 10:1 ", "source_udp sockets=4 rcvbuf_total=33554432 drops=0\n"
+                                   "kernel 10:1 iface=eth2 ")
+            source_evidence(debian, stage)
+            for old, new in (("sockets=4", "sockets=3"), ("33554432", "33554433"),
+                             ("iface=eth2", "iface=eth9"), ("drops=0\n", "drops=1674\n"),
+                             ("source_udp", "absent")):
+                with self.assertRaises(ValueError):
+                    source_evidence(debian.replace(old, new), stage)
             for old, new in (("outer_flows=4", "outer_flows=1"), ("outer_flows=4", ""),
                              ("tx0=875 tx1=2", ""), ("rx0=432", "rx0=-1")):
                 with self.assertRaises(ValueError):

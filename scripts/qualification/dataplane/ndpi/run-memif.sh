@@ -29,6 +29,14 @@ elif [[ ${GFW_LAB_REMOTE:-0} == 0 ]];then
   done
   ((window <= 4800))
   if ((window > 300)); then timeout_seconds=$((window + 2100)); fi
+else
+  # The host relay independently enforces the ordered, bounded profile list.
+  [[ $rates != *$'\n'* ]]
+  read -ra stages <<< "$rates"
+  for stage_rate in "${stages[@]}"; do
+    [[ $stage_rate =~ ^(10:1|100:(5|30)|250:(4|60)|350:30|400:30|500:(2|30)|750:15|1000:(1|5|15|30))$ ]]
+  done
+  ((${#stages[@]} > 0))
 fi
 native=${GFW_LAB_NATIVE:-0}
 gso=${GFW_LAB_UDP_GSO:-0}
@@ -40,7 +48,7 @@ columns=${GFW_LAB_NATIVE_WAL:-0}
 db_spread=${GFW_LAB_DB_SPREAD:-0}
 [[ $db_spread == 0 || ( $db_spread =~ ^(1|weighted)$ && $native == 1 && ${GFW_LAB_REMOTE:-0} == 1 ) ]]
 pack=${GFW_LAB_PACK_WAL:-0}
-[[ $pack == 0 || ( $pack == 1 && $columns == 1 && ${GFW_LAB_REMOTE:-0} == 0 ) ]]
+[[ $pack == 0 || ( $pack == 1 && $columns == 1 && ( ${GFW_LAB_REMOTE:-0} == 0 || ${GFW_LAB_PAIR:-0} == 1 ) ) ]]
 grouping=${GFW_LAB_GROUP_WAL:-0}
 [[ $grouping == 0 || ( $grouping == 1 && $columns == 1 && ${GFW_LAB_BURST:-0} == 1 && ${GFW_LAB_REMOTE:-0} == 1 ) ]]
 elastic=${GFW_LAB_RELAY_SPREAD:-0}
@@ -50,7 +58,8 @@ elastic=${GFW_LAB_RELAY_SPREAD:-0}
 if [[ $spread == storage ]];then
  [[ $elastic == 0 && $db_spread == weighted && $columns == 1 ]]
 fi
-[[ $spread == 0 || ( $spread =~ ^(1|storage)$ && $native == 1 && ${GFW_LAB_SHARE:-0} == 1 && $tx_worker != off ) ]]
+[[ $spread == 0 || ( $spread =~ ^(1|storage)$ && $native == 1 && ${GFW_LAB_SHARE:-0} == 1 &&
+   ( $tx_worker != off || ( $spread == storage && ${GFW_LAB_PAIR:-0} == 1 ) ) ) ]]
 [[ $tx_worker == off || ( $native == 1 && $tx_worker =~ ^(wan|both)$ ) ]]
 index=${GFW_LAB_INDEX:-0}
 capture=${GFW_LAB_HTTP_CAPTURE:-0}
@@ -77,7 +86,8 @@ defaults=${GFW_LAB_L7_DEFAULTS:-0}
 [[ $compare == 0 || ( $compare == 1 && $native == 1 && $pair == 1 && $columns == 1 &&
     ( $lcp == 1 || ${#stages[@]} == 1 ) ) ]]
 [[ $pair == 0 || ( $pair =~ ^(1|control)$ && $tx_worker == off &&
-    $host_index =~ ^[78]$ && ${GFW_LAB_SHARE:-0} == local && ${GFW_LAB_REMOTE:-0} == 0 ) ]]
+    $host_index =~ ^[78]$ && ( ( ${GFW_LAB_SHARE:-0} == local && ${GFW_LAB_REMOTE:-0} == 0 ) ||
+    ( ${GFW_LAB_SHARE:-0} == 1 && ${GFW_LAB_REMOTE:-0} == 1 && $compare == 1 && $grouping == 0 ) ) ) ]]
 [[ $host_index == 0 || ( $host_index =~ ^[78]$ && $tls == 1 ) ]]
 [[ $tls == 0 || ( $tls == 1 && $capture == 1 && $native == 1 && $index == 1 ) ]]
 [[ $capture == 0 || ( $capture == 1 && $index == 1 && $native == 1 ) ]]
@@ -98,7 +108,7 @@ fi
 if [[ $native == 1 ]];then
  [[ ${GFW_LAB_SHADOW:-0} == 0 && ${GFW_LAB_IDENTITY:-0} == 1 ]]
  if [[ ${GFW_LAB_REMOTE:-0} == 1 ]];then
-   [[ ${GFW_LAB_SHARE:-0} == 1 && $tx_worker != off && -z $xsk ]]
+   [[ ${GFW_LAB_SHARE:-0} == 1 && ( $tx_worker != off || $pair == 1 ) && -z $xsk ]]
  else
    [[ ${GFW_LAB_SHARE:-0} == local ]]
  fi

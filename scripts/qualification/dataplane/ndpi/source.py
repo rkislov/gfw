@@ -21,11 +21,12 @@ import sys
 import time
 
 PAIR = os.getenv("GFW_LAB_PAIR", "default")
-if PAIR not in ("default", "ubuntu-debian"):
+if PAIR not in ("default", "ubuntu-debian", "gateway-debian"):
     raise ValueError("unknown GFW lab pair")
 TEST_PAIR = PAIR == "ubuntu-debian"
+DEBIAN = PAIR in ("ubuntu-debian", "gateway-debian")
 LOCAL = ("10.2.0.36" if TEST_PAIR else "10.2.0.4", 41204)
-LAB = ("10.2.0.30" if TEST_PAIR else "10.2.0.36", 41236)
+LAB = ("10.2.0.30" if DEBIAN else "10.2.0.36", 41236)
 PROFILES = {
     (10, 1), (100, 5), (250, 4), (500, 2), (1000, 1),
     (100, 30), (250, 60), (350, 30), (400, 30), (500, 30),
@@ -78,6 +79,19 @@ def qdisc():
     queue = tuple(int(root[k]) for k in ("drops", "requeues", "packets"))
     link = tuple(int((NIC / k).read_text()) for k in ("rx_packets", "tx_packets", "rx_bytes", "tx_bytes"))
     return queue + link
+
+
+def socket_drops(inodes, rows):
+    # The last column is sk_drops. Scope it to the generator sockets, as
+    # system-wide InErrors can include unrelated gateway traffic.
+    found = {}
+    for row in rows:
+        values = row.split()
+        if len(values) >= 13 and values[9] in inodes:
+            require(values[9] not in found, "duplicate_socket")
+            found[values[9]] = int(values[-1])
+    require(found.keys() == inodes, "missing_socket_stats")
+    return sum(found.values())
 
 
 def listening():
@@ -411,6 +425,8 @@ def main(args):
     require(sys.platform == "linux" and os.geteuid() != 0, "linux_non_root_required")
     require({1, 2, 3} <= os.sched_getaffinity(0), "need_cpus_1_2_3")
     os.sched_setaffinity(0, {1, 2, 3})
+    if PAIR == "gateway-debian":
+        require(socket.gethostname() == "dlp-gw", "expected_gateway")
     preflight = args == ["preflight"]
     if not preflight:
         require(len(args) == 2 and all(s.isascii() and s.isdecimal() for s in args), "usage_mbps_seconds")
@@ -430,20 +446,31 @@ def main(args):
         if preflight:
             return
         for sock in sockets:
-            # Keep the aggregate budget independent of the number of tuples.
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, (4 << 20)//len(sockets))
+            # The gateway trial caps each private receive socket at 4 MiB
+            # requested (four flows at most). Never raise host rmem_max.
+            divisor = 1 if PAIR == "gateway-debian" else len(sockets)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, (4 << 20)//divisor)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, (256 << 10)//len(sockets))
             sock.setsockopt(socket.IPPROTO_IP, getattr(socket, "IP_MTU_DISCOVER", 10), 2)
             sock.connect(LAB)
             sock.setblocking(False)
+        inodes = {str(os.fstat(sock.fileno()).st_ino) for sock in sockets}
+        require(len(inodes) == len(sockets), "socket_identity")
+        def dropped():
+            return socket_drops(inodes, Path("/proc/net/udp").read_text().splitlines())
+        require(dropped() == 0, "dirty_socket")
+        budget = sum(sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF) for sock in sockets)
         first = qdisc()
         try:
             run(sockets, baseline, tag, rate, seconds)
         finally:
             last = qdisc()
+            drops = dropped()
+            print(f"source_udp sockets={len(sockets)} rcvbuf_total={budget} drops={drops}", flush=True)
             delta = [n-m for m, n in zip(first, last)]
             keys = ("drops", "requeues", "packets", "rx_packets", "tx_packets", "rx_bytes", "tx_bytes")
             print("source_qdisc", *(f"{k}={v}" for k, v in zip(keys, delta)), flush=True)
+        require(drops == 0, "source_udp_drops")
         require(delta[0] == 0 and min(delta) == 0, "source_qdisc_loss_or_reset")
 
 

@@ -11,6 +11,14 @@ relay = runpy.run_path(str(ndpi/"relay.py"))
 
 
 class LinuxQueues(unittest.TestCase):
+    def test_socket_drops_by_inode(self):
+        rows = [f"1: local peer 01 q t r uid timer {i} 2 ptr {drops}"
+                for i, drops in [(11, 0), (12, 3), (13, 1674)]]
+        self.assertEqual(source["socket_drops"]({"11", "12"}, rows), 3)
+        for bad in (rows[:1], rows + rows[:1]):
+            with self.assertRaises(source["GuardError"]):
+                source["socket_drops"]({"11", "12"}, bad)
+
     def test_isolated_pair(self):
         with patch.dict(os.environ, GFW_LAB_PAIR="ubuntu-debian"):
             sender = runpy.run_path(str(ndpi/"source.py"))
@@ -24,6 +32,17 @@ class LinuxQueues(unittest.TestCase):
             for file in ("source.py", "relay.py"):
                 with self.assertRaises(ValueError):
                     runpy.run_path(str(ndpi/file))
+
+    def test_gateway_to_debian_keeps_production_guard(self):
+        with patch.dict(os.environ, GFW_LAB_PAIR="gateway-debian"):
+            sender = runpy.run_path(str(ndpi/"source.py"))
+            receiver = runpy.run_path(str(ndpi/"relay.py"))
+        self.assertFalse(sender["TEST_PAIR"])
+        self.assertEqual(sender["LOCAL"], ("10.2.0.4", 41204))
+        self.assertEqual(sender["LAB"], ("10.2.0.30", 41236))
+        self.assertEqual(sender["LOCAL"], receiver["PEER"])
+        self.assertEqual(sender["LAB"], receiver["LOCAL"])
+        self.assertEqual(receiver["NIC"], "eth2")
 
     def test_routed_source(self):
         with patch.dict(os.environ, GFW_LAB_LCP="1"):

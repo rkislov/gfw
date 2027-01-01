@@ -24,6 +24,7 @@
 #define GW_NATIVE_BLOCK 2u
 #define GW_LZ4_BLOCK 4u
 #define GW_SCHEMA_LIMIT 1024u
+#define GW_SCRATCH (GW_MAX_ROWS*GW_ROW_LIMIT+GW_SCHEMA_LIMIT)
 
 // One worker owns NAT and both receive queues in this dedicated topology.
 // Its packet graph publishes to the normal bounded RAM lane. Only the disk
@@ -38,7 +39,9 @@ typedef struct {
   gfw_async_lane *lane;
   int dir;
   unsigned native_format,grouping,pack;
-  u64 packed,stored_bytes;
+  u64 packed,stored_bytes,allocated_bytes,grows,sync_retries;
+  unsigned fence_error;
+  u8 *scratch; // private to the single WAL encoder, never sent or persisted by reference
   u64 extended_groups,group_wait_ns;
   char run[33];
   pthread_t http[2];
@@ -113,6 +116,28 @@ gw_sleep (unsigned ms)
 {
   struct timespec delay = { .tv_sec=ms/1000, .tv_nsec=(ms%1000)*1000000 };
   nanosleep (&delay, NULL);
+}
+
+// A successful link/unlink cannot be retried as another publication or
+// INSERT. Finish the same directory fence. A failed writeback (e.g. EIO)
+// is ambiguous: stop consuming this journal, leave forwarding independent,
+// and require a replay on restart. Never treat a later fsync as proof of
+// an earlier failed writeback.
+static int
+gw_directory_fence(void)
+{
+  for (;;) {
+    if (!fsync(gw.dir)) return 1;
+    int err=errno;
+    if (err==EINTR || err==EAGAIN) {
+      __atomic_fetch_add(&gw.sync_retries,1,__ATOMIC_RELAXED);
+      if (err==EAGAIN) gw_sleep(5);
+      if (!gw.lane || !GFW_READ(gw.lane->stopping)) continue;
+    }
+    GFW_WRITE(gw.fence_error,(unsigned)err);
+    __atomic_fetch_add(&gw.disk_errors,1,__ATOMIC_RELAXED);
+    return 0;
+  }
 }
 
 static u8 *
@@ -414,6 +439,7 @@ gw_run_valid (const char *id)
 static int
 gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *name)
 {
+  if (GFW_READ(gw.fence_error)) return 0;
   if (!count || count>GW_MAX_ROWS || !first || first>UINT64_MAX-count) return 0;
   snprintf(name,64,"%.32s-%020llu.wal",gw.run,(unsigned long long)first);
   // Reserve virtual address space for the worst case, disk space for
@@ -423,14 +449,14 @@ gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *na
   size_t len=GW_DATA+count*GW_ROW_LIMIT+overhead;
   size_t prefault=GW_DATA+overhead+clib_min(count*GW_ROW_LIMIT,count*288u+GW_ROW_LIMIT);
   int pack=gw.pack && gw.native_format && count>=128;
-  if (pack) prefault=GW_DATA+overhead+count*16u;
-  size_t allocated=gw.native_format ? len : prefault;
+  if (pack) prefault=GW_DATA+overhead+count*24u;
+  size_t allocated=gw.native_format && !pack ? len : prefault;
   // An incomplete file never appears in the replay directory.
   int f=openat(gw.dir,".",O_RDWR|O_TMPFILE|O_CLOEXEC,0600);
   if (f<0) return 0;
   int ok=0;
   size_t encoded=0,stored=0;
-  int compressed=0;
+  int compressed=0, grew=0;
   if (posix_fallocate(f,0,allocated)) goto done;
   u8 *base=mmap(NULL,len,PROT_READ|PROT_WRITE,MAP_SHARED,f,0);
   if (base==MAP_FAILED) goto done;
@@ -464,7 +490,7 @@ gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *na
   u8 *p=base+GW_DATA;
   u64 encoding=gw_time_ns();
   for (unsigned i=0;i<count;i++) {
-    if ((size_t)(p-base)+GW_ROW_LIMIT>allocated) {
+    if (!gw.native_format && (size_t)(p-base)+GW_ROW_LIMIT>allocated) {
       size_t extra=clib_min(len-allocated,1ul<<20);
       if (!extra || posix_fallocate(f,allocated,extra)) goto unmap;
       allocated+=extra;
@@ -484,16 +510,31 @@ gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *na
       // Encode once into anonymous RAM. Only the compact representation
       // dirties pages of the persistent file. Never compress in place.
       size_t bound=len-GW_DATA;
-      u8 *plain=mmap(NULL,bound,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+      u8 *plain=gw.scratch;
+      if (!plain) plain=mmap(NULL,bound,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
       if (plain==MAP_FAILED) goto unmap;
       u8 *end=gw_native_write(plain,rows,times,count,first,gw.run);
       if (!end || end<=plain || (size_t)(end-plain)>bound) {
-        munmap(plain,bound);
+        if (!gw.scratch) munmap(plain,bound);
         goto unmap;
       }
       encoded=end-plain;
-      int size=gw_zip((const char *)plain,(char *)p,encoded,encoded-1);
-      if (size>0 && (size_t)size<encoded) {
+      // Give LZ4 only the reserved output range. On heterogeneous traffic
+      // grow the backing file before retrying or copying the raw block.
+      size_t cap=clib_min(encoded-1,allocated-GW_DATA);
+      int size=gw_zip((const char *)plain,(char *)p,encoded,cap);
+      if ((size<=0 || (size_t)size>cap) && allocated<GW_DATA+encoded) {
+        size_t extra=GW_DATA+encoded-allocated;
+        if (posix_fallocate(f,allocated,extra)) {
+          if (!gw.scratch) munmap(plain,bound);
+          goto unmap;
+        }
+        allocated+=extra;
+        grew=1;
+        cap=encoded-1;
+        size=gw_zip((const char *)plain,(char *)p,encoded,cap);
+      }
+      if (size>0 && (size_t)size<=cap) {
         compressed=1;
         h->flags|=GW_LZ4_BLOCK;
         // The WAL digest also covers this independent end-to-end digest.
@@ -503,7 +544,7 @@ gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *na
         clib_memcpy(p,plain,encoded);
         p+=encoded;
       }
-      munmap(plain,bound);
+      if (!gw.scratch) munmap(plain,bound);
     } else {
       p=gw_native_write(p,rows,times,count,first,gw.run);
       if (!p || (size_t)(p-base)>allocated) goto unmap;
@@ -525,10 +566,12 @@ done:
   if (ok) {
     char path[64];
     snprintf(path,sizeof path,"/proc/self/fd/%d",f);
-    ok=!linkat(AT_FDCWD,path,gw.dir,name,AT_SYMLINK_FOLLOW) && !fsync(gw.dir);
+    ok=!linkat(AT_FDCWD,path,gw.dir,name,AT_SYMLINK_FOLLOW) && gw_directory_fence();
     if (ok) {
       __atomic_fetch_add(&gw.row_bytes,encoded,__ATOMIC_RELAXED);
       __atomic_fetch_add(&gw.stored_bytes,stored,__ATOMIC_RELAXED);
+      __atomic_fetch_add(&gw.allocated_bytes,allocated,__ATOMIC_RELAXED);
+      if (grew) __atomic_fetch_add(&gw.grows,1,__ATOMIC_RELAXED);
       if (compressed) __atomic_fetch_add(&gw.packed,1,__ATOMIC_RELAXED);
     }
   }
@@ -541,6 +584,7 @@ done:
 static int
 gw_deliver (const char *name, int replay)
 {
+  if (GFW_READ(gw.fence_error)) return 0;
   int f=openat(gw.dir,name,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
   if (f<0) return 0;
   struct stat st;
@@ -588,7 +632,7 @@ gw_deliver (const char *name, int replay)
     answer=gw_http(wire,h,data,GW_INSERT)==GW_MATCH ? gw_http(wire,h,data,GW_READBACK) : GW_FAILED;
   __atomic_fetch_sub(&gw.flight,h->count,__ATOMIC_RELAXED);
   if (answer!=GW_MATCH) goto unmap;
-  if (unlinkat(gw.dir,name,0) || fsync(gw.dir)) goto unmap;
+  if (GFW_READ(gw.fence_error) || unlinkat(gw.dir,name,0) || !gw_directory_fence()) goto unmap;
   ok=h->count;
 unmap:
   if (decoded && decoded!=MAP_FAILED) munmap(decoded,h->bytes);
@@ -618,7 +662,7 @@ gw_upload (void *arg)
   gw_pin(7);
   prctl(PR_SET_NAME,stream?"gfw-insert-1":"gfw-insert-0",0L,0L,0L);
   unsigned retry=0;
-  while (!GFW_READ(q->stopping)) {
+  while (!GFW_READ(q->stopping) && !GFW_READ(gw.fence_error)) {
     u64 idx=GFW_READ(gw.next[stream]);
     if (idx>=GFW_READ(gw.written)) { gw_sleep(5); continue; }
     int n=gw_deliver(gw.names[idx%GW_FILES],retry!=0);
@@ -653,7 +697,13 @@ gw_disk (void *arg)
   gfw_async_lane *q=arg;
   gw_pin(6);
   prctl(PR_SET_NAME,"gfw-wal",0L,0L,0L);
-  while (!GFW_READ(q->stopping)) {
+  if (gw.pack) {
+    // Reuse already faulted anonymous pages across batches. Do not retain
+    // a file mapping or any pointer to the ring after publishing its tail.
+    void *p=mmap(NULL,GW_SCRATCH,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if (p!=MAP_FAILED) gw.scratch=p;
+  }
+  while (!GFW_READ(q->stopping) && !GFW_READ(gw.fence_error)) {
     u64 tail=GFW_READ(q->tail), avail=GFW_READ(q->head)-tail;
     u64 idx=GFW_READ(gw.written);
     if (!avail || idx>=GFW_READ(gw.next[idx%2])+GW_FILES) { gw_sleep(5); continue; }
@@ -695,6 +745,7 @@ gw_disk (void *arg)
     GFW_WRITE(q->batches,idx+1);
     GFW_WRITE(gw.written,idx+1);
   }
+  if (gw.scratch) { munmap(gw.scratch,GW_SCRATCH);gw.scratch=NULL; }
   return NULL;
 }
 

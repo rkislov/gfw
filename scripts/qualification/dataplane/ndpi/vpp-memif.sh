@@ -31,7 +31,7 @@ sample=${GFW_LAB_SHADOW:-0}
 if [[ $native == 1 ]];then
  [[ $sample == 0 && $GFW_LAB_IDENTITY == 1 ]]
  [[ ( $GFW_LAB_SHARE == local && $GFW_LAB_REMOTE == 0 ) ||
-    ( $GFW_LAB_SHARE == 1 && $GFW_LAB_REMOTE == 1 && $tx_worker =~ ^(wan|both)$ && -z $xsk ) ]]
+    ( $GFW_LAB_SHARE == 1 && $GFW_LAB_REMOTE == 1 && ( $tx_worker =~ ^(wan|both)$ || ( $pair == 1 && $tx_worker == off && ${GFW_LAB_L7_COMPARE:-0} == 1 ) ) && -z $xsk ) ]]
  sample=1
 else
 pmd=/usr/lib/x86_64-linux-gnu/dpdk/pmds-24.0
@@ -314,7 +314,8 @@ if [[ $audit_test == TestNativeWAL ]];then
  if [[ ${GFW_LAB_WAL_SPREAD:-0} =~ ^(1|storage)$ ]];then
    # Change only the test process in this PID namespace. Never move a
    # packet worker or change IRQ affinity on the management interface.
-   [[ $tx_worker != off && $GFW_LAB_REMOTE == 1 && $GFW_LAB_SHARE == 1 ]]
+   [[ ( $tx_worker != off || ( $GFW_LAB_WAL_SPREAD == storage && $pair == 1 ) ) &&
+      $GFW_LAB_REMOTE == 1 && $GFW_LAB_SHARE == 1 ]]
    python3 -IB - "$vpp" "${GFW_LAB_RELAY_SPREAD:-0}" "$GFW_LAB_WAL_SPREAD" "$agent" <<'PY'
 import os
 from pathlib import Path
@@ -527,6 +528,12 @@ if [[ -n ${RATES:-} && $result == 0 ]];then
      sleep .5
    done
    [[ -e /tmp/external-done && ! -e /tmp/external-fail ]] || result=1
+   # Unlike the local sampler this follows the relay's delivery checks.
+   # It includes the drain and is not an instantaneous end-of-send value.
+   if [[ $pair == 1 ]];then
+     echo 'GFW WAL checkpoint=relay-finished'
+     ctl show gfw wal stats
+   fi
    if [[ -f /tmp/rate.log ]];then
      if [[ $native == 1 ]];then cat /tmp/relay-times;fi
      sed -E 's/ [qr]_by_flow=[0-9,]+//g' /tmp/rate.log

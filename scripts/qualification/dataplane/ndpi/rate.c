@@ -443,9 +443,10 @@ static void verify_relay(uint32_t *tag, const char *text, unsigned rate, unsigne
     relay = 3;
     const char *spread = getenv("GFW_LAB_RELAY_SPREAD");
     relay_spread = spread && !strcmp(spread, "irq6") ? 2 : spread && !strcmp(spread, "1");
-    const char *pair = getenv("GFW_LAB_PAIR");
+    const char *pair = getenv("GFW_RATE_PAIR");
     int test_pair = pair && !strcmp(pair, "ubuntu-debian");
-    if (pair && !test_pair && strcmp(pair, "default")) exit(2);
+    int debian = test_pair || (pair && !strcmp(pair, "gateway-debian"));
+    if (pair && !debian && strcmp(pair, "default")) exit(2);
     for (unsigned i = 0; i < lanes; ++i) {
         int fd = relay + i;
         struct sockaddr_in local, peer;
@@ -456,7 +457,7 @@ static void verify_relay(uint32_t *tag, const char *text, unsigned rate, unsigne
             getsockname(fd,(struct sockaddr *)&local,&len) || len != sizeof local ||
             getpeername(fd,(struct sockaddr *)&peer,&len) || len != sizeof peer ||
             local.sin_family != AF_INET || peer.sin_family != AF_INET ||
-            local.sin_addr.s_addr != inet_addr(test_pair ? "10.2.0.30" : "10.2.0.36") || ntohs(local.sin_port) != 41236 ||
+            local.sin_addr.s_addr != inet_addr(debian ? "10.2.0.30" : "10.2.0.36") || ntohs(local.sin_port) != 41236 ||
             peer.sin_addr.s_addr != inet_addr(test_pair ? "10.2.0.36" : "10.2.0.4") || ntohs(peer.sin_port) != 41204+i) {
             fprintf(stderr, "expected connected private test socket\n");
             exit(2);

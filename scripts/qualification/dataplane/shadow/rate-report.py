@@ -87,7 +87,10 @@ def kernel_evidence(block, rate):
               "rx_errors", "tx_errors")
     if sum(groups[1].values()) or any(number(data[name]) for name in errors):
         raise ValueError(f"{rate} во время проверки выросли счётчики потерь или ошибок хоста")
-    print(f"Linux {rate} потери softnet, ошибки UDP и eth1 не выросли, "
+    nic = data.get("iface", "интерфейс ретранслятора")
+    if "iface" in data and nic not in ("eth1", "eth2"):
+        raise ValueError(f"{rate} неизвестный интерфейс ретранслятора")
+    print(f"Linux {rate} без роста потерь softnet и ошибок UDP. Без ошибок на порту ({nic}), "
           f"исчерпаний бюджета softnet по хосту {sum(groups[2].values())}.")
     if any(re.fullmatch(r"(rx|tx)\d+", name) for name in data):
         for direction in ("rx", "tx"):
@@ -95,8 +98,26 @@ def kernel_evidence(block, rate):
             if not queues or min(queues.values()) < 0 or not sum(queues.values()):
                 raise ValueError(f"{rate} нет статистики очередей {direction}")
             busy = max(queues, key=queues.get)
-            print(f"eth1 {rate} {busy} обслужила {queues[busy]} из {sum(queues.values())} пакетов.")
+            print(f"{nic} {rate} {busy} обслужила {queues[busy]} из {sum(queues.values())} пакетов.")
     return data
+
+
+def external_log(engine, sender, relay, status):
+    """Join one external trial without synthesising exit codes or packet counts."""
+    tag = single(r"^READY ([0-9a-f]{8})$", relay)
+    line = single(r"^(mbps=.*)$", relay)
+    kernel = single(r"^(kernel .*)$", relay)
+    target = single(r"^(target=.*)$", sender)
+    f = fields(line)
+    if (f.get("tag") != tag or fields(target).get("tag") != tag
+            or engine.splitlines().count(line) != 1
+            or not re.fullmatch(r"sender_exit \d+ relay_exit \d+\n?", status)
+            or re.search(r"^(?:Trial |sender_exit |mbps=|kernel )", sender, re.M)):
+        raise ValueError("не совпали журналы источника, ретранслятора и движка")
+    rate = f"{number(f['mbps'])}:{number(f['seconds'])}"
+    if not kernel.startswith(f"kernel {rate} "):
+        raise ValueError("другая ступень в статистике ядра")
+    return f"Trial {rate}\n{sender.rstrip()}\n{line}\n{kernel}\n{status.strip()}\n"
 
 
 def source_evidence(source, stages):
@@ -123,6 +144,12 @@ def source_evidence(source, stages):
             if f.get("outer_flows") not in (1, 4) or p.get("outer_flows") != f["outer_flows"]:
                 raise ValueError(f"{rate} не совпало число внешних потоков UDP")
             print(f"{rate} внешних потоков UDP {f['outer_flows']}.")
+        if "source_udp " in block or "iface=eth2" in block:
+            sockets, capacity, drops = map(int, single(
+                r"^source_udp sockets=(\d+) rcvbuf_total=(\d+) drops=(\d+)$", block))
+            if drops or sockets != f.get("outer_flows") or not 0 < capacity <= sockets * (8 << 20):
+                raise ValueError(f"{rate} потери или неверные параметры приёмных сокетов")
+            print(f"Внешняя ВМ {rate} UDP-сокетов {sockets}, суммарный буфер {capacity} байт, сбросов {drops}.")
         if (f["target"] != p["mbps"] or f["seconds"] != p["seconds"]
                 or not f["planned"] == f["sent"] == f["received"] == p["relay_tx"] == planned
                 or any(f[k] for k in ("missing", "dup", "invalid", "extra", "stopped"))
@@ -165,14 +192,14 @@ def source_evidence(source, stages):
                                              for k in ("drops", "requeues", "packets"))
                 if drops or requeues < 0 or packets <= 0:
                     raise ValueError(f"{rate} потери или неверные счётчики qdisc, {name}")
-                print(f"Linux {rate} qdisc, {name} по eth1. Пакетов {packets}, "
+                print(f"Linux {rate} qdisc, {name}. Пакетов {packets}, "
                       f"повторно поставлено в очередь {requeues}, сбросов {drops}.")
             counters = ("rx_packets", "tx_packets", "rx_bytes", "tx_bytes")
             if any(k in sender or k in kernel for k in counters):
                 for stats in (sender, kernel):
                     if any(int(stats.get(k, "-1")) <= 0 for k in counters):
-                        raise ValueError(f"{rate} нет полных замеров eth1")
-                print(f"eth1 {rate} за период наблюдения, включая служебный трафик. "
+                        raise ValueError(f"{rate} нет полных замеров интерфейсов")
+                print(f"Интерфейсы {rate} за период наблюдения, включая служебный трафик. "
                       f"Туда {sender['tx_packets']} → {kernel['rx_packets']}, "
                       f"обратно {kernel['tx_packets']} → {sender['rx_packets']}.")
             slow, longest = p["relay_slow_batches"], p["relay_max_us"]
@@ -188,6 +215,11 @@ def mixed_wal_evidence(text, trials, total, buffers):
     """Separate the producer ring (head-tail) from unconfirmed work
     (head-acked), including data already handed to the WAL uploaders.
     """
+    external = "Placement external=" in text
+    checkpoints = re.findall(r"^GFW WAL checkpoint=.*$", text, re.M)
+    if checkpoints != (["GFW WAL checkpoint=relay-finished"] if external else []):
+        raise ValueError("не подтверждён момент замера WAL")
+    moment = "после проверки доставки ретранслятором" if external else "сразу после нагрузки"
     lines = re.findall(r"^GFW WAL async acked .*", text, re.M)
     if len(lines) != len(trials)+2 or not trials or not buffers:
         raise ValueError("нет всех снимков WAL до, после нагрузки и после выгрузки")
@@ -210,7 +242,7 @@ def mixed_wal_evidence(text, trials, total, buffers):
         expected += 2*count
         if ack+pending != expected:
             raise ValueError("не совпало число поступивших записей на границе нагрузки " + stage)
-        print(f"{stage} сразу после нагрузки ожидали подтверждения {pending} из {expected} записей. "
+        print(f"{stage} {moment} ожидали подтверждения {pending} из {expected} записей. "
               f"Пик заполнения кольца к этому моменту {high} из {capacity}.")
     print(f"После выгрузки подтверждено {total}, остаток 0.")
 
@@ -417,7 +449,7 @@ def windows(text, stages, required):
 def single(pattern, data):
     found = re.findall(pattern, data, re.M)
     if len(found) != 1:
-        raise ValueError("нет единственного подтверждения TCP " + pattern.split("(")[0])
+        raise ValueError("нет единственного подтверждения " + pattern.split("(")[0])
     return found[0]
 
 
@@ -723,13 +755,17 @@ def failed_delivery(source):
                 print(f"Диагностика {f['tag']} по пакетам. Генератор → пересылка запроса → "
                       "приём запроса → ответ → приём ответа → внешняя отправка → генератор")
                 print(" → ".join(map(str, counts)))
-                for label, marker in (("Источник", "source_qdisc"), ("Стенд", "kernel")):
+                if counts[0] > counts[1]:
+                    print("До входа VPP не дошло запросов", counts[0]-counts[1])
+                if counts[-2] > counts[-1]:
+                    print("После отправки ретранслятором не получено ответов", counts[-2]-counts[-1])
+                for label, marker in (("Источник", "source_qdisc"), ("Сокеты", "source_udp"), ("Стенд", "kernel")):
                     rows = re.findall("^" + marker + r" .*$", trial, re.M)
                     if len(rows) == 1:
                         stats = fields(rows[0])
                         keys = ("rx_packets", "tx_packets", "drops", "qdisc_drops", "rx_dropped", "tx_dropped",
                                 "InErrors", "SndbufErrors", "RcvbufErrors")
-                        print(label, "eth1 и UDP за интервал", *(f"{k}={int(stats[k])}" for k in keys if k in stats))
+                        print(label, "интерфейс и UDP за интервал", *(f"{k}={int(stats[k])}" for k in keys if k in stats))
         except (KeyError, ValueError):
             continue
 
@@ -800,6 +836,20 @@ def runtime_profile(text, queries, replies):
                   f"пакетов/вызов={count/calls:.2f} Packet-Clocks={clocks:g}")
 
 
+def wal_allocation_evidence(text, blocks, rows, payload, required):
+    if not required and "GFW WAL allocation" not in text:
+        return
+    allocated, grows, retries, errno = map(int, single(
+        r"^GFW WAL allocation bytes=(\d+) grows=(\d+) fence_retries=(\d+) fence_errno=(\d+)$", text))
+    # Cumulative successful reservations. Includes the 4 KiB segment header,
+    # possibly schema and unused capacity, never the transient upload memfd.
+    if (errno or grows > blocks or not 0 < blocks <= rows or payload <= 0
+            or not payload + 4096*blocks <= allocated <= 768*rows + 5120*blocks):
+        raise ValueError("расхождение резервирования WAL или ошибка fsync каталога")
+    print(f"За весь прогон WAL зарезервировал {allocated} байт. "
+          f"Расширено сегментов {grows}, повторов fsync каталога {retries}.")
+
+
 def acl_evidence(text, extra, native, tls, profiles):
     if not extra and "GFW ACL verified" not in text:
         return
@@ -814,7 +864,7 @@ def acl_evidence(text, extra, native, tls, profiles):
 
 def report(text, hour=False, measurements=False, require_windows=False, source=None, reference=None,
            profile=False, l7_compare=False, l7_hosts=False, l7_apps=None, l7_cache=False, l7_defaults=False, uri=False,
-           feed_local=None, feed_sha=None, acl_extra=0):
+           feed_local=None, feed_sha=None, acl_extra=0, wal_allocation=False):
     errors = []
 
     def check(ok, detail):
@@ -828,6 +878,8 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
         return found.pop()
 
     try:
+        if wal_allocation and "GFW WAL backend=VPP " not in text:
+            raise ValueError("нет прямой записи VPP для проверки WAL")
         merged = feed_evidence(text, feed_local, feed_sha, reference)
         if merged and (not uri or not reference):
             raise ValueError("для сверки Feed нужны --uri и --reference с полной политикой ET")
@@ -928,11 +980,14 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
         check(not uri or (native and 'GFW Host version=8 ' in text and 'HTTP receipts ' in text),
               "нет подтверждения проверки URI в VPP")
         remote = native and ("Placement external=" in text or "relay_tx=" in text)
+        paired_relay = remote and "GFW pair owner=2 helper=1 shards=2" in text.splitlines()
+        if paired_relay and ("GFW TX owner=" in text or "paired inspection verified " not in text):
+            raise ValueError("не подтверждена совместная обработка VPP с внешним источником")
         l7_defaults = l7_defaults or default_profiles(text)
         profiles = l7_defaults or l7_cache or cached_profiles(text) or bool(l7_apps) or mixed_profiles(text) or l7_hosts or any(marker in text for marker in (
             "GFW L7 host shadow", "test=profiles ", "Linux nDPI host reference", "host shadow receipts"))
         if profiles or l7_compare or re.search(r"^L7 (?:serial|rejected|missing)|\bdirect L7 ", text, re.M):
-            if not (native and not remote and len(lines) == len(tags) == 1
+            if not (native and (not remote or paired_relay) and len(lines) == len(tags) == 1
                     and f["flows"] == "64" and "paired inspection verified " in text):
                 raise ValueError("неверный режим сравнения L7")
             l7_evidence(text)
@@ -942,7 +997,7 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
                   "64 пары под нагрузкой, 12 отрицательных проверок.")
         if remote:
             check("External relay ready" in text.splitlines() and "Placement external=1 " in text
-                  and "GFW TX owner=" in text
+                  and (paired_relay or "GFW TX owner=" in text)
                   and len(tags) == len(lines) and all("relay_errors" in p for p in tags.values()),
                   "нет подтверждения внешнего режима")
             if any("relay_spread" in p for p in tags.values()):
@@ -994,7 +1049,7 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
             acl_evidence(text, acl_extra, True, tls, profiles)
             host = '"http":' in text or 'GFW Host ' in text or bool(re.search(r"host_profile=[1-9]", text))
             pair = any(k in text for k in ("GFW pair ", "GFW shard ", "paired inspection "))
-            check(not pair or (native and host and not remote and "GFW TX owner=" not in text),
+            check(not pair or (native and host and (not remote or paired_relay) and "GFW TX owner=" not in text),
                   "неподдерживаемая схема совместной обработки")
             check(not host or tls, "для HTTP Host нужен индекс TLS")
             check(not tls or captured, "нет парной проверки TLS и HTTP")
@@ -1068,6 +1123,7 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
                       "расхождение прямой записи VPP")
                 print(f"VPP записал {z['durable']} строк в WAL, подтвердил {z['confirmed']} в ClickHouse. "
                       f"Вызовов sendfile {z['calls']}, передано {z['send_bytes']} байт.")
+                stored = z["send_bytes"]
                 if "GFW WAL LZ4" in text or "GFW requested WAL LZ4" in text:
                     blocks, stored = map(int, single(
                         r"^GFW WAL LZ4 blocks=(\d+) stored_bytes=(\d+)$", text))
@@ -1076,6 +1132,7 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
                           and 0 < stored < z["send_bytes"], "не подтверждено сжатие WAL")
                     print(f"LZ4 применён к {blocks} блокам. На диск передано {stored} байт данных "
                           f"без заголовков, {100*stored/z['send_bytes']:.2f}% от исходного объёма.")
+                wal_allocation_evidence(text, z["blocks"], n, stored, wal_allocation)
                 if "GFW WAL mapped" in text or "GFW WAL time" in text or uri:
                     size, encode, sync = map(int, one(
                         r"^GFW WAL mapped row_bytes=(\d+) encode_us=(\d+) sync_us=(\d+)$"))
@@ -1161,17 +1218,24 @@ if __name__ == "__main__":
     parser.add_argument("--l7-defaults", action="store_true", help="требовать сверку действий без группы, ECH и лимита пакетов")
     parser.add_argument("--uri", action="store_true", help="требовать сверку решений HTTP URI вместе с Host и журналом")
     parser.add_argument("--l7-hosts", action="store_true", help="требовать сверку групп HTTP Host и TLS SNI с Linux и ClickHouse")
-    parser.add_argument("--source", type=Path, help="протокол внешней ВМ с метками тех же прогонов")
+    parser.add_argument("--wal-allocation", action="store_true", help="требовать подтверждения резерва WAL и fsync каталога")
+    sources = parser.add_mutually_exclusive_group()
+    sources.add_argument("--external-logs", type=Path, nargs=3, metavar=("SENDER", "RELAY", "EXIT"),
+                         help="исходные протоколы одной ступени и коды завершения процессов")
+    sources.add_argument("--source", type=Path, help="протокол внешней ВМ с метками тех же прогонов")
     parser.add_argument("--feed-local", type=Path, help="журнал независимой сборки с GFW_LAB_FEED=local")
     parser.add_argument("--feed-zip", type=Path, help="проверенный архив Feed для сопоставления SHA-256")
     parser.add_argument("--reference", type=Path, help="протокол http-reference.py для того же захвата")
     args = parser.parse_args()
     try:
-        sys.exit(report(args.log.read_text(), args.hour, args.telemetry, args.windows,
-                        args.source.read_text() if args.source else None,
+        engine = args.log.read_text()
+        source = args.source.read_text() if args.source else None
+        if args.external_logs:
+            source = external_log(engine, *(path.read_text() for path in args.external_logs))
+        sys.exit(report(engine, args.hour, args.telemetry, args.windows, source,
                         args.reference.read_text() if args.reference else None, args.profile, args.l7_compare,
                         args.l7_hosts, args.l7_apps, args.l7_cache, args.l7_defaults, args.uri,
                         args.feed_local.read_text() if args.feed_local else None,
-                        hashlib.sha256(args.feed_zip.read_bytes()).hexdigest() if args.feed_zip else None, args.acl_extra))
-    except (OSError, UnicodeError) as exc:
+                        hashlib.sha256(args.feed_zip.read_bytes()).hexdigest() if args.feed_zip else None, args.acl_extra, args.wal_allocation))
+    except (OSError, ValueError, KeyError) as exc:
         sys.exit(str(exc))

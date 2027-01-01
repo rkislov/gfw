@@ -19,12 +19,13 @@ STEPS = (
     "1000:1", "1000:5", "1000:15", "1000:30",
 )
 PAIR = os.getenv("GFW_LAB_PAIR", "default")
-if PAIR not in ("default", "ubuntu-debian"):
+if PAIR not in ("default", "ubuntu-debian", "gateway-debian"):
     raise ValueError("unknown GFW lab pair")
 TEST_PAIR = PAIR == "ubuntu-debian"
-LOCAL = ("10.2.0.30" if TEST_PAIR else "10.2.0.36", 41236)
+DEBIAN = PAIR in ("ubuntu-debian", "gateway-debian")
+LOCAL = ("10.2.0.30" if DEBIAN else "10.2.0.36", 41236)
 PEER = ("10.2.0.36" if TEST_PAIR else "10.2.0.4", 41204)
-NIC = "eth2" if TEST_PAIR else "eth1"
+NIC = "eth2" if DEBIAN else "eth1"
 
 
 def records(raw, header):
@@ -156,7 +157,9 @@ def container():
         raise ValueError("not a running external GFW lab")
     native = env.get("GFW_LAB_NATIVE") == "1"
     if native and (env.get("GFW_LAB_IDENTITY") != "1" or env.get("GFW_LAB_WAL") != "sendfile"
-                   or env.get("GFW_LAB_TX_WORKER") not in {"wan", "both"}):
+                   or not (env.get("GFW_LAB_TX_WORKER") in {"wan", "both"} or
+                           (DEBIAN and env.get("GFW_LAB_TX_WORKER") == "off"
+                            and env.get("GFW_LAB_PAIR") == env.get("GFW_LAB_L7_COMPARE") == "1"))):
         raise ValueError("unexpected native packet path")
     return cid, native
 
@@ -186,10 +189,10 @@ def trial(cid, mbps, seconds, native):
     lanes = os.environ.get("GFW_OUTER_FLOWS", "1")
     if lanes != "1" and (lanes != "4" or not native):
         raise ValueError("invalid number of external flows")
-    if TEST_PAIR and (not native or socket.gethostname() != "dlpgw2"):
+    if DEBIAN and (not native or socket.gethostname() != "dlpgw2"):
         raise ValueError("expected Debian test VM and native engine")
     cmd = ["podman", "exec", "--preserve-fds="+lanes, "-e", "GFW_OUTER_FLOWS="+lanes,
-           "-e", "GFW_LAB_PAIR=" + PAIR,
+           "-e", "GFW_RATE_PAIR=" + PAIR,
            "-e", "GFW_RATE_RELAY=" + tag, "-e", "GFW_RATE_RX_CPU=6" if native else "GFW_RATE_RX_CPU=2",
            "-e", "GFW_RATE_CPUS=1,7" if native else "GFW_RATE_CPUS=1,3", "-e", "GFW_RATE_MAPS=1",
            cid, "/tmp/rate", mbps, seconds]
@@ -298,7 +301,7 @@ def main():
             trial(cid, *sys.argv[2:], native)
         finally:
             after = kernel_sample()
-            print("kernel", step, kernel_delta(before, after), flush=True)
+            print("kernel", step, "iface="+NIC, kernel_delta(before, after), flush=True)
         if after[1]["qdisc_drops"] != before[1]["qdisc_drops"]:
             raise RuntimeError("relay qdisc dropped traffic")
         marks = [f"/tmp/external-{n}.ok"]

@@ -273,6 +273,9 @@ show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
     if (gw.pack)
       vlib_cli_output(vm,"GFW WAL LZ4 blocks=%llu stored_bytes=%llu",
          (unsigned long long)GFW_READ(gw.packed),(unsigned long long)GFW_READ(gw.stored_bytes));
+    vlib_cli_output(vm,"GFW WAL allocation bytes=%llu grows=%llu fence_retries=%llu fence_errno=%u",
+       (unsigned long long)GFW_READ(gw.allocated_bytes),(unsigned long long)GFW_READ(gw.grows),
+       (unsigned long long)GFW_READ(gw.sync_retries),GFW_READ(gw.fence_error));
     if (gw.grouping)
       vlib_cli_output(vm,"GFW WAL grouping target=32768 extend_min=8192 extended=%llu wait_us=%llu",
         (unsigned long long)GFW_READ(gw.extended_groups),(unsigned long long)(GFW_READ(gw.group_wait_ns)/1000));

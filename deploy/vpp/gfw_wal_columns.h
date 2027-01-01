@@ -27,6 +27,19 @@ gw_column_header(u8 *p,unsigned c)
   return gw_str(p,gw_fields[c].type,strlen(gw_fields[c].type));
 }
 
+// Expand an already encoded value in place. The source and destination
+// ranges never overlap. The caller has reserved the complete column.
+static inline u8 *
+gw_repeat(u8 *p,size_t width,unsigned count)
+{
+  size_t end=width*count;
+  for (size_t done=width;done<end;done*=2) {
+    size_t take=clib_min(done,end-done);
+    clib_memcpy(p+done,p,take);
+  }
+  return p+end;
+}
+
 // At most 56 bytes per ID, 193 per flow label, 80 per pair of IPv6
 // addresses, 65 per rule, and < 180 for all remaining fields. Caller
 // reserves GW_SCHEMA_LIMIT + GW_ROW_LIMIT*n before touching mapped pages.
@@ -34,8 +47,6 @@ static u8 *
 gw_native_write(u8 *p,const u8 *rows,const u64 *at,unsigned n,u64 first,const char *run)
 {
   if (!n || n>GW_MAX_ROWS) return NULL;
-  for (unsigned i=0;i<n;i++)
-    if (!gw_valid_row(rows+256*i)) return NULL;
   *p++=GW_COLUMNS;
   for (unsigned v=n;;v>>=7) {
     *p++=(v&127)|(v>=128 ? 128:0);
@@ -53,29 +64,65 @@ gw_native_write(u8 *p,const u8 *rows,const u64 *at,unsigned n,u64 first,const ch
       clib_memset(p,c>=20,n); p+=n;
       if (c>=20) { clib_memset(p,0,n*8); p+=n*8; continue; }
     }
-    for (unsigned i=0;i<n;i++) {
-      const u8 *r=rows+256*i;
-      switch (c) {
-      case 0: p=gw_event_id(p,first+i,run); break;
-      case 1: p=gw_str(p,"gfw-vpp-lab",11); break;
-      case 2: p=gw_str(p,run,32); break;
-      case 3: p=gw_str(p,"isolated",8); break;
-      case 5: p=gw_str(p,"vpp",3); break;
-      case 6: if (!(p=gw_flow_id(p,r))) return NULL; break;
-      case 8: case 9:
-        if (!(p=gw_ip(p,r+(c==8?8:24),r[2]==4))) return NULL;
-        break;
-      case 10: p=gw_le(p,r[40]*256u+r[41],2); break;
-      case 11: p=gw_le(p,r[42]*256u+r[43],2); break;
-      case 16: *p++=r[3]; break;
-      case 18: p=gw_le(p,r[4]*256u+r[5],8); break;
-      case 19: p=gw_le(p,1,8); break;
-      case 22: p=gw_str(p,r+48,strnlen((const char *)r+48,64)); break;
-      case 24: p=gw_drop(r) ? gw_str(p,"drop",4) : gw_str(p,"egress",6); break;
-      case 25: p=gw_str(p,r[1]?"lan":"wan",3); break;
-      case 27: p=gw_le(p,gw_out_ifindex(r),4); break;
-      default: return NULL;
+    // Dispatch once per column. Constants are identical on every row,
+    // including the length prefix for strings. Do not fetch a ring row
+    // for them or use an address-only cache for verdicts or identity.
+    switch (c) {
+    case 0:
+      for (unsigned i=0;i<n;i++) {
+        if (!gw_valid_row(rows+256*i)) return NULL;
+        p=gw_event_id(p,first+i,run);
       }
+      break;
+    case 1: gw_str(p,"gfw-vpp-lab",11); p=gw_repeat(p,12,n); break;
+    case 2: gw_str(p,run,32); p=gw_repeat(p,33,n); break;
+    case 3: gw_str(p,"isolated",8); p=gw_repeat(p,9,n); break;
+    case 5: gw_str(p,"vpp",3); p=gw_repeat(p,4,n); break;
+    case 6:
+      for (unsigned i=0;i<n;i++)
+        if (!(p=gw_flow_id(p,rows+256*i))) return NULL;
+      break;
+    case 8: case 9:
+      for (unsigned i=0;i<n;i++) {
+        const u8 *r=rows+256*i;
+        if (!(p=gw_ip(p,r+(c==8?8:24),r[2]==4))) return NULL;
+      }
+      break;
+    case 10: case 11:
+      for (unsigned i=0;i<n;i++) {
+        const u8 *port=rows+256*i+(c==10?40:42);
+        *p++=port[1]; *p++=port[0];
+      }
+      break;
+    case 16:
+      for (unsigned i=0;i<n;i++) *p++=rows[256*i+3];
+      break;
+    case 18:
+      for (unsigned i=0;i<n;i++) {
+        const u8 *r=rows+256*i;
+        p=gw_le(p,r[4]*256u+r[5],8);
+      }
+      break;
+    case 19: gw_le(p,1,8); p=gw_repeat(p,8,n); break;
+    case 22:
+      for (unsigned i=0;i<n;i++) {
+        const u8 *id=rows+256*i+48;
+        p=gw_str(p,id,strnlen((const char *)id,64));
+      }
+      break;
+    case 24:
+      for (unsigned i=0;i<n;i++)
+        p=gw_drop(rows+256*i) ? gw_str(p,"drop",4) : gw_str(p,"egress",6);
+      break;
+    case 25:
+      for (unsigned i=0;i<n;i++)
+        p=gw_str(p,rows[256*i+1]?"lan":"wan",3);
+      break;
+    case 27:
+      for (unsigned i=0;i<n;i++)
+        p=gw_le(p,gw_out_ifindex(rows+256*i),4);
+      break;
+    default: return NULL;
     }
   }
   return p;
@@ -171,7 +218,10 @@ gw_native_feed(gw_compare *v,const u8 *buf,size_t len)
         v->part+=v->done;
         v->left=v->take;
       } else {
-        const u8 *next=gw_span(v->part,v->end[c],v->take,width);
+        // gw_native_open already checked every length against the local
+        // WAL. For the last (typically only) block its end is exact.
+        const u8 *next=v->take==v->total-v->done ? v->end[c] :
+                       gw_span(v->part,v->end[c],v->take,width);
         if (!next) return 0;
         v->left=next-v->part;
         v->cursor[c]=next;

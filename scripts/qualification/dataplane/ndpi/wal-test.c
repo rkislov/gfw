@@ -39,13 +39,65 @@ static int lab_fdatasync(int fd) {
   }
   return fdatasync(fd);
 }
+// Restrict directory faults and insufficient allocation to this process.
+// Returning an error after the namespace change catches an unsafe retry.
+static unsigned interrupt_fence,io_error,fail_growth;
+static int lab_fsync(int fd) {
+  if (interrupt_fence) {
+    errno=interrupt_fence--==2 ? EINTR:EAGAIN;
+    return -1;
+  }
+  if (io_error) { errno=EIO; return -1; }
+  return fsync(fd);
+}
+static int lab_allocate(int fd,off_t pos,off_t len) {
+  if (pos && fail_growth) { fail_growth=0; return ENOSPC; }
+  return posix_fallocate(fd,pos,len);
+}
+#define posix_fallocate lab_allocate
+#define fsync lab_fsync
 #define fdatasync lab_fdatasync
 #include "gfw_wal_native.h"
 #undef fdatasync
+#undef fsync
+#undef posix_fallocate
 
 static void open_dir(void) {
   gw.dir=open(GW_DIR,O_DIRECTORY|O_RDONLY|O_NOFOLLOW);
   assert(gw.dir>=0 && !flock(gw.dir,LOCK_EX|LOCK_NB));
+}
+
+// The first two event IDs have already reached ClickHouse. Verify the
+// publication and removal fences independently without another INSERT.
+static void directory_faults(const u8 *rows,const u64 *at) {
+  char name[64];
+  u64 inserted=gw.inserted, retries=gw.sync_retries;
+  interrupt_fence=2;
+  assert(gw_freeze(rows,at,2,1,name) && gw.sync_retries==retries+2);
+  interrupt_fence=2;
+  assert(gw_deliver(name,1)==2 && gw.sync_retries==retries+4);
+  assert(!gw.fence_error && gw.inserted==inserted);
+  for (int remove=0;remove<2;remove++) {
+    pid_t pid=fork();
+    assert(pid>=0);
+    if (!pid) {
+      io_error=!remove;
+      assert(gw_freeze(rows,at,2,1,name)==remove);
+      if (remove) {
+        io_error=1;
+        assert(!gw_deliver(name,1));
+      }
+      assert(gw.fence_error==EIO && gw.disk_errors==1 && gw.inserted==inserted);
+      assert(!gw_freeze(rows,at,2,3,name));
+      _exit(0);
+    }
+    int status;
+    assert(waitpid(pid,&status,0)==pid && WIFEXITED(status) && WEXITSTATUS(status)==0);
+    u64 before=gw.recovered;
+    assert(gw_recover() && gw.inserted==inserted);
+    assert(gw.recovered==before+(remove?0:2));
+  }
+  puts("WAL directory interrupted=4 hard_errors_held=2 duplicate_insert=0");
 }
 
 // Restrict failure injection to this disposable process. The disk thread
@@ -118,6 +170,60 @@ static void fragmented(const u8 *rows,const u64 *at) {
   u8 overlong[]={GW_COLUMNS,128,128,128,1};
   assert(gw_native_open(&v,&h,wal) && !gw_native_feed(&v,overlong,sizeof overlong));
   puts("Native wire one-byte fragments=ok split=ok every byte mutation=held");
+}
+
+// Independently encode each row as RowBinary and compare all 28
+// columns, including nullable map positions. Exercise uneven lengths
+// near powers of two and UInt64 decimal boundaries, with both families.
+static void native_equivalence(void) {
+  enum { N=1025 };
+  static u8 rows[256*N], block[GW_SCHEMA_LIMIT+N*GW_ROW_LIMIT];
+  u64 at[N];
+  for (unsigned i=0;i<N;i++) {
+    u8 *r=rows+256*i;
+    r[0]=7; r[1]=i%2; r[2]=i%3?4:6; r[3]=i%5?17:6;
+    r[4]=i%8; r[5]=i; r[6]=(i%7==0)?2:1;
+    for (unsigned j=8;j<48;j++) r[j]=17*i+11*j;
+    if (i%2) memcpy(r+20,"GID1",4);
+    memset(r+48,'a'+i%26,i%65);
+    r[112]=i%4;r[128]=i%6;r[129]=i%33;
+    memset(r+132,'p',i%64);memset(r+196,'g',i%60);
+    at[i]=1700000000000ull+i/16;
+  }
+  for (unsigned n=1;n<=N;n=n==1?3:(n-1)*2+1) {
+    u64 first=UINT64_MAX-n;
+    u8 *end=gw_native_write(block,rows,at,n,first,gw.run);
+    assert(end && end<=block+sizeof block);
+    gw_header h={.count=n,.bytes=end-block};
+    gw_compare v;
+    assert(gw_native_open(&v,&h,block));
+    for (unsigned i=0;i<n;i++) {
+      u8 single[GW_ROW_LIMIT];
+      const u8 *p=single,*last=gw_encode(single,rows+256*i,first+i,at[i],gw.run);
+      assert(last && last<=single+sizeof single);
+      for (unsigned c=0;c<GW_COLUMNS;c++) {
+        const u8 *value=v.cursor[c];
+        unsigned width=gw_fields[c].width;
+        if (width==9) {
+          assert(p<last && *p==value[i]);
+          const u8 *field=value+n+8*i;
+          if (*p++) assert(!memcmp(field,"\0\0\0\0\0\0\0\0",8));
+          else { assert(last-p>=8 && !memcmp(p,field,8));p+=8; }
+        } else {
+          const u8 *next=gw_span(value,v.end[c],1,width);
+          assert(next && last-p>=next-value && !memcmp(p,value,next-value));
+          p+=next-value;
+          v.cursor[c]=next;
+        }
+      }
+      assert(p==last);
+    }
+    for (unsigned c=0;c<GW_COLUMNS;c++)
+      if (gw_fields[c].width!=9) assert(v.cursor[c]==v.end[c]);
+  }
+  rows[256*(N-1)+129]=33;
+  assert(!gw_native_write(block,rows,at,N,1,gw.run));
+  puts("WAL Native cross-check columns=28 ipv4=ok ipv6=ok uneven_batches=ok");
 }
 
 static void mixed(u8 *rows,u64 *times) {
@@ -210,7 +316,13 @@ static void packed_replay(const u8 *rows,const u64 *at,unsigned n) {
   assert(!gw_recover() && gw.inserted==inserted+n && !unlinkat(gw.dir,name,0));
   int (*encode)(const char *,char *,int,int)=gw_zip;
   gw_zip=no_savings;
+  u64 growth=gw.grows;
+  fail_growth=1;
+  assert(!gw_freeze(rows,at,n,1000,name) && !fail_growth && gw.grows==growth);
+  assert(faccessat(gw.dir,name,F_OK,0)<0 && errno==ENOENT);
   assert(gw_freeze(rows,at,n,1000,name) && gw.packed==2 && gw_deliver(name,1)==n);
+  assert(gw.grows==growth+1 && gw.inserted==inserted+n);
+  puts("WAL growth ENOSPC held=1 partial_segment=0 fallback_verified=1");
   gw_zip=encode;
   gw.pack=0;
   printf("WAL LZ4 SIGKILL recovered=%u replay_insert=0 missing_codec=held wrong_bytes=held corrupt=held fallback=ok\n",n);
@@ -257,6 +369,7 @@ static void slow_sync(const u8 *rows,u64 at) {
   GFW_WRITE(q->stopping,1);
   assert(!pthread_join(q->sender,NULL));
   for (unsigned i=0;i<2;i++) assert(!pthread_join(gw.http[i],NULL));
+  assert(!gw.scratch && gw.allocated_bytes<GW_ROW_LIMIT*TOTAL/4);
   assert(q->head==TOTAL && q->tail==TOTAL && q->acked==TOTAL && gw.inserted==TOTAL);
   assert(gw.written==3 && q->batches==3 && gw.packed==3 &&
          gw.next[0]==4 && gw.next[1]==3 && !gw.disk_errors && !gw.retries && !gw.flight);
@@ -333,6 +446,7 @@ int main(void) {
   assert(encoded[pos]==(128|(188&127)) && encoded[pos+1]==1);
   assert(!memcmp(encoded+pos+2,"||aaa",5));
   assert(!close(large) && !unlinkat(gw.dir,name,0));
+  directory_faults(rows,times);
 
   puts("WAL mapped rows=65536 growth=ok long_flow=ok");
   // A different verdict for an existing ID must never be accepted or resent.
@@ -365,6 +479,7 @@ int main(void) {
   assert(!faccessat(gw.dir,name,F_OK,0));
   puts("WAL SIGKILL recovered=4 already_present=2 replay_insert=2 mismatch=held corrupt=held");
   assert(!unlinkat(gw.dir,name,0));
+  native_equivalence();
   mixed(rows,times);
   packed_replay(bulk,at,BULK);
   assert(gw_freeze(bulk,at,BULK,1000,name) && gw_deliver(name,1)==BULK);
