@@ -177,7 +177,11 @@ func verifyDirectRows(t *testing.T, ctx context.Context, d traffic.Destination, 
 	if t.Failed() {
 		return
 	}
-	t.Logf("direct reconciled %d unique VPP IDs, lan=%d wan=%d egress=%d deny=%d, ACL=10000 specials=10", n, lan, wan, st.Audit.VPPEgress, denied)
+	specials := 10
+	if os.Getenv("GFW_LAB_TLS") == "1" {
+		specials++
+	}
+	t.Logf("direct reconciled %d unique VPP IDs, lan=%d wan=%d egress=%d deny=%d, ACL=10000 specials=%d", n, lan, wan, st.Audit.VPPEgress, denied, specials)
 }
 
 func directQuery(t *testing.T, ctx context.Context, d traffic.Destination, query string) io.ReadCloser {
@@ -220,6 +224,12 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 			case rule == "dns-lan" && dport == 8044:
 				fields = "GFW-IOC\tIP 192.0.2.43/32\tlog\t1"
 				once = true
+			case rule == "tls" && l7 == "sni":
+				sids := "4000000111"
+				if sport == 8070 {
+					sids += ",4000000112"
+				}
+				fields = "GFW-TLS\tSID " + sids + "\tlog\t1"
 			case rule == "web-reply" && l7 == "file":
 				h := sha256.Sum256(bytes.Repeat([]byte("gfw-test"), 512))
 				if dport != 8060 {
@@ -272,6 +282,15 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 			add("dns-lan", "lan", 17, 53, 20000+i, "egress", "allow", false)
 		}
 	}
+	if os.Getenv("GFW_LAB_TLS") == "1" {
+		for port := 8070; port <= 8075; port++ {
+			add("tls", "wan", 6, port, 443, "egress", "", false)
+			add("web-reply", "lan", 6, 443, port, "egress", "", false)
+			if port < 8072 {
+				add("tls", "wan", 6, port, 443, "egress", "sni", true)
+			}
+		}
+	}
 	add("web", "wan", 6, 8060, 8080, "egress", "", false)
 	add("web-reply", "lan", 6, 8080, 8060, "egress", "", false)
 	if index {
@@ -284,7 +303,10 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 					add("web-reply", "lan", 6, 8080, port, "egress", "file", true)
 				}
 			}
-			verifyHTTP(t, ctx, d, st.Run)
+			verifyTCP(t, ctx, d, st.Run, false)
+			if os.Getenv("GFW_LAB_TLS") == "1" {
+				verifyTCP(t, ctx, d, st.Run, true)
+			}
 		}
 	}
 

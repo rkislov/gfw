@@ -37,15 +37,25 @@ static void open_dir(void) {
 // Restrict failure injection to this disposable process. The disk thread
 // must not discard queued rows or acknowledge them on a failed open.
 static void disk_stall(const u8 rows[512],u64 *times) {
-  gfw_async_lane *q=calloc(1,sizeof *q+512);
+  gfw_async_lane *q=calloc(1,sizeof *q+4*256);
   assert(q);
-  q->head=q->capacity=2;
+  q->capacity=4;
+  q->head=2;
+  unsigned previous=gw.native_format;
+  gw.grouping=gw.native_format=1;
   memcpy(q->data,rows,512);
+  assert(!gw_group_pause(0,77,77,1));
+  assert(gw_group_pause(159000000,100,32768,0)==5);
+  assert(!gw_group_pause(160000000,8191,32768,1));
+  assert(!gw_group_pause(160000000,8192,32768,0));
+  assert(gw_group_pause(160000000,8192,32768,1)==10);
+  assert(gw_group_pause(318000000,8192,32768,1)==2);
+  assert(!gw_group_pause(320000000,8192,32768,1));
   gw.at=times;
   int saved=gw.dir;
   gw.dir=-1;
   assert(!pthread_create(&q->sender,NULL,gw_disk,q));
-  for (int i=0;i<200 && GFW_READ(gw.disk_errors)<2;i++) gw_sleep(5);
+  for (int i=0;i<1000 && GFW_READ(gw.disk_errors)<2;i++) gw_sleep(5);
   GFW_WRITE(q->stopping,1);
   assert(!pthread_join(q->sender,NULL));
   assert(gw.disk_errors>=2 && q->head==2 && !q->tail && !q->acked && !gw.written);
@@ -57,6 +67,9 @@ static void disk_stall(const u8 rows[512],u64 *times) {
   assert(!pthread_join(q->sender,NULL));
   assert(q->head==q->tail && gw.written==1 && q->acked==0);
   assert(gw_deliver(gw.names[0],1)==2 && gw.inserted==2);
+  assert(gw.group_wait_ns>=160000000 && !gw.extended_groups);
+  gw.native_format=previous;
+  gw.grouping=0;
   free(q);gw.at=NULL;
   puts("WAL blocked disk retained=2 durable_after_resume=2 duplicate_insert=0");
 }

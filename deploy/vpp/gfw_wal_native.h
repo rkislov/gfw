@@ -36,7 +36,8 @@ typedef struct {
 typedef struct {
   gfw_async_lane *lane;
   int dir;
-  unsigned native_format;
+  unsigned native_format,grouping;
+  u64 extended_groups,group_wait_ns;
   char run[33];
   pthread_t http[2];
   u64 *at;
@@ -557,6 +558,18 @@ gw_upload (void *arg)
   return NULL;
 }
 
+// Optional lab profile. Hold a growing batch beyond the normal window
+// only under sustained input. Never delay a full batch or a ring boundary.
+// The clock limits intentional sleep, not wake-up latency under contention.
+static inline unsigned
+gw_group_pause(u64 elapsed,u64 avail,unsigned target,int growing)
+{
+  if (avail>=target) return 0;
+  if (elapsed>=160000000ull && (!growing || avail<8192)) return 0;
+  if (elapsed>=320000000ull) return 0;
+  return clib_min((320000000ull-elapsed)/1000000ull, avail<8192 ? 5u:10u);
+}
+
 static void *
 gw_disk (void *arg)
 {
@@ -571,9 +584,27 @@ gw_disk (void *arg)
     // when the final packet is the only one in the queue.
     unsigned off=tail&(q->capacity-1);
     unsigned limit=clib_min(GW_MAX_ROWS,q->capacity-off);
-    for (unsigned j=0;avail<clib_min(limit,32768u) && j<32;j++) {
-      gw_sleep(5);
-      avail=GFW_READ(q->head)-tail;
+    unsigned target=clib_min(limit,32768u);
+    if (gw.grouping && avail<target) {
+      u64 begin=gw_time_ns(),last=avail;
+      int growing=0,extended=0;
+      for (unsigned j=0;j<64;j++) {
+        u64 elapsed=gw_time_ns()-begin;
+        unsigned delay=gw_group_pause(elapsed,avail,target,growing);
+        if (!delay || GFW_READ(q->stopping)) break;
+        extended|=elapsed>=160000000ull;
+        gw_sleep(delay);
+        avail=GFW_READ(q->head)-tail;
+        growing=avail>last;
+        last=avail;
+      }
+      __atomic_fetch_add(&gw.extended_groups,extended,__ATOMIC_RELAXED);
+      __atomic_fetch_add(&gw.group_wait_ns,gw_time_ns()-begin,__ATOMIC_RELAXED);
+    } else {
+      for (unsigned j=0;avail<target && j<32;j++) {
+        gw_sleep(5);
+        avail=GFW_READ(q->head)-tail;
+      }
     }
     unsigned n=clib_min(avail,limit);
     u64 start=gw_time_ns();
@@ -644,6 +675,7 @@ gw_start (unsigned workers,unsigned capacity,int huge)
   gw_init_hash();
   clib_memset(&gw,0,sizeof gw);
   gw.native_format=!access("/run/gfw-fast/native-format",F_OK);
+  gw.grouping=gw.native_format && capacity==524288 && !access("/run/gfw-fast/group-wal",F_OK);
   int run=open("/run/gfw-fast/wal-run",O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
   if (run<0) return 0;
   ssize_t n=read(run,gw.run,33);

@@ -33,6 +33,13 @@ func TestNativeIndexes(t *testing.T) {
 	if err != nil || s.Indexed != 5 {
 		t.Fatal(s, err)
 	}
+	tls, ts, err := shadowips.TLSCandidates(strings.NewReader(
+		`alert tls $HOME_NET any -> $EXTERNAL_NET any (msg:"one"; flow:established,to_server; tls.sni; dotprefix; content:".bad.example"; nocase; endswith; sid:15; rev:1;)
+alert tls $HOME_NET any -> any any (msg:"two"; flow:established,to_server; tls.sni; content:"Bad.example"; bsize:11; sid:14; rev:1;)`),
+		netip.MustParsePrefix("192.0.2.0/24"))
+	if err != nil || ts.Indexed != 2 {
+		t.Fatal(ts, err)
+	}
 	sha := strings.Repeat("ab", 32)
 	ioc, err := shadowips.CompileIOC(shadowips.Indicators{
 		Action:  "log",
@@ -53,7 +60,7 @@ func TestNativeIndexes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, b := range map[string][]byte{"dns": dns, "ioc": ioc, "rx": rx} {
+	for name, b := range map[string][]byte{"dns": dns, "tls": tls, "ioc": ioc, "rx": rx} {
 		if err := os.WriteFile(filepath.Join(dir, name), b, 0600); err != nil {
 			t.Fatal(err)
 		}

@@ -17,16 +17,16 @@ HOME = bytes([192, 0, 2, 0])
 PCAP = struct.pack("<IHHIIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1)
 
 
-def inventory(image):
+def inventory(image, magic_expected=b"GFD1"):
     magic, count, skipped, home, bits = struct.unpack_from("!4sII4sI", image)
-    if magic != b"GFD1" or not 1 <= count <= 65536 or home != HOME or bits != 24 << 24:
-        raise ValueError("expected GFD1 for 192.0.2.0/24")
+    if magic != magic_expected or not 1 <= count <= 65536 or home != HOME or bits != 24 << 24:
+        raise ValueError("expected name index for 192.0.2.0/24")
     rows, offset = {}, 20
     for _ in range(count):
         sid, length, flags, size = struct.unpack_from("!IBBH", image, offset)
         offset += 8
         literal = image[offset:offset+length]
-        if (not sid or sid in rows or not length or len(literal) != length or flags > 15
+        if (not sid or sid in rows or not length or len(literal) != length or flags > (31 if magic_expected == b"GFT1" else 15)
                 or (size and not length <= size <= 254)):
             raise ValueError("ambiguous or invalid index")
         rows[sid] = literal, flags, size
@@ -36,7 +36,7 @@ def inventory(image):
     return rows, skipped
 
 
-def select(lines, rules, skipped):
+def select(lines, rules, skipped, proto=b"dns"):
     selected, active = {}, 0
     for line in lines:
         line = line.strip()
@@ -46,7 +46,7 @@ def select(lines, rules, skipped):
         ids = re.findall(rb"(?:[;(])\s*sid:\s*([0-9]+)\s*;", line)
         for sid in map(int, ids):
             if sid in rules:
-                if sid in selected or len(ids) != 1 or not line.startswith(b"alert dns "):
+                if sid in selected or len(ids) != 1 or not line.startswith(b"alert "+proto+b" "):
                     raise ValueError(f"ambiguous SID {sid}")
                 selected[sid] = line
     if list(selected) != list(rules) or active != len(rules)+skipped:
@@ -173,26 +173,27 @@ app-layer:
 """
 
 
-def run(rules, image, replay, suricata):
+def run(rules, image, replay, suricata, *, proto="dns", magic=b"GFD1", config=CONFIG,
+        generate=fixtures, verify=compare):
     data = image.read_bytes()
-    rows, skipped = inventory(data)
+    rows, skipped = inventory(data, magic)
     with gzip.open(rules, "rb") as stream:
-        chosen = select(stream, rows, skipped)
+        chosen = select(stream, rows, skipped, proto.encode())
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
-        pcap = base/"dns.pcap"
+        pcap = base/f"{proto}.pcap"
         with pcap.open("wb") as stream:
-            checks = fixtures(rows, stream)
-        (base/"dns.rules").write_bytes(chosen)
-        (base/"dns.yaml").write_text(CONFIG)
+            checks = generate(rows, stream)
+        (base/f"{proto}.rules").write_bytes(chosen)
+        (base/f"{proto}.yaml").write_text(config)
         with pcap.open("rb") as stream:
             native = subprocess.run([replay.resolve(), image.resolve()], stdin=stream, cwd=base,
                                     stdout=subprocess.PIPE, timeout=60, check=True).stdout
-        subprocess.run([suricata, "-c", "dns.yaml", "-S", "dns.rules", "-l", ".",
+        subprocess.run([suricata, "-c", f"{proto}.yaml", "-S", f"{proto}.rules", "-l", ".",
                         "--init-errors-fatal", "--runmode", "single", "-r", pcap],
                        cwd=base, timeout=180, check=True)
         with (base/"eve.json").open() as stream:
-            result = compare(rows, checks, native, (json.loads(row) for row in stream))
+            result = verify(rows, checks, native, (json.loads(row) for row in stream))
         print(json.dumps(dict(**result, indexed=len(rows), unsupported=skipped,
                               pcap=hashlib.sha256(pcap.read_bytes()).hexdigest(),
                               rules=hashlib.sha256(chosen).hexdigest(),

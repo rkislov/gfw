@@ -52,6 +52,9 @@ func TestDirectPolicy(t *testing.T) {
 			add("ips-request", "udp", 9002, "accept", "")
 			add("ips-response", "udp", 9003, "accept", "")
 			add("web", "tcp", 8080, "accept", "")
+			if os.Getenv("GFW_LAB_TLS") == "1" {
+				add("tls", "tcp", 443, "accept", "")
+			}
 		} else {
 			add("dns-deny-lan", "udp", 8053, "accept", "drop")
 			add("ips-return", "udp", 8054, "accept", "")

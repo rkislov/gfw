@@ -102,20 +102,30 @@ gfw_shadow_tcp_content (gfw_shadow_tcp_half *d, const gfw_shadow_policy *p,
   return ok ? 1 : -1;
 }
 
+// Optional observation of *new* initiator bytes after TCP checks. The
+// borrowed payload is valid only for this packet. A SYN reusing a slot
+// resets the application parser even when the previous flow expired.
+typedef struct {
+  const uint8_t *data;
+  unsigned slot, size, created, closed;
+} gfw_tcp_observation;
+
 // 1: complete comparison, 0: unsupported, -1: HS failed but hits and
 // stream state still reflect the complete scalar comparison. This bounded
 // observer requires an in-order handshake and data, no TFO, URG, fragments
 // or reassembly across holes. It does not validate checksums or TCP options.
 static inline int
-gfw_shadow_tcp_scan (gfw_shadow_tcp_table *table, const gfw_shadow_policy *policy,
+gfw_shadow_tcp_observe (gfw_shadow_tcp_table *table, const gfw_shadow_policy *policy,
                      const uint8_t *ip, size_t n, unsigned side, uint64_t now_ms,
-                     unsigned worker, gfw_shadow_prefilter prefilter, void *db, uint64_t *hits)
+                     unsigned worker, gfw_shadow_prefilter prefilter, void *db, uint64_t *hits,
+                     gfw_tcp_observation *obs)
 {
   enum { FIN = 1, SYN = 2, RST = 4, PSH = 8, ACK = 16, URG = 32 };
   if (hits) *hits = 0;
+  if (obs) memset(obs,0,sizeof *obs);
   if (!table) return 0;
   gfw_shadow_tcp_stats *s = &table->stats;
-  if (!policy || !policy->tcp || !hits || side > 1 || !ip || n < 20 ||
+  if ((!obs && (!policy || !policy->tcp)) || !hits || side > 1 || !ip || n < 20 ||
       ip[0] >> 4 != 4 || ip[9] != 6 || (ip[6] & 0xbf) || ip[7])
     return gfw_shadow_tcp_unsupported (table, NULL, &s->invalid);
   unsigned off = (ip[0] & 15u) * 4, len = gfw_shadow_u16 (ip + 2);
@@ -162,6 +172,7 @@ gfw_shadow_tcp_scan (gfw_shadow_tcp_table *table, const gfw_shadow_policy *polic
       f->initiator = dir;
       f->side = side ^ dir;
       f->half[dir].next = seq + 1;
+      if (obs) obs->created=1;
       s->created++;
     } else if (f->phase == GFW_TCP_OPEN || !!(flags & ACK) != (dir != f->initiator)) {
       return gfw_shadow_tcp_unsupported (table, f, &s->handshake);
@@ -213,8 +224,17 @@ gfw_shadow_tcp_scan (gfw_shadow_tcp_table *table, const gfw_shadow_policy *polic
     if (d->fin || d->next - d->acked + size + !!(flags & FIN) >= UINT32_C(0x80000000))
       return gfw_shadow_tcp_unsupported (table, f, &s->ambiguous);
     if (size) {
-      result = gfw_shadow_tcp_content (d, policy, tcp + head, size, gfw_shadow_u16 (tcp),
-                                      gfw_shadow_u16 (tcp + 2), worker, prefilter, db, hits);
+      if (policy)
+        result = gfw_shadow_tcp_content (d, policy, tcp + head, size, gfw_shadow_u16 (tcp),
+                                        gfw_shadow_u16 (tcp + 2), worker, prefilter, db, hits);
+      else {
+        memcpy(d->data,tcp+head,size);
+        d->used=size;
+      }
+      if (obs && dir==f->initiator) {
+        obs->data=tcp+head;
+        obs->size=size;
+      }
       if (result < 0) s->prefilter_errors++;
     }
     d->last_size = size;
@@ -230,9 +250,21 @@ gfw_shadow_tcp_scan (gfw_shadow_tcp_table *table, const gfw_shadow_policy *polic
     s->closed++;
   }
 checked:
+  if (obs) {
+    obs->slot=(hash%GFW_TCP_BUCKETS)*GFW_TCP_WAYS+(unsigned)(f-bucket);
+    obs->closed=!f->phase;
+  }
   if (now_ms > f->seen_ms) f->seen_ms = now_ms;
   s->checked++;
   return result;
+}
+
+static inline int
+gfw_shadow_tcp_scan (gfw_shadow_tcp_table *table, const gfw_shadow_policy *policy,
+                     const uint8_t *ip, size_t n, unsigned side, uint64_t now_ms,
+                     unsigned worker, gfw_shadow_prefilter prefilter, void *db, uint64_t *hits)
+{
+  return gfw_shadow_tcp_observe(table,policy,ip,n,side,now_ms,worker,prefilter,db,hits,NULL);
 }
 
 #endif

@@ -28,13 +28,21 @@ columns=${GFW_LAB_NATIVE_WAL:-0}
 [[ $columns == 0 || ( $columns == 1 && $native == 1 ) ]]
 db_spread=${GFW_LAB_DB_SPREAD:-0}
 [[ $db_spread == 0 || ( $db_spread =~ ^(1|weighted)$ && $native == 1 && ${GFW_LAB_REMOTE:-0} == 1 ) ]]
+grouping=${GFW_LAB_GROUP_WAL:-0}
+[[ $grouping == 0 || ( $grouping == 1 && $columns == 1 && ${GFW_LAB_BURST:-0} == 1 && ${GFW_LAB_REMOTE:-0} == 1 ) ]]
 elastic=${GFW_LAB_RELAY_SPREAD:-0}
 [[ $elastic == 0 || ( $native == 1 && ${GFW_LAB_REMOTE:-0} == 1 &&
    ( $elastic == 1 || ( $elastic == irq6 && $spread == 1 ) ) ) ]]
-[[ $spread == 0 || ( $spread == 1 && $native == 1 && ${GFW_LAB_SHARE:-0} == 1 && $tx_worker != off ) ]]
+# Keep the external reader on CPU 6. Only move WAL and the verifier.
+if [[ $spread == storage ]];then
+ [[ $elastic == 0 && $db_spread == weighted && $columns == 1 ]]
+fi
+[[ $spread == 0 || ( $spread =~ ^(1|storage)$ && $native == 1 && ${GFW_LAB_SHARE:-0} == 1 && $tx_worker != off ) ]]
 [[ $tx_worker == off || ( $native == 1 && $tx_worker =~ ^(wan|both)$ ) ]]
 index=${GFW_LAB_INDEX:-0}
 capture=${GFW_LAB_HTTP_CAPTURE:-0}
+tls=${GFW_LAB_TLS:-0}
+[[ $tls == 0 || ( $tls == 1 && $capture == 1 && $native == 1 && $index == 1 ) ]]
 [[ $capture == 0 || ( $capture == 1 && $index == 1 && $native == 1 ) ]]
 xsk=${GFW_LAB_XSK_QUEUES:-}
 if [[ -n $xsk ]];then
@@ -145,8 +153,8 @@ timeout "$timeout_seconds" podman run --rm --pull=never "${lab_name[@]}" --cidfi
  -e GFW_AUDIT_LAB=isolated -e GFW_DIRECT_LAB=1 -e GFW_AUDIT_ASYNC=1 -e GFW_PACKET_WAL=segments \
  -e GFW_TEST_NATIVE_PORT=9000 -e GFW_LAB_QUEUE_MODE="${GFW_LAB_QUEUE_MODE:-economy}" -e GFW_RATE_FLOWS=64 \
  -e GFW_LAB_SHARE="${GFW_LAB_SHARE:-0}" -e GFW_LAB_UDP_GSO="$gso" -e GFW_LAB_RELAY_SPREAD="$elastic" \
- -e GFW_IPS_QUEUES=2 -e GFW_LAB_INDEX="$index" -e GFW_RATE_MAPS=1 "${engine_args[@]}" \
- -e GFW_LAB_XSK_QUEUES="$xsk" -e GFW_LAB_TX_WORKER="$tx_worker" -e GFW_LAB_WAL_SPREAD="$spread" -e GFW_LAB_NATIVE_WAL="$columns" \
+ -e GFW_IPS_QUEUES=2 -e GFW_LAB_INDEX="$index" -e GFW_LAB_TLS="$tls" -e GFW_RATE_MAPS=1 "${engine_args[@]}" \
+ -e GFW_LAB_XSK_QUEUES="$xsk" -e GFW_LAB_TX_WORKER="$tx_worker" -e GFW_LAB_WAL_SPREAD="$spread" -e GFW_LAB_NATIVE_WAL="$columns" -e GFW_LAB_GROUP_WAL="$grouping" \
  -e GFW_LAB_BURST="${GFW_LAB_BURST:-0}" -e GFW_LAB_TX_CPU="${GFW_LAB_TX_CPU:-2}" \
  -e GFW_LAB_IDENTITY="${GFW_LAB_IDENTITY:-0}" -e GFW_LAB_REMOTE="${GFW_LAB_REMOTE:-0}" -e GFW_LAB_SHADOW="${GFW_LAB_SHADOW:-0}" \
  -e RATES="$rates" -v "$stage:/lab:ro" --entrypoint /bin/bash \

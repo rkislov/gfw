@@ -129,19 +129,58 @@ def web(port=8060):
                 return f"nat={addr[0]}:{addr[1]} get=ok download={len(body)}"
 
 
-def files():
-    # Restricted to this lab's LAN namespace, only the four synthetic TCP
+def tls():
+    # Only public test names, no connection to a real TLS endpoint. Wait for
+    # delivery of each piece to force split headers and SNI on the data path.
+    cases = (b"TLS.audit.example", b"api.tls.audit.example", b"nottls.audit.example",
+             b"tls.audit.example.invalid", b"", b"tls.audit.example")
+    for port, name in enumerate(cases, 8070):
+        n = len(name)
+        ext = struct.pack("!HHHBH", 0, n+5, n+3, 0, n)+name if n else b""
+        if port == 8075:
+            ext += bytes.fromhex("fe0d 0001 00")  # ECH marker, no inner name
+        body = (bytes.fromhex("0303")+bytes(range(32))+bytes.fromhex("00 0002 c02f 0100")
+                + struct.pack("!H", len(ext))+ext)
+        msg = bytes([1])+len(body).to_bytes(3, "big")+body
+        data = b"".join(struct.pack("!BHH", 22, 769, len(x))+x for x in (msg[:38], msg[38:]))
+        enter("wan")
+        with bound(WAN, 443, socket.SOCK_STREAM) as listener:
+            listener.listen(1)
+            enter("lan")
+            with bound(LAN, port, socket.SOCK_STREAM) as client:
+                client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                client.connect((WAN, 443))
+                peer, addr = listener.accept()
+                with peer:
+                    peer.settimeout(2)
+                    check(addr[0] == NAT, "tls_nat")
+                    for part in (data[:2], data[2:-4], data[-4:]):
+                        client.sendall(part)
+                        check(read_exact(peer, len(part)) == part, "tls_segment")
+                    client.shutdown(socket.SHUT_WR)
+                    check(peer.recv(1) == b"", "tls_client_fin")
+                    peer.shutdown(socket.SHUT_WR)
+                    check(client.recv(1) == b"", "tls_peer_fin")
+    return "sessions=6 nat=ok"
+
+
+def capture_tcp(is_tls=False):
+    # Restricted to this lab's LAN namespace, only the synthetic TCP
     # exchanges. No packet socket is left open for the UDP rate trials.
     enter("lan")
     with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)) as capture:
         capture.bind(("eth0", 3))
         capture.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
         capture.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_TIMESTAMPNS", 35), 1)
-        for port in range(8060, 8064):
-            web(port)
+        if is_tls:
+            result = tls()
+        else:
+            for port in range(8060, 8064):
+                web(port)
+            result = "flows=4 bytes=200704"
         capture.settimeout(.1)
         packets = 0
-        with open("/tmp/gfw-http.pcap", "wb") as stream:
+        with open("/tmp/gfw-tls.pcap" if is_tls else "/tmp/gfw-http.pcap", "wb") as stream:
             stream.write(struct.pack("<IHHIIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))
             while True:
                 try:
@@ -158,7 +197,7 @@ def files():
                 packets += 1
         seen, lost = struct.unpack("II", capture.getsockopt(263, 6, 8))  # SOL_PACKET, PACKET_STATISTICS
         check(packets == seen and packets > 0 and not lost, "incomplete_tcp_capture")
-    return f"flows=4 bytes=200704 frames={packets} capture_loss=0"
+    return f"{result} frames={packets} capture_loss=0"
 
 
 def acl():
@@ -234,9 +273,11 @@ def main():
         "ips-request": lambda: exchange(8052, WAN, 9002, b"audit-deny"),
         "ips-return": lambda: exchange(8054, WAN, 9003, b"return-test", b"return-deny", True),
         "default-deny": lambda: exchange(8055, WAN, 9004, b"default-test"),
-        "web": files if os.getenv("GFW_LAB_HTTP_CAPTURE") == "1" else web,
+        "web": capture_tcp if os.getenv("GFW_LAB_HTTP_CAPTURE") == "1" else web,
         "acl": acl,
     }
+    if os.getenv("GFW_LAB_TLS") == "1":
+        tests["tls"] = lambda: capture_tcp(True)
     failed = 0
     for name, run in tests.items():
         try:

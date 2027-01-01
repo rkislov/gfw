@@ -42,6 +42,51 @@ checked input={n} deny=9691 ips={n-9691} blocked=2 returned={n-9693}
 
 
 class RateTests(unittest.TestCase):
+    def test_runtime_profile(self):
+        header = "Name State Calls Vectors Suspends Packet-Clocks Vectors/Call\n"
+        log = ("GFW TX owner=2 sender=1 ports=wan\nThread 1 vpp_wk_0 (lcore 2)\n" + header +
+               "host-wanp-tx active 2 6 0 2.08e4 3\n"
+               "gfw-tx-resume active 2 6 0 27 3\n"
+               "Thread 2 vpp_wk_1 (lcore 3)\n" + header +
+               "af-packet-input polling 10 10 0 323 1\n"
+               "gfw-native-input active 2 6 0 300 3\n"
+               "gfw-audit active 2 4 0 250 2\n"
+               "host-lanp-tx active 2 4 0 210 2\n"
+               "nat44-ed-in2out active 2 6 0 912 3\n"
+               "nat44-ed-out2in active 2 4 0 751 2\n"
+               "gfw-tx-handoff active 2 6 0 121 3\n")
+        with redirect_stdout(io.StringIO()) as out:
+            module["runtime_profile"](log, 6, 4)
+        self.assertIn("CPU 2 host-wanp-tx пакетов=6 вызовов=2 пакетов/вызов=3.00 Packet-Clocks=20800",
+                      out.getvalue())
+        for a, b in (("2.08e4", "nan"), ("Packet-Clocks", "Clocks"), ("owner=2", "owner=3"),
+                     ("lcore 2", "lcore 3"), ("2 4 0", "2 5 0"), ("nat44-ed-in2out", "missing"),
+                     ("ports=wan", "ports=both"), ("2 6 0", "0 6 0")):
+            with self.subTest(a=a), self.assertRaises(ValueError):
+                module["runtime_profile"](log.replace(a, b), 6, 4)
+
+    def test_cpu_steal(self):
+        relay = runpy.run_path(str(Path(__file__).parents[1] / "ndpi" / "relay.py"))
+        sample = relay["cpu_sample"]
+        rows = ["cpu 1 1 1 100 0 2 1 0", "cpu0 2 1 0 87 1 2 2 5 10 2",
+                "cpu1 3 2 0 160 1 2 2 30 3 2", "intr 300"]
+        cpu = sample(rows)
+        self.assertEqual(cpu, dict(ticks0=100, steal0=5, ticks1=200, steal1=30))
+        for invalid in [rows[:1], rows + rows, ["cpu1 3 3 3 3 3 3 3"]]:
+            with self.assertRaises(ValueError):
+                sample(invalid)
+        soft = {i: [0]*3 for i in [0, 1]}
+        delta = relay["kernel_delta"]((soft, dict.fromkeys(cpu, 0)), (soft, cpu))
+        stats = ("kernel 10:1 RcvbufErrors=0 SndbufErrors=0 InErrors=0 rx_dropped=0 "
+                 "tx_dropped=0 rx_errors=0 tx_errors=0 " + delta)
+        with redirect_stdout(io.StringIO()) as out:
+            module["kernel_evidence"](stats, "10:1")
+        self.assertIn("11.67%", out.getvalue())
+        self.assertIn("CPU 1 15.00%", out.getvalue())
+        for a, b in (("ticks0=100", "ticks0=0"), ("steal1=30", ""), ("steal1=30", "steal1=201")):
+            with self.assertRaises(ValueError):
+                module["kernel_evidence"](stats.replace(a, b), "10:1")
+
     def test_audit_interval(self):
         samples = [{"audit": dict(elapsed_ms=i*1000, rows=100*i, confirmed=80*i)}
                    for i in range(8)]
@@ -153,6 +198,15 @@ GFW buffer worker 1 queued 0 sent 0 acked 0 batches 0 high-water 0
                  f"inserted={n} retries=0 recovered=0 disk_errors=0 lost=0 high_water=33333\n")
         self.assertEqual(self.result(text), 0)
         self.assertEqual(self.result(text.replace("encoding=RowBinary", "encoding=Native")), 0)
+        grouped = text.replace("encoding=RowBinary", "encoding=Native") + (
+            "GFW requested WAL grouping\n"
+            "GFW WAL grouping target=32768 extend_min=8192 extended=1 wait_us=240000\n")
+        self.assertEqual(self.result(grouped), 0)
+        for key in ("GFW requested", "extend_min=8192", "extended=1", "encoding=Native"):
+            self.assertEqual(self.result(grouped.replace(key, "missing")), 1, key)
+        self.assertEqual(self.result(grouped.replace("240000", "159999")), 1)
+        self.assertEqual(self.result(grouped.replace("extended=1 wait_us=240000",
+                                                     "extended=41 wait_us=8000000")), 1)
         self.assertEqual(self.result(text.replace("encoding=RowBinary", "encoding=unknown")), 1)
         self.assertEqual(self.result(text+"GFW WAL backend=VPP encoding=Native upload=sendfile\n"), 1)
         spread = text + "ClickHouse cores=4,5,7\nLinux ClickHouse cpuset=4-5,7\n"
@@ -198,6 +252,18 @@ GFW WAL time freeze_us=500 insert_us=300 verify_us=222
         reference = f"HTTP reference {proof}\nHTTP alert frame delta 8060=2 8061=2 8063=2\n"
         self.assertEqual(self.result(capture), 0)
         self.assertEqual(self.result(capture, reference=reference), 0)
+        tls = capture.replace("frames=16", "frames=10").replace("tests=8", "tests=9").replace("specials=10", "specials=11")
+        tls += ('{"active":53266,"tls":9916,"indexed":8340,"unsupported":44926}\n'
+                'GFW TLS indexed=8340 unsupported=44926 names=4 matched=2 alerts=3 multiple=1 omitted=0 '
+                'tcp_errors=0 incomplete=0 invalid=0 limited=0 ech=1 no_name=1 other=4\n'
+                'test=tls status=ok sessions=6 nat=ok frames=6 capture_loss=0\n'
+                f'TLS receipts pcap={"b"*64} frames=6 flows=6 matches=2 missing=0 unexpected=0\n')
+        self.assertEqual(self.result(tls), 0)
+        for key in ("tls status=ok", "TLS receipts", "omitted=0", "ech=1", "alerts=3", "tcp_errors=0",
+                    "specials=11", "frames=6", '"indexed":8340', "tests=9"):
+            self.assertEqual(self.result(tls.replace(key, "absent")), 1, key)
+        self.assertEqual(self.result(tls.replace("frames=6", "frames=7")), 1)
+        self.assertEqual(self.result(capture+"GFW requested WAL grouping\n"), 1)
         for key in ("capture_loss=0", "pending=0", "HTTP receipts", "chunked=2",
                     "completed=4", "sha256_hits=3", "clean=1", "GFW HTTP evidence=", "frames=16"):
             self.assertEqual(self.result(capture.replace(key, "absent")), 1, key)
@@ -250,6 +316,9 @@ GFW WAL time freeze_us=500 insert_us=300 verify_us=222
                          "drained": i == 6, "wal": 0, "stale": False})
             log += "GFW load "+json.dumps(entry)+"\n"
         self.assertEqual(self.result(log, measurements=True), 0)
+        for p999, expected in ((4.5, 0), (3.99, 1), (6, 1)):
+            updated = log.replace("max_us=5", f"p999_us={p999} max_us=5")
+            self.assertEqual(self.result(updated, measurements=True), expected)
         for a,b in (("missed=0", "missed=1"), ("seen ", "seen 9"), ("p95_us=3", "p95_us=7"),
                     ('"blocked": 1', '"blocked": 0'),
                     ('"drained": true', '"drained": false'), ('"monotonic_s": 6', '"monotonic_s": 9'),

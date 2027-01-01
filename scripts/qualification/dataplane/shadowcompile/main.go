@@ -23,11 +23,15 @@ func run(args []string, src io.Reader, dst io.Writer) error {
 	var image []byte
 	var err error
 	switch {
-	case len(args) == 2 && args[0] == "--dns-shadow":
-		var report shadowips.DNSInventory
+	case len(args) == 2 && (args[0] == "--dns-shadow" || args[0] == "--tls-shadow"):
+		var report any
 		var prefix netip.Prefix
 		if prefix, err = netip.ParsePrefix(args[1]); err == nil {
-			image, report, err = shadowips.DNSCandidates(src, prefix)
+			if args[0] == "--tls-shadow" {
+				image, report, err = shadowips.TLSCandidates(src, prefix)
+			} else {
+				image, report, err = shadowips.DNSCandidates(src, prefix)
+			}
 			if err == nil {
 				err = json.NewEncoder(os.Stderr).Encode(report)
 			}
@@ -55,7 +59,7 @@ func run(args []string, src io.Reader, dst io.Writer) error {
 	case len(args) == 0:
 		image, err = shadowips.Compile(src)
 	default:
-		return errors.New("usage: shadowcompile [--coverage | --dns-shadow HOME_CIDR | --ioc | --expressions]")
+		return errors.New("usage: shadowcompile [--coverage | --dns-shadow HOME_CIDR | --tls-shadow HOME_CIDR | --ioc | --expressions]")
 	}
 	if err != nil {
 		return err

@@ -160,8 +160,8 @@ static void rtt_receive(uint32_t seq, uint64_t at) {
     if (ns > rtt.maximum) rtt.maximum = ns;
 }
 
-static uint64_t rtt_percentile(unsigned percent) {
-    uint64_t rank = (rtt.count * percent + 99) / 100;
+static uint64_t rtt_permille(unsigned permille) {
+    uint64_t rank = (rtt.count * permille + 999) / 1000;
     for (unsigned i = 0; i < sizeof rtt.bins / sizeof rtt.bins[0]; ++i) {
         if (rank > rtt.bins[i]) {
             rank -= rtt.bins[i];
@@ -180,9 +180,9 @@ static void rtt_report(unsigned rate, unsigned seconds) {
     fprintf(stderr, "RTT %s rate=%u:%u measured=%" PRIu64 " missed=%" PRIu64,
             relay>=0?"relay_dns":"local_dns", rate, seconds, rtt.count, rtt.missed);
     if (rtt.count && !rtt.missed)
-        fprintf(stderr, " p50_us=%.3f p95_us=%.3f p99_us=%.3f max_us=%.3f percentile_upper_pct=0.1",
-                rtt_percentile(50)/1000., rtt_percentile(95)/1000.,
-                rtt_percentile(99)/1000., rtt.maximum/1000.);
+        fprintf(stderr, " p50_us=%.3f p95_us=%.3f p99_us=%.3f p999_us=%.3f max_us=%.3f percentile_upper_pct=0.1",
+                rtt_permille(500)/1000., rtt_permille(950)/1000.,
+                rtt_permille(990)/1000., rtt_permille(999)/1000., rtt.maximum/1000.);
     else
         fprintf(stderr, " percentiles=unavailable");
     fputc('\n', stderr);

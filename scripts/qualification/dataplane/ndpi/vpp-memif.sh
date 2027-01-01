@@ -72,7 +72,7 @@ if [[ ${GFW_LAB_SHARE:-0} == local ]];then
 elif [[ ${GFW_LAB_SHARE:-0} == 1 ]];then
  [[ ${GFW_LAB_REMOTE:-0} == 1 && $tx == 2 ]]
  collector=1,6,7
- if [[ ${GFW_LAB_RELAY_SPREAD:-0} == irq6 ]];then collector=1,4,7;fi
+ if [[ ${GFW_LAB_RELAY_SPREAD:-0} == irq6 || ${GFW_LAB_WAL_SPREAD:-0} == storage ]];then collector=1,4,7;fi
  procs=3
  export GFW_IPS_SHARED_CPUS=4,5,6,7
 fi
@@ -84,6 +84,10 @@ if [[ $native == 1 && ${GFW_LAB_WAL:-collector} == sendfile ]];then
  if [[ ${GFW_LAB_NATIVE_WAL:-0} == 1 ]];then
    encoding=Native
    touch /run/gfw-fast/native-format
+   if [[ ${GFW_LAB_GROUP_WAL:-0} == 1 ]];then
+     touch /run/gfw-fast/group-wal
+     echo 'GFW requested WAL grouping'
+   fi
  fi
 fi
 if [[ $native == 1 ]];then
@@ -180,6 +184,13 @@ while read -r -a args;do
           echo 'alert dns $HOME_NET any -> any any (msg:"GFW overlapping control"; dns.query; dotprefix; content:".audit.example"; startswith; endswith; nocase; sid:4000000105; rev:1;)'
           gzip -dc /lab/all.rules.gz
         } | /lab/linux-compiler --dns-shadow 192.0.2.0/24 >policy-dns
+        if [[ ${GFW_LAB_TLS:-0} == 1 ]];then
+          {
+            echo 'alert tls $HOME_NET any -> $EXTERNAL_NET any (msg:"GFW TLS control"; flow:established,to_server; tls.sni; dotprefix; content:".tls.audit.example"; endswith; nocase; sid:4000000111; rev:1;)'
+            echo 'alert tls $HOME_NET any -> any any (msg:"GFW TLS exact"; flow:established,to_server; tls.sni; content:"tls.audit.example"; startswith; endswith; nocase; sid:4000000112; rev:1;)'
+            gzip -dc /lab/all.rules.gz
+          } | /lab/linux-compiler --tls-shadow 192.0.2.0/24 >policy-tls
+        fi
         /lab/linux-compiler --expressions >policy-rx <<'RX'
 [{"sid":4000000102,"pattern":"^([0-9a-f]{8}[.]){2}audit[.]example$"},
  {"sid":4000000103,"pattern":"^(audit|sample)[.]example$"},
@@ -197,7 +208,9 @@ print(json.dumps(dict(action="log",domains=pin("audit.example",["*.audit.example
     files=[dict(algorithm="sha256",hash=hashlib.sha256(body).hexdigest(),source="isolated") for body in files])))
 IOC
        )
-       ctl gfw native-index |grep '^GFW MPM literals=2 dns_shadow='
+       native_args=()
+       if [[ ${GFW_LAB_TLS:-0} == 1 ]];then native_args+=(tls);fi
+       ctl gfw native-index "${native_args[@]}" |grep '^GFW MPM literals=2 dns_shadow='
      fi
    else
    ctl gfw shadow-load hs
@@ -209,7 +222,7 @@ IOC
  fi
  ctl "${args[@]}"
 done <policy-inspect
-ctl show gfw audit | grep -Fx 'GFW audit wan 10005 lan 4'
+ctl show gfw audit | grep -Fx "GFW audit wan $((10005+${GFW_LAB_TLS:-0})) lan 4"
 ctl show gfw audit return-only | grep -Fx 'GFW return lan'
 ctl show gfw wal | grep -Fx 'GFW WAL async'
 capacity=32768
@@ -218,11 +231,11 @@ ctl show gfw wal stats | grep -F " capacity $capacity "
 if [[ $audit_test == TestNativeWAL ]];then
  ctl show gfw wal format | grep -Fx "GFW WAL backend=VPP encoding=$encoding upload=sendfile"
  ctl show gfw wal direct | grep '^GFW direct '
- if [[ ${GFW_LAB_WAL_SPREAD:-0} == 1 ]];then
+ if [[ ${GFW_LAB_WAL_SPREAD:-0} =~ ^(1|storage)$ ]];then
    # Change only the test process in this PID namespace. Never move a
    # packet worker or change IRQ affinity on the management interface.
    [[ $tx_worker != off && $GFW_LAB_REMOTE == 1 && $GFW_LAB_SHARE == 1 ]]
-   python3 -IB - "$vpp" "${GFW_LAB_RELAY_SPREAD:-0}" <<'PY'
+   python3 -IB - "$vpp" "${GFW_LAB_RELAY_SPREAD:-0}" "$GFW_LAB_WAL_SPREAD" "$agent" <<'PY'
 import os
 from pathlib import Path
 import sys
@@ -244,10 +257,16 @@ for path, name in active:
     if os.sched_getaffinity(tid) != {own} or (path / "comm").read_text().strip() != name:
         raise SystemExit("unexpected WAL placement")
     allowed = {4, 7} if sys.argv[2] == "irq6" else {4, 5, own}
+    if sys.argv[3] == "storage":
+        allowed.discard(6)
     os.sched_setaffinity(tid, allowed)
     if os.sched_getaffinity(tid) != allowed:
         raise SystemExit("WAL placement failed")
-if sys.argv[2] == "irq6":
+if sys.argv[3] == "storage":
+    if os.sched_getaffinity(int(sys.argv[4])) != {1, 4, 7}:
+        raise SystemExit("unexpected verifier CPU mask")
+    print("GFW scheduler WAL=4,5 ClickHouse_sender=4,5,7 verifier=1,4,7")
+elif sys.argv[2] == "irq6":
     print("GFW scheduler WAL=4,7 ClickHouse_sender=4,7")
 else:
     print("GFW scheduler WAL=4,5,6 ClickHouse_sender=4,5,7")
@@ -443,6 +462,9 @@ fi
 if [[ $native == 1 ]];then
  if [[ ${GFW_LAB_INDEX:-0} == 1 ]];then
    ctl show gfw native-index |tee index-stats
+   if [[ ${GFW_LAB_TLS:-0} == 1 ]];then
+     grep -Eq '^GFW TLS indexed=[1-9][0-9]* unsupported=[0-9]+ names=4 matched=2 alerts=3 multiple=1 omitted=0 tcp_errors=0 incomplete=0 invalid=0 limited=0 ech=1 no_name=1 other=4$' index-stats
+   fi
    grep -Eq '^GFW regex sid=4000000102 hits=[1-9][0-9]* states=[0-9]+ classes=[0-9]+$' index-stats
    grep -Eq '^GFW regex sid=4000000103 hits=2 states=[0-9]+ classes=[0-9]+$' index-stats
    grep -Eq '^GFW regex sid=4000000104 hits=0 states=[0-9]+ classes=[0-9]+$' index-stats
@@ -502,7 +524,7 @@ fi
 awk '/direct rows=/ {for (i=1;i<=NF;i++) if ($i ~ /^wal=/) {
     split($i,f,"="); if(f[2]+0>peak) peak=f[2]+0
 }} END{printf "Collector sampled_peak_wal_rows=%d\n",peak}' /tmp/audit
-grep -E 'HTTP receipts|GFW direct rows=|direct committed|direct reconciled|direct identity|direct DNS|direct rate|direct shadow|direct unexpected|direct missing|mismatch' /tmp/audit | cut -c1-720 || result=1
+grep -E 'TLS receipts|HTTP receipts|GFW direct rows=|direct committed|direct reconciled|direct identity|direct DNS|direct rate|direct shadow|direct unexpected|direct missing|mismatch' /tmp/audit | cut -c1-720 || result=1
 if [[ ${GFW_LAB_HTTP_CAPTURE:-0} == 1 ]];then
  [[ $(grep -c 'HTTP receipts .*missing=0 unexpected=0' /tmp/audit) == 1 ]] || result=1
 fi

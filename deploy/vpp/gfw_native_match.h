@@ -2,12 +2,15 @@
 #define GFW_NATIVE_MATCH_H
 #include "gfw_native_file.h"
 #include "gfw_regex.h"
+#include "gfw_native_tls.h"
 #include <arpa/inet.h>
 
 // Disconnected native VPP qualification. No external IPS, sockets or
 // dynamic matcher libraries. Control plane runs under the worker barrier.
 static gfw_mp native_literals;
-static gfw_dns_index native_dns;
+static gfw_dns_index native_dns, native_tls;
+static gfw_tls_table *native_sni;
+static uint64_t native_tls_omitted;
 static gfw_ioc_index native_ioc;
 static gfw_rx native_rx;
 static gfw_http_table native_http; // one owner for both RX queues
@@ -85,6 +88,16 @@ native_report(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
 {
   if (!native_dns.rules || !native_ioc.entries)
     return clib_error_return(0,"no native index");
+  if (native_sni) {
+    gfw_tls_table *t=native_sni;
+    vlib_cli_output(vm,"GFW TLS indexed=%u unsupported=%u names=%llu matched=%llu alerts=%llu multiple=%llu omitted=%llu tcp_errors=%llu incomplete=%llu invalid=%llu limited=%llu ech=%llu no_name=%llu other=%llu",
+      native_tls.mp.count,native_tls.unsupported,(unsigned long long)t->outcomes[GT_NAME],
+      (unsigned long long)t->matches,(unsigned long long)t->alerts,(unsigned long long)t->multiple,
+      (unsigned long long)native_tls_omitted,(unsigned long long)t->tcp.stats.unsupported,
+      (unsigned long long)t->incomplete,(unsigned long long)t->outcomes[GT_BAD],
+      (unsigned long long)t->outcomes[GT_LIMIT],(unsigned long long)t->outcomes[GT_ECH],
+      (unsigned long long)t->outcomes[GT_NO_NAME],(unsigned long long)t->outcomes[GT_OTHER]);
+  }
   unsigned pending=0;
   for (unsigned i=0;i<GFW_HTTP_SLOTS;i++)
     pending+=native_http.slots[i].seen_ms && native_http.slots[i].phase<GH_END;
@@ -117,6 +130,7 @@ VLIB_CLI_COMMAND(gfw_native_report,static)={
 static clib_error_t *
 native_load(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
 {
+  int tls=unformat(input,"tls");
   if (!native_literals.ready || native_dns.rules || async_enabled || vlib_num_workers()!=2 ||
       unformat_check_input(input)!=UNFORMAT_END_OF_INPUT)
     return clib_error_return(0,"load once after UDP and before WAL");
@@ -128,19 +142,27 @@ native_load(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
   // log-only until full, bounded TCP reassembly and a hold queue exist.
   int ok=d && i && rx && gfw_dns_build(&native_dns,d,nd) &&
     gfw_ioc_build(&native_ioc,i,ni) && gfw_rx_build(&native_rx,rx,nr);
+  if (tls && ok) {
+    size_t nt=0;
+    uint8_t *t=native_image("/run/gfw-fast/policy-tls",16u<<20,&nt);
+    ok=t && gfw_name_build(&native_tls,t,nt,1) && native_tls.home==native_dns.home &&
+      native_tls.mask==native_dns.mask && (native_sni=calloc(1,sizeof *native_sni))!=NULL;
+    free(t);
+  }
   free(rx);
 #ifndef GFW_VPP_WAL
   ok=0;
 #endif
   free(d);
   if (!ok || (native_ioc.files && (native_ioc.files!=1 || native_ioc.mode!=2))) {
+    free(native_sni);native_sni=NULL;gfw_dns_index_free(&native_tls);
     gfw_dns_index_free(&native_dns);gfw_ioc_free(&native_ioc);gfw_rx_free(&native_rx);free(i);
     return clib_error_return(0,"invalid index or unsupported file policy (requires SHA256 log)");
   }
   return native_report(vm,input,cmd);
 }
 VLIB_CLI_COMMAND(gfw_native_load,static)={
- .path="gfw native-index",.short_help="gfw native-index",.function=native_load,
+ .path="gfw native-index",.short_help="gfw native-index [tls]",.function=native_load,
 };
 
 // Preserve all 32 bytes of a SHA-256 in the 60-byte group slot.
@@ -154,6 +176,32 @@ static void native_sha_label(char *g,const uint8_t *p)
     while (bits>=6) {bits-=6;*g++=digits[(acc>>bits)&63];}
   }
   *g=digits[(acc<<(6-bits))&63];
+}
+
+// A TLS observation cannot overwrite another reason. Keep the matching
+// SIDs in policy order and count any omitted IDs explicitly.
+static inline void native_tls_label(uint8_t *r,const gfw_dns_hits *hits)
+{
+  r[128]=2;r[129]=1;
+  memcpy(r+132,"GFW-TLS",7);
+  char *group=(char *)r+196;
+  unsigned used=0,stored=0;
+  for (unsigned i=0;i<ARRAY_LEN(hits->used);i++)
+    for (uint64_t w=hits->used[i];w;w&=w-1) {
+      unsigned word=64*i+__builtin_ctzll(w);
+      for (uint64_t b=hits->words[word];b;b&=b-1) {
+        unsigned id=64*word+__builtin_ctzll(b);
+        char part[16];
+        int len=snprintf(part,sizeof part,"%s%u",stored?",":"SID ",native_tls.rules[id].sid);
+        if (len<=0 || len>=(int)sizeof part || used+len>=60) {
+          native_tls_omitted+=hits->count-stored;
+          return;
+        }
+        memcpy(group+used,part,len+1);
+        used+=len;
+        stored++;
+      }
+    }
 }
 
 // Interpret only complete, in-bounds protocol buffers. The DNS candidate
@@ -198,6 +246,13 @@ native_check(const uint8_t *ip,unsigned n,uint64_t now,uint8_t *r)
       uint8_t digest[32];
       clib_sha2_final(native_hash+object-1,digest);
       match=gfw_ioc_digest(&native_ioc,digest,32);
+    }
+  }
+  if (native_sni && ip[9]==6) {
+    static _Thread_local gfw_dns_hits hits;
+    if (gfw_tls_scan(native_sni,&native_tls,ip,n,r[1],now,&hits)) {
+      if (match || r[128]) native_tls_omitted+=hits.count;
+      else native_tls_label(r,&hits);
     }
   }
   if (!match) return 0;

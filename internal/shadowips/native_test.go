@@ -70,3 +70,37 @@ func TestIOCPolicy(t *testing.T) {
 		t.Fatal(b, e)
 	}
 }
+
+func TestTLSCandidates(t *testing.T) {
+	home := netip.MustParsePrefix("192.0.2.0/24")
+	base := `alert tls $HOME_NET any -> $EXTERNAL_NET any (msg:"control"; flow:established,to_server; tls.sni; dotprefix; bsize:8; content:".ExAmple"; startswith; endswith; nocase; sid:42; rev:1;)`
+	any := strings.NewReplacer("$EXTERNAL_NET", "any", "sid:42", "sid:43").Replace(base)
+	bad := [][2]string{
+		{"alert", "drop"}, {"$HOME_NET", "any"}, {"$EXTERNAL_NET", "$HOME_NET"},
+		{"any (", "443 ("}, {"->", "<>"}, {"established,to_server", "to_client"},
+		{"flow:established,to_server;", ""}, {"tls.sni", "tls.subject"},
+		{"dotprefix;", "to_lowercase;"}, {"bsize:8", "bsize:7"},
+		{"nocase;", "flowbits:isset,x;"}, {"nocase;", "nocase; nocase;"},
+		{"content:", "content:!"}, {".ExAmple", ".ExAmple."}, {".ExAmple", ".-name"},
+		{".ExAmple", ".bad_1"}, {".ExAmple", ".bad..1"}, {".ExAmple", ".bad-"},
+	}
+	lines := []string{base, any}
+	for _, pair := range bad {
+		v := strings.Replace(base, pair[0], pair[1], 1)
+		if sid, _ := tlsLiteral(v); sid != 0 {
+			t.Errorf("accepted %q", v)
+		}
+		lines = append(lines, v)
+	}
+	b, s, err := TLSCandidates(strings.NewReader(strings.Join(lines, "\n")), home)
+	if err != nil || s.Active != len(lines) || s.TLS != len(lines) || s.Indexed != 2 || s.Unsupported != len(bad) ||
+		len(b) != 52 || string(b[:4]) != "GFT1" || b[25] != 31 || b[41] != 15 || binary.BigEndian.Uint16(b[26:]) != 8 ||
+		string(b[28:36]) != ".ExAmple" || binary.BigEndian.Uint32(b[36:]) != 43 {
+		t.Fatalf("inventory=%+v image=%x err=%v", s, b, err)
+	}
+	for _, r := range []string{base + "\n" + base, "", "alert dns $HOME_NET any -> any any ()"} {
+		if b, _, err := TLSCandidates(strings.NewReader(r), home); err == nil || b != nil {
+			t.Fatal("expected rejection")
+		}
+	}
+}

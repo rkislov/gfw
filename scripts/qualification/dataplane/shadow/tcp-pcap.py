@@ -25,8 +25,8 @@ def checksum(data):
     return total ^ 65535
 
 
-def frame(pid, side, sport, dport, seq, ack, flags, body):
-    src, dst = (WAN, LAN) if side else (LAN, WAN)
+def frame(pid, side, sport, dport, seq, ack, flags, body, lan=LAN, wan=WAN):
+    src, dst = (wan, lan) if side else (lan, wan)
     macs = LAN_MAC + WAN_MAC if side else WAN_MAC + LAN_MAC
     tcp = struct.pack("!HHIIBBHHH", sport, dport, seq, ack, 0x50, flags, 32768, 0, 0) + body
     pseudo = struct.pack("!4s4sBBH", src, dst, 0, 6, len(tcp))

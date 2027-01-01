@@ -3,7 +3,7 @@
 #include "gfw_mpm.h"
 #include "gfw_shadow.h"
 
-// Decoder for the observation-only DNS index. Store SID and predicates
+// Decoder for the observation-only DNS and TLS indexes. Store SID and predicates
 // alongside each output, including different SIDs for the same literal.
 typedef struct {
   uint32_t sid;
@@ -22,9 +22,9 @@ static inline void gfw_dns_index_free(gfw_dns_index *d)
 }
 
 static inline int
-gfw_dns_build(gfw_dns_index *d,const uint8_t *p,size_t n)
+gfw_name_build(gfw_dns_index *d,const uint8_t *p,size_t n,int tls)
 {
-  if (!d || d->rules || !p || n<20 || memcmp(p,"GFD1",4) ||
+  if (!d || d->rules || !p || n<20 || memcmp(p,tls?"GFT1":"GFD1",4) ||
       !p[16] || p[16]>32 || p[17] || p[18] || p[19]) return 0;
   unsigned count=gfw_shadow_u32(p+4);
   d->home=gfw_shadow_u32(p+12);
@@ -35,7 +35,7 @@ gfw_dns_build(gfw_dns_index *d,const uint8_t *p,size_t n)
   if (!d->rules) goto fail;
   p+=20;n-=20;
   for (uint32_t i=0;i<count;i++) {
-    if (n<8 || !p[4] || p[4]>254 || n-8<p[4] || p[5]>15) goto fail;
+    if (n<8 || !p[4] || p[4]>254 || n-8<p[4] || p[5]>(tls?31:15)) goto fail;
     gfw_dns_predicate *r=d->rules+i;
     r->sid=gfw_shadow_u32(p); r->length=p[4]; r->flags=p[5];
     r->size=gfw_shadow_u16(p+6);
@@ -47,6 +47,12 @@ gfw_dns_build(gfw_dns_index *d,const uint8_t *p,size_t n)
 fail:
   gfw_dns_index_free(d);
   return 0;
+}
+
+static inline int
+gfw_dns_build(gfw_dns_index *d,const uint8_t *p,size_t n)
+{
+  return gfw_name_build(d,p,n,0);
 }
 
 // One scratch area per reader, indexed in policy order. Clear only the
@@ -75,6 +81,7 @@ typedef struct {
   unsigned bytes;
   uint32_t first;
   gfw_dns_hits *hits;
+  unsigned external;
 } gfw_dns_result;
 
 static inline void gfw_dns_found(void *arg,uint32_t id,uint64_t end)
@@ -82,7 +89,7 @@ static inline void gfw_dns_found(void *arg,uint32_t id,uint64_t end)
   gfw_dns_result *s=arg;
   const gfw_dns_predicate *r=s->db->rules+id;
   unsigned offset=(r->flags&2) ? 0 : 1;
-  if (end<r->length+offset || (r->size && r->size!=s->bytes-offset) ||
+  if (((r->flags&16) && !s->external) || end<r->length+offset || (r->size && r->size!=s->bytes-offset) ||
       ((r->flags&4) && end!=offset+r->length) ||
       ((r->flags&8) && end!=s->bytes)) return;
   if (s->first>id) s->first=id;
@@ -91,18 +98,25 @@ static inline void gfw_dns_found(void *arg,uint32_t id,uint64_t end)
 
 // A leading dot is synthetic. Non-dotprefix rules may not consume it.
 static inline uint32_t
-gfw_dns_match(const gfw_dns_index *d,const uint8_t *src,const uint8_t *name,unsigned len,
-              gfw_dns_hits *hits)
+gfw_name_match(const gfw_dns_index *d,const uint8_t *src,const uint8_t *dst,
+               const uint8_t *name,unsigned len,gfw_dns_hits *hits)
 {
   if (hits) {
     hits->count=0;
     memset(hits->used,0,sizeof hits->used);
   }
   if (!d->rules || !len || len>254 || (gfw_shadow_u32(src)&d->mask)!=d->home) return 0;
-  gfw_dns_result r={d,len,UINT32_MAX,hits};
+  gfw_dns_result r={d,len,UINT32_MAX,hits,dst && (gfw_shadow_u32(dst)&d->mask)!=d->home};
   gfw_mp_stream st={0};
   gfw_mp_scan(&d->mp,&st,name,len,gfw_dns_found,&r);
   return r.first==UINT32_MAX ? 0:d->rules[r.first].sid;
+}
+
+static inline uint32_t
+gfw_dns_match(const gfw_dns_index *d,const uint8_t *src,const uint8_t *name,unsigned len,
+              gfw_dns_hits *hits)
+{
+  return gfw_name_match(d,src,NULL,name,len,hits);
 }
 
 static inline uint32_t

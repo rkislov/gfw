@@ -26,6 +26,17 @@ type DNSInventory struct {
 
 var dnsHeader = regexp.MustCompile(`^alert[ \t]+dns[ \t]+\$HOME_NET[ \t]+any[ \t]+->[ \t]+any[ \t]+any[ \t]*\((.*)\)$`)
 
+// TLSInventory counts the independent SNI projection of the same snapshot.
+// EXTERNAL_NET is exactly the complement of the supplied IPv4 HOME_NET.
+type TLSInventory struct {
+	Active      int `json:"active"`
+	TLS         int `json:"tls"`
+	Indexed     int `json:"indexed"`
+	Unsupported int `json:"unsupported"`
+}
+
+var tlsHeader = regexp.MustCompile(`^alert[ \t]+tls[ \t]+\$HOME_NET[ \t]+any[ \t]+->[ \t]+(\$EXTERNAL_NET|any)[ \t]+any[ \t]*\((.*)\)$`)
+
 func positive(s string, bits int) (uint64, bool) {
 	n, err := strconv.ParseUint(s, 10, bits)
 	return n, err == nil && n > 0 && s[0] != '0'
@@ -38,12 +49,31 @@ func dnsLiteral(line string) (uint32, []byte) {
 	if h == nil {
 		return 0, nil
 	}
+	return hostLiteral(h[1], "dns.query", 0)
+}
+
+// Only visible DNS labels are covered. A content may also be a fragment
+// of a label, e.g. a prefix ending with a hyphen.
+var tlsPattern = regexp.MustCompile(`^[A-Za-z0-9.-]+$`)
+
+func tlsLiteral(line string) (uint32, []byte) {
+	h := tlsHeader.FindStringSubmatch(line)
+	if h == nil {
+		return 0, nil
+	}
+	var flags byte
+	if h[1] == "$EXTERNAL_NET" {
+		flags = 16
+	}
+	return hostLiteral(h[2], "tls.sni", flags)
+}
+
+func hostLiteral(options, buffer string, flags byte) (uint32, []byte) {
 	var sid uint32
 	var size uint16
 	var content string
-	var flags byte
 	seen := map[string]bool{}
-	rest := strings.TrimSpace(h[1])
+	rest := strings.TrimSpace(options)
 	for len(rest) > 0 {
 		token, tail, end := strings.Cut(rest, ";")
 		if !end {
@@ -64,7 +94,7 @@ func dnsLiteral(line string) (uint32, []byte) {
 				content = v[1 : len(v)-1]
 				// Neither adjacent label separators nor a wire label
 				// containing a period are representable by gfw_dns_name.
-				if !seen["dns.query"] || len(content) > 254 || strings.ContainsAny(content, "|\x00\r\n") ||
+				if !seen[buffer] || len(content) > 254 || strings.ContainsAny(content, "|\x00\r\n") ||
 					strings.Contains(content, "..") {
 					return 0, nil
 				}
@@ -85,18 +115,22 @@ func dnsLiteral(line string) (uint32, []byte) {
 			if v != "src_ip" && v != "dest_ip" {
 				return 0, nil
 			}
-		case "dns.query":
-			if has {
+		case "flow":
+			if buffer != "tls.sni" || v != "established,to_server" || seen[buffer] {
+				return 0, nil
+			}
+		case buffer:
+			if has || (buffer == "tls.sni" && !seen["flow"]) {
 				return 0, nil
 			}
 		case "dotprefix":
-			if has || !seen["dns.query"] || content != "" || size != 0 {
+			if has || !seen[buffer] || content != "" || size != 0 {
 				return 0, nil
 			}
 			flags |= 2
 		case "bsize":
 			n, ok := positive(v, 16)
-			if !ok || !seen["dns.query"] || n > 254 {
+			if !ok || !seen[buffer] || n > 254 {
 				return 0, nil
 			}
 			size = uint16(n)
@@ -120,6 +154,19 @@ func dnsLiteral(line string) (uint32, []byte) {
 	if !seen["msg"] || !seen["rev"] || sid == 0 || content == "" || (size != 0 && int(size) < len(content)) {
 		return 0, nil
 	}
+	if buffer == "tls.sni" {
+		if !tlsPattern.MatchString(content) || strings.Contains(content, ".-") ||
+			strings.Contains(content, "-.") || strings.HasSuffix(content, "-") && flags&8 != 0 ||
+			strings.HasPrefix(content, "-") && flags&4 != 0 ||
+			(flags&2 == 0 && (size > 253 || len(content) > 253)) {
+			return 0, nil
+		}
+		for _, label := range strings.Split(content, ".") {
+			if len(label) > 63 {
+				return 0, nil
+			}
+		}
+	}
 	rec := binary.BigEndian.AppendUint32(nil, sid)
 	rec = append(rec, byte(len(content)), flags)
 	rec = binary.BigEndian.AppendUint16(rec, size)
@@ -130,12 +177,24 @@ func dnsLiteral(line string) (uint32, []byte) {
 // This is a diagnostic index for the named IPv4 home network, never a
 // replacement policy for DNS over TCP, multiple questions or arbitrary DNS.
 func DNSCandidates(src io.Reader, home netip.Prefix) ([]byte, DNSInventory, error) {
-	var r DNSInventory
+	b, r, err := hostCandidates(src, home, "dns", "GFD1", dnsLiteral)
+	return b, DNSInventory{Active: r.Active, DNS: r.Protocol, Indexed: r.Indexed, Unsupported: r.Unsupported}, err
+}
+
+func TLSCandidates(src io.Reader, home netip.Prefix) ([]byte, TLSInventory, error) {
+	b, r, err := hostCandidates(src, home, "tls", "GFT1", tlsLiteral)
+	return b, TLSInventory{Active: r.Active, TLS: r.Protocol, Indexed: r.Indexed, Unsupported: r.Unsupported}, err
+}
+
+type hostInventory struct{ Active, Protocol, Indexed, Unsupported int }
+
+func hostCandidates(src io.Reader, home netip.Prefix, proto, magic string, parse func(string) (uint32, []byte)) ([]byte, hostInventory, error) {
+	var r hostInventory
 	if src == nil || !home.IsValid() || !home.Addr().Is4() || home != home.Masked() || home.Bits() == 0 {
 		return nil, r, errors.New("explicit IPv4 home network required")
 	}
 	b := make([]byte, 20)
-	copy(b, "GFD1")
+	copy(b, magic)
 	copy(b[12:], home.Addr().AsSlice())
 	b[16] = byte(home.Bits())
 	seen := map[uint32]bool{}
@@ -146,16 +205,16 @@ func DNSCandidates(src io.Reader, home netip.Prefix) ([]byte, DNSInventory, erro
 			continue
 		}
 		r.Active++
-		if f := strings.Fields(line); len(f) > 1 && f[1] == "dns" {
-			r.DNS++
+		if f := strings.Fields(line); len(f) > 1 && f[1] == proto {
+			r.Protocol++
 		}
-		sid, rec := dnsLiteral(line)
+		sid, rec := parse(line)
 		if sid == 0 {
 			r.Unsupported++
 			continue
 		}
 		if seen[sid] || len(seen) >= 65536 || len(b)+len(rec) > 16<<20 {
-			return nil, r, fmt.Errorf("duplicate SID or DNS capacity at active rule %d", r.Active)
+			return nil, r, fmt.Errorf("duplicate SID or %s capacity at active rule %d", proto, r.Active)
 		}
 		seen[sid] = true
 		b = append(b, rec...)
@@ -165,7 +224,7 @@ func DNSCandidates(src io.Reader, home netip.Prefix) ([]byte, DNSInventory, erro
 		return nil, r, err
 	}
 	if r.Indexed == 0 {
-		return nil, r, errors.New("no DNS candidates")
+		return nil, r, fmt.Errorf("no %s candidates", proto)
 	}
 	binary.BigEndian.PutUint32(b[4:], uint32(r.Indexed))
 	binary.BigEndian.PutUint32(b[8:], uint32(r.Unsupported))

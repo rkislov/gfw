@@ -262,6 +262,9 @@ show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
        (unsigned long long)GFW_READ(gw.row_bytes),
        (unsigned long long)(GFW_READ(gw.encode_ns)/1000),
        (unsigned long long)(GFW_READ(gw.sync_ns)/1000));
+    if (gw.grouping)
+      vlib_cli_output(vm,"GFW WAL grouping target=32768 extend_min=8192 extended=%llu wait_us=%llu",
+        (unsigned long long)GFW_READ(gw.extended_groups),(unsigned long long)(GFW_READ(gw.group_wait_ns)/1000));
     vlib_cli_output(vm,"GFW WAL time freeze_us=%llu insert_us=%llu verify_us=%llu",
        (unsigned long long)(GFW_READ(gw.freeze_ns)/1000),
        (unsigned long long)(GFW_READ(gw.insert_ns)/1000),

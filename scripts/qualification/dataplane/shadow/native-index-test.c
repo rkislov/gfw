@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include "gfw_native_file.h"
 #include "gfw_regex.h"
+#include "gfw_native_tls.h"
 
 static size_t read_image(const char *file,uint8_t *p)
 {
@@ -147,8 +148,65 @@ static void large_file(void)
   assert(0);
 }
 
+static void test_client_hello(void)
+{
+  uint8_t b[4097], *p=b+1;
+  size_t n=read_image("tls",p);
+  gfw_dns_index d={0};
+  assert(!gfw_dns_build(&d,p,n));
+  for (size_t j=0;j<n;j++) assert(!gfw_name_build(&d,p,j,1));
+  assert(gfw_name_build(&d,p,n,1));
+  uint8_t home[]={192,0,2,3}, away[]={198,51,100,2};
+  uint8_t host[254], buf[256]={22,3,1,0,67, 1,0,0,63, 3,3,
+     [43]=0,0,2,192,47,1,0,0,20, 0,0,0,16,0,14,0,0,11};
+  unsigned len;
+  memcpy(buf+61,"Bad.example",11);
+  for (unsigned cut=0;cut<72;cut++) {
+    gfw_tls_stream s={0};
+    assert(gfw_tls_feed(&s,buf,cut,host,&len)==GT_MORE && !len);
+    assert(gfw_tls_feed(&s,buf+cut,72-cut,host,&len)==GT_NAME);
+    assert(len==12 && !memcmp(host,".Bad.example",12));
+  }
+  gfw_dns_hits all;
+  assert(gfw_name_match(&d,home,away,host,len,&all)==15 && all.count==2);
+  assert(gfw_name_match(&d,home,home,host,len,&all)==14 && all.count==1);
+  assert(!gfw_name_match(&d,away,home,host,len,&all) && !all.count);
+  host[1]='b';
+  assert(!gfw_name_match(&d,home,home,host,len,&all));
+  assert(gfw_name_match(&d,home,away,host,len,&all)==15 && all.count==1);
+  gfw_dns_index_free(&d);
+  for (unsigned cut=1;cut<67;cut++) {
+    gfw_tls_stream s={0};
+    uint8_t tail[5]={22,3,3,0,67-cut};
+    buf[4]=cut;
+    assert(gfw_tls_feed(&s,buf,cut+5,host,&len)==GT_MORE);
+    assert(gfw_tls_feed(&s,tail,5,host,&len)==GT_MORE);
+    assert(gfw_tls_feed(&s,buf+5+cut,67-cut,host,&len)==GT_NAME);
+  }
+  uint8_t *hello=buf+9;
+  for (unsigned i=0;i<63;i++) assert(gfw_tls_hello(hello,i,host,&len)!=GT_NAME);
+  for (unsigned i=51;i<=60;i++) {
+    buf[i]^=1;
+    assert(gfw_tls_hello(hello,63,host,&len)!=GT_NAME);
+    buf[i]^=1;
+  }
+  buf[61]='-';
+  assert(gfw_tls_hello(hello,63,host,&len)==GT_BAD);
+  buf[61]='B';
+  buf[51]=24; buf[72]=254; buf[73]=13;
+  assert(gfw_tls_hello(hello,67,host,&len)==GT_ECH && !len);
+  buf[72]=buf[73]=0;
+  assert(gfw_tls_hello(hello,67,host,&len)==GT_BAD);
+  buf[51]=0;
+  assert(gfw_tls_hello(hello,43,host,&len)==GT_NO_NAME && !len);
+  gfw_tls_stream s={0};
+  buf[3]=33;
+  assert(gfw_tls_feed(&s,buf,5,host,&len)==GT_LIMIT);
+}
+
 int main(void)
 {
+  test_client_hello();
   uint8_t b[4097], *p=b+1;
   size_t n=read_image("dns",p);
   gfw_dns_index d={0};

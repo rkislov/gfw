@@ -81,6 +81,27 @@ def queue_sample():
     return result
 
 
+def cpu_sample(lines):
+    # Per-vCPU USER_HZ fields through steal. Guest time is already in
+    # user/nice. Never interpret a missing steal counter as a zero sample.
+    stats = {}
+    for line in lines:
+        cols = line.split()
+        if not cols or not re.fullmatch(r"cpu[0-9]+", cols[0]):
+            continue
+        ticks = list(map(int, cols[1:9]))
+        if len(ticks) != 8 or min(ticks) < 0:
+            raise ValueError("incomplete CPU accounting")
+        cpu = int(cols[0][3:])
+        if f"ticks{cpu}" in stats:
+            raise ValueError("duplicate CPU")
+        stats[f"ticks{cpu}"] = sum(ticks)
+        stats[f"steal{cpu}"] = ticks[7]
+    if not stats:
+        raise ValueError("missing CPU statistics")
+    return stats
+
+
 def kernel_sample():
     # Read in the host namespace where the outer UDP socket lives. softnet
     # includes the inner veth queues as well as unrelated host activity.
@@ -102,6 +123,7 @@ def kernel_sample():
         counters["qdisc_"+key] = int(root[key])
     if os.environ.get("GFW_VIRTIO_STATS") == "1":
         counters.update(queue_sample())
+        counters.update(cpu_sample(Path("/proc/stat").read_text().splitlines()))
     return cpus, counters
 
 

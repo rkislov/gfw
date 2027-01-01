@@ -5,6 +5,7 @@ establish a steady rate. No network or database access.
 """
 import argparse
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -67,6 +68,19 @@ def kernel_evidence(block, rate):
         if len(group) != len(pairs) or (groups and group.keys() != groups[0].keys()):
             raise ValueError(f"{rate} изменился набор CPU")
         groups.append(group)
+    if any(re.fullmatch(r"(steal|ticks)\d+", name) for name in data):
+        values = {}
+        for label in ("steal", "ticks"):
+            values[label] = {int(k[len(label):]): int(v) for k,v in data.items()
+                             if re.fullmatch(label+r"\d+", k)}
+            if values[label].keys() != groups[0].keys():
+                raise ValueError(f"{rate} нет статистики времени для всех vCPU")
+        ticks, steal = values["ticks"], values["steal"]
+        if any(not 0 <= steal[i] <= ticks[i] or ticks[i] == 0 for i in ticks):
+            raise ValueError(f"{rate} неверный интервал статистики vCPU")
+        peak = max(ticks, key=lambda i: steal[i]/ticks[i])
+        print(f"Linux {rate} steal по ВМ {100*sum(steal.values())/sum(ticks.values()):.2f}%, "
+              f"максимум на CPU {peak} {100*steal[peak]/ticks[peak]:.2f}%.")
     errors = ("RcvbufErrors", "SndbufErrors", "InErrors", "rx_dropped", "tx_dropped",
               "rx_errors", "tx_errors")
     if sum(groups[1].values()) or any(number(data[name]) for name in errors):
@@ -221,12 +235,16 @@ def telemetry(text, trials, returned, confirmed, native=False, remote=False):
         f = fields(line)
         if (f["rate"] != stage or number(f["measured"]) != count or number(f["missed"]) != 0):
             raise ValueError(f"{stage} неполная выборка RTT")
-        latency = [number(f[k+"_us"])/1000 for k in ("p50", "p95", "p99", "max")]
+        keys = ["p50", "p95", "p99"]
+        if "p999_us" in f:
+            keys.append("p999")
+        keys.append("max")
+        latency = [number(f[k+"_us"])/1000 for k in keys]
         if latency != sorted(latency):
             raise ValueError(f"{stage} нарушен порядок квантилей RTT")
         scope = "от ретранслятора " if remote else ""
         print(f"{stage} RTT {scope}в мс " + " ".join(
-            f"{k}={v:.3f}" for k, v in zip(("p50", "p95", "p99", "max"), latency)))
+            f"{'p99.9' if k=='p999' else k}={v:.3f}" for k, v in zip(keys, latency)))
     state = re.findall(r"^GFW IPS return (wan|lan) seen (\d+) invalid 0$", text, re.M)
     if not native and ([s for s, _ in state] != ["wan", "lan"] or sum(int(n) for _, n in state) != returned):
         raise ValueError("не совпали счётчики возврата из IPS")
@@ -337,12 +355,30 @@ def windows(text, stages, required):
               f"минимум за секунду {min(queries):.3f} Мбит/с запросов и {min(speeds):.3f} Мбит/с ответов")
 
 
+def single(pattern, data):
+    found = re.findall(pattern, data, re.M)
+    if len(found) != 1:
+        raise ValueError("нет единственного подтверждения TCP " + pattern.split("(")[0])
+    return found[0]
+
+
+def tls_evidence(text, catalogs):
+    total, excluded = map(int, single(
+        r"^GFW TLS indexed=(\d+) unsupported=(\d+) names=4 matched=2 alerts=3 multiple=1 "
+        r"omitted=0 tcp_errors=0 incomplete=0 invalid=0 limited=0 ech=1 no_name=1 other=4$", text))
+    inv = catalogs[1]
+    if not (inv["active"] == catalogs[0]["active"] == total+excluded and inv["indexed"] == total
+            and inv["unsupported"] == excluded and 2 < total <= inv["tls"] <= inv["active"]):
+        raise ValueError("расхождение состава индекса TLS")
+    frames = int(single(r"^test=tls status=ok sessions=6 nat=ok frames=(\d+) capture_loss=0$", text))
+    rows = int(single(r"TLS receipts pcap=[0-9a-f]{64} frames=(\d+) flows=6 matches=2 missing=0 unexpected=0$", text))
+    if not 1 <= frames == rows <= 2048:
+        raise ValueError("не совпали захват TLS и строки ClickHouse")
+    print(f"Теневой индекс TLS {total}, вне индекса {excluded}. Проверено 6 соединений и {frames} кадров.")
+    return frames
+
+
 def http_evidence(text, reference, total, queries):
-    def single(pattern, data):
-        found = re.findall(pattern, data, re.M)
-        if len(found) != 1:
-            raise ValueError("нет единственного подтверждения HTTP " + pattern.split("(")[0])
-        return found[0]
 
     frames = int(single(r"^test=web status=ok flows=4 bytes=200704 frames=(\d+) capture_loss=0$", text))
     single(r"^GFW HTTP evidence=http\.[a-zA-Z0-9]{8}\.pcap$", text)
@@ -393,7 +429,67 @@ def failed_delivery(source):
             continue
 
 
-def report(text, hour=False, measurements=False, require_windows=False, source=None, reference=None):
+def runtime_profile(text, queries, replies):
+    """Native AF_PACKET lab. clear runtime runs after controls and before load.
+    VPP clocks for nested output nodes can overlap. Do not sum node costs.
+    """
+    required = {"af-packet-input": queries+replies, "gfw-native-input": queries,
+                "gfw-audit": replies, "host-wanp-tx": queries, "host-lanp-tx": replies,
+                "nat44-ed-in2out": queries, "nat44-ed-out2in": replies}
+    mode = re.findall(r"^GFW TX owner=(\d+) sender=(\d+) ports=(wan|both)$", text, re.M)
+    placement = {}
+    if mode:
+        if len(mode) != 1 or mode[0][0] == mode[0][1]:
+            raise ValueError("неоднозначная конфигурация TX")
+        owner, sender, ports = mode[0]
+        required["gfw-tx-handoff"] = required["gfw-tx-resume"] = queries if ports == "wan" else queries+replies
+        placement = dict.fromkeys(required, owner)
+        placement["gfw-tx-resume"] = placement["host-wanp-tx"] = sender
+        if ports == "both":
+            placement["host-lanp-tx"] = sender
+    samples = {node: {} for node in required}
+    workers = {}
+    core = None
+    header = False
+    for line in text.splitlines():
+        worker = re.fullmatch(r"Thread (\d+) \S+ \(lcore (\d+)\)\s*", line)
+        if worker:
+            core = int(worker[2])
+            if worker[1] in workers or core in workers.values():
+                raise ValueError("повтор потока или ядра VPP")
+            workers[worker[1]] = core
+            header = False
+            continue
+        fields = line.split()
+        if not fields or core is None:
+            continue
+        if fields[:2] == ["Name", "State"]:
+            header = fields[2:] == ["Calls", "Vectors", "Suspends", "Packet-Clocks", "Vectors/Call"]
+            continue
+        name = fields[0]
+        if name not in required:
+            continue
+        if not header or len(fields) != 7 or core in samples[name]:
+            raise ValueError(f"неоднозначные показатели VPP для {name}")
+        calls, count, suspends = map(int, fields[2:5])
+        clocks = float(fields[5])
+        if calls <= 0 or count <= 0 or suspends or clocks <= 0 or not math.isfinite(clocks):
+            raise ValueError(f"неверные показатели VPP для {name}")
+        if placement and core != workers.get(placement[name]):
+            raise ValueError(f"{name} обработан вне назначенного потока")
+        samples[name][core] = (calls, count, clocks)
+    for name, expected in required.items():
+        if not expected or sum(v[1] for v in samples[name].values()) != expected:
+            raise ValueError(f"объём пакетов {name} не совпал с трафиком нагрузки")
+    print("VPP за нагрузку. Packet-Clocks по узлам могут перекрываться.")
+    for name, cores in samples.items():
+        for core, (calls, count, clocks) in sorted(cores.items()):
+            print(f"CPU {core} {name} пакетов={count} вызовов={calls} "
+                  f"пакетов/вызов={count/calls:.2f} Packet-Clocks={clocks:g}")
+
+
+def report(text, hour=False, measurements=False, require_windows=False, source=None, reference=None,
+           profile=False):
     errors = []
 
     def check(ok, detail):
@@ -531,10 +627,30 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
                 if "Linux ClickHouse shares=" in text:
                     weight = int(one(r"^Linux ClickHouse shares=128 weight=([1-9][0-9]?)$"))
                     print(f"Относительный вес группы ClickHouse в Linux {weight}.")
+            if "verifier=" in text:
+                check(re.findall(r"^GFW scheduler (.*)$", text, re.M) ==
+                      ["WAL=4,5 ClickHouse_sender=4,5,7 verifier=1,4,7"] and
+                      "Placement external=1 relay=1 reader=6 responder=7 collector=1,4,7" in text.splitlines()
+                      and "Linux ClickHouse shares=128 " in text,
+                      "не подтверждено разделение WAL и приёма")
+                print("Linux ограничил запись WAL ядрами 4 и 5. Чтение ответов осталось на CPU 6.")
+            extended = 0
+            if "WAL grouping" in text:
+                extended, wait = map(int, single(
+                    r"^GFW WAL grouping target=32768 extend_min=8192 extended=(\d+) wait_us=(\d+)$", text))
+                check("GFW requested WAL grouping" in text.splitlines() and
+                      "GFW WAL backend=VPP encoding=Native upload=sendfile" in text.splitlines()
+                      and (not extended or wait>=extended*160000), "не подтверждено накопление блоков WAL")
+                print(f"Дополнительное ожидание WAL применено для {extended} блоков, "
+                      f"всего на сбор блоков потрачено {wait/1e6:.3f} с.")
             native_tx_counters(text, lan, wan, passed)
             captured = "GFW HTTP evidence=" in text or "HTTP receipts " in text or "capture_loss=" in text
+            tls = any(marker in text for marker in ("GFW TLS ", "test=tls ", "specials=11", "TLS receipts ", '"tls":'))
+            check(not tls or captured, "нет парной проверки TLS и HTTP")
             if captured or re.search(r'^(?:GFW (?:MPM|IOC|regex|HTTP) |\{"active":)', text, re.M):
-                counts = json.loads(one(r'^\{"active":.*\}$'))
+                catalogs = [json.loads(row) for row in re.findall(r'^\{"active":.*\}$',text,re.M)]
+                check(len(catalogs) == 1+tls and "dns" in catalogs[0], "нет однозначного состава индекса")
+                counts = catalogs[0]
                 inventory = re.findall(r"^GFW MPM .*", text, re.M)
                 indexed, skipped, states, entries = map(int, one(
                     r"^GFW MPM literals=2 dns_shadow=(\d+) unsupported=(\d+) states=(\d+) ioc=(\d+) fallbacks=0$"))
@@ -555,7 +671,8 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
                     check(summary == ([("4","2","200704")] if captured else [("1","0","4096")]),
                           "не совпали счётчики сборки файлов")
                 if captured:
-                    http_evidence(text, reference, n, queries)
+                    frames_tls = tls_evidence(text, catalogs) if tls else 0
+                    http_evidence(text, reference, n-frames_tls, queries)
                 expr = re.findall(r"^GFW regex sid=(\d+) hits=(\d+) states=(\d+) classes=(\d+)$", text, re.M)
                 check(len(expr) == 3 and len({(s, a) for _, _, s, a in expr}) == 1 and
                       [(int(sid), int(hits)) for sid, hits, _, _ in expr] ==
@@ -571,7 +688,7 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
             check(deny == 9693 and tags and "congestion drop" not in text and
                   f"native checked input={n} deny={deny} egress={passed} ips_drop=2" in text.splitlines(),
                   "нет финальной проверки GFW или потеря при передаче NAT")
-            check("tests=8 failures=0" in text.splitlines() and "ACL=10000 specials=10" in text,
+            check(f"tests={8+tls} failures=0" in text.splitlines() and f"ACL=10000 specials={10+tls}" in text,
                   "нет результатов проверки правил")
             for i, side in enumerate(("wan", "lan")):
                 for j, sid in enumerate((1002001, 1002002)):
@@ -590,7 +707,7 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
                 check(all(type(v) is int for v in z.values())
                       and all(z[k] == n for k in ("rows", "durable", "confirmed", "inserted"))
                       and z["lan"] == lan and z["denied"] == deny and z["send_bytes"] > 0
-                      and z["calls"] >= z["blocks"] > 0
+                      and z["calls"] >= z["blocks"] > 0 and extended <= z["blocks"]
                       and not any(z[k] for k in ("flight", "retries", "recovered", "disk_errors", "lost")),
                       "расхождение прямой записи VPP")
                 print(f"VPP записал {z['durable']} строк в WAL, подтвердил {z['confirmed']} в ClickHouse. "
@@ -632,6 +749,9 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
             print(f"Нагрузка и проверка ClickHouse заняли {t} с")
         wal = re.findall(r"^GFW WAL .*acked (\d+) pending 0 lost 0 uncertain 0 errors 0 ", text, re.M)
         check(wal and int(wal[-1]) == n, "нет чистого завершения WAL")
+        if profile:
+            check(native, "для профиля требуется собственный движок")
+            runtime_profile(text, totals["q"][0], totals["r"][0])
         if measurements:
             telemetry(text, trials, passed-2, n, native, remote)
     except (KeyError, TypeError, ValueError, OverflowError) as e:
@@ -661,6 +781,7 @@ if __name__ == "__main__":
     parser.add_argument("log", type=Path)
     parser.add_argument("--hour", action="store_true", help="проверить минимум для часового теста")
     parser.add_argument("--telemetry", action="store_true", help="проверить возврат IPS, RTT и секундные замеры")
+    parser.add_argument("--profile", action="store_true", help="сверить show runtime с нагрузкой AF_PACKET")
     parser.add_argument("--windows", action="store_true", help="требовать секундные счётчики генератора")
     parser.add_argument("--source", type=Path, help="протокол внешней ВМ с метками тех же прогонов")
     parser.add_argument("--reference", type=Path, help="протокол http-reference.py для того же захвата")
@@ -668,6 +789,6 @@ if __name__ == "__main__":
     try:
         sys.exit(report(args.log.read_text(), args.hour, args.telemetry, args.windows,
                         args.source.read_text() if args.source else None,
-                        args.reference.read_text() if args.reference else None))
+                        args.reference.read_text() if args.reference else None, args.profile))
     except (OSError, UnicodeError) as exc:
         sys.exit(str(exc))
