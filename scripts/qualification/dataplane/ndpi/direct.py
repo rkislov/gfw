@@ -220,7 +220,14 @@ def rotate_profiles():
     finally:
         target.write_bytes(image)
     digest = hashlib.sha256(image).hexdigest()
-    check(command() == f"GFW L7 rotated from=217 to=218 sha256={digest}", "policy_rotation")
+    prefix = f"GFW L7 rotated from=217 to=218 sha256={digest} boundary="
+    result = command()
+    serial = result[len(prefix):]
+    check(result.startswith(prefix) and serial.isascii() and serial.isdigit()
+          and 5 <= int(serial) < 2**64, "policy_rotation")
+    with (root / "decision-switch").open("x") as marker:
+        marker.write(serial)
+    print(f"GFW L7 switch boundary={serial}", flush=True)
     print(f"GFW L7 cache old=217 rejected=1 new=218 sha256={digest}", flush=True)
 
 

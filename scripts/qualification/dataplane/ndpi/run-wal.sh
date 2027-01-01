@@ -34,4 +34,10 @@ held=$(sql "SELECT count(),uniqExact(event_id),min(seq),max(seq),
  FROM (SELECT event_id,direction,action,toUInt64(substring(event_id,36)) AS seq
  FROM gfw_traffic_v1 WHERE $slow)")
 printf 'WAL slow rows, unique, first, last, odd WAN egress, even LAN drop\t%s\n' "$held"
+proof=$(sql "SELECT countIf(revision=if(seq%2=1,217,218)
+ AND f[14]=if(seq%2=1,'010100000100','010200000002') AND length(f)=14)
+ FROM (SELECT toUInt64(substring(event_id,36)) AS seq,revision,splitByChar('|',flow_id) AS f
+ FROM gfw_traffic_v1 WHERE $slow)")
+printf 'WAL slow decision receipts verified=%s\n' "$proof"
+[[ $proof == 131072 ]]
 [[ $held == $'131072\t131072\t1\t131072\t65536\t65536' ]]

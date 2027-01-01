@@ -96,13 +96,17 @@ func (t *directTrial) readSent(src io.Reader, side int, sent uint64) (io.Reader,
 // unrelated traffic carrying an identity so a misplaced tag cannot pass.
 // The two lengths are checked before padding, and the original lower-case
 // octets reach Go unparsed (unhex on invalid input would be ambiguous).
-func directIdentityQuery(run string) string {
+func directIdentityQuery(run string, stages bool) string {
+	badWidth := "length(f)>13"
+	if stages {
+		badWidth = "length(f)!=14"
+	}
 	return fmt.Sprintf(`WITH splitByChar('|', flow_id) AS f,
  f[13] AS token, direction='lan' AS reply,
  proto=17 AND (sport=53 OR dport=53) AS dns,
  (direction='wan' AND dport=53) OR (reply AND sport=53) AS right_side
  SELECT toUInt8(multiIf(
-    NOT dns OR NOT right_side OR length(f)>13 OR length(f[7])!=32, 255,
+    NOT dns OR NOT right_side OR %[2]s OR length(f[7])!=32, 255,
     ifNull(bytes,0)=1428 AND length(token)=16 AND action='egress'
       AND rule=if(reply,'dns-lan','dns-wan'), toUInt8(reply),
     ifNull(bytes,0)=if(reply,75,59) AND empty(token), 2+toUInt8(reply),
@@ -110,9 +114,9 @@ func directIdentityQuery(run string) string {
   if(reply,dport,sport),
   toFixedString(substring(token,1,16),16),
   toFixedString(substring(f[7],1,32),32)
- FROM gfw_traffic_v1 WHERE kind='vpp' AND startsWith(event_id,'%s-v-')
- AND (dns OR notEmpty(token) OR length(f)>13)
- FORMAT RowBinary`, run)
+ FROM gfw_traffic_v1 WHERE kind='vpp' AND startsWith(event_id,'%[1]s-v-')
+ AND (dns OR notEmpty(token) OR %[2]s)
+ FORMAT RowBinary`, run, badWidth)
 }
 
 const directIdentityWidth = 1 + 2 + 16 + 32

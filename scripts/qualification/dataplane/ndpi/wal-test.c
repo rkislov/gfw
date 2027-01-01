@@ -188,6 +188,8 @@ static void native_equivalence(void) {
     memset(r+48,'a'+i%26,i%65);
     r[112]=i%4;r[128]=i%6;r[129]=i%33;
     memset(r+132,'p',i%64);memset(r+196,'g',i%60);
+    if (r[2]==4 && i%4<2)
+      gw_stamp_stages(r,i%2 ? 217:INT64_MAX,0,0,r[6]==1 && r[3]==17,r[6]==2 ? 2:0);
     at[i]=1700000000000ull+i/16;
   }
   for (unsigned n=1;n<=N;n=n==1?3:(n-1)*2+1) {
@@ -226,12 +228,16 @@ static void native_equivalence(void) {
   puts("WAL Native cross-check columns=28 ipv4=ok ipv6=ok uneven_batches=ok");
 }
 
-static void mixed(u8 *rows,u64 *times) {
+static void mixed(const u8 *input,u64 *times) {
+  u8 rows[512];
+  memcpy(rows,input,sizeof rows);
   char name[64];
   strcpy(gw.run,"abcdef0123456789abcdef0123456789");
   u64 sent=gw.inserted,recovered=gw.recovered;
   u64 reverse[2]={times[1],times[0]};
   rows[256+2]=6;
+  rows[256+130]=0; // IPv6 destination occupies the full 16 bytes.
+  memset(rows+256+28,0,12);
   rows[256+42]=1; rows[256+46]=4;
   rows[256+128]=3; rows[256+129]=10;
   fragmented(rows,reverse);
@@ -379,6 +385,25 @@ static void slow_sync(const u8 *rows,u64 at) {
   assert(!close(gw.dir));
 }
 
+static void stage_receipts(void) {
+  u8 r[256]={7,0,4,17,0,60,1,2}, wire[GW_ROW_LIMIT];
+  assert(gw_flow_id(wire,r)==wire+1 && !wire[0] && !gw_revision(r));
+  r[128]=2; r[129]=1;
+  memcpy(r+132,"GFW-IOC",7);
+  memcpy(r+196,"hit",3);
+  gw_stamp_stages(r,217,1,1,1,0);
+  const char *proof="||GFW-IOC||hit|||0|||log|1||010101010100";
+  assert(gw_valid_row(r) && gw_revision(r)==217);
+  assert(gw_flow_id(wire,r)==wire+1+strlen(proof) && wire[0]==strlen(proof));
+  assert(!memcmp(wire+1,proof,strlen(proof)));
+  r[37]=33; assert(!gw_valid_row(r));
+  gw_stamp_stages(r,0,1,1,1,0); assert(!gw_valid_row(r));
+  gw_stamp_stages(r,UINT64_MAX,1,1,1,0); assert(!gw_valid_row(r));
+  r[2]=6; assert(!gw_valid_row(r));
+  r[130]=0; assert(gw_valid_row(r) && !gw_revision(r));
+  puts("WAL stage proof IOC over L7=ok legacy=ok invalid=held");
+}
+
 int main(void) {
   assert(getenv("GFW_AUDIT_LAB") && !strcmp(getenv("GFW_AUDIT_LAB"),"isolated"));
   assert(!mkdir(GW_DIR,0700));
@@ -387,6 +412,9 @@ int main(void) {
   rows[8]=192; rows[11]=2; rows[24]=198; rows[27]=1;
   memcpy(rows+48,"test",4);
   memcpy(rows+256,rows,256); rows[257]=1; rows[262]=2;
+  stage_receipts();
+  gw_stamp_stages(rows,217,0,0,1,0);
+  gw_stamp_stages(rows+256,218,0,0,0,2);
   u64 times[2]={(u64)time(NULL)*1000,0};
   times[1]=times[0]+1;
   char name[64];
@@ -422,6 +450,7 @@ int main(void) {
   for (unsigned i=0;i<BULK;i++) {
     u8 *r=bulk+256*i;
     memcpy(r,rows,256);
+    r[130]=0; // exercise the legacy long-flow encoding
     memset(r+48,'r',63);
     r[112]=4;r[128]=2;r[129]=32;
     memset(r+132,'a',63);memset(r+196,'b',59);

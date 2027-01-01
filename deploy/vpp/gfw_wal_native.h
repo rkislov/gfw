@@ -189,9 +189,32 @@ gw_ip (u8 *p, const u8 *address, int v4)
   return gw_str(p,s,strlen(s));
 }
 
+// Isolated IPv4 comparison only. Bytes 28..39 are outside the IPv4
+// destination. Copy after state lookup, never interpret IPv6 bytes as proof.
+// The revision is the active shadow profile generation at observation time.
+#define GW_STAGES_V1 0xa1
+static inline void
+gw_stamp_stages(u8 *r,u64 revision,u8 l7,u8 ordinal,u8 udp_ips,u8 reason)
+{
+  if (r[2]!=4) return;
+  clib_memcpy(r+28,&revision,8);
+  r[36]=l7; r[37]=ordinal; r[38]=udp_ips; r[39]=reason;
+  r[130]=GW_STAGES_V1;
+}
+
+static inline u64
+gw_revision(const u8 *r)
+{
+  u64 revision=0;
+  if (r[130]==GW_STAGES_V1 && r[2]==4) clib_memcpy(&revision,r+28,8);
+  return revision;
+}
+
 static inline int
 gw_valid_row(const u8 *r)
 {
+  if (r[130] && (!gw_revision(r) || gw_revision(r)>INT64_MAX || !r[6] ||
+                 r[36]>5 || r[37]>32 || r[38]>5 || r[38]==4 || r[39]>6)) return 0;
   return r[0]==7 && r[1]<=1 && (r[2]==4 || r[2]==6) && r[6]<=2 && r[128]<=5 && r[129]<=32;
 }
 
@@ -215,16 +238,17 @@ gw_flow_id(u8 *p,const u8 *r)
   static const char *actions[]={"","allow","log","drop","except","error"};
   u8 digest[32];
   unsigned action=r[128], ordinal=r[129];
+  int stages=r[130]==GW_STAGES_V1;
   int identity=r[2]==4 && !memcmp(r+20,"GID1",4);
   // Compute the varint length before touching the destination. Even a
   // long IOC label can be written straight into the mapped segment.
-  if (action || identity || r[112]) {
+  if (action || stages || identity || r[112]) {
     size_t app=strnlen((const char *)r+132,64), group=strnlen((const char *)r+196,60);
     if (app==64 || group==60) return NULL;
     size_t action_len=strlen(actions[action]);
     size_t len=6+app+group+(r[112]?32:0);
-    if (action || identity)
-      len+=6+action_len+(action ? 1+(ordinal>=10):0)+(identity?17:0);
+    if (action || stages || identity)
+      len+=6+action_len+(action ? 1+(ordinal>=10):0)+(identity?17:stages)+(stages?13:0);
     if (len>=128) { *p++=128|(len&127); *p++=len>>7; }
     else *p++=(u8)len;
     u8 *f=p;
@@ -237,7 +261,7 @@ gw_flow_id(u8 *p,const u8 *r)
       clib_sha256((u8 *)r+112,16,digest);
       f=gw_hex(f,digest,16);
     }
-    if (action || identity) {
+    if (action || stages || identity) {
       clib_memcpy(f,"|0|||",5); f+=5;
       clib_memcpy(f,actions[action],action_len); f+=action_len;
       *f++='|';
@@ -245,7 +269,14 @@ gw_flow_id(u8 *p,const u8 *r)
         if (ordinal>=10) *f++='0'+ordinal/10;
         *f++='0'+ordinal%10;
       }
-      if (identity) { *f++='|'; f=gw_hex(f,r+12,8); }
+      if (identity || stages) *f++='|';
+      if (identity) f=gw_hex(f,r+12,8);
+      // f[13] stays reserved for the packet identity, even when empty.
+      if (stages) {
+        const u8 steps[]={1,r[6],r[36],r[37],r[38],r[39]};
+        *f++='|';
+        f=gw_hex(f,steps,sizeof steps);
+      }
     }
     if (f!=p+len) return NULL;
     p=f;
@@ -288,7 +319,7 @@ gw_encode (u8 *p, const u8 *r, u64 seq, u64 at, const char *run)
   *p++=0; p=gw_le(p,1,8);
   *p++=1; *p++=1;
   p=gw_str(p,r+48,strnlen((const char *)r+48,64));
-  p=gw_le(p,0,8);
+  p=gw_le(p,gw_revision(r),8);
   p=gw_drop(r) ? gw_str(p,"drop",4) : gw_str(p,"egress",6);
   p=gw_str(p,r[1]?"lan":"wan",3);
   p=gw_le(p,0,4);

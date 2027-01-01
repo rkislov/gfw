@@ -236,10 +236,13 @@ native_host_rotate(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *c
   clib_sha256(image,size,digest);
   free(image);
   for (unsigned j=0;j<32;j++) snprintf(hex+2*j,3,"%02x",digest[j]);
+  // The pair is joined before publishing on the single producer lane.
+  // Read its last serial inside the barrier, independently of WAL flushes.
+  u64 boundary=GFW_READ(gw.lane->head);
   native_l7h_previous=native_l7h;
   native_l7h=next;
-  vlib_cli_output(vm,"GFW L7 rotated from=%llu to=%llu sha256=%s",
-    (unsigned long long)native_l7h_previous->revision,(unsigned long long)next->revision,hex);
+  vlib_cli_output(vm,"GFW L7 rotated from=%llu to=%llu sha256=%s boundary=%llu",
+    (unsigned long long)native_l7h_previous->revision,(unsigned long long)next->revision,hex,(unsigned long long)boundary);
   return 0;
 }
 VLIB_CLI_COMMAND(native_l7_rotate,static)={

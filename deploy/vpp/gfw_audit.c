@@ -1012,6 +1012,8 @@ gfw_native_decide(u8 *r,const u8 *ip,unsigned avail,u64 now_ms,int timed,unsigne
 {
   unsigned error=gfw_decide_l7(r,ip,avail,now_ms,timed);
 #ifdef GFW_L7_COMPARE
+  // IOC and signature hits may replace the final application fields.
+  u8 l7=r[128], ordinal=r[129], udp_ips=0;
   l7_sample_save(r,ip,avail,now_ms,seq);
 #endif
   if (forward && !error && r[3]==17) {
@@ -1019,6 +1021,9 @@ gfw_native_decide(u8 *r,const u8 *ip,unsigned avail,u64 now_ms,int timed,unsigne
     u64 skipped=st->skipped;
     u64 hits=gfw_shadow_scan(&shadow_policy,st,ip,avail,worker,r[1],
                              native_candidates,&native_literals,NULL);
+#ifdef GFW_L7_COMPARE
+    udp_ips=st->skipped!=skipped ? 5 : !hits ? 1 : (hits & shadow_policy.drops) ? 3 : 2;
+#endif
     if (st->skipped!=skipped) {
       clib_memset(r+128,0,128);
       r[128]=5;
@@ -1038,6 +1043,10 @@ gfw_native_decide(u8 *r,const u8 *ip,unsigned avail,u64 now_ms,int timed,unsigne
   if (forward && !error && native_check(ip,avail,now_ms,r,shard,seq)) error=6;
   if (forward && !error && r[112] && (r[3]==6 || r[3]==17)) state_match(r,1);
   trial_stamp(r,ip,avail);
+#ifdef GFW_L7_COMPARE
+  if (native_cache_enabled)
+    gw_stamp_stages(r,native_l7h->revision,l7,ordinal,udp_ips,error ? error : !forward);
+#endif
   return error;
 }
 #endif

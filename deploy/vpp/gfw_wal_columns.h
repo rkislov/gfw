@@ -56,7 +56,7 @@ gw_native_write(u8 *p,const u8 *rows,const u64 *at,unsigned n,u64 first,const ch
     p=gw_column_header(p,c);
     // Write directly to the WAL mapping. No intermediate row or transpose.
     if (c==4) { clib_memcpy(p,at,n*8); p+=n*8; continue; }
-    if (c==7 || (c>=12 && c<=15) || c==17 || c==23 || c==26) {
+    if (c==7 || (c>=12 && c<=15) || c==17 || c==26) {
       size_t len=n*(gw_fields[c].width ? gw_fields[c].width : 1);
       clib_memset(p,0,len); p+=len; continue;
     }
@@ -109,6 +109,9 @@ gw_native_write(u8 *p,const u8 *rows,const u64 *at,unsigned n,u64 first,const ch
         const u8 *id=rows+256*i+48;
         p=gw_str(p,id,strnlen((const char *)id,64));
       }
+      break;
+    case 23:
+      for (unsigned i=0;i<n;i++) p=gw_le(p,gw_revision(rows+256*i),8);
       break;
     case 24:
       for (unsigned i=0;i<n;i++)

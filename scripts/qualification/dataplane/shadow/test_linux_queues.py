@@ -54,8 +54,9 @@ class LinuxQueues(unittest.TestCase):
     def test_credit(self):
         cost = source["BITS"]*1000
         credit = source["pacing_credit"]
-        # A long stall can't result in more than 32 immediately due packets.
-        self.assertEqual(credit(0, 1000000000, 1000), 32*cost)
+        # A long stall can't result in more than two immediately due batches.
+        self.assertEqual(credit(0, 1000000000, 1000), 16*cost)
+        self.assertEqual(credit(16*cost, 1000000000, 1000), 16*cost)
         self.assertEqual(credit(cost, 0, 250), cost)
         self.assertLess(credit(0, 10000, 1000), cost)
         self.assertGreaterEqual(credit(0, 11424, 1000), cost)

@@ -453,6 +453,18 @@ def single(pattern, data):
     return found[0]
 
 
+def decision_evidence(text, total):
+    for marker in ("GFW L7 switch ", "direct decisions "):
+        if text.count(marker) != 1:
+            raise ValueError("нет единственного подтверждения смены ревизии и решений VPP")
+    boundary = int(single(r"^GFW L7 switch boundary=(\d+)$", text))
+    rows, old, new = map(int, single(
+        r"\bdirect decisions v1 rows=(\d+) rev217=(\d+) rev218=(\d+) mismatches=0$", text))
+    if not (5 <= boundary == old < rows == total and old + new == rows):
+        raise ValueError("не совпали ревизии L7 в VPP и ClickHouse")
+    return old, new
+
+
 def l7_evidence(text):
     rows = re.findall(r"^L7 serial=.*$", text, re.M)
     expected = []
@@ -864,7 +876,7 @@ def acl_evidence(text, extra, native, tls, profiles):
 
 def report(text, hour=False, measurements=False, require_windows=False, source=None, reference=None,
            profile=False, l7_compare=False, l7_hosts=False, l7_apps=None, l7_cache=False, l7_defaults=False, uri=False,
-           feed_local=None, feed_sha=None, acl_extra=0, wal_allocation=False):
+           feed_local=None, feed_sha=None, acl_extra=0, wal_allocation=False, decisions=False):
     errors = []
 
     def check(ok, detail):
@@ -983,6 +995,11 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
         paired_relay = remote and "GFW pair owner=2 helper=1 shards=2" in text.splitlines()
         if paired_relay and ("GFW TX owner=" in text or "paired inspection verified " not in text):
             raise ValueError("не подтверждена совместная обработка VPP с внешним источником")
+        if decisions or "GFW L7 switch " in text or "direct decisions " in text:
+            old, new = decision_evidence(text, n)
+            check(native, "для проверки решений требуется GFW в VPP")
+            l7_cache = True
+            print(f"Решения ACL, L7 и UDP IPS сверены для {n} пакетов. Ревизия 217 — {old}, 218 — {new}.")
         l7_defaults = l7_defaults or default_profiles(text)
         profiles = l7_defaults or l7_cache or cached_profiles(text) or bool(l7_apps) or mixed_profiles(text) or l7_hosts or any(marker in text for marker in (
             "GFW L7 host shadow", "test=profiles ", "Linux nDPI host reference", "host shadow receipts"))
@@ -1216,6 +1233,7 @@ if __name__ == "__main__":
     parser.add_argument("--l7-apps", choices=["services", "categories"], help="проверить смешанные группы L7 и их порядок")
     parser.add_argument("--l7-cache", action="store_true", help="проверить кэш L7 в обе стороны и смену политики")
     parser.add_argument("--l7-defaults", action="store_true", help="требовать сверку действий без группы, ECH и лимита пакетов")
+    parser.add_argument("--decisions", action="store_true", help="требовать сверку решений каждого пакета с ревизией профилей L7")
     parser.add_argument("--uri", action="store_true", help="требовать сверку решений HTTP URI вместе с Host и журналом")
     parser.add_argument("--l7-hosts", action="store_true", help="требовать сверку групп HTTP Host и TLS SNI с Linux и ClickHouse")
     parser.add_argument("--wal-allocation", action="store_true", help="требовать подтверждения резерва WAL и fsync каталога")
@@ -1236,6 +1254,6 @@ if __name__ == "__main__":
                         args.reference.read_text() if args.reference else None, args.profile, args.l7_compare,
                         args.l7_hosts, args.l7_apps, args.l7_cache, args.l7_defaults, args.uri,
                         args.feed_local.read_text() if args.feed_local else None,
-                        hashlib.sha256(args.feed_zip.read_bytes()).hexdigest() if args.feed_zip else None, args.acl_extra, args.wal_allocation))
+                        hashlib.sha256(args.feed_zip.read_bytes()).hexdigest() if args.feed_zip else None, args.acl_extra, args.wal_allocation, args.decisions))
     except (OSError, ValueError, KeyError) as exc:
         sys.exit(str(exc))

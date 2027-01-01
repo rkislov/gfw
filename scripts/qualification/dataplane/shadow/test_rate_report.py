@@ -41,6 +41,23 @@ checked input={n} deny=9691 ips={n-9691} blocked=2 returned={n-9693}
 """ + identity
 
 
+class DecisionTests(unittest.TestCase):
+    def test_exact_barrier(self):
+        verify = module["decision_evidence"]
+        boundary = "GFW L7 switch boundary=37\n"
+        rows = "    audit.go:90: direct decisions v1 rows=100 rev217=37 rev218=63 mismatches=0\n"
+        good = boundary + rows
+        self.assertEqual(verify(good, 100), (37, 63))
+        for bad in ("", rows, boundary, good + rows, good + boundary, good.replace("=0", "=1"),
+                    good.replace("boundary=37", "boundary=36"), good.replace("=63", "=64"),
+                    good.replace("=100", "=99"), good.replace("=37", "=0").replace("=63", "=100"),
+                    good.replace("=37", "=100").replace("=63", "=0")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                verify(bad, 100)
+        with self.assertRaises(ValueError):
+            verify(good, 101)
+
+
 class AllocationTests(unittest.TestCase):
     def test_wal_directory_and_size(self):
         verify = module["wal_allocation_evidence"]

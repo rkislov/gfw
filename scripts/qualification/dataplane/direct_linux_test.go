@@ -22,6 +22,30 @@ import (
 	"github.com/rkislov/gfw/internal/traffic"
 )
 
+// Version, ACL, original L7 verdict, group ordinal, UDP IPS, final reason.
+// These literals are independent of VPP and the WAL encoder. TLS, URI,
+// HTTP and file controls do not have a bound DNS L7 policy.
+func directStageProof(rule string, proto int, action, l7 string) string {
+	if action == "drop" && l7 == "" {
+		return "010200000002"
+	}
+	if proto == 6 {
+		return "010100000000"
+	}
+	switch l7 {
+	case "drop":
+		return "010103010003"
+	case "allow":
+		return "010101010100"
+	case "log":
+		return "010102010100"
+	}
+	if rule == "ips-request" || rule == "ips-return" {
+		return "010100000305"
+	}
+	return "010100000100"
+}
+
 // TestDirectAudit is a collector for a dedicated VPP -> memif -> IPS lab.
 // VPP and Suricata are controlled externally. No Linux firewall or NFQUEUE
 // rule is installed; the reference here is every received VPP observation.
@@ -275,8 +299,30 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 	routed := os.Getenv("GFW_LAB_LCP") == "1"
 	native := os.Getenv("GFW_LAB_NATIVE") == "1"
 	index := native && os.Getenv("GFW_LAB_INDEX") == "1"
+	stages := os.Getenv("GFW_LAB_L7_CACHE") == "1"
+	var boundary uint64
+	var stageSelect, stageGroup string
+	if stages {
+		raw, err := os.ReadFile("/run/gfw-fast/decision-switch")
+		if err != nil {
+			t.Fatal(err)
+		}
+		boundary, err = strconv.ParseUint(string(raw), 10, 64)
+		if err != nil || boundary < 5 || boundary >= st.Audit.RingRows {
+			t.Fatalf("invalid L7 switch boundary %q for %d rows", raw, st.Audit.RingRows)
+		}
+		// This is the serial at the VPP barrier, not a threshold inferred
+		// from the rows in ClickHouse. Even one stale row invalidates its group.
+		stageSelect = fmt.Sprintf(`, if(countIf(length(f)!=14 OR revision!=if(toUInt64OrZero(substring(event_id,36))<=%d,217,218))>0, 'bad revision or width', f[14])`, boundary)
+		stageGroup = ", f[14]"
+	}
 	expected := make(map[string]bool, aclCount+11)
 	add := func(rule, side string, proto, sport, dport int, action, l7 string, once bool) {
+		// Derive expectations from the fixture before applying IOC/IPS overrides.
+		proof := ""
+		if stages {
+			proof = "\t" + directStageProof(rule, proto, action, l7)
+		}
 		fields := "\t\t\t"
 		if l7 != "" {
 			fields = "DNS\tDNS " + side + "\t" + l7 + "\t1"
@@ -337,7 +383,7 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 			dst = blocked
 		}
 		key := fmt.Sprintf("%s\t%s\t%s\t%s\t%d\t%d\t%d\t%s\t%s", rule, side, src, dst, proto, sport, dport, action, fields)
-		expected[key] = once
+		expected[key+proof] = once
 	}
 	for i := 0; i < aclCount; i++ {
 		action := "drop"
@@ -439,10 +485,10 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 	}
 
 	query := fmt.Sprintf(`WITH splitByChar('|', flow_id) AS f
- SELECT rule, direction, src, dst, proto, sport, dport, action, f[3], f[5], f[11], f[12], count()
+ SELECT rule, direction, src, dst, proto, sport, dport, action, f[3], f[5], f[11], f[12]%s, count()
  FROM gfw_traffic_v1 WHERE kind='vpp' AND startsWith(event_id,'%s-v-')
- GROUP BY rule, direction, src, dst, proto, sport, dport, action, f[3], f[5], f[11], f[12]
- FORMAT TabSeparated`, st.Run)
+ GROUP BY rule, direction, src, dst, proto, sport, dport, action, f[3], f[5], f[11], f[12]%s
+ FORMAT TabSeparated`, stageSelect, st.Run, stageGroup)
 	body := directQuery(t, ctx, d, query)
 	defer body.Close()
 	rows := bufio.NewScanner(body)
@@ -507,6 +553,9 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 	}
 	if total != st.Audit.RingRows {
 		t.Fatalf("direct grouped rows=%d want=%d", total, st.Audit.RingRows)
+	}
+	if stages {
+		t.Logf("direct decisions v1 rows=%d rev217=%d rev218=%d mismatches=0", total, boundary, total-boundary)
 	}
 	if paired {
 		verifyShards(t, shards)
@@ -841,7 +890,7 @@ func verifyDirectDNS(t *testing.T, ctx context.Context, d traffic.Destination, r
 		t.Fatalf("direct rate: %v", err)
 	}
 	if p.identity != nil {
-		body := directQuery(t, ctx, d, directIdentityQuery(run))
+		body := directQuery(t, ctx, d, directIdentityQuery(run, os.Getenv("GFW_LAB_L7_CACHE") == "1"))
 		defer body.Close()
 		detail, identity, err := p.checkIdentities(body)
 		t.Logf("direct DNS %s", detail)

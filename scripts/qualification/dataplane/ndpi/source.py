@@ -257,11 +257,17 @@ def receive(state, sockets, tag, count, parent):
     state.done = clock()
 
 
+# Cap catch-up at two batches (about 183 us at 1 Gbit/s). A single
+# batch leaves too little credit to recover from ordinary scheduling jitter.
+BURST_PACKETS = 8
+MAX_CREDIT = 2 * BURST_PACKETS * BITS * 1000
+
+
 def pacing_credit(credit, elapsed, rate):
     # Units of 1/1000 bit. Bound the catch-up after a descheduled vCPU
     # without changing the offered packet count or the absolute deadline.
     # The extra 10% is only available to repay accumulated lag.
-    return min(32 * BITS * 1000, credit + elapsed * rate * 11 // 10)
+    return min(MAX_CREDIT, credit + elapsed * rate * 11 // 10)
 
 
 def transmit(state, sockets, tag, rate, seconds, count):
@@ -283,14 +289,14 @@ def transmit(state, sockets, tag, rate, seconds, count):
     # fixed and include the actual overrun in the reported sending rate.
     deadline = start + seconds * NS + NS // 100
     sent = waits = 0
-    last, credit, limited, max_gap = start, 32 * BITS * 1000, 0, 0
+    last, credit, limited, max_gap = start, MAX_CREDIT, 0, 0
     try:
         while sent < count and not state.stop:
             now = clock()
             if now >= deadline or now - state.checked > NS // 2 or now - (state.last or start) > NS:
                 state.stop = 1
                 break
-            due = min(count, sent + 8, 1 + (now - start) * rate // (BITS * 1000))
+            due = min(count, sent + BURST_PACKETS, 1 + (now - start) * rate // (BITS * 1000))
             if paced:
                 max_gap = max(max_gap, now-last)
                 credit = pacing_credit(credit, now-last, rate)

@@ -569,7 +569,9 @@ du -h /tmp/ips/*|head -10
 fi
 ctl show gfw audit contention
 ctl show gfw l7 waits
-if [[ ${GFW_LAB_L7_COMPARE:-0} == 1 && $lcp == 0 && $result == 0 ]];then
+# Preserve the original failure, but still audit the samples that reached
+# VPP when the external generator missed a packet before the relay.
+if [[ ${GFW_LAB_L7_COMPARE:-0} == 1 && $lcp == 0 && ( $result == 0 || ${GFW_LAB_REMOTE:-0} == 1 ) ]];then
  ctl show gfw l7-controls | LC_ALL=C sort -n | /tmp/l7-replay policy-l7 rate >l7-rate.tsv || result=1
 fi
 if [[ $tx_worker != off ]];then
@@ -658,10 +660,11 @@ fi
 awk '/direct rows=/ {for (i=1;i<=NF;i++) if ($i ~ /^wal=/) {
     split($i,f,"="); if(f[2]+0>peak) peak=f[2]+0
 }} END{printf "Collector sampled_peak_wal_rows=%d\n",peak}' /tmp/audit
-grep -E 'TLS receipts|HTTP receipts|GFW direct rows=|direct committed|direct reconciled|direct identity|direct DNS|direct rate|direct shadow|direct unexpected|direct missing|paired inspection|mismatch' /tmp/audit | cut -c1-720 || result=1
+grep -E 'TLS receipts|HTTP receipts|GFW direct rows=|direct committed|direct reconciled|direct identity|direct DNS|direct rate|direct shadow|direct unexpected|direct missing|paired inspection|direct decisions|mismatch' /tmp/audit | cut -c1-720 || result=1
 if [[ ${GFW_LAB_L7_COMPARE:-0} == 1 ]];then
  grep 'direct L7 receipts serials=1..5' /tmp/audit || result=1
  if [[ $cache == 1 ]];then
+   grep -q 'direct decisions v1 rows=' /tmp/audit || result=1
    grep -E 'cache receipts frames=|Linux nDPI host reference|Linux replay order=' /tmp/audit || result=1
    if [[ $defaults == 1 ]];then grep 'default receipts frames=' /tmp/audit || result=1;fi
  fi

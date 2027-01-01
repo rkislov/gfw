@@ -58,7 +58,7 @@ gfw_l7h_build(gfw_l7h_index *db,const uint8_t *p,size_t n)
   p+=8;
   for (unsigned j=0;j<8;j++) db->revision=(db->revision<<8)|*p++;
   int len=gfw_l7_read_string(&p,end,db->rule,63);
-  if (!db->revision || !len || end-p<2) return 0;
+  if (!db->revision || db->revision>INT64_MAX || !len || end-p<2) return 0;
   for (int j=0;j<len;j++)
     if (!gfw_l7_alnum(db->rule[j]) && db->rule[j]!='_' && db->rule[j]!='-') return 0;
   db->unknown=*p++;
