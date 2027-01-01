@@ -298,7 +298,11 @@ IOC
  fi
  ctl "${args[@]}"
 done <policy-inspect
-ctl show gfw audit | grep -Fx "GFW audit wan $((10005+profiles+${GFW_LAB_TLS:-0})) lan 4"
+extra=${GFW_LAB_ACL_EXTRA:-0}
+ctl show gfw audit | grep -Fx "GFW audit wan $((10005+profiles+${GFW_LAB_TLS:-0}+extra)) lan $((4+extra))"
+if [[ $extra != 0 ]]; then
+ ctl gfw acl-check "$extra" |grep -Fx "GFW ACL verified wan=$extra lan=$extra mismatches=0"
+fi
 ctl show gfw audit return-only | grep -Fx 'GFW return lan'
 ctl show gfw wal | grep -Fx 'GFW WAL async'
 capacity=32768

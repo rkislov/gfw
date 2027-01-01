@@ -39,12 +39,12 @@ func (pm packageManager) engine(id string) string {
 	case "prometheus", "sd-wan":
 		return ""
 	case "ndpi":
-		if pm.ubuntu {
+		if pm.deb {
 			return "libndpi4.2t64"
 		}
 		return "libndpi"
 	case "nut":
-		if pm.ubuntu {
+		if pm.deb {
 			return "nut-client"
 		}
 	}
@@ -56,7 +56,7 @@ func (pm packageManager) guestUnit(id string) string {
 	case "qemu-guest-agent":
 		return "qemu-guest-agent.service"
 	case "open-vm-tools":
-		if pm.ubuntu {
+		if pm.deb {
 			return "open-vm-tools.service"
 		}
 		return "vmtoolsd.service"
@@ -116,19 +116,19 @@ type serviceView struct {
 }
 
 type packageManager struct {
-	run    func(string, ...string) (string, error)
-	ubuntu bool
-	dir    string
+	run func(string, ...string) (string, error)
+	deb bool
+	dir string
 }
 
 func (m *manager) packages() packageManager {
-	return packageManager{command, m.Current.Target == "ubuntu26.04", m.dir}
+	return packageManager{command, m.Current.isDEB(), m.dir}
 }
 
 func (pm packageManager) inventory() (map[string]string, error) {
 	var out string
 	var err error
-	if pm.ubuntu {
+	if pm.deb {
 		out, err = pm.run("/usr/bin/dpkg-query", "-W", "-f=${Package} ${Version} ${db:Status-Status}\\n")
 	} else {
 		out, err = pm.run("/usr/bin/rpm", "-qa", "--qf", "%{NAME} %{VERSION}-%{RELEASE} installed\\n")
@@ -279,7 +279,7 @@ func (pm packageManager) fetch(p Platform, id string) (string, error) {
 		return "", errors.New("нет встроенного пакета для этой версии GFW")
 	}
 	ext := ".rpm"
-	if pm.ubuntu {
+	if pm.deb {
 		ext = ".deb"
 	}
 	path := "/usr/share/gfw/plugins/gfw-" + id + ext
@@ -350,7 +350,7 @@ func (pm packageManager) applyPackage(id, path string, p Platform, upgrade bool)
 		return "", errors.New("плагин уже установлен")
 	}
 	args := []string{"--no-remove"}
-	if pm.ubuntu {
+	if pm.deb {
 		args = append(args, "--no-install-recommends")
 	}
 	args = append(args, "install", path)
@@ -442,7 +442,7 @@ func (pm packageManager) applyPackage(id, path string, p Platform, upgrade bool)
 // native package database and let it enforce reverse dependencies again.
 func (pm packageManager) erase(test bool, names []string) error {
 	program, action, flag := "/usr/bin/rpm", "-e", "--test"
-	if pm.ubuntu {
+	if pm.deb {
 		program, action, flag = "/usr/bin/dpkg", "--remove", "--no-act"
 	}
 	args := []string{action}

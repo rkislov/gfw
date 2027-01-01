@@ -84,7 +84,7 @@ func (p *Plan) compilePacketRules(lan, wan EgressRules) error {
 			bindings = append(bindings, VPPBinding{Side: side, Rule: rule.ID, Policy: *rule.L7})
 			leg.Rules[j].L7 = nil
 		}
-		acl, err := CompileEgress(leg)
+		acl, err := compileLeg(leg, true)
 		if err != nil {
 			return err
 		}

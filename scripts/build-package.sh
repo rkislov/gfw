@@ -19,13 +19,15 @@ case "$gfw_target" in
         gfw_filename=gfw-$gfw_version-$gfw_release.$gfw_rpm_arch.rpm
         gfw_dependencies='[systemd, nftables, etcnet, iproute2, ethtool, shadow-utils, openssl, "openvpn >= 2.6", "strongswan >= 5.9.13", "suricata >= 8.0.4", tcpdump]'
         ;;
-    ubuntu26.04)
+    ubuntu26.04|debian13)
         gfw_format=deb
-        gfw_release=$gfw_build.ubuntu26.04
+        gfw_release=$gfw_build.$gfw_target
+        netplan_min=1.2
+        if [ "$gfw_target" = debian13 ]; then netplan_min=1.1.2; fi
         gfw_filename=gfw_${gfw_version}-${gfw_release}_${gfw_arch}.deb
-        gfw_dependencies='[systemd, dbus, "netplan.io (>= 1.2)", nftables, iproute2, ethtool, passwd, openssl, ca-certificates, "openvpn (>= 2.6)", "strongswan-charon (>= 5.9.13)", strongswan-swanctl, libcharon-extra-plugins, libstrongswan-extra-plugins, "suricata (>= 1:8.0.3)", tcpdump]'
+        gfw_dependencies='[systemd, dbus, "netplan.io (>= '"$netplan_min"')", nftables, iproute2, ethtool, passwd, openssl, ca-certificates, "openvpn (>= 2.6)", "strongswan-charon (>= 5.9.13)", strongswan-swanctl, libcharon-extra-plugins, libstrongswan-extra-plugins, "suricata (>= 1:8.0.3)", tcpdump]'
         ;;
-    *) echo 'Use altp10, altp11 or ubuntu26.04' >&2; exit 1 ;;
+    *) echo 'Use altp10, altp11, ubuntu26.04 or debian13' >&2; exit 1 ;;
 esac
 gfw_nfpm=${GFW_NFPM:-nfpm}
 if ! command -v "$gfw_nfpm" >/dev/null 2>&1; then
@@ -44,7 +46,7 @@ case "$gfw_target" in
         sed 's@ -nft /usr/sbin/nft @ -nft /usr/sbin/nft -charon /usr/libexec/strongswan/charon @' \
             deploy/systemd/gfw-agent.service > "$gfw_unit"
         ;;
-    ubuntu26.04)
+    ubuntu26.04|debian13)
         gfw_clock_service=chrony
         gfw_clock_config=/etc/chrony/chrony.conf
         gfw_unit=$gfw_stage/gfw-agent.service
@@ -90,27 +92,15 @@ for integration in dpdk vpp qemu-guest-agent open-vm-tools nut ndpi frr sd-wan; 
         -e "s/__ID__/$integration/g" -e "s/__DEPENDENCY__/$dependency/g" deploy/integrations/nfpm.yaml > "$gfw_stage/$integration.yaml"
     if [ "$integration" = vpp ]; then
         # Ship source, never silently load a node built for a different VPP ABI.
-        printf '  - src: ./deploy/vpp/gfw_audit.c\n    dst: /usr/share/gfw/integrations/vpp/gfw_audit.c\n' >> "$gfw_stage/$integration.yaml"
-        printf '  - src: ./deploy/vpp/gfw_policy.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_policy.h\n' >> "$gfw_stage/$integration.yaml"
-        printf '  - src: ./deploy/vpp/gfw_l7.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_l7.h\n' >> "$gfw_stage/$integration.yaml"
-        printf '  - src: ./deploy/vpp/gfw_async.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_async.h\n' >> "$gfw_stage/$integration.yaml"
-        printf '  - src: ./deploy/vpp/gfw_pair.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_pair.h\n' >> "$gfw_stage/$integration.yaml"
-        printf '  - src: ./deploy/vpp/gfw_wal_native.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_wal_native.h\n' >> "$gfw_stage/$integration.yaml"
-        printf '  - src: ./deploy/vpp/gfw_wal_columns.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_wal_columns.h\n' >> "$gfw_stage/$integration.yaml"
-        printf '  - src: ./deploy/vpp/gfw_mpm.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_mpm.h\n' >> "$gfw_stage/$integration.yaml"
-        printf '  - src: ./deploy/vpp/gfw_regex.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_regex.h\n' >> "$gfw_stage/$integration.yaml"
-        printf '  - src: ./deploy/vpp/gfw_native_index.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_native_index.h\n' >> "$gfw_stage/$integration.yaml"
-        printf '  - src: ./deploy/vpp/gfw_native_tls.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_native_tls.h\n' >> "$gfw_stage/$integration.yaml"
-        printf '  - src: ./deploy/vpp/gfw_native_host.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_native_host.h\n' >> "$gfw_stage/$integration.yaml"
-        printf '  - src: ./deploy/vpp/gfw_native_uri.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_native_uri.h\n' >> "$gfw_stage/$integration.yaml"
-        printf '  - src: ./deploy/vpp/gfw_native_file.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_native_file.h\n' >> "$gfw_stage/$integration.yaml"
-        printf '  - src: ./deploy/vpp/gfw_native_match.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_native_match.h\n' >> "$gfw_stage/$integration.yaml"
-        printf '  - src: ./deploy/vpp/gfw_memif.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_memif.h\n' >> "$gfw_stage/$integration.yaml"
-        printf '  - src: ./deploy/vpp/gfw_shadow.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_shadow.h\n' >> "$gfw_stage/$integration.yaml"
-        printf '  - src: ./deploy/vpp/gfw_shadow_hs.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_shadow_hs.h\n' >> "$gfw_stage/$integration.yaml"
-        printf '  - src: ./deploy/vpp/gfw_shadow_dns.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_shadow_dns.h\n' >> "$gfw_stage/$integration.yaml"
-        printf '  - src: ./deploy/vpp/gfw_shadow_tcp.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_shadow_tcp.h\n' >> "$gfw_stage/$integration.yaml"
-        printf '  - src: ./deploy/vpp/gfw_ndpi.h\n    dst: /usr/share/gfw/integrations/vpp/gfw_ndpi.h\n' >> "$gfw_stage/$integration.yaml"
+        for src in gfw_audit.c gfw_policy.h gfw_acl_index.h gfw_async.h gfw_pair.h \
+            gfw_l7.h gfw_l7_flow.h gfw_l7_host_shadow.h gfw_l7_services.h \
+            gfw_wal_native.h gfw_wal_columns.h gfw_mpm.h gfw_regex.h \
+            gfw_native_index.h gfw_native_host.h gfw_native_uri.h gfw_native_tls.h \
+            gfw_native_file.h gfw_native_match.h gfw_memif.h gfw_shadow.h \
+            gfw_shadow_hs.h gfw_shadow_dns.h gfw_shadow_tcp.h gfw_ndpi.h; do
+            printf '  - src: ./deploy/vpp/%s\n    dst: /usr/share/gfw/integrations/vpp/%s\n' \
+                "$src" "$src" >> "$gfw_stage/$integration.yaml"
+        done
     fi
     if [ "$integration" = sd-wan ]; then
         printf '  - src: ./deploy/integrations/sd-wan.json\n    dst: /usr/share/gfw/integrations/sd-wan/profiles.json\n' >> "$gfw_stage/$integration.yaml"

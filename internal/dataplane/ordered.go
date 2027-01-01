@@ -26,7 +26,8 @@ type entry struct {
 	id, action string
 }
 
-const maxEntries = 100000
+// Keep in sync with deploy/vpp/gfw_acl_index.h (plus three service entries).
+const maxEntries = policy.DirectLegLimit
 
 // Decompose the complement of the union, not the union of complements.
 // Sorted canonical prefixes permit single-pass subtree pruning.
@@ -89,10 +90,21 @@ func expandNetworks(items []string, ipv6, invert bool) ([]netip.Prefix, error) {
 }
 
 func CompileEgress(list EgressRules) (*PortACL, error) {
+	return compileLeg(list, false)
+}
+
+func compileLeg(list EgressRules, native bool) (*PortACL, error) {
+	validate, limit := policy.ValidateEgress, 100000
+	if native {
+		validate, limit = policy.ValidateDirect, maxEntries
+	}
+	if len(list.Rules) > limit {
+		return nil, fmt.Errorf("не более %d правил ACL", limit)
+	}
 	c := policy.Default()
 	c.PacketAudit = true
 	c.Rules, c.AddressGroups, c.ServiceGroups = list.Rules, list.Addresses, list.Services
-	if err := policy.ValidateEgress(c); err != nil {
+	if err := validate(c); err != nil {
 		return nil, err
 	}
 	get := func(group, direct string, v6, invert bool) ([]netip.Prefix, error) {
@@ -106,7 +118,7 @@ func CompileEgress(list EgressRules) (*PortACL, error) {
 		}
 		return nil, fmt.Errorf("нужна статическая группа %s", group)
 	}
-	a := new(PortACL)
+	a := &PortACL{entries: make([]entry, 0, len(list.Rules))}
 	for _, r := range list.Rules {
 		if !r.Enabled {
 			continue
@@ -155,12 +167,12 @@ func CompileEgress(list EgressRules) (*PortACL, error) {
 			rr.SourceGroup, rr.DestinationGroup = "", ""
 			rr.SourceInvert, rr.DestinationInvert = false, false
 			single.Rules = []policy.Rule{rr}
-			ports, err := single.StaticTransit(maxEntries - len(a.entries))
+			ports, err := single.StaticTransit(limit - len(a.entries))
 			if err != nil {
 				return nil, err
 			}
-			if len(ports) == 0 || len(src) > (maxEntries-len(a.entries))/len(dst)/len(ports) {
-				return nil, fmt.Errorf("после раскрытия групп более %d записей ACL", maxEntries)
+			if len(ports) == 0 || len(src) > (limit-len(a.entries))/len(dst)/len(ports) {
+				return nil, fmt.Errorf("после раскрытия групп более %d записей ACL", limit)
 			}
 			for _, p := range ports {
 				proto, ok := map[string]uint8{"any": 0, "tcp": 6, "udp": 17, "icmp": 1, "icmpv6": 58, "ospf": 89, "vrrp": 112}[p.Protocol]
@@ -202,7 +214,7 @@ func (a *PortACL) LookupPacketAt(src, dst netip.Addr, proto uint8, port uint16, 
 		}
 		return "@primary", "accept"
 	}
-	// Merge the same three ordered lists as gfw_policy.h. An earlier
+	// Independent reference for VPP tuple lookup in gfw_acl_index.h. An earlier
 	// wildcard must always take precedence over a later exact match.
 	v6 := src.Is6()
 	var lists [3][]int

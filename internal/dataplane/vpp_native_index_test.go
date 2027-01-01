@@ -13,6 +13,23 @@ import (
 	"github.com/rkislov/gfw/internal/shadowips"
 )
 
+func TestVPPACLIndex(t *testing.T) {
+	cc, err := exec.LookPath("cc")
+	if err != nil {
+		t.Skip("requires a C11 compiler")
+	}
+	bin := filepath.Join(t.TempDir(), "acl-index-test")
+	cmd := exec.CommandContext(t.Context(), cc, "-std=c11", "-Wall", "-Wextra", "-Werror",
+		"-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-O1", "-I../../deploy/vpp",
+		"../../scripts/qualification/dataplane/shadow/acl-index-test.c", "-o", bin)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("compile: %v\n%s", err, out)
+	}
+	if out, err := exec.CommandContext(t.Context(), bin).CombinedOutput(); err != nil {
+		t.Fatalf("execute: %v\n%s", err, out)
+	}
+}
+
 func TestNativeIndexes(t *testing.T) {
 	cc, err := exec.LookPath("cc")
 	if err != nil {

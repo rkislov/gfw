@@ -80,6 +80,12 @@ func Validate(c Config) error { return validateRules(c, 10000) }
 
 // The post-NAT VPP ACL is a separate, bounded list, never a Linux policy.
 func ValidateEgress(c Config) error { return validateRules(c, 50000) }
+
+// Direct VPP has two independently bounded legs. Split only after validation.
+const DirectLegLimit = 262144
+
+func ValidateDirect(c Config) error { return validateRules(c, 2*DirectLegLimit) }
+
 func validateRules(c Config, limit int) error {
 	if c.AuditLocal && !c.PacketAudit {
 		return errors.New("наблюдение за подключениями к шлюзу требует аудита")

@@ -800,9 +800,21 @@ def runtime_profile(text, queries, replies):
                   f"пакетов/вызов={count/calls:.2f} Packet-Clocks={clocks:g}")
 
 
+def acl_evidence(text, extra, native, tls, profiles):
+    if not extra and "GFW ACL verified" not in text:
+        return
+    if not native or extra not in (10000, 100000, 200000) or re.findall(
+            r"^GFW ACL verified .*$", text, re.M) != [
+            f"GFW ACL verified wan={extra} lan={extra} mismatches=0"]:
+        raise ValueError("нет однозначного подтверждения всех дополнительных правил ACL в VPP")
+    if re.findall(r"^GFW audit wan .*$", text, re.M) != [
+            f"GFW audit wan {10005+tls+profiles+extra} lan {4+extra}"]:
+        raise ValueError("не совпало число загруженных правил VPP")
+
+
 def report(text, hour=False, measurements=False, require_windows=False, source=None, reference=None,
            profile=False, l7_compare=False, l7_hosts=False, l7_apps=None, l7_cache=False, l7_defaults=False, uri=False,
-           feed_local=None, feed_sha=None):
+           feed_local=None, feed_sha=None, acl_extra=0):
     errors = []
 
     def check(ok, detail):
@@ -910,6 +922,8 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
         n, left, right, passed, deny = map(int, one(r"direct reconciled (\d+) unique VPP IDs, lan=(\d+) wan=(\d+) egress=(\d+) deny=(\d+)"))
         check((n, left, right) == (ch, lan, wan) and passed + deny == n, "не совпали решения VPP")
         native = "GFW engine=native DNS=GFW IPS=GFW NAT=VPP" in text.splitlines()
+        if not native:
+            acl_evidence(text, acl_extra, False, False, False)
         uri = uri or any(marker in text for marker in ('"uris":', 'GFW URI ', 'URI receipts '))
         check(not uri or (native and 'GFW Host version=8 ' in text and 'HTTP receipts ' in text),
               "нет подтверждения проверки URI в VPP")
@@ -977,6 +991,7 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
             native_tx_counters(text, lan, wan, passed)
             captured = "GFW HTTP evidence=" in text or "HTTP receipts " in text or "capture_loss=" in text
             tls = any(marker in text for marker in ("GFW TLS ", "test=tls ", "specials=11", "TLS receipts ", '"tls":'))
+            acl_evidence(text, acl_extra, True, tls, profiles)
             host = '"http":' in text or 'GFW Host ' in text or bool(re.search(r"host_profile=[1-9]", text))
             pair = any(k in text for k in ("GFW pair ", "GFW shard ", "paired inspection "))
             check(not pair or (native and host and not remote and "GFW TX owner=" not in text),
@@ -1134,6 +1149,8 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
+    parser.add_argument("--acl-extra", type=int, choices=[10000, 100000, 200000], default=0,
+                        help="проверить дополнительные правила VPP на каждом направлении")
     parser.add_argument("--hour", action="store_true", help="проверить минимум для часового теста")
     parser.add_argument("--telemetry", action="store_true", help="проверить возврат IPS, RTT и секундные замеры")
     parser.add_argument("--profile", action="store_true", help="сверить show runtime с нагрузкой AF_PACKET")
@@ -1155,6 +1172,6 @@ if __name__ == "__main__":
                         args.reference.read_text() if args.reference else None, args.profile, args.l7_compare,
                         args.l7_hosts, args.l7_apps, args.l7_cache, args.l7_defaults, args.uri,
                         args.feed_local.read_text() if args.feed_local else None,
-                        hashlib.sha256(args.feed_zip.read_bytes()).hexdigest() if args.feed_zip else None))
+                        hashlib.sha256(args.feed_zip.read_bytes()).hexdigest() if args.feed_zip else None, args.acl_extra))
     except (OSError, UnicodeError) as exc:
         sys.exit(str(exc))

@@ -85,7 +85,7 @@ func TestCatalog(t *testing.T) {
 	}
 }
 func TestPlatforms(t *testing.T) {
-	for _, target := range []string{"altp10", "altp11", "ubuntu26.04"} {
+	for _, target := range []string{"altp10", "altp11", "ubuntu26.04", "debian13"} {
 		for _, arch := range []string{"amd64", "arm64"} {
 			pa := arch
 			if strings.HasPrefix(target, "alt") {
@@ -94,6 +94,9 @@ func TestPlatforms(t *testing.T) {
 			p, e := parsePackage("gfw 0.22.7~dev.20-1."+target+" "+pa, arch)
 			if e != nil || p.Version != "0.22.7-dev.20" || p.Target != target || p.Arch != pa {
 				t.Fatal(p, e)
+			}
+			if target == "debian13" && p.name(p.Version) != "gfw_0.22.7-dev.20-1.debian13_"+arch+".deb" {
+				t.Fatal(p.name(p.Version))
 			}
 			if _, e = parsePackage("gfw 0.22.7~dev.20-1."+target+" "+pa, "other"); e == nil {
 				t.Fatal("bad arch")

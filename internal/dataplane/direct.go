@@ -174,7 +174,7 @@ func directZones(fw policy.Config) (string, string, error) {
 	if !fw.PacketAudit || !fw.Stateful || fw.DefaultForward != "drop" || fw.DefaultInput != "drop" || fw.AuditLocal || fw.AuditTickets || fw.Flowtable != nil || fw.SecurityFeed != nil || fw.Quarantine != nil {
 		return "", "", fmt.Errorf("для прямого канала нужна отдельная политика транзита с аудитом и запретом по умолчанию")
 	}
-	if err := policy.ValidateEgress(fw); err != nil {
+	if err := policy.ValidateDirect(fw); err != nil {
 		return "", "", err
 	}
 	var inside, outside string

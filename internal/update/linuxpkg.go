@@ -72,7 +72,7 @@ func command(program string, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-var pkgRE = regexp.MustCompile(`^gfw ([0-9.a-z~]+)-([1-9][0-9]{0,5})\.(altp10|altp11|ubuntu26\.04) (amd64|arm64|x86_64|aarch64)$`)
+var pkgRE = regexp.MustCompile(`^gfw ([0-9.a-z~]+)-([1-9][0-9]{0,5})\.(altp10|altp11|ubuntu26\.04|debian13) (amd64|arm64|x86_64|aarch64)$`)
 
 func parsePackage(s, arch string) (Platform, error) {
 	m := pkgRE.FindStringSubmatch(s)
@@ -84,7 +84,7 @@ func parsePackage(s, arch string) (Platform, error) {
 	if _, ok := versionParts(p.Version); !ok {
 		return Platform{}, invalid
 	}
-	if p.Target != "ubuntu26.04" {
+	if !p.isDEB() {
 		arch = map[string]string{"amd64": "x86_64", "arm64": "aarch64"}[arch]
 	}
 	if p.Arch != arch {

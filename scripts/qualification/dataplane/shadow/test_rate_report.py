@@ -41,6 +41,24 @@ checked input={n} deny=9691 ips={n-9691} blocked=2 returned={n-9693}
 """ + identity
 
 
+class ACLTests(unittest.TestCase):
+    def test_scale_requires_one_matching_native_proof(self):
+        verify = module["acl_evidence"]
+        text = ("GFW audit wan 210007 lan 200004\n"
+                "GFW ACL verified wan=200000 lan=200000 mismatches=0\n")
+        verify(text, 200000, True, True, True)
+        verify("", 0, False, False, False)
+        for log in ["", text+text, text.replace("210007", "210008"),
+                    text.replace("mismatches=0", "mismatches=1"),
+                    text.replace("lan=200000", "lan=100000")]:
+            with self.assertRaises(ValueError):
+                verify(log, 200000, True, True, True)
+        for args in [(200000, False, True, True), (200000, True, True, False),
+                     (100000, True, True, True), (0, True, True, True)]:
+            with self.assertRaises(ValueError):
+                verify(text, *args)
+
+
 class FeedTests(unittest.TestCase):
     def test_compare_loaded_bytes(self):
         verify = module["feed_evidence"]

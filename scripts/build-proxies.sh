@@ -19,7 +19,7 @@ for engine in nginx haproxy; do
   format=rpm
   filename=gfw-$engine-$version-$build.$target.$rpmarch.rpm
   dep='gfw >= 0.22.7~dev.40'
-  if [ "$target" = ubuntu26.04 ]; then
+  if [ "$target" = ubuntu26.04 ] || [ "$target" = debian13 ]; then
    format=deb
    dep='gfw (>= 0.22.7~dev.40)'
    filename=gfw-${engine}_$version-$build.${target}_$arch.deb

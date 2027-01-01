@@ -22,7 +22,16 @@ func TestDirectPolicy(t *testing.T) {
 	if os.Getenv("GFW_DIRECT_LAB") == "1" && os.Getenv("GFW_AUDIT_LAB") == "isolated" {
 		dir = "/run/gfw-fast"
 	}
+	scale := 0
+	if raw := os.Getenv("GFW_LAB_ACL_EXTRA"); raw != "" && raw != "0" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n != 10000 && n != 100000 && n != 200000 || os.Getenv("GFW_LAB_LCP") == "1" {
+			t.Fatal("bad scale profile")
+		}
+		scale = n
+	}
 	fw := policy.Default()
+	fw.Rules = make([]policy.Rule, 0, 2*scale+10012)
 	fw.PacketAudit = true
 	fw.Zones[0].Interfaces = []string{"lanp"}
 	fw.Zones[1].Interfaces = []string{"wanp"}
@@ -40,6 +49,35 @@ func TestDirectPolicy(t *testing.T) {
 				r.L7 = &l7.Policy{Unknown: "drop", Groups: []l7.Group{{Name: "DNS " + side, Apps: []string{"DNS"}, Action: dns}, {Name: "later", Apps: []string{"DNS"}, Action: "drop"}}}
 			}
 			fw.Rules = append(fw.Rules, r)
+		}
+		// Put the background rules in the very UDP bucket used by the
+		// load, ahead of the actual match. Each has a distinct witness.
+		for i := 0; i < scale; i++ {
+			action := "drop"
+			if i&1 != 0 {
+				action = "accept"
+			}
+			port := 53
+			if side == "lan" {
+				port = 0
+			}
+			add(fmt.Sprintf("scale-%s-%06d", side, i), "udp", port, action, "")
+			r := &fw.Rules[len(fw.Rules)-1]
+			addr := fmt.Sprintf("10.%d.%d.%d/32", i>>16, (i>>8)&255, i&255)
+			if i&2 == 0 {
+				r.Destination = addr
+				if i&4 != 0 {
+					r.Source = "192.0.2.0/24"
+					if side == "lan" {
+						r.Source = "198.51.100.0/24"
+					}
+				}
+			} else {
+				r.Source = addr
+				if i&4 != 0 {
+					r.Destination = "0.0.0.0/0"
+				}
+			}
 		}
 		if side == "wan" {
 			for n := 0; n < 10000; n++ {

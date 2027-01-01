@@ -26,7 +26,7 @@ func TestNativePluginLifecycle(t *testing.T) {
 						installed[id] = "2"
 					}
 					masked, checked := false, false
-					pm := packageManager{dir: t.TempDir(), ubuntu: ubuntu}
+					pm := packageManager{dir: t.TempDir(), deb: ubuntu}
 					pm.run = func(cmd string, args ...string) (string, error) {
 						switch {
 						case cmd == "/usr/bin/dpkg-query" || cmd == "/usr/bin/rpm" && args[0] == "-qa":
@@ -160,7 +160,7 @@ func TestNativePluginOnlyFixedIDsAndIdleUpdater(t *testing.T) {
 func TestExporterPackageLifecycle(t *testing.T) {
 	for _, existing := range []bool{false, true} {
 		installed := false
-		pm := packageManager{dir: t.TempDir(), ubuntu: true}
+		pm := packageManager{dir: t.TempDir(), deb: true}
 		pm.run = func(cmd string, args ...string) (string, error) {
 			switch cmd {
 			case "/usr/bin/dpkg-query":
@@ -204,14 +204,14 @@ func TestExporterPackageLifecycle(t *testing.T) {
 
 func TestUpgradeKeepsPreviousDependencies(t *testing.T) {
 	p := Platform{Target: "ubuntu26.04", Arch: runtime.GOARCH, Build: "1", Version: "0.22.7-dev.42"}
-	for _, v := range []string{"0.22.7~dev.42-1.ubuntu26.04", "0.22.7~dev.43-1.ubuntu26.04", "0.22.7~dev.41-1.altp10", "broken"} {
+	for _, v := range []string{"0.22.7~dev.42-1.ubuntu26.04", "0.22.7~dev.43-1.ubuntu26.04", "0.22.7~dev.41-1.altp10", "0.22.7~dev.41-1.debian13", "broken"} {
 		if ok, _ := pluginUpdate(p, v); ok {
 			t.Fatal(v)
 		}
 	}
 	v := "0.22.7~dev.41-1.ubuntu26.04"
 	target := "0.22.7~dev.42-1.ubuntu26.04"
-	pm := packageManager{ubuntu: true, dir: t.TempDir(), run: func(cmd string, args ...string) (string, error) {
+	pm := packageManager{deb: true, dir: t.TempDir(), run: func(cmd string, args ...string) (string, error) {
 		switch cmd {
 		case "/usr/bin/dpkg-query":
 			return "gfw " + target + " installed\ngfw-nginx " + v + " installed\nnginx 1 installed\nlib 3 installed", nil
@@ -242,7 +242,7 @@ func TestHardwarePluginLifecycle(t *testing.T) {
 		for _, id := range []string{"qemu-guest-agent", "open-vm-tools", "nut", "ndpi"} {
 			for _, prior := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/ubuntu=%v/preinstalled=%v", id, ubuntu, prior), func(t *testing.T) {
-					pm := packageManager{ubuntu: ubuntu, dir: t.TempDir()}
+					pm := packageManager{deb: ubuntu, dir: t.TempDir()}
 					plugin, engine := "gfw-"+id, pm.engine(id)
 					if id == "nut" && ((engine == "nut-client") != ubuntu) {
 						t.Fatal(engine)

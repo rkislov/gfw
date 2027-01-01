@@ -77,8 +77,12 @@ type Platform struct {
 	Build   string `json:"build"`
 }
 
+func (p Platform) isDEB() bool {
+	return p.Target == "ubuntu26.04" || p.Target == "debian13"
+}
+
 func (p Platform) name(v string) string {
-	if p.Target == "ubuntu26.04" {
+	if p.isDEB() {
 		return fmt.Sprintf("gfw_%s-%s.%s_%s.deb", v, p.Build, p.Target, p.Arch)
 	}
 	return fmt.Sprintf("gfw-%s-%s.%s.%s.rpm", v, p.Build, p.Target, p.Arch)

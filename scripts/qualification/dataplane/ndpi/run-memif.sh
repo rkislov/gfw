@@ -7,7 +7,10 @@ rates=${2:-100:60}
 # A one-hour local run needs room for engine startup, draining and the
 # full ClickHouse scan. The external relay keeps its separate short limit.
 timeout_seconds=900
+acl_extra=${GFW_LAB_ACL_EXTRA:-0}
+[[ $acl_extra =~ ^(0|10000|100000|200000)$ ]]
 lcp=${GFW_LAB_LCP:-0}
+[[ $acl_extra == 0 || ( $lcp == 0 && ${GFW_LAB_NATIVE:-0} == 1 && ${GFW_LAB_IDENTITY:-0} == 1 ) ]]
 [[ $lcp == 0 || $lcp == 1 ]]
 if [[ $lcp == 1 ]];then
   # The rate generator uses a different topology with SNAT.
@@ -208,7 +211,7 @@ timeout "$timeout_seconds" podman run --rm --pull=never "${lab_name[@]}" --cidfi
  -e GFW_LAB_XSK_QUEUES="$xsk" -e GFW_LAB_TX_WORKER="$tx_worker" -e GFW_LAB_WAL_SPREAD="$spread" -e GFW_LAB_NATIVE_WAL="$columns" -e GFW_LAB_GROUP_WAL="$grouping" -e GFW_LAB_PACK_WAL="$pack" \
  -e GFW_LAB_BURST="${GFW_LAB_BURST:-0}" -e GFW_LAB_TX_CPU="${GFW_LAB_TX_CPU:-2}" \
  -e GFW_LAB_IDENTITY="${GFW_LAB_IDENTITY:-0}" -e GFW_LAB_REMOTE="${GFW_LAB_REMOTE:-0}" -e GFW_LAB_SHADOW="${GFW_LAB_SHADOW:-0}" \
- -e RATES="$rates" -v "$stage:/lab:ro" --entrypoint /bin/bash \
+ -e GFW_LAB_ACL_EXTRA="$acl_extra" -e RATES="$rates" -v "$stage:/lab:ro" --entrypoint /bin/bash \
  localhost/gfw-vpp:202nft /lab/vpp-memif.sh || rc=$?
 if [[ $(sql 'EXISTS TABLE gfw_traffic_v1') == 1 ]]; then
  sql "SELECT direction, action, if(startsWith(rule,'acl'),'scale',rule) family,count(), uniqExact(rule)
