@@ -289,6 +289,11 @@ show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
         (unsigned long long)t->publish,(unsigned long long)t->durable,(unsigned long long)t->taken,
         (unsigned long long)t->insert,(unsigned long long)t->verify,(unsigned long long)t->remove,
         (unsigned long long)ack,(unsigned long long)t->ram_ns);
+      vlib_cli_output(vm,"GFW release %u %llu %llu %llu %llu %llu %llu %u %u",
+        i,(unsigned long long)t->unlinked,(unsigned long long)t->fenced,
+        (unsigned long long)t->unmapped,(unsigned long long)t->wire_closed,
+        (unsigned long long)t->wal_unmapped,(unsigned long long)t->wal_closed,
+        t->wire_capacity,t->wire_reused);
     }
     return 0;
   }
@@ -297,6 +302,7 @@ show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
        gw.paired?2:1,(unsigned long long)GFW_READ(gw.pairs),(unsigned long long)GFW_READ(gw.pair_rows),
        (unsigned long long)(GFW_READ(gw.pair_wait_ns)/1000),(unsigned long long)(GFW_READ(gw.disk_cpu_ns)/1000),
        (unsigned long long)(GFW_READ(gw.pair_cpu_ns)/1000));
+    vlib_cli_output(vm,"GFW WAL release_v1 reuse=%u",gw.reuse_wire);
     if (gw.adjacent) vlib_cli_output(vm,"GFW WAL adjacent=1");
     if (gw.read_pair)
       vlib_cli_output(vm,"GFW WAL paired_reads=%llu paired_read_rows=%llu",

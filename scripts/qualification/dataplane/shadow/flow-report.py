@@ -60,6 +60,141 @@ def drain_breakdown(stats):
     return dict(lane=lane, requests=requests, **spent)
 
 
+def merge_history(lines, stats, parts):
+    """Align the isolated DB's realtime part_log with VPP monotonic samples."""
+    clocks = [s for s in lines if s.startswith("GFW file db_clock")]
+    records = [s for s in lines if s.startswith("GFW file db_merge")]
+    if not clocks and not records:
+        return None
+    require(parts and len(clocks) == 2 and len(records) == parts["finished"],
+            "incomplete clock or merge history")
+    offsets = []
+    for line in clocks:
+        require(re.fullmatch(r"GFW file db_clock(?: [0-9]{1,20}){3}", line), "invalid clock sample")
+        start, wall, end = map(int, line.split()[3:])
+        require(0 < start <= end <= start+1000000 and end < wall, "uncertain clock sample")
+        offsets.extend((wall-start, wall-end))
+    blocks = stats["residence"]
+    begin, end = blocks[0][1], max(b[4] for b in blocks)
+    drift = max(offsets)-min(offsets)
+    require(int(clocks[0].split()[-1]) <= begin < end <= int(clocks[1].split()[3])
+            and drift <= 1000000, "clock step or unbracketed timeline")
+    offset = (max(offsets)+min(offsets))//2
+    merged, elapsed = [], 0
+    for line in records:
+        require(re.fullmatch(r"GFW file db_merge\t1\t1(?:\t[0-9]{1,20}){3}", line), "unpaired merge")
+        first, final, ms = map(int, line.split("\t")[3:])
+        a, b = first*1000-offset, final*1000-offset
+        require(0 < a <= b and (not merged or a >= merged[-1][0]), "invalid merge interval")
+        elapsed += ms
+        # Intersect against a union: two simultaneous merges must never
+        # charge a sender twice. Clip post-ACK time only when querying.
+        if merged and a <= merged[-1][1]:
+            merged[-1] = merged[-1][0], max(merged[-1][1], b)
+        else:
+            merged.append((a, b))
+    require(elapsed == parts["elapsed_ms"], "merge duration mismatch")
+    return dict(clock_spread_ns=drift, window_ns=end-begin, intervals=merged,
+                active_ns=sum(max(0, min(b, end)-max(a, begin)) for a, b in merged))
+
+
+def merge_cost(history, intervals):
+    """Sum wall times on the two senders, attributing only the intersection."""
+    from bisect import bisect_right
+    starts, totals = [], [0]
+    for a, b in history["intervals"]:
+        starts.append(a)
+        totals.append(totals[-1]+b-a)
+
+    def integral(t):
+        k = bisect_right(starts, t)
+        return 0 if not k else totals[k]-max(0, history["intervals"][k-1][1]-t)
+
+    total = busy = slow = slow_busy = peak = peak_busy = 0
+    for a, b in intervals:
+        duration = b-a
+        overlap = integral(b)-integral(a)
+        require(0 <= overlap <= duration, "invalid overlap")
+        total += duration
+        busy += overlap
+        if duration > peak:
+            peak, peak_busy = duration, overlap
+        if duration >= 100000000:
+            slow += 1
+            slow_busy += int(overlap*2 >= duration)
+    return dict(total_ns=total, busy_ns=busy, max_ns=peak, max_busy_ns=peak_busy,
+                slow=slow, slow_majority=slow_busy)
+
+
+def release_breakdown(lines, stats, drain, history=None):
+    """Account for each request once. Wall time includes waits and descheduling."""
+    flags = [s for s in lines if s.startswith("GFW WAL release")]
+    records = [s for s in lines if s.startswith("GFW release")]
+    if not flags and not records:
+        return None  # pre-dev.245 timeline
+    require(flags in (["GFW WAL release_v1 reuse=0"], ["GFW WAL release_v1 reuse=1"]),
+            "missing or invalid release profile")
+    reuse = flags[0].endswith("=1")
+    blocks = stats["residence"]
+    require(len(records) == len(blocks) == stats["blocks"], "incomplete release timeline")
+    names = ("unlink", "fence", "unmap_wire", "close_wire", "unmap_wal", "close_wal", "publish")
+    stages = {name: [] for name in names}
+    intervals = {name: [] for name in ("insert", "readback", "fence")}
+    tail = dict.fromkeys(names, 0)
+    prior = [None, None]
+    # At most two memfds per uploader, never shared across threads.
+    capacities = [[0, 0], [0, 0]]
+    hits = allocated = requests = 0
+    last = blocks[-1][2]
+    for i, line in enumerate(records):
+        require(re.fullmatch(r"GFW release(?: [0-9]{1,20}){8} [01]", line), "invalid release record")
+        idx, *times, cap, hit = map(int, line.split()[2:])
+        ack = blocks[i][4]
+        begin = ack-round(stats["phases"]["удаление"][i]*1e6)
+        bounds = [begin, *times, ack]
+        require(idx == i and bounds == sorted(bounds) and 0 <= cap <= 65536*768+1024,
+                "invalid release sequence")
+        lane = (i // 2 if stats["adjacent"] else i) % 2
+        second = prior[lane] and prior[lane][-1] == ack
+        if second:
+            require(bounds == prior[lane], "release times disagree within pair")
+            prior[lane] = None
+        else:
+            prior[lane] = bounds
+            requests += 1
+            if history is not None:
+                read = begin-round(stats["phases"]["сверка"][i]*1e6)
+                insert = read-round(stats["phases"]["INSERT"][i]*1e6)
+                intervals["insert"].append((insert, read))
+                intervals["readback"].append((read, begin))
+                intervals["fence"].append((times[0], times[1]))
+            for key, start, end in zip(names, bounds, bounds[1:]):
+                stages[key].append(end-start)
+                if lane == drain["lane"]:
+                    tail[key] += max(0, end-max(start, last))
+        slot = 1 if second else 0
+        previous = capacities[lane][slot]
+        if hit:
+            require(reuse and cap and cap == previous, "invalid wire reuse")
+            hits += 1
+        elif cap:
+            require(not reuse or cap > previous, "wire buffer did not grow")
+            allocated += 1
+            if reuse:
+                capacities[lane][slot] = cap
+    require(requests == len(records)-stats["joined"] and sum(tail.values()) == drain["unlink_ns"],
+            "release accounting mismatch")
+    costs = {key: dict(total_ns=sum(vals), max_ns=max(vals),
+                       p95_ns=sorted(vals)[(95*requests-1)//100], tail_ns=tail[key])
+             for key, vals in stages.items()}
+    merges = None
+    if history is not None:
+        merges = {k: v for k, v in history.items() if k != "intervals"}
+        merges.update({k: merge_cost(history, v) for k, v in intervals.items()})
+    return dict(reuse=reuse, requests=requests, hits=hits, allocated=allocated, merges=merges,
+                retained_bytes=sum(map(sum, capacities)), stages=costs)
+
+
 def database_costs(lines, blocks, rows, joined=0, read_pair=False):
     """Only synchronous inserts and their byte-for-byte readbacks from a private DB."""
     keys = ("requests", "rows", "elapsed_ms", "user_us", "system_us", "cpu_wait_us", "io_wait_us",
@@ -242,11 +377,15 @@ def result(log, audit, reference, encoders, full):
                                delivery[0])
         require(profile and int(profile[1]) <= r["blocks"], "inconsistent pressure measurements")
         pressure = dict(batches=int(profile[1]), wait_us=int(profile[2]))
+    drain = drain_breakdown(stats)
+    history = merge_history(lines, stats, parts)
+    release = release_breakdown(lines, stats, drain, history)
+    require(not history or release, "missing release timestamps")
     return dict(native=native_checks(lines, r["blocks"], n), db=costs, upload=upload,
                 passes=passes, parts=parts, large=bool(large), pressure=pressure, replay=r, work=work, cpu=cpu, full=full,
                 spread=spread, merge_base=merge_base, latency=latency, mean_ms=mean,
                 wal=counters("GFW WAL mapped "), stages=counters("GFW WAL time "),
-                slots=stats["touched"], ram=pending_ram, disk=pending_disk, drain=drain_breakdown(stats),
+                slots=stats["touched"], ram=pending_ram, disk=pending_disk, drain=drain, release=release,
                 wal_ms=stats["wal_ms"], ack_ms=stats["ack_ms"], windows=windows,
                 wan=wan, lan=lan, drops=deny*passes, alerts=audit["alerts"], pcap=audit["pcap"],
                 index=reference["index"], outside=reference["outside_alerts"])
@@ -266,6 +405,8 @@ if __name__ == "__main__":
     parser.add_argument("--full", action="store_true")
     parser.add_argument("--costs", action="store_true")
     parser.add_argument("--tag", choices=("baseline", "sha"), help="require Native counters and check the tag encoder")
+    parser.add_argument("--merge-timing", action="store_true")
+    parser.add_argument("--release", choices=("fresh", "reuse"))
     parser.add_argument("--join", choices=("all", "small", "adjacent", "adjacent-read"))
     args = parser.parse_args()
     proof = result(args.log.read_text(), json.loads(args.audit.read_text()),
@@ -281,6 +422,11 @@ if __name__ == "__main__":
         require(parts and parts["enabled"] == int(args.merges != "paused"), "missing or wrong merge mode")
         if args.merges == "observed":
             require(parts["concurrent"] > 0, "no merge during write and readback")
+    if args.merge_timing:
+        require(proof["release"] and proof["release"]["merges"], "missing merge timings")
+    if args.release:
+        require(proof["release"] and proof["release"]["reuse"] == (args.release == "reuse"),
+                "unexpected or missing wire buffer profile")
     if args.tag:
         require(proof["native"] and proof["native"]["accelerated"] == int(args.tag == "sha"),
                 "unexpected or missing tag encoder")

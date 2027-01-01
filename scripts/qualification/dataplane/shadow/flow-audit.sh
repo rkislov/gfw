@@ -10,8 +10,12 @@ umask 077
 passes=${GFW_FILE_PASSES:-1}
 merges=${GFW_LAB_DB_MERGES:-0}
 large=${GFW_LAB_WAL_LARGE:-0}
+reuse=${GFW_LAB_WAL_REUSE:-0}
+[[ $reuse =~ ^[01]$ ]]
 merge_base=${GFW_LAB_DB_MERGE_BASE:-12}
-[[ $merge_base == 12 || ( $merge_base == 24 && $merges == 1 ) ]]
+# Keep the same durable DDL in an explicit no-merge control as in
+# observed runs. Only the disposable container sees SYSTEM STOP MERGES.
+[[ $merge_base == 12 || ( $merge_base == 24 && ${GFW_LAB_DB_FULL:-0} == 1 ) ]]
 [[ $passes =~ ^([1-9]|1[0-6])$ && $merges =~ ^[01]$ && $large =~ ^[01]$ ]]
 if [[ $merges == 1 || $passes != 1 ]]; then
   [[ ${GFW_LAB_DB_COSTS:-0} == 1 && ${GFW_LAB_DB_FULL:-0} == 1 && ${GFW_LAB_WAL_DISK:-0} == 1 ]]
@@ -64,11 +68,24 @@ if [[ ${GFW_LAB_DB_SPREAD:-0} == 1 ]]; then
   [[ $(podman exec "$db" awk '/^Cpus_allowed_list:/{print $2}' /proc/self/status) == 4-5,7 ]]
   echo 'GFW file db_spread=1' >&2
 fi
+# Monotonic VPP and realtime part_log share the host clocks. Bracket
+# the run and record a bound on the clock read interval, without packets.
+db_clock() {
+  if [[ ${GFW_LAB_DB_COSTS:-0} == 1 ]]; then
+    python3 -IS -c 'import time
+a = time.monotonic_ns()
+now = time.time_ns()
+b = time.monotonic_ns()
+print("GFW file db_clock", a, now, b)' >&2
+  fi
+}
+db_clock
 podman run --rm --network "container:$db" --pull=never --memory=2g --cpuset-cpus=1-7 \
-  -e GFW_LAB_WAL_LARGE="$large" -e GFW_FILE_PASSES="$passes" -e GFW_LAB_DB_SPREAD="${GFW_LAB_DB_SPREAD:-0}" \
+  -e GFW_LAB_WAL_REUSE="$reuse" -e GFW_LAB_WAL_LARGE="$large" -e GFW_FILE_PASSES="$passes" -e GFW_LAB_DB_SPREAD="${GFW_LAB_DB_SPREAD:-0}" \
   -e GFW_LAB_WAL_PAIR="${GFW_LAB_WAL_PAIR:-0}" -e GFW_LAB_WAL_JOIN="${GFW_LAB_WAL_JOIN:-0}" \
   "${profile[@]}" -e GFW_AUDIT_LAB=isolated -e GFW_FILE_MBPS="${GFW_FILE_MBPS:-1000}" -v "$PWD:/tmp/gfwinput:ro" --entrypoint bash localhost/gfw-vpp:202nft \
   /tmp/gfwinput/flow-boot.sh >&2
+db_clock
 if [[ ${GFW_LAB_DB_COSTS:-0} == 1 ]]; then
   # Read only this private container's completed requests after the timed
   # interval. Do not mix the separate external audit with VPP readback.
@@ -100,6 +117,16 @@ if [[ ${GFW_LAB_DB_COSTS:-0} == 1 ]]; then
       (SELECT count() FROM system.parts WHERE database='default' AND table='gfw_traffic_v1' AND active),
       (SELECT sum(rows) FROM system.parts WHERE database='default' AND table='gfw_traffic_v1' AND active)
     FROM system.part_log WHERE database='default' AND table='gfw_traffic_v1' FORMAT TSVRaw" >&2
+  if [[ $merges == 1 ]]; then
+    sql "SELECT 'GFW file db_merge', countIf(event_type='MergePartsStart'),
+         countIf(event_type='MergeParts'),
+         minIf(toUnixTimestamp64Micro(event_time_microseconds),event_type='MergePartsStart'),
+         maxIf(toUnixTimestamp64Micro(event_time_microseconds),event_type='MergeParts'),
+         sumIf(duration_ms,event_type='MergeParts')
+         FROM system.part_log WHERE database='default' AND table='gfw_traffic_v1'
+           AND event_type IN ('MergePartsStart','MergeParts')
+         GROUP BY part_name ORDER BY 4 FORMAT TSVRaw" >&2
+  fi
   sql "SELECT 'GFW file db_cost', if(query_kind='Insert','insert','verify') stage,
     count(), sum(if(query_kind='Insert',written_rows,result_rows)), sum(query_duration_ms),
     sum(ProfileEvents['UserTimeMicroseconds']),sum(ProfileEvents['SystemTimeMicroseconds']),

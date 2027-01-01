@@ -54,6 +54,9 @@ typedef struct {
 enum { GW_TRACE_LIMIT=65536, GW_TRACE_PAGE=128 };
 typedef struct {
   u64 count,oldest,newest,start,encode,sync,publish,durable,taken,insert,verify,remove,acknowledged;
+  // Common wall-clock boundaries for one successful upload, including a pair.
+  u64 unlinked,fenced,unmapped,wire_closed,wal_unmapped,wal_closed;
+  unsigned wire_capacity,wire_reused;
   u64 ram_ns; // Integral of rows waiting for durability, including batch formation.
 } gw_trace;
 typedef struct {
@@ -163,7 +166,7 @@ typedef struct {
   u64 freeze_ns, insert_ns, verify_ns, encode_ns, sync_ns, row_bytes;
   u64 prefault_ns, prefault_bytes, prefault_fallback;
   size_t huge_bytes;
-  unsigned volume,paired,retry_solo,join,adjacent,read_pair;
+  unsigned volume,paired,retry_solo,join,adjacent,read_pair,reuse_wire;
   u64 joined,joined_rows,paired_reads,paired_read_rows;
   u64 pairs,pair_rows,pair_wait_ns,pair_cpu_ns,disk_cpu_ns;
   unsigned order[GW_VOLUME_FILES], slot_rows[GW_VOLUME_FILES], peak_slot;
@@ -905,25 +908,64 @@ gw_freeze(const u8 *rows,const u64 *times,unsigned count,u64 first,char *name)
 
 // Do not release space or advance the durable frontier on a short read,
 // mismatch or ambiguous INSERT. Before replay, verify with the same SELECT.
+// Private to one uploader. A slot is empty while its mapping is checked
+// out. Never put it back until the synchronous INSERT and full readback
+// succeeded. In particular a failed sendfile may still own those pages.
+typedef struct {
+  u8 *data;
+  size_t capacity;
+  int fd;
+} gw_wire;
+
+static void
+gw_wire_drop(gw_wire *w)
+{
+  if (w->data) {
+    munmap(w->data,w->capacity);
+    close(w->fd);
+    *w=(gw_wire){0};
+  }
+}
+
 typedef struct {
   int fd,wire;
   size_t size;
   gw_header *h;
   const u8 *data;
   u8 *decoded;
+  size_t capacity;
+  unsigned reused;
 } gw_block;
 
 static void
+gw_blocks_close(gw_block *b,unsigned n,gw_wire *cache,gw_trace *t)
+{
+  for (unsigned i=0;i<n;i++) {
+    if (!b[i].decoded) continue;
+    if (cache)
+      cache[i]=(gw_wire){b[i].decoded,b[i].capacity,b[i].wire};
+    else
+      munmap(b[i].decoded,b[i].capacity);
+  }
+  if (t) t->unmapped=gw_time_ns();
+  if (!cache)
+    for (unsigned i=0;i<n;i++)
+      if (b[i].wire!=b[i].fd) close(b[i].wire);
+  if (t) t->wire_closed=gw_time_ns();
+  for (unsigned i=0;i<n;i++) munmap(b[i].h,b[i].size);
+  if (t) t->wal_unmapped=gw_time_ns();
+  for (unsigned i=0;i<n;i++) close(b[i].fd);
+  if (t) t->wal_closed=gw_time_ns();
+}
+
+static inline void
 gw_block_close(gw_block *b)
 {
-  if (b->decoded) munmap(b->decoded,b->h->bytes);
-  if (b->wire!=b->fd) close(b->wire);
-  munmap(b->h,b->size);
-  close(b->fd);
+  gw_blocks_close(b,1,NULL,NULL);
 }
 
 static int
-gw_block_open(gw_block *b,const char *path,const char *name)
+gw_block_checkout(gw_block *b,const char *path,const char *name,gw_wire *cache)
 {
   if (GFW_READ(gw.fence_error)) return 0;
   int f=openat(gw.dir,path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
@@ -934,6 +976,8 @@ gw_block_open(gw_block *b,const char *path,const char *name)
   u8 *map=mmap(NULL,st.st_size,PROT_READ|PROT_WRITE,MAP_PRIVATE,f,0);
   if (map==MAP_FAILED) goto done;
   int wire=f;
+  size_t capacity=0;
+  unsigned reused=0;
   u8 *decoded=NULL;
   const u8 *data=map+GW_DATA;
   gw_header *h=(gw_header *)map;
@@ -955,25 +999,46 @@ gw_block_open(gw_block *b,const char *path,const char *name)
     // Decompress directly into the descriptor used by sendfile, without
     // rewriting the segment or trusting a partial or altered expansion.
     if (!gw_unzip) goto unmap;
-    wire=memfd_create("gfw-native",MFD_CLOEXEC);
-    if (wire<0 || posix_fallocate(wire,0,GW_DATA+h->bytes)) goto unmap;
-    decoded=mmap(NULL,h->bytes,PROT_READ|PROT_WRITE,MAP_SHARED,wire,GW_DATA);
-    if (decoded==MAP_FAILED) goto unmap;
+    if (cache && cache->data && cache->capacity>=h->bytes) {
+      capacity=cache->capacity;
+      wire=cache->fd;
+      decoded=cache->data;
+      *cache=(gw_wire){0};
+      reused=1;
+    } else {
+      capacity=h->bytes;
+      if (cache) {
+        gw_wire_drop(cache);
+        // Grow in MiB steps, capped at one maximum Native block.
+        capacity=clib_min((capacity+1048575u)&~(size_t)1048575u,(size_t)GW_SCRATCH);
+      }
+      wire=memfd_create("gfw-native",MFD_CLOEXEC);
+      if (wire<0 || posix_fallocate(wire,0,GW_DATA+capacity)) goto unmap;
+      decoded=mmap(NULL,capacity,PROT_READ|PROT_WRITE,MAP_SHARED,wire,GW_DATA);
+      if (decoded==MAP_FAILED) goto unmap;
+    }
+    // Only the verified prefix is visible to sendfile and the comparator.
     if (gw_unzip((const char *)data,(char *)decoded,st.st_size-GW_DATA,h->bytes)!=(int)h->bytes)
       goto unmap;
     gw_hash(decoded,h->bytes,hash);
     if (memcmp(hash,map+sizeof *h,32)) goto unmap;
     data=decoded;
   }
-  *b=(gw_block){.fd=f,.wire=wire,.size=st.st_size,.h=h,.data=data,.decoded=decoded};
+  *b=(gw_block){.fd=f,.wire=wire,.size=st.st_size,.h=h,.data=data,.decoded=decoded,.capacity=capacity,.reused=reused};
   return 1;
 unmap:
-  if (decoded && decoded!=MAP_FAILED) munmap(decoded,h->bytes);
+  if (decoded && decoded!=MAP_FAILED) munmap(decoded,capacity);
   if (wire>=0 && wire!=f) close(wire);
   munmap(map,st.st_size);
 done:
   close(f);
   return 0;
+}
+
+static inline int
+gw_block_open(gw_block *b,const char *path,const char *name)
+{
+  return gw_block_checkout(b,path,name,NULL);
 }
 
 // A lost HTTP response does not imply an absent block. Check every
@@ -990,6 +1055,7 @@ enum { GW_NAME_LEN=57, GW_JOIN_LEN=2*GW_NAME_LEN+1 };
 typedef struct {
   const char *name[2];
   gw_trace *trace[2];
+  gw_wire *cache;
   unsigned rows[2];
   int bound;
 } gw_transfer;
@@ -1014,10 +1080,13 @@ gw_transfer_blocks(gw_transfer *x,int replay)
       (k==2 && snprintf(joined,sizeof joined,"%s+%s",x->name[0],x->name[1])!=GW_JOIN_LEN))
     return 0;
   gw_block b[2];
+  gw_wire *cache=replay ? NULL:x->cache;
+  gw_trace *timing=x->trace[0];
   int ok=0;
   unsigned total=0;
   for (unsigned i=0;i<k;i++) {
-    if (!gw_block_open(&b[i],!i && x->bound ? joined:x->name[i],x->name[i])) goto out;
+    if (!gw_block_checkout(&b[i],!i && x->bound ? joined:x->name[i],x->name[i],
+                           cache ? cache+i:NULL)) goto out;
     opened++;
     x->rows[i]=b[i].h->count;
     total+=x->rows[i];
@@ -1068,6 +1137,8 @@ finish:
     if (!trace->insert) trace->insert=now;
     if (trace->verify<trace->insert) trace->verify=now;
     trace->remove=now;
+    trace->wire_capacity=b[i].capacity;
+    trace->wire_reused=b[i].reused;
   }
   // Remove the binding first. A crash between unlinks leaves B as
   // an ordinary WAL that must be reconciled, never blindly resubmitted.
@@ -1078,9 +1149,20 @@ finish:
     ok=0;
     goto out;
   }
+  if (timing) timing->unlinked=gw_time_ns();
   ok=gw_directory_fence();
+  if (timing) timing->fenced=gw_time_ns();
 out:
-  while (opened) gw_block_close(&b[--opened]);
+  gw_blocks_close(b,opened,ok ? cache:NULL,ok ? timing:NULL);
+  if (ok && k==2 && timing && x->trace[1]) {
+    gw_trace *s=x->trace[1];
+    s->unlinked=timing->unlinked;
+    s->fenced=timing->fenced;
+    s->unmapped=timing->unmapped;
+    s->wire_closed=timing->wire_closed;
+    s->wal_unmapped=timing->wal_unmapped;
+    s->wal_closed=timing->wal_closed;
+  }
   return ok;
 }
 
@@ -1123,6 +1205,7 @@ gw_upload (void *arg)
   gw_pin(7);
   prctl(PR_SET_NAME,stream?"gfw-insert-1":"gfw-insert-0",0L,0L,0L);
   unsigned retry=0,count=0,slot[2]={0};
+  gw_wire cache[2]={0};
   gw_transfer x={0};
   while (!GFW_READ(q->stopping) && !GFW_READ(gw.fence_error)) {
     u64 idx=GFW_READ(gw.next[stream]);
@@ -1131,7 +1214,7 @@ gw_upload (void *arg)
       if (idx>=ready) { gw_sleep(5); continue; }
       // Never wait for a partner or change membership on retry.
       count=gw_upload_width(idx,ready);
-      x=(gw_transfer){0};
+      x=(gw_transfer){.cache=gw.reuse_wire ? cache:NULL};
       u64 taken=gw_time_ns();
       for (unsigned i=0;i<count;i++) {
         u64 member=idx+(gw.adjacent ? i:2*i);
@@ -1169,6 +1252,7 @@ gw_upload (void *arg)
     GFW_WRITE(gw.next[stream],gw_advance(idx,count));
     __atomic_fetch_add(&q->acked,n,__ATOMIC_RELEASE);
   }
+  for (unsigned i=0;i<2;i++) gw_wire_drop(cache+i);
   return NULL;
 }
 
@@ -1518,6 +1602,8 @@ gw_start (unsigned workers,unsigned capacity,int huge)
   gw.adjacent=!access("/run/gfw-fast/join-adjacent-wal",F_OK);
   gw.read_pair=!access("/run/gfw-fast/read-pair-wal",F_OK);
   if (gw.read_pair && !gw.adjacent) return 0;
+  gw.reuse_wire=!access("/run/gfw-fast/reuse-wire-wal",F_OK);
+  if (gw.reuse_wire && (!gw.bounded || !gw.pack)) return 0;
   if (gw.adjacent) {
     if (gw.join) return 0;
     gw.join=1;

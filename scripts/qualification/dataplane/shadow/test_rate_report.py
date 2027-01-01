@@ -313,6 +313,61 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(breakdown(stats)["lane"], 0)
         self.assertEqual(breakdown(stats)["wait_ns"], 3)
 
+    def test_release_counts_validate_both_lanes_pairs_and_tail(self):
+        measure = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["release_breakdown"]
+        lines = ["GFW WAL release_v1 reuse=1"]
+        # The last input occurs inside a directory fence in lane zero.
+        stats = dict(blocks=5, adjacent=True, joined=2, phases={"удаление": [8/1e6]*5},
+                     residence=[(1, 0, 0, 0, ack) for ack in (10, 10, 16, 16, 30)])
+        stats["residence"][-1] = (1, 9, 25, 26, 30)
+        for i, t in enumerate((2, 2, 8, 8, 22)):
+            stamps = " ".join(str(t+d) for d in (1, 4, 5, 6, 7, 8))
+            lines.append(f"GFW release {i} {stamps} 1048576 {int(i == 4)}")
+        drain = dict(lane=0, unlink_ns=5)
+        proof = measure(lines, stats, drain)
+        self.assertEqual((proof["requests"], proof["hits"], proof["allocated"], proof["retained_bytes"]),
+                         (3, 1, 4, 4*1048576))
+        self.assertEqual(proof["stages"]["fence"],
+                         dict(max_ns=3, total_ns=9, p95_ns=3, tail_ns=1))
+        self.assertIsNone(measure([], stats, drain))
+        for index, old, new in ((0, "reuse=1", "reuse=0"), (1, "1048576 0", "1048576 1"),
+                                 (1, "3 6", "6 3"), (2, "3 6", "4 6"), (4, "release 3", "release 2"),
+                                 (5, "1048576 1", "2097152 1"), (5, "1048576 1", "1048576 0")):
+            bad = lines.copy()
+            bad[index] = bad[index].replace(old, new)
+            with self.assertRaises(ValueError):
+                measure(bad, stats, drain)
+        for bad in (lines[1:], lines[:-1], lines+lines[:1]):
+            with self.assertRaises(ValueError):
+                measure(bad, stats, drain)
+        with self.assertRaises(ValueError):
+            measure(lines, stats, dict(lane=0, unlink_ns=4))
+
+    def test_merge_alignment_coalesces_and_clips_both_sender_timelines(self):
+        flow = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))
+        history, cost = flow["merge_history"], flow["merge_cost"]
+        stats = dict(residence=[(1, 100000000, 110000000, 200000000, 500000000)])
+        parts = dict(finished=3, elapsed_ms=510)
+        # Realtime = monotonic + 1 second. First two intervals overlap.
+        lines = ["GFW file db_clock 1 1000000001 1",
+                 "GFW file db_clock 600000000 1600000000 600000000",
+                 "GFW file db_merge\t1\t1\t1090000\t1300000\t210",
+                 "GFW file db_merge\t1\t1\t1200000\t1400000\t200",
+                 "GFW file db_merge\t1\t1\t1450000\t1550000\t100"]
+        window = history(lines, stats, parts)
+        self.assertEqual((window["active_ns"], window["window_ns"]), (350000000, 400000000))
+        self.assertEqual(cost(window, [(0, 100000000), (100000000, 500000000), (500000000, 560000000)]),
+                         dict(total_ns=560000000, busy_ns=410000000, max_ns=400000000,
+                              max_busy_ns=350000000, slow=2, slow_majority=1))
+        self.assertIsNone(history([], stats, parts))
+        for bad in (lines[1:], lines[:-1], lines[:1]+[lines[1].replace("1600", "1605")]+lines[2:],
+                    lines[:-1]+[lines[-1].replace("1450000", "1650000")],
+                    lines[:-1]+[lines[-1].replace("\t1\t1\t", "\t2\t1\t")]):
+            with self.assertRaises(ValueError):
+                history(bad, stats, parts)
+        with self.assertRaises(ValueError):
+            history(lines, stats, dict(finished=3, elapsed_ms=509))
+
     def test_database_scan_counters(self):
         costs = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["database_costs"]
         write = "GFW file db_cost\tinsert\t2\t5" + "\t1"*11 + "\t0\t0\t0"

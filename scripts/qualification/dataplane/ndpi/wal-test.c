@@ -67,9 +67,10 @@ static int lab_allocate(int fd,off_t pos,off_t len) {
 // Terminate only the disposable writer, including the case where
 // ClickHouse has sent its reply but the application never saw it.
 enum { STOP_BEFORE=1, STOP_REPLY, STOP_REMOVE, STOP_READ };
-static int crash,requests;
+static int crash,requests,lose_reply;
 static ssize_t lab_recv(int fd,void *buf,size_t len,int flags) {
   ssize_t n=recv(fd,buf,len,flags);
+  if (n>0 && lose_reply) { lose_reply=0; errno=ECONNRESET; return -1; }
   if (n>0 && (crash==STOP_REPLY || (crash==STOP_READ && requests==2))) kill(getpid(),SIGKILL);
   return n;
 }
@@ -516,6 +517,54 @@ static int bad_expansion(const char *src,char *out,int n,int cap) {
   return cap;
 }
 
+// Exercise compressed sender storage in its own run. Start with a pair,
+// shrink within the same mappings, then force both allocations to grow.
+// Lose a real synchronous reply while those reused pages are checked out.
+static void wire_failure(const u8 *rows,const u64 *at) {
+  pid_t pid=fork();
+  assert(pid>=0);
+  if (!pid) {
+    strcpy(gw.run,"33333333333333333333333333333333");
+    gw.pack=gw.read_pair=gw.adjacent=gw.join=1;
+    gw_wire cache[2]={0};
+    unsigned sizes[]={1024,513,8192,1024}, first=1;
+    u64 sent=gw.inserted;
+    for (unsigned j=0;j<4;j++) {
+      unsigned n=sizes[j];
+      char a[64],b[64];
+      assert(gw_freeze(rows,at,n,first,a) && gw_freeze(rows,at,n,first+n,b));
+      gw_trace trace[2]={0};
+      gw_transfer x={.name={a,b},.trace={trace,trace+1},.cache=cache};
+      if (j==3) {
+        int fds[]={cache[0].fd,cache[1].fd};
+        lose_reply=1;
+        assert(!gw_transfer_blocks(&x,0) && !lose_reply && x.bound);
+        for (unsigned i=0;i<2;i++) {
+          assert(!cache[i].data && !cache[i].capacity && !trace[i].acknowledged);
+          assert(fcntl(fds[i],F_GETFD)==-1 && errno==EBADF);
+        }
+        assert(!faccessat(gw.dir,b,F_OK,0));
+        u64 prior=gw.inserted;
+        assert(gw_recover() && gw.inserted==prior && gw_recover() && gw.inserted==prior);
+      } else {
+        assert(gw_transfer_blocks(&x,0));
+        for (unsigned i=0;i<2;i++) {
+          assert(cache[i].data && cache[i].capacity==trace[i].wire_capacity);
+          assert(trace[i].wire_reused==(j==1));
+          assert((cache[i].capacity>1048576)==(j==2));
+        }
+        assert(cache[0].fd!=cache[1].fd && cache[0].data!=cache[1].data);
+      }
+      first+=2*n;
+    }
+    assert(gw.inserted==sent+first-1 && first==21507);
+    _exit(0);
+  }
+  int status;
+  assert(waitpid(pid,&status,0)==pid && WIFEXITED(status) && WEXITSTATUS(status)==0);
+  puts("WAL wire pair shrink=ok grow=ok lost_reply=held retired=2 recovered=2048 replay_insert=0");
+}
+
 static void packed_replay(const u8 *rows,const u64 *at,unsigned n) {
   assert(gw_codec() && gw.native_format && !gw.pack);
   u64 recovered=gw.recovered,inserted=gw.inserted;
@@ -572,6 +621,7 @@ static void packed_replay(const u8 *rows,const u64 *at,unsigned n) {
   assert(gw.grows==growth+1 && gw.inserted==inserted+n);
   puts("WAL growth ENOSPC held=1 partial_segment=0 fallback_verified=1");
   gw_zip=encode;
+  if (getenv("GFW_LAB_WAL_REUSE")) wire_failure(rows,at);
   gw.pack=0;
   printf("WAL LZ4 SIGKILL recovered=%u replay_insert=0 missing_codec=held wrong_bytes=held corrupt=held fallback=ok\n",n);
 }
@@ -837,6 +887,8 @@ static void slow_sync(const u8 *rows,u64 at) {
   if (adjacent) mode_file("/run/gfw-fast/join-adjacent-wal","");
   else if (join) mode_file(join==2?"/run/gfw-fast/join-small-wal":"/run/gfw-fast/join-wal","");
   if (pair) mode_file("/run/gfw-fast/pair-wal","");
+  int reuse=getenv("GFW_LAB_WAL_REUSE")!=NULL;
+  if (reuse) mode_file("/run/gfw-fast/reuse-wire-wal","");
   if (bounded) {
     if (!strcmp(getenv("GFW_TEST_BOUNDED"),"adaptive"))
       mode_file("/run/gfw-fast/adaptive-wal","");
@@ -847,7 +899,7 @@ static void slow_sync(const u8 *rows,u64 at) {
   mode_file("/run/gfw-fast/wal-run","11111111111111111111111111111111");
   assert(gw_start(2,524288,0) && gw.native_format && gw.pack && (gw.grouping==!bounded));
   assert(gw.paired==pair && gw.join==join && gw.adjacent==adjacent && gw.large==large);
-  assert(gw.read_pair==read_pair);
+  assert(gw.read_pair==read_pair && gw.reuse_wire==reuse);
   assert((gw.clock!=NULL)==bounded && gw.bounded==bounded);
   assert(gw.adaptive==(bounded && !strcmp(getenv("GFW_TEST_BOUNDED"),"adaptive")));
   gfw_async_lane *q=gw.lane;
@@ -932,18 +984,25 @@ static void slow_sync(const u8 *rows,u64 at) {
     gw_percentiles wal=gw_latency_read(&gw.clock->durable,1), ch=gw_latency_read(gw.clock->confirmed,2);
     assert(wal.rows==total && ch.rows==total && !wal.invalid && !ch.invalid);
     assert(!gw_trace_at(GW_TRACE_LIMIT));
-    u64 sum=0;
+    u64 sum=0,hits=0;
     for (u64 i=0;i<gw.written;i++) {
       const gw_trace *t=gw_trace_at(i);
       assert(t && t->count && t->oldest && t->oldest<=t->newest && t->newest<=t->start &&
              t->start<=t->encode && t->encode<=t->sync && t->sync<=t->publish &&
              t->publish<=t->durable && t->durable<=t->taken && t->taken<=t->insert &&
-             t->insert<=t->verify && t->verify<=t->remove && t->remove<=t->acknowledged);
+             t->insert<=t->verify && t->verify<=t->remove && t->remove<=t->unlinked &&
+             t->unlinked<=t->fenced && t->fenced<=t->unmapped && t->unmapped<=t->wire_closed &&
+             t->wire_closed<=t->wal_unmapped && t->wal_unmapped<=t->wal_closed &&
+             t->wal_closed<=t->acknowledged && t->wire_capacity && t->wire_capacity<=GW_SCRATCH);
+      hits+=t->wire_reused;
       u64 area=0;
       for (u64 j=0;j<t->count;j++) area+=t->durable-expected[sum+j];
       assert(area==t->ram_ns);
       sum+=t->count;
     }
+    assert(reuse ? (!backlog || hits>0) : hits==0);
+    printf("WAL wire reuse=%u hits=%llu blocks=%llu release=ordered\n",reuse,(unsigned long long)hits,
+           (unsigned long long)gw.written);
     assert(sum==total && gw.clock->trace[0].publish>=resume &&
            gw.clock->last_input==gw.clock->trace[gw.written-1].newest &&
            gw.clock->last_sync==gw.clock->trace[gw.written-1].durable);

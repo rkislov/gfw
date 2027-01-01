@@ -18,6 +18,11 @@ case ${GFW_TEST_BOUNDED:-0} in
   *) exit 2 ;;
 esac
 cpus=1,6,7
+[[ ${GFW_LAB_WAL_REUSE:-0} =~ ^[01]$ ]]
+if [[ ${GFW_LAB_WAL_REUSE:-0} == 1 ]]; then
+  [[ ${GFW_TEST_BOUNDED:-0} != 0 ]]
+  profile+=(-e GFW_LAB_WAL_REUSE=1)
+fi
 [[ ${GFW_LAB_WAL_LARGE:-0} =~ ^[01]$ ]]
 if [[ ${GFW_LAB_WAL_LARGE:-0} == 1 ]]; then
   [[ ${GFW_TEST_BOUNDED:-0} =~ ^(1|backlog|volume|pages)$ ]]
@@ -95,8 +100,17 @@ if [[ ${GFW_LAB_WAL_JOIN:-0} != 0 ]]; then
     [[ $checked == $'20\t20\t10\t10' ]]
   fi
 fi
+wire="startsWith(event_id,'33333333333333333333333333333333-v-')"
+if [[ ${GFW_LAB_WAL_REUSE:-0} == 1 ]]; then
+  checked=$(sql "SELECT count(),uniqExact(event_id),min(toUInt64(substring(event_id,36))),max(toUInt64(substring(event_id,36)))
+    FROM gfw_traffic_v1 WHERE $wire")
+  printf 'WAL wire rows, unique, first, last\t%s\n' "$checked"
+  [[ $checked == $'21506\t21506\t1\t21506' ]]
+else
+  [[ $(sql "SELECT count() FROM gfw_traffic_v1 WHERE $wire") == 0 ]]
+fi
 rows=$(sql "SELECT count(),uniqExact(event_id),countIf(action='drop'),countIf(direction='wan')
- FROM gfw_traffic_v1 WHERE NOT $slow AND NOT $joined")
+ FROM gfw_traffic_v1 WHERE NOT $slow AND NOT $joined AND NOT $wire")
 printf 'WAL rows, unique, drop, wan\t%s\n' "$rows"
 [[ $rows == $'65552\t65552\t8\t65544' ]]
 held=$(sql "SELECT count(),uniqExact(event_id),min(seq),max(seq),
