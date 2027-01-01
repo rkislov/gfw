@@ -31,7 +31,36 @@ def occupancy(stats):
     return {name: ns/(samples*1e6) for name, ns in times.items()}
 
 
-def database_costs(lines, blocks, rows, joined=0):
+def drain_breakdown(stats):
+    """Wall time on the last sender after the final input. Count a joint request only once."""
+    blocks = stats["residence"]
+    last = blocks[-1][2]
+    stride = 2 if stats["adjacent"] else 1
+    final = max(range(len(blocks)), key=lambda i: blocks[i][4])
+    lane = final // stride % 2
+    phases = ("распаковка и проверка", "INSERT", "сверка", "удаление")
+    spent = dict(wait_ns=0, unpack_ns=0, insert_ns=0, readback_ns=0, unlink_ns=0)
+    cursor, previous, requests = last, None, 0
+    for i, (_, _, _, durable, ack) in enumerate(blocks):
+        if i // stride % 2 != lane or ack <= last:
+            continue
+        durations = [round(stats["phases"][name][i]*1e6) for name in phases]
+        start = ack-sum(durations)
+        if previous == (start, ack, durations):
+            continue  # wal_timeline has already validated joint membership
+        require(start >= durable and (previous is None or start >= cursor), "invalid sender interval")
+        previous = start, ack, durations
+        requests += 1
+        spent["wait_ns"] += max(0, start-cursor)
+        for key, ns in zip(("unpack_ns", "insert_ns", "readback_ns", "unlink_ns"), durations):
+            spent[key] += max(0, start+ns-max(start, last))
+            start += ns
+        cursor = ack
+    require(last+sum(spent.values()) == blocks[final][4], "incomplete drain accounting")
+    return dict(lane=lane, requests=requests, **spent)
+
+
+def database_costs(lines, blocks, rows, joined=0, read_pair=False):
     """Only synchronous inserts and their byte-for-byte readbacks from a private DB."""
     keys = ("requests", "rows", "elapsed_ms", "user_us", "system_us", "cpu_wait_us", "io_wait_us",
             "delayed_ms", "file_syncs", "file_sync_us", "dir_syncs", "dir_sync_us", "parts")
@@ -45,7 +74,7 @@ def database_costs(lines, blocks, rows, joined=0):
                 row[1] in ("insert", "verify") and row[1] not in out and
                 all(re.fullmatch(r"[0-9]+", v) for v in row[2:]), "invalid database counters")
         item = dict(zip(fields, map(int, row[2:])))
-        expected = blocks-joined if row[1] == "insert" else blocks
+        expected = blocks-joined if row[1] == "insert" or read_pair else blocks
         require(item["requests"] == expected and item["rows"] == rows, "database query count mismatch")
         out[row[1]] = item
     require(not out or set(out) == {"insert", "verify"}, "missing database stage")
@@ -195,8 +224,8 @@ def result(log, audit, reference, encoders, full):
             "inconsistent pre-drain throughput")
     mean = occupancy(stats)
     require(mean["total"] <= (max(b[4] for b in blocks)-blocks[0][1])/1e6, "invalid mean delay")
-    costs = database_costs(lines, r["blocks"], n, stats["joined"])
-    upload = dict(adjacent=stats["adjacent"], limit=stats["join_limit"], pairs=stats["joined"], rows=stats["joined_rows"])
+    costs = database_costs(lines, r["blocks"], n, stats["joined"], stats["read_pair"])
+    upload = dict(read_pair=stats["read_pair"], adjacent=stats["adjacent"], limit=stats["join_limit"], pairs=stats["joined"], rows=stats["joined_rows"])
     parts = part_counts(lines, n, r["blocks"]-stats["joined"])
     require(not parts or costs, "missing query log for physical counters")
     if "passes" in audit and costs:
@@ -217,7 +246,7 @@ def result(log, audit, reference, encoders, full):
                 passes=passes, parts=parts, large=bool(large), pressure=pressure, replay=r, work=work, cpu=cpu, full=full,
                 spread=spread, merge_base=merge_base, latency=latency, mean_ms=mean,
                 wal=counters("GFW WAL mapped "), stages=counters("GFW WAL time "),
-                slots=stats["touched"], ram=pending_ram, disk=pending_disk,
+                slots=stats["touched"], ram=pending_ram, disk=pending_disk, drain=drain_breakdown(stats),
                 wal_ms=stats["wal_ms"], ack_ms=stats["ack_ms"], windows=windows,
                 wan=wan, lan=lan, drops=deny*passes, alerts=audit["alerts"], pcap=audit["pcap"],
                 index=reference["index"], outside=reference["outside_alerts"])
@@ -237,7 +266,7 @@ if __name__ == "__main__":
     parser.add_argument("--full", action="store_true")
     parser.add_argument("--costs", action="store_true")
     parser.add_argument("--tag", choices=("baseline", "sha"), help="require Native counters and check the tag encoder")
-    parser.add_argument("--join", choices=("all", "small", "adjacent"))
+    parser.add_argument("--join", choices=("all", "small", "adjacent", "adjacent-read"))
     args = parser.parse_args()
     proof = result(args.log.read_text(), json.loads(args.audit.read_text()),
                    json.loads(args.reference.read_text().splitlines()[-1]), args.encoders, args.full)
@@ -256,7 +285,8 @@ if __name__ == "__main__":
         require(proof["native"] and proof["native"]["accelerated"] == int(args.tag == "sha"),
                 "unexpected or missing tag encoder")
     require(bool(proof["db"]) == args.costs, "unexpected or missing database profile")
-    require(proof["upload"]["adjacent"] == (args.join == "adjacent") and
-            proof["upload"]["limit"] == {None: 0, "all": 131072, "small": 16384, "adjacent": 131072}[args.join],
+    require(proof["upload"]["read_pair"] == (args.join == "adjacent-read") and
+            proof["upload"]["adjacent"] == (args.join in ("adjacent", "adjacent-read")) and
+            proof["upload"]["limit"] == (0 if not args.join else 16384 if args.join == "small" else 131072),
             "unexpected or missing combined upload mode")
     print(json.dumps(proof, sort_keys=True))

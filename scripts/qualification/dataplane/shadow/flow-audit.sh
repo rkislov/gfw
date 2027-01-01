@@ -5,7 +5,7 @@ set -euo pipefail
 umask 077
 [[ ${GFW_AUDIT_LAB:-} == isolated && -s test.pcap && -s smoke/hashes && -s ddl.sql ]]
 [[ ${GFW_LAB_WAL_DISK:-0} =~ ^[01]$ ]]
-[[ ${GFW_LAB_WAL_PAIR:-0} =~ ^[01]$ && ${GFW_LAB_WAL_JOIN:-0} =~ ^(0|1|small|adjacent)$ ]]
+[[ ${GFW_LAB_WAL_PAIR:-0} =~ ^[01]$ && ${GFW_LAB_WAL_JOIN:-0} =~ ^(0|1|small|adjacent|adjacent-read)$ ]]
 [[ ${GFW_LAB_DB_FULL:-0} =~ ^[01]$ ]]
 passes=${GFW_FILE_PASSES:-1}
 merges=${GFW_LAB_DB_MERGES:-0}

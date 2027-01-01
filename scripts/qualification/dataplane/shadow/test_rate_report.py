@@ -275,6 +275,13 @@ class TimelineTests(unittest.TestCase):
                "GFW segment 4 1 5 5 9 9 9 9 18 20 21 22 23 32 ram_ns=13\n")
         stats = verify(log, 5)
         self.assertTrue(stats["adjacent"])
+        read = "GFW WAL paired_reads=1 paired_read_rows=2\n"
+        self.assertFalse(stats["read_pair"])
+        self.assertTrue(verify(read+log, 5)["read_pair"])
+        for bad in (read+read+log, read.replace("reads=1", "reads=0")+log,
+                    read.replace("rows=2", "rows=1")+log, read+log.split("\n", 1)[1]):
+            with self.assertRaises(ValueError):
+                verify(bad, 5)
         self.assertEqual((stats["joined"], stats["joined_rows"]), (1, 2))
         for bad in (log.split("\n", 1)[1], log.replace("adjacent=1", "adjacent=0"),
                     "GFW WAL adjacent=1\n"+log, log.replace("131072", "16384"),
@@ -288,11 +295,36 @@ class TimelineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "граница пары"):
             verify(crossed, 5)
 
+    def test_drain_breakdown_clips_first_receipt_and_counts_each_pair_once(self):
+        breakdown = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["drain_breakdown"]
+        # The last input is at 15. Sender 0 finishes after sender 1.
+        # Its first joint upload starts at 12 and ends at 20, its second
+        # starts at 22 and ends at 30. The first INSERT is already in progress.
+        blocks = [(1, i, i+10, i+11, end) for i, end in enumerate([20, 20, 24, 24, 30, 30])]
+        stats = dict(residence=blocks, adjacent=True, phases={
+            name: [2/1e6]*6 for name in ("распаковка и проверка", "INSERT", "сверка", "удаление")})
+        self.assertEqual(breakdown(stats), dict(lane=0, requests=2, wait_ns=2,
+                         unpack_ns=2, insert_ns=3, readback_ns=4, unlink_ns=4))
+        blocks[-1] = (1, 5, 15, 16, 29)
+        with self.assertRaises(ValueError):
+            breakdown(stats)
+        # When the earlier segment gets its ACK last, follow its sender.
+        stats.update(residence=[(1, 2, 4, 5, 19), (1, 5, 8, 9, 17)], adjacent=False)
+        self.assertEqual(breakdown(stats)["lane"], 0)
+        self.assertEqual(breakdown(stats)["wait_ns"], 3)
+
     def test_database_scan_counters(self):
         costs = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["database_costs"]
         write = "GFW file db_cost\tinsert\t2\t5" + "\t1"*11 + "\t0\t0\t0"
         read = "GFW file db_cost\tverify\t3\t5" + "\t1"*11
         self.assertEqual(costs([write, read+"\t4\t8\t512"], 3, 5, 1)["verify"]["read_rows"], 8)
+        reply = read+"\t4\t8\t512"
+        pair = reply.replace("verify\t3", "verify\t2")
+        self.assertEqual(costs([write, pair], 3, 5, 1, True)["verify"]["requests"], 2)
+        with self.assertRaises(ValueError):
+            costs([write, reply], 3, 5, 1, True)
+        with self.assertRaises(ValueError):
+            costs([write, pair], 3, 5, 1)
         for suffix in ("", "\t0\t5\t512", "\t1\t4\t512", "\t1\t6\t0", "\t1\t6\t5\t4"):
             with self.assertRaises(ValueError):
                 costs([write, read+suffix], 3, 5, 1)

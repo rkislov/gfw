@@ -298,6 +298,9 @@ show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
        (unsigned long long)(GFW_READ(gw.pair_wait_ns)/1000),(unsigned long long)(GFW_READ(gw.disk_cpu_ns)/1000),
        (unsigned long long)(GFW_READ(gw.pair_cpu_ns)/1000));
     if (gw.adjacent) vlib_cli_output(vm,"GFW WAL adjacent=1");
+    if (gw.read_pair)
+      vlib_cli_output(vm,"GFW WAL paired_reads=%llu paired_read_rows=%llu",
+        (unsigned long long)GFW_READ(gw.paired_reads),(unsigned long long)GFW_READ(gw.paired_read_rows));
     if (gw.join)
       vlib_cli_output(vm,"GFW WAL joined=%llu joined_rows=%llu limit_rows=%u",
         (unsigned long long)GFW_READ(gw.joined),(unsigned long long)GFW_READ(gw.joined_rows),

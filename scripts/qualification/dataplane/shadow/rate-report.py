@@ -1259,6 +1259,12 @@ def wal_timeline(text, total, expected_slots=None):
         single(r"^GFW WAL adjacent=1$", text)
         if text.count("GFW WAL adjacent=") != 1 or join_limit != 131072:
             raise ValueError("неверный режим соседних блоков WAL")
+    read_pair = "GFW WAL paired_reads=" in text
+    if read_pair:
+        reads, read_rows = map(int, single(r"^GFW WAL paired_reads=(\d+) paired_read_rows=(\d+)$", text))
+        if (not adjacent or text.count("GFW WAL paired_reads=") != 1
+                or (reads, read_rows) != (claimed, claimed_rows)):
+            raise ValueError("расхождение парных сверок WAL")
     workers, paired, helper_rows = 1, 0, 0
     if "GFW WAL encoders=" in text:
         workers, paired, helper_rows, wait, cpu, helper_cpu = map(int, single(
@@ -1363,7 +1369,7 @@ def wal_timeline(text, total, expected_slots=None):
         raise ValueError("неверный остаток за пределами выборки WAL")
     if touched and touched > blocks:
         raise ValueError("слотов использовано больше, чем блоков WAL")
-    return dict(blocks=blocks, joined=combined, joined_rows=combined_rows, join_limit=join_limit, adjacent=adjacent,
+    return dict(blocks=blocks, joined=combined, joined_rows=combined_rows, join_limit=join_limit, adjacent=adjacent, read_pair=read_pair,
                 sampled=len(lines), slots=slots, touched=touched, wal_ms=(durable-last)/1e6,
                 ack_ms=(confirmed-last)/1e6, phases=series, older=older, ext4=disk, residence=residence, ram_ns=areas)
 

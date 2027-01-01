@@ -163,8 +163,8 @@ typedef struct {
   u64 freeze_ns, insert_ns, verify_ns, encode_ns, sync_ns, row_bytes;
   u64 prefault_ns, prefault_bytes, prefault_fallback;
   size_t huge_bytes;
-  unsigned volume,paired,retry_solo,join,adjacent;
-  u64 joined,joined_rows;
+  unsigned volume,paired,retry_solo,join,adjacent,read_pair;
+  u64 joined,joined_rows,paired_reads,paired_read_rows;
   u64 pairs,pair_rows,pair_wait_ns,pair_cpu_ns,disk_cpu_ns;
   unsigned order[GW_VOLUME_FILES], slot_rows[GW_VOLUME_FILES], peak_slot;
   u64 reuse_after[GW_VOLUME_FILES];
@@ -530,25 +530,46 @@ gw_send (int s, const char *p, size_t n, int more)
 // the byte comparison. A short or invalid reply never advances the WAL.
 enum { GW_FAILED, GW_MATCH, GW_EMPTY, GW_MISMATCH };
 enum { GW_READBACK, GW_INSERT, GW_COUNT, GW_REPLAY };
+// A joint read requires one contiguous serial interval. Across equal
+// timestamps the decimal event IDs must have the same width, or their
+// lexical order can put serial 10 before 9. Fall back to numeric order.
+static int
+gw_in_table_order(const gw_header *a,const gw_header *b)
+{
+  if (!(a->flags&GW_TABLE_ORDER)) return 0;
+  if (!b) return 1;
+  if (!(b->flags&GW_TABLE_ORDER) || a->high_ms>b->low_ms) return 0;
+  if (a->high_ms<b->low_ms) return 1;
+  u64 k=b->first;
+  while (k>=10 && !(k%10)) k/=10;
+  return k!=1;
+}
+
 static int
 gw_request(int file,const gw_header *h,const u8 *data,int operation,
-           int next_file,const gw_header *next)
+           int next_file,const gw_header *next,const u8 *next_data)
 {
   u64 start=gw_time_ns();
   char query[1536], head[512], buf[32768];
   int qlen, insert=operation==GW_INSERT, count_only=operation==GW_COUNT;
   int native=(h->flags&GW_NATIVE_BLOCK)!=0;
-  if (next && ((!insert && operation!=GW_REPLAY) || !native || !(next->flags&GW_NATIVE_BLOCK) ||
+  int joint=operation==GW_READBACK && next;
+  if (next && ((!insert && !joint && operation!=GW_REPLAY) || !native || !(next->flags&GW_NATIVE_BLOCK) ||
                strcmp(h->run,next->run) || h->first+h->count>next->first)) return GW_FAILED;
+  if (joint && (!next_data || h->first+h->count!=next->first)) return GW_FAILED;
   gw_reply check;
   int columns=native && !insert && !count_only;
-  if (columns && !gw_reply_open(&check,h,data,operation==GW_READBACK)) return GW_FAILED;
+  if (joint) {
+    if (!gw_reply_pair(&check,h,data,next,next_data)) return GW_FAILED;
+  } else if (columns && !gw_reply_open(&check,h,data,operation==GW_READBACK)) return GW_FAILED;
+  const gw_header *last=joint ? next:h;
   // Recovery must also catch a serial already present with a different
   // timestamp. Bound live readback to this flight, never the replay scan.
   char time_range[112]="";
   if (operation==GW_READBACK)
     snprintf(time_range,sizeof time_range,"at_ms BETWEEN %llu AND %llu AND ",
-      (unsigned long long)h->low_ms,(unsigned long long)h->high_ms);
+      (unsigned long long)clib_min(h->low_ms,last->low_ms),
+      (unsigned long long)(h->high_ms>last->high_ms ? h->high_ms:last->high_ms));
   if (count_only) {
     // A close-delimited response truncated immediately after HTTP 200 must
     // never turn a lost acknowledgement into a blind resubmission.
@@ -584,15 +605,15 @@ gw_request(int file,const gw_header *h,const u8 *data,int operation,
         "reply_src,reply_dst,reply_sport,reply_dport,proto,toUInt8(nat),bytes,packets,reply_bytes,"
         "reply_packets,rule,revision,toString(action),toString(direction),in_ifindex,out_ifindex",
       time_range,h->run,(unsigned long long)h->first,
-      (unsigned long long)(h->first+h->count-1),
-      (h->flags&GW_TABLE_ORDER) ? "at_ms,event_id":"toUInt64OrZero(substring(event_id,36))",
+      (unsigned long long)(last->first+last->count-1),
+      gw_in_table_order(h,joint ? next:NULL) ? "at_ms,event_id":"toUInt64OrZero(substring(event_id,36))",
       native?"Native":"RowBinary");
   if (qlen<=0 || qlen>=(int)sizeof query) return GW_FAILED;
   // A replay of the first member must not see a partially committed
   // group and send its sibling while the original request is running.
   // Never replace another query on a collision. Retry after it completes.
   char guard[160]="";
-  if (next)
+  if (next && !joint)
     snprintf(guard,sizeof guard,"&replace_running_query=0&query_id=gfw-%.32s-%llu-%llu",
              h->run,(unsigned long long)h->first,(unsigned long long)next->first);
   int n=snprintf(head,sizeof head,"POST /?wait_end_of_query=1&buffer_size=%u&max_threads=1%s%s HTTP/1.0\r\n"
@@ -661,8 +682,13 @@ gw_request(int file,const gw_header *h,const u8 *data,int operation,
 done:
   close(s);
   if (columns && operation==GW_READBACK && result==GW_MATCH) {
-    __atomic_fetch_add(check.direct?&gw.exact_blocks:&gw.split_blocks,1,__ATOMIC_RELAXED);
-    __atomic_fetch_add(check.direct?&gw.exact_rows:&gw.split_rows,h->count,__ATOMIC_RELAXED);
+    unsigned rows=h->count+(joint ? next->count:0);
+    __atomic_fetch_add(check.direct?&gw.exact_blocks:&gw.split_blocks,1+joint,__ATOMIC_RELAXED);
+    __atomic_fetch_add(check.direct?&gw.exact_rows:&gw.split_rows,rows,__ATOMIC_RELAXED);
+    if (joint) {
+      __atomic_fetch_add(&gw.paired_reads,1,__ATOMIC_RELAXED);
+      __atomic_fetch_add(&gw.paired_read_rows,rows,__ATOMIC_RELAXED);
+    }
   }
   __atomic_fetch_add(insert?&gw.insert_ns:&gw.verify_ns,gw_time_ns()-start,__ATOMIC_RELAXED);
   return result;
@@ -671,7 +697,7 @@ done:
 static int
 gw_http(int file,const gw_header *h,const u8 *data,int operation)
 {
-  return gw_request(file,h,data,operation,-1,NULL);
+  return gw_request(file,h,data,operation,-1,NULL,NULL);
 }
 
 static int
@@ -955,7 +981,7 @@ done:
 static int
 gw_presence(gw_block *b,const gw_header *next)
 {
-  int answer=gw_request(b->wire,b->h,b->data,GW_REPLAY,-1,next);
+  int answer=gw_request(b->wire,b->h,b->data,GW_REPLAY,-1,next,NULL);
   if (answer==GW_EMPTY) answer=gw_http(b->wire,b->h,NULL,GW_COUNT);
   return answer;
 }
@@ -1016,13 +1042,20 @@ gw_transfer_blocks(gw_transfer *x,int replay)
     for (unsigned i=0;i<k;i++) if (x->trace[i]) x->trace[i]->insert=t;
     unsigned first=missing==2;
     if (gw_request(b[first].wire,b[first].h,b[first].data,GW_INSERT,
-                   missing==3?b[1].wire:-1,missing==3?b[1].h:NULL)!=GW_MATCH)
+                   missing==3?b[1].wire:-1,missing==3?b[1].h:NULL,NULL)!=GW_MATCH)
       goto finish;
     t=gw_time_ns();
     for (unsigned i=0;i<k;i++) if (x->trace[i]) x->trace[i]->verify=t;
-    for (unsigned i=0;i<k;i++)
-      if ((missing&(1u<<i)) && gw_http(b[i].wire,b[i].h,b[i].data,GW_READBACK)!=GW_MATCH)
+    // Never merge replay checks. Old WAL bindings can span a gap,
+    // and after a lost response either member may already be present.
+    if (gw.read_pair && !replay && missing==3) {
+      if (gw_request(b[0].wire,b[0].h,b[0].data,GW_READBACK,-1,b[1].h,b[1].data)!=GW_MATCH)
         goto finish;
+    } else {
+      for (unsigned i=0;i<k;i++)
+        if ((missing&(1u<<i)) && gw_http(b[i].wire,b[i].h,b[i].data,GW_READBACK)!=GW_MATCH)
+          goto finish;
+    }
   }
   ok=1;
 finish:
@@ -1483,6 +1516,8 @@ gw_start (unsigned workers,unsigned capacity,int huge)
     gw.join=2;
   }
   gw.adjacent=!access("/run/gfw-fast/join-adjacent-wal",F_OK);
+  gw.read_pair=!access("/run/gfw-fast/read-pair-wal",F_OK);
+  if (gw.read_pair && !gw.adjacent) return 0;
   if (gw.adjacent) {
     if (gw.join) return 0;
     gw.join=1;

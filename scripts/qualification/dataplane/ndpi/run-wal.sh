@@ -23,7 +23,7 @@ if [[ ${GFW_LAB_WAL_LARGE:-0} == 1 ]]; then
   [[ ${GFW_TEST_BOUNDED:-0} =~ ^(1|backlog|volume|pages)$ ]]
   profile+=(-e GFW_LAB_WAL_LARGE=1)
 fi
-[[ ${GFW_LAB_WAL_JOIN:-0} =~ ^(0|1|small|adjacent)$ ]]
+[[ ${GFW_LAB_WAL_JOIN:-0} =~ ^(0|1|small|adjacent|adjacent-read)$ ]]
 if [[ ${GFW_LAB_WAL_JOIN:-0} != 0 ]]; then
   [[ ${GFW_TEST_BOUNDED:-0} != 0 ]]
   profile+=(-e GFW_LAB_WAL_JOIN="$GFW_LAB_WAL_JOIN")
@@ -89,7 +89,11 @@ if [[ ${GFW_LAB_WAL_JOIN:-0} != 0 ]]; then
   checked=$(sql "SELECT count(),uniqExact(event_id),countIf(direction='wan' AND action='egress'),countIf(direction='lan' AND action='drop')
     FROM gfw_traffic_v1 WHERE $joined")
   printf 'WAL joined recovery rows, unique, wan, lan\t%s\n' "$checked"
-  [[ $checked == $'20\t20\t10\t10' ]]
+  if [[ $GFW_LAB_WAL_JOIN == adjacent-read ]]; then
+    [[ $checked == $'24\t24\t12\t12' ]]
+  else
+    [[ $checked == $'20\t20\t10\t10' ]]
+  fi
 fi
 rows=$(sql "SELECT count(),uniqExact(event_id),countIf(action='drop'),countIf(direction='wan')
  FROM gfw_traffic_v1 WHERE NOT $slow AND NOT $joined")

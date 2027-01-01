@@ -151,11 +151,12 @@ gw_span(const u8 *p,const u8 *end,unsigned n,unsigned width)
 }
 
 enum { GW_COLS, GW_ROWS, GW_HEADER, GW_VALUES, GW_UINT64 };
-typedef struct {
+typedef struct gw_compare {
+  struct gw_compare *second;
   const u8 *header[GW_COLUMNS], *cursor[GW_COLUMNS], *end[GW_COLUMNS];
   const u8 *part;
   size_t left;
-  unsigned phase,total,done,take,shift,column;
+  unsigned phase,total,done,take,shift,column,member;
 } gw_compare;
 
 static const u8 *
@@ -191,6 +192,46 @@ gw_native_open(gw_compare *v,const gw_header *h,const u8 *data)
   return p==end;
 }
 
+static inline unsigned
+gw_compare_rows(const gw_compare *v)
+{
+  return v->total+(v->second ? v->second->total:0);
+}
+
+// Map this SELECT column to one immutable WAL slice at a time. Nullable
+// columns send BOTH null maps before either block's UInt64 payload.
+static int
+gw_native_range(gw_compare *v,unsigned member,unsigned phase)
+{
+  unsigned c=v->column, width=gw_fields[c].width;
+  gw_compare *block=member ? v->second:v;
+  if (!block) return 0;
+  unsigned first=member ? v->total:0;
+  unsigned skip=(v->done>first ? v->done-first:0);
+  unsigned end=clib_min(first+block->total,v->done+v->take);
+  if (end<=first+skip) return 0;
+  unsigned n=end-first-skip;
+  v->member=member;
+  v->phase=phase;
+  v->part=block->cursor[c];
+  if (width==9) {
+    if (phase==GW_UINT64) {
+      v->part+=block->total+8*skip;
+      v->left=8*n;
+    } else {
+      v->part+=skip;
+      v->left=n;
+    }
+  } else {
+    const u8 *next=skip+n==block->total ? block->end[c] :
+                   gw_span(v->part,block->end[c],n,width);
+    if (!next) return 0;
+    v->left=next-v->part;
+    block->cursor[c]=next;
+  }
+  return 1;
+}
+
 // ClickHouse can split SELECT results anywhere between rows. Compare
 // names, types, null maps and every value even across recv boundaries.
 // Only the local WAL is indexed; the reply is never buffered in full.
@@ -200,7 +241,7 @@ gw_native_feed(gw_compare *v,const u8 *buf,size_t len)
   while (len) {
     unsigned c=v->column;
     if (v->phase==GW_COLS) {
-      if (v->done==v->total || *buf++!=GW_COLUMNS) return 0;
+      if (v->done==gw_compare_rows(v) || *buf++!=GW_COLUMNS) return 0;
       len--; v->phase=GW_ROWS; v->take=v->shift=0;
       continue;
     }
@@ -212,7 +253,7 @@ gw_native_feed(gw_compare *v,const u8 *buf,size_t len)
         v->shift+=7;
         continue;
       }
-      if (!b || v->take>v->total-v->done) return 0;
+      if (!b || v->take>gw_compare_rows(v)-v->done) return 0;
       v->phase=GW_HEADER;
       v->part=v->header[c];
       v->left=2+strlen(gw_fields[c].name)+strlen(gw_fields[c].type);
@@ -223,25 +264,11 @@ gw_native_feed(gw_compare *v,const u8 *buf,size_t len)
     buf+=step; len-=step; v->part+=step; v->left-=step;
     if (v->left) continue;
     if (v->phase==GW_HEADER) {
-      v->phase=GW_VALUES;
-      unsigned width=gw_fields[c].width;
-      v->part=v->cursor[c];
-      if (width==9) {
-        v->part+=v->done;
-        v->left=v->take;
-      } else {
-        // gw_native_open already checked every length against the local
-        // WAL. For the last (typically only) block its end is exact.
-        const u8 *next=v->take==v->total-v->done ? v->end[c] :
-                       gw_span(v->part,v->end[c],v->take,width);
-        if (!next) return 0;
-        v->left=next-v->part;
-        v->cursor[c]=next;
-      }
+      if (!gw_native_range(v,v->done>=v->total,GW_VALUES)) return 0;
+    } else if (!v->member && v->done+v->take>v->total) {
+      if (!gw_native_range(v,1,v->phase)) return 0;
     } else if (v->phase==GW_VALUES && gw_fields[c].width==9) {
-      v->phase=GW_UINT64;
-      v->part=v->cursor[c]+v->total+8*v->done;
-      v->left=8*v->take;
+      if (!gw_native_range(v,v->done>=v->total,GW_UINT64)) return 0;
     } else if (++v->column==GW_COLUMNS) {
       v->done+=v->take;
       v->phase=GW_COLS; v->column=0;
@@ -260,9 +287,9 @@ gw_native_feed(gw_compare *v,const u8 *buf,size_t len)
 // of string lengths first. Recovery always validates the local structure
 // before trusting a presence check, even when the response is empty.
 typedef struct {
-  gw_compare parsed;
-  const gw_header *h;
-  const u8 *data;
+  gw_compare parsed,suffix;
+  const gw_header *h,*next;
+  const u8 *data,*other;
   size_t prefix,matched;
   int direct;
 } gw_reply;
@@ -271,6 +298,7 @@ static int
 gw_reply_open(gw_reply *r,const gw_header *h,const u8 *data,int live)
 {
   r->h=h;
+  r->next=NULL;
   r->data=data;
   r->matched=0;
   r->direct=live;
@@ -278,6 +306,18 @@ gw_reply_open(gw_reply *r,const gw_header *h,const u8 *data,int live)
   const u8 *p=gw_native_prefix(h,data);
   if (!p || p==data+h->bytes) return 0;
   r->prefix=p-data;
+  return 1;
+}
+
+static int
+gw_reply_pair(gw_reply *r,const gw_header *h,const u8 *data,
+              const gw_header *next,const u8 *other)
+{
+  if (!gw_reply_open(r,h,data,1)) return 0;
+  const u8 *p=gw_native_prefix(next,other);
+  if (!p || p==other+next->bytes) return 0;
+  r->next=next;
+  r->other=other;
   return 1;
 }
 
@@ -291,23 +331,33 @@ gw_reply_feed(gw_reply *r,const u8 *buf,size_t len)
       // Only a different block length can change the layout. Feed the
       // already matched prefix (at most three bytes) to the split reader.
       r->direct=0;
-      return gw_native_open(&r->parsed,r->h,r->data) &&
-             gw_native_feed(&r->parsed,r->data,r->matched) &&
+      if (!gw_native_open(&r->parsed,r->h,r->data)) return 0;
+      if (r->next) {
+        if (!gw_native_open(&r->suffix,r->next,r->other)) return 0;
+        r->parsed.second=&r->suffix;
+      }
+      return gw_native_feed(&r->parsed,r->data,r->matched) &&
              gw_native_feed(&r->parsed,buf,len);
     }
     r->matched+=take;
     buf+=take;
     len-=take;
   }
-  if (len>r->h->bytes-r->matched || memcmp(r->data+r->matched,buf,len)) return 0;
-  r->matched+=len;
-  return 1;
+  size_t take=clib_min(len,r->h->bytes-r->matched);
+  if (memcmp(r->data+r->matched,buf,take)) return 0;
+  r->matched+=take;
+  if (r->next && r->matched==r->h->bytes) {
+    // At most one transition. Subsequent fragments can still split B.
+    if (!gw_reply_open(r,r->next,r->other,1)) return 0;
+    return len==take || gw_reply_feed(r,buf+take,len-take);
+  }
+  return len==take;
 }
 
 static int
 gw_reply_complete(const gw_reply *r)
 {
-  return r->direct ? r->matched==r->h->bytes :
-    r->parsed.done==r->parsed.total && r->parsed.phase==GW_COLS;
+  return r->direct ? !r->next && r->matched==r->h->bytes :
+    r->parsed.done==gw_compare_rows(&r->parsed) && r->parsed.phase==GW_COLS;
 }
 #endif
