@@ -262,6 +262,9 @@ show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
        (unsigned long long)GFW_READ(gw.row_bytes),
        (unsigned long long)(GFW_READ(gw.encode_ns)/1000),
        (unsigned long long)(GFW_READ(gw.sync_ns)/1000));
+    if (gw.pack)
+      vlib_cli_output(vm,"GFW WAL LZ4 blocks=%llu stored_bytes=%llu",
+         (unsigned long long)GFW_READ(gw.packed),(unsigned long long)GFW_READ(gw.stored_bytes));
     if (gw.grouping)
       vlib_cli_output(vm,"GFW WAL grouping target=32768 extend_min=8192 extended=%llu wait_us=%llu",
         (unsigned long long)GFW_READ(gw.extended_groups),(unsigned long long)(GFW_READ(gw.group_wait_ns)/1000));
@@ -899,6 +902,142 @@ VLIB_CLI_COMMAND (gfw_shadow_show_command, static) = {
   .path = "show gfw shadow", .short_help = "show gfw shadow", .function = shadow_show,
 };
 
+// A zero error index means that the graph may continue. Both worker
+// paths evaluate the same ACL, reverse state, L7 and IPS predicates.
+static inline unsigned
+gfw_decide_l7(u8 *r,const u8 *ip,unsigned avail,u64 now_ms,int timed)
+{
+  unsigned len=(unsigned)r[4]*256+r[5];
+  int v4=r[2]==4;
+  if ((egress[r[1]].head || return_side!=-1) &&
+      ((v4 && ((ip[6]&63) || ip[7])) ||
+       (!v4 && (r[3]==0 || r[3]==43 || r[3]==44 || r[3]==51 || r[3]==60)))) {
+    r[6]=2;
+    clib_memcpy(r+48,"@unsupported",12);
+  } else r[6]=decide(r);
+  if (r[6]!=2 && return_side==r[1] && (r[3]==6 || r[3]==17) &&
+      (!r[112] || !state_match(r,0))) {
+    r[6]=2;
+    clib_memset(r+48,0,64);
+    clib_memcpy(r+48,"@state",6);
+  }
+  if (r[6]==2) return 2;
+  if (l7_enabled && r[6]==1) {
+    // Only expose bytes in the first contiguous segment on a valid clock sample.
+    gfw_l7_apply(ip,timed && len<=avail ? len:0,now_ms,r);
+    if (r[128]==3 || r[128]==5) return r[128]==3 ? 3:4;
+  }
+  return 0;
+}
+
+#ifdef GFW_NATIVE_LAB
+static inline unsigned
+gfw_native_decide(u8 *r,const u8 *ip,unsigned avail,u64 now_ms,int timed,unsigned worker,
+                  int forward,native_shard *shard,u64 seq)
+{
+  unsigned error=gfw_decide_l7(r,ip,avail,now_ms,timed);
+  if (forward && !error && r[3]==17) {
+    gfw_shadow_stats *st=&shadow_stats[worker][r[1]];
+    u64 skipped=st->skipped;
+    u64 hits=gfw_shadow_scan(&shadow_policy,st,ip,avail,worker,r[1],
+                             native_candidates,&native_literals,NULL);
+    if (st->skipped!=skipped) {
+      clib_memset(r+128,0,128);
+      r[128]=5;
+      clib_memcpy(r+132,"Unknown",7);
+      error=4;
+    } else if (hits) {
+      u64 drops=hits & shadow_policy.drops;
+      const gfw_shadow_rule *hit=shadow_policy.rules+__builtin_ctzll(drops?drops:hits);
+      clib_memset(r+128,0,128);
+      r[128]=drops ? 3:2;
+      r[129]=1;
+      clib_memcpy(r+132,"GFW-IPS",7);
+      snprintf((char *)r+196,60,"SID %u",hit->sid);
+      if (drops) error=5;
+    }
+  }
+  if (forward && !error && native_check(ip,avail,now_ms,r,shard,seq)) error=6;
+  if (forward && !error && r[112] && (r[3]==6 || r[3]==17)) state_match(r,1);
+  trial_stamp(r,ip,avail);
+  return error;
+}
+#endif
+
+#ifdef GFW_VPP_WAL
+#include "gfw_pair.h"
+typedef struct {
+  const u8 *ip;
+  u8 *row;
+  u64 seq;
+  u16 available;
+  u8 forward,error;
+} gfw_pair_item;
+typedef struct {
+  u64 now_ms;
+  int timed;
+  unsigned count;
+  gfw_pair_item *items[VLIB_FRAME_SIZE];
+} gfw_pair_batch;
+
+static gfw_pair_slot pair_slot __attribute__((aligned(64)));
+static __thread int pair_active;
+static struct __attribute__((aligned(64))) {
+  u64 calls, claimed, reclaimed, helper_rows, owner_rows, local_rows, join_ns;
+  u64 side[2][2], tcp[2], udp[2], deny[2];
+} pair_stats;
+
+static inline void
+gfw_pair_run(gfw_pair_batch *batch,unsigned shard)
+{
+  native_shard *ctx=shard ? native_second:&native_primary;
+  for (unsigned j=0;j<batch->count;j++) {
+    gfw_pair_item *p=batch->items[j];
+    p->error=gfw_native_decide(p->row,p->ip,p->available,batch->now_ms,
+                               batch->timed,2-shard,p->forward,ctx,p->seq);
+  }
+}
+
+static void
+gfw_pair_poll(vlib_main_t *vm,u64 now)
+{
+  gfw_pair_batch *work=gfw_pair_claim(&pair_slot);
+  if (!work) return;
+  gfw_pair_run(work,1);
+  pair_active=1;
+  gfw_pair_finish(&pair_slot);
+}
+
+static inline void
+gfw_pair_execute(gfw_pair_batch batches[2])
+{
+  gfw_pair_batch *helper=batches+1;
+  pair_stats.owner_rows+=batches->count;
+  if (!helper->count) { gfw_pair_run(batches,0);return; }
+  // With a tiny or one-sided batch do not wait for a sleeping CPU.
+  if (!batches->count || batches->count+helper->count<4) {
+    gfw_pair_run(batches,0);
+    gfw_pair_run(helper,1);
+    pair_stats.local_rows+=helper->count;
+    return;
+  }
+  pair_stats.calls++;
+  gfw_pair_offer(&pair_slot,helper);
+  gfw_pair_run(batches,0);
+  u64 start=gw_time_ns();
+  int local=gfw_pair_join(&pair_slot);
+  pair_stats.join_ns+=gw_time_ns()-start;
+  if (local) {
+    pair_stats.reclaimed++;
+    gfw_pair_run(helper,1);
+    pair_stats.local_rows+=helper->count;
+  } else {
+    pair_stats.claimed++;
+    pair_stats.helper_rows+=helper->count;
+  }
+}
+#endif
+
 static char *errors[] = { "GFW audit unavailable", "GFW unsupported frame", "GFW policy deny",
                           "GFW L7 deny", "GFW L7 failure", "GFW native IPS deny", "GFW IOC deny" };
 static inline uword
@@ -917,6 +1056,9 @@ gfw_audit_frame (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame
     vlib_buffer_enqueue_to_next(vm,node,ids,next,frame->n_vectors);
     return frame->n_vectors;
   }
+  gfw_pair_item items[VLIB_FRAME_SIZE];
+  gfw_pair_batch batches[2];
+  batches[0].count=batches[1].count=0;
   unsigned lan_count=0, deny_count=0;
   u64 start=GFW_READ(lane->head);
   u64 room=lane->capacity-(start-GFW_READ(lane->tail));
@@ -937,8 +1079,8 @@ gfw_audit_frame (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame
   int n = 0;
   for (int i = 0; i < frame->n_vectors; i++)
     {
-      // Prefetch only within this frame. Every packet still traverses the
-      // ordered ACL and the frame cannot leave before durable confirmation.
+      // Prefetch only within this frame. All valid IP packets still
+      // traverse the ordered ACL, including in forwarding-first mode.
       if (i + 4 < frame->n_vectors) {
         vlib_buffer_t *ahead = vlib_get_buffer(vm,ids[i+4]);
         vlib_prefetch_buffer_header(ahead,LOAD);
@@ -971,7 +1113,7 @@ gfw_audit_frame (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame
 #ifdef GFW_VPP_WAL
       // Even at wrap-around, encode directly in the final RAM slot.
       // Keep filtering if the disk is unavailable and the ring fills.
-      u8 *r = (u64)n<room ? rows+((start+n)&(lane->capacity-1))*width : lane->scratch;
+      u8 *r = (u64)n<room ? rows+((start+n)&(lane->capacity-1))*width : lane->scratch+n*width;
 #else
       u8 *r = rows ? rows+n*width : initial;
 #endif
@@ -1026,39 +1168,28 @@ gfw_audit_frame (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame
                 clib_memcpy(tag+10,l4+6,2);
               }
             }
-          // Never interpret an unknown fragment or extension as a wildcard permit.
-          if ((egress[r[1]].head || return_side!=-1) &&
-              ((v4 && ((ip[6]&63) || ip[7])) ||
-               (!v4 && (r[3]==0 || r[3]==43 || r[3]==44 || r[3]==51 || r[3]==60))))
-            {
-              r[6] = 2;
-              clib_memcpy (r+48,"@unsupported",12);
-            }
-          else
-            r[6] = decide (r);
-          if (r[6]!=2 && return_side==r[1] && (r[3]==6 || r[3]==17) &&
-              (!tag[0] || !state_match(r,0)))
-            {
-              r[6]=2;
-              clib_memset(r+48,0,64);
-              clib_memcpy(r+48,"@state",6);
-            }
-          if (r[6] == 2)
-            {
-              b->error = node->errors[2];
-              next[i] = 0;
-            }
-          else if (l7_enabled && r[6]==1)
-            {
-              // Never dereference past the first contiguous segment.
-              // Preserve the ACL verdict and journal the L7 verdict separately.
-              gfw_l7_apply(ip, timed && len+14<=b->current_length ? len : 0, now_ms, r);
-              if (r[128]==3 || r[128]==5) {
-                b->error=node->errors[r[128]==3 ? 3 : 4];
-                next[i]=0;
-              }
-            }
         }
+#ifdef GFW_VPP_WAL
+      if (native_second) {
+        unsigned shard=gfw_pair_shard(r);
+        items[n]=(gfw_pair_item){.ip=ip,.row=r,.seq=start+n+1,
+                                .available=b->current_length-14,.forward=!!next[i]};
+        gfw_pair_batch *batch=batches+shard;
+        batch->items[batch->count++]=items+n;
+        slots[n++]=i;
+        continue;
+      }
+#endif
+#ifdef GFW_NATIVE_LAB
+      unsigned error=gfw_native_decide(r,ip,b->current_length-14,now_ms,
+                                       timed,vm->thread_index,!!next[i],&native_primary,0);
+#else
+      unsigned error=gfw_decide_l7(r,ip,b->current_length-14,now_ms,timed);
+#endif
+      if (error) {
+        b->error=node->errors[error];
+        next[i]=0;
+      }
 #ifdef GFW_TEST_TICKETS
       if (private_veth) {
         r[0]=l7_enabled ? 6 : 4;
@@ -1071,43 +1202,7 @@ gfw_audit_frame (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame
         }
       }
 #endif
-#ifdef GFW_NATIVE_LAB
-      // Both decisions are made on inside tuples. Publish state only for
-      // accepted packets and before the synthetic identity uses IPv4 padding.
-      if (next[i] && r[3] == 17) {
-        gfw_shadow_stats *st = &shadow_stats[vm->thread_index][r[1]];
-        u64 skipped = st->skipped;
-        u64 hits = gfw_shadow_scan (&shadow_policy, st, ip, b->current_length-14,
-                                    vm->thread_index, r[1], native_candidates, &native_literals, NULL);
-        if (st->skipped != skipped) {
-          clib_memset (r+128, 0, 128);
-          r[128] = 5;
-          clib_memcpy (r+132, "Unknown", 7);
-          b->error = node->errors[4];
-          next[i] = 0;
-        } else if (hits) {
-          u64 drops = hits & shadow_policy.drops;
-          const gfw_shadow_rule *hit = shadow_policy.rules + __builtin_ctzll (drops ? drops : hits);
-          // All matches have independent counters. Journal the first SID
-          // that determined the result. Retain the ACL ID at offset 48.
-          clib_memset (r+128, 0, 128);
-          r[128] = drops ? 3 : 2;
-          r[129] = 1;
-          clib_memcpy (r+132, "GFW-IPS", 7);
-          snprintf ((char *) r+196, 60, "SID %u", hit->sid);
-          if (drops) {
-            b->error = node->errors[5];
-            next[i] = 0;
-          }
-        }
-      }
-      if (next[i] && native_check(ip,b->current_length-14,now_ms,r)) {
-        b->error=node->errors[6];
-        next[i]=0;
-      }
-      if (next[i] && r[112] && (r[3]==6 || r[3]==17)) state_match (r, 1);
-      trial_stamp (r, ip, b->current_length-14);
-#elif defined(GFW_TEST_IDENTITY)
+#if defined(GFW_TEST_IDENTITY) && !defined(GFW_NATIVE_LAB)
       if (trial_dns && ips_page) trial_stamp (r, ip, b->current_length-14);
 #endif
       // Stage only the first validated record before the handshake. The
@@ -1129,6 +1224,30 @@ invalid:
       next[i] = 0;
     }
 #ifdef GFW_VPP_WAL
+  if (native_second && n) {
+    // All packet storage stays on the owning VPP graph. The second
+    // worker borrows only validated bytes and disjoint, unpublished rows.
+    batches[0].now_ms=batches[1].now_ms=now_ms;
+    batches[0].timed=batches[1].timed=timed;
+    gfw_pair_execute(batches);
+    for (unsigned shard=0;shard<2;shard++) {
+      const gfw_pair_batch *batch=batches+shard;
+      for (unsigned j=0;j<batch->count;j++) {
+        const gfw_pair_item *p=batch->items[j];
+        unsigned i=slots[p-items];
+        if (p->error) {
+          vlib_get_buffer(vm,ids[i])->error=node->errors[p->error];
+          next[i]=0;
+        }
+        pair_stats.side[shard][p->row[1]]++;
+        pair_stats.udp[shard]+=p->row[3]==17;
+        pair_stats.tcp[shard]+=p->row[3]==6;
+        pair_stats.deny[shard]+=!next[i];
+        lan_count+=p->row[1];
+        deny_count+=!next[i];
+      }
+    }
+  }
   // Stamp at observation, not after a possible disk backlog. Never touch
   // a slot that is still in use, including a failed full-ring reservation.
   if ((u64)n<=room) {
@@ -1303,7 +1422,7 @@ native_tx (vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
 {
   int both=unformat(input,"both");
   if ((!both && !unformat(input,"wan")) || unformat_check_input(input)!=UNFORMAT_END_OF_INPUT ||
-      native_tx_queue!=~0u || !async_enabled || !gw.lane || gw.lane->worker!=2 ||
+      native_tx_queue!=~0u || native_second || !async_enabled || !gw.lane || gw.lane->worker!=2 ||
       vlib_num_workers()!=2 || wan==~0u || lan==~0u || GFW_READ(gw.lane->head))
     return clib_error_return(0,"requires an idle two-worker native lab before activation");
   native_tx_queue=vlib_frame_queue_main_init(gfw_tx_resume_node.index,64);
@@ -1334,6 +1453,52 @@ show_native_tx (vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
 }
 VLIB_CLI_COMMAND (gfw_native_tx_show,static) = {
   .path="show gfw tx-worker", .short_help="show gfw tx-worker", .function=show_native_tx,
+};
+
+static clib_error_t *
+pair_enable(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
+{
+  if (unformat_check_input(input)!=UNFORMAT_END_OF_INPUT || native_second ||
+      native_tx_queue!=~0u || !async_enabled || !gw.lane || gw.lane->worker!=2 ||
+      !native_dns.rules || !native_primary.sni || !native_host.rules ||
+      vlib_num_workers()!=2 || GFW_READ(gw.lane->head) || GFW_READ(gw.lane->lost))
+    return clib_error_return(0,"requires an idle two-worker native WAL with DNS, TLS and Host indexes");
+  native_shard *ctx=calloc(1,sizeof *ctx);
+  if (!ctx) return clib_error_return(0,"cannot allocate worker state");
+  ctx->sni=calloc(1,sizeof *ctx->sni);
+  if (!ctx->sni) {
+    free(ctx);
+    return clib_error_return(0,"cannot allocate worker streams");
+  }
+  native_second=ctx;
+  vlib_main_t *w=vlib_get_main_by_index(1);
+  clib_callback_enable_disable(w->worker_thread_main_loop_callbacks,
+    w->worker_thread_main_loop_callback_tmp,w->worker_thread_main_loop_callback_lock,
+    gfw_pair_poll,1);
+  vlib_cli_output(vm,"GFW pair owner=2 helper=1 shards=2");
+  return 0;
+}
+VLIB_CLI_COMMAND (gfw_pair_enable,static) = {
+  .path="gfw pair", .short_help="gfw pair", .function=pair_enable,
+};
+
+static clib_error_t *
+pair_show(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
+{
+  if (!native_second || GFW_READ(pair_slot.state)!=GFW_FREE)
+    return clib_error_return(0,"paired inspection is unavailable or not drained");
+#define PAIR_COUNT(x) ((unsigned long long)pair_stats.x)
+  vlib_cli_output(vm,"GFW pair calls=%llu claimed=%llu reclaimed=%llu owner=%llu helper=%llu local=%llu join_ns=%llu",
+    PAIR_COUNT(calls),PAIR_COUNT(claimed),PAIR_COUNT(reclaimed),PAIR_COUNT(owner_rows),
+    PAIR_COUNT(helper_rows),PAIR_COUNT(local_rows),PAIR_COUNT(join_ns));
+  for (unsigned i=0;i<2;i++)
+    vlib_cli_output(vm,"GFW shard id=%u wan=%llu lan=%llu udp=%llu tcp=%llu deny=%llu",
+      i,PAIR_COUNT(side[i][0]),PAIR_COUNT(side[i][1]),PAIR_COUNT(udp[i]),PAIR_COUNT(tcp[i]),PAIR_COUNT(deny[i]));
+#undef PAIR_COUNT
+  return 0;
+}
+VLIB_CLI_COMMAND (gfw_pair_show,static) = {
+  .path="show gfw pair", .short_help="show gfw pair", .function=pair_show,
 };
 #endif
 
@@ -1390,6 +1555,13 @@ packet_idle_loop (vlib_main_t *vm, u64 now)
 {
   static __thread u64 previous;
   static __thread u32 previous_input, empty;
+#ifdef GFW_VPP_WAL
+  if (pair_active) {
+    pair_active=0;
+    empty=0;
+    return;
+  }
+#endif
   // Both counts can stay nonzero after a burst. Only a change signals
   // new work, including a reset or wrap of the shorter counter.
   if (vm->internal_node_vectors != previous ||
@@ -1400,7 +1572,13 @@ packet_idle_loop (vlib_main_t *vm, u64 now)
       empty = 0;
       return;
     }
-  if (empty < 4096)
+  u32 spins=4096;
+#ifdef GFW_VPP_WAL
+  // This helper owns no RX or TX queues. An unclaimed batch is always
+  // processed by the owner, so prolonged idle polling here wastes CPU.
+  if (native_second && vm->thread_index==1) spins=256;
+#endif
+  if (empty < spins)
     {
       empty++;
       return;

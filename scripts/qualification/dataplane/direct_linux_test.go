@@ -12,6 +12,7 @@ import (
 	"io"
 	"math/bits"
 	"net/http"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -344,6 +345,8 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 	defer body.Close()
 	rows := bufio.NewScanner(body)
 	var total, unexpected, state, icmp uint64
+	paired := os.Getenv("GFW_LAB_PAIR") == "1"
+	var shards [2]inspectionShard
 	var shadow [2][2]uint64 // WAN/LAN by UDP (checked) and TCP (skipped)
 	var sample string
 	for rows.Scan() {
@@ -374,6 +377,9 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 		}
 		if (native || os.Getenv("GFW_LAB_SHADOW") == "1") && ok {
 			cols := strings.Split(key, "\t")
+			if paired {
+				recordShard(t, &shards, cols, n)
+			}
 			if cols[7] == "egress" || (native && cols[8] == "GFW-IPS") {
 				side, proto := 0, 0
 				if cols[1] == "lan" {
@@ -399,6 +405,9 @@ func verifyDirectRules(t *testing.T, ctx context.Context, d traffic.Destination,
 	}
 	if total != st.Audit.RingRows {
 		t.Fatalf("direct grouped rows=%d want=%d", total, st.Audit.RingRows)
+	}
+	if paired {
+		verifyShards(t, shards)
 	}
 	if native || os.Getenv("GFW_LAB_SHADOW") == "1" {
 		stats, err := os.ReadFile("/run/gfw-fast/shadow-stats")
@@ -830,4 +839,78 @@ func TestDirectMapWrap(t *testing.T) {
 	if err != nil || byFlow[0] != 2 || ids[0] != 2 {
 		t.Fatal(err, byFlow, ids[0])
 	}
+}
+
+type inspectionShard struct {
+	wan, lan, udp, tcp, deny uint64
+}
+
+// Rebuild the state-table key from independently read ClickHouse fields.
+// Reverse packets must select the very same bucket after inverse NAT.
+func recordShard(t *testing.T, shards *[2]inspectionShard, c []string, n uint64) {
+	t.Helper()
+	var key [38]byte
+	key[0] = 4
+	switch c[4] {
+	case "6":
+		key[1] = 6
+	case "17":
+		key[1] = 17
+	default:
+		t.Fatal("paired inspection unexpected protocol", c[4])
+	}
+	for i := 0; i < 2; i++ {
+		j := i
+		if c[1] == "lan" {
+			j ^= 1
+		}
+		ip, err := netip.ParseAddr(c[2+j])
+		port, pe := strconv.ParseUint(c[5+j], 10, 16)
+		if err != nil || pe != nil || !ip.Is4() {
+			t.Fatal("paired inspection invalid tuple")
+		}
+		copy(key[2+16*i:], ip.AsSlice())
+		binary.BigEndian.PutUint16(key[34+2*i:], uint16(port))
+	}
+	h := uint32(2166136261)
+	for _, b := range key {
+		h = (h ^ uint32(b)) * 16777619
+	}
+	s := &shards[h%2]
+	if c[1] == "wan" {
+		s.wan += n
+	} else {
+		s.lan += n
+	}
+	if c[4] == "6" {
+		s.tcp += n
+	} else {
+		s.udp += n
+	}
+	if c[7] == "drop" {
+		s.deny += n
+	}
+}
+
+func verifyShards(t *testing.T, shards [2]inspectionShard) {
+	t.Helper()
+	b, err := os.ReadFile("/run/gfw-fast/pair-stats")
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if err != nil || len(lines) != 3 {
+		t.Fatalf("paired inspection stats: %s (%v)", b, err)
+	}
+	var calls, claimed, reclaimed, owner, helper, local, join uint64
+	if n, err := fmt.Sscanf(lines[0], "GFW pair calls=%d claimed=%d reclaimed=%d owner=%d helper=%d local=%d join_ns=%d",
+		&calls, &claimed, &reclaimed, &owner, &helper, &local, &join); err != nil || n != 7 ||
+		calls != claimed+reclaimed || owner != shards[0].wan+shards[0].lan || local+helper != shards[1].wan+shards[1].lan ||
+		(os.Getenv("GFW_LAB_LCP") != "1" && (claimed == 0 || helper == 0)) {
+		t.Fatalf("paired inspection counters: %s", b)
+	}
+	for i, s := range shards {
+		want := fmt.Sprintf("GFW shard id=%d wan=%d lan=%d udp=%d tcp=%d deny=%d", i, s.wan, s.lan, s.udp, s.tcp, s.deny)
+		if s.wan == 0 || s.lan == 0 || s.udp == 0 || s.tcp == 0 || s.deny == 0 || lines[i+1] != want {
+			t.Fatalf("paired inspection mismatch: %s want %s", lines[i+1], want)
+		}
+	}
+	t.Logf("paired inspection verified helper=%d local=%d owner=%d", helper, local, owner)
 }

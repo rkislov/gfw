@@ -7,6 +7,7 @@ import argparse
 import json
 import math
 import re
+import statistics
 import sys
 from pathlib import Path
 
@@ -226,6 +227,22 @@ def audit_interval(samples, controls=0, total=None):
     return longest
 
 
+def load_intervals(samples, controls, total):
+    """Use only intervals bounded by two distinct in-flight samples.
+    Do not filter by ACK rate. A stalled WAL is part of the measurement.
+    """
+    for before, after in zip(samples, samples[1:]):
+        a, b = before.get("audit"), after.get("audit")
+        if not (a and b and "rows" in a and "rows" in b and
+                controls < a["rows"] < b["rows"] < total and
+                0 < b["elapsed_ms"]-a["elapsed_ms"] <= 3000):
+            continue
+        if after.get("vpp") and after["vpp"].get("cpu_pct") is not None:
+            span = after["monotonic_s"]-before["monotonic_s"]
+            if 0 < span <= 3:
+                yield span, after["vpp"]["cpu_pct"], b["rows"]-b["confirmed"]
+
+
 def telemetry(text, trials, returned, confirmed, native=False, remote=False):
     """RTT covers the isolated path. Never infer external TX from an ACK."""
     timing = re.findall(r"^RTT relay_dns .*$" if remote else r"^RTT local_dns .*$", text, re.M)
@@ -277,12 +294,22 @@ def telemetry(text, trials, returned, confirmed, native=False, remote=False):
         raise ValueError("отсутствует финальное подтверждение очереди")
     if native:
         # Native ACL, deny and HTTP controls all run before the DNS load.
-        interval = audit_interval(samples, confirmed-2*sum(count for _, count in trials), confirmed)
+        controls = confirmed-2*sum(count for _, count in trials)
+        interval = audit_interval(samples, controls, confirmed)
         if interval:
             elapsed, arrived, acked = interval
             print(f"Аудит за {elapsed/1000:.2f} с непрерывного поступления по выборке. "
                   f"VPP {arrived*1000/elapsed:.0f} строк/с, подтверждено {acked*1000/elapsed:.0f} строк/с, "
                   f"изменение очереди {arrived-acked:+d} строк.")
+        active = list(load_intervals(samples, controls, confirmed))
+        if len(active) >= 9:
+            duration = sum(s for s, _, _ in active)
+            cores = sum(s*p for s, p, _ in active)/(100*duration)
+            queue = [count for _, _, count in active]
+            third = len(active)//3
+            early, late = statistics.median(queue[:third]), statistics.median(queue[-third:])
+            print(f"За {duration:.2f} с измеренной нагрузки VPP занимал в среднем {cores:.3f} ядра. "
+                  f"Медиана неподтверждённых записей в первой трети {early:g}, в последней {late:g}.")
     for side, seen in state:
         port = samples[-1]["credits"][side]
         if port["blocked"] != 1 or port["rx"] != int(seen)+1:
@@ -370,7 +397,7 @@ def tls_evidence(text, catalogs):
     if not (inv["active"] == catalogs[0]["active"] == total+excluded and inv["indexed"] == total
             and inv["unsupported"] == excluded and 2 < total <= inv["tls"] <= inv["active"]):
         raise ValueError("расхождение состава индекса TLS")
-    frames = int(single(r"^test=tls status=ok sessions=6 nat=ok frames=(\d+) capture_loss=0$", text))
+    frames = int(single(r"^test=tls status=ok sessions=6 (?:nat|source)=ok frames=(\d+) capture_loss=0$", text))
     rows = int(single(r"TLS receipts pcap=[0-9a-f]{64} frames=(\d+) flows=6 matches=2 missing=0 unexpected=0$", text))
     if not 1 <= frames == rows <= 2048:
         raise ValueError("не совпали захват TLS и строки ClickHouse")
@@ -378,24 +405,63 @@ def tls_evidence(text, catalogs):
     return frames
 
 
-def http_evidence(text, reference, total, queries):
+def host_evidence(text, catalogs):
+    version, indexed, excluded, matched, alerts, multiple = map(int, single(
+        r"^GFW Host version=([78]) indexed=(\d+) unsupported=(\d+) names=4 matched=(\d+) "
+        r"alerts=(\d+) multiple=(\d+) omitted=0 incomplete=0 invalid=0 limited=0 no_name=0 other=0 extra=0$", text))
+    inv = catalogs[2]
+    want = (2, 3, 1) if version == 7 else (3, 5, 2)
+    if not (inv["active"] == catalogs[0]["active"] == indexed+excluded and inv["indexed"] == indexed
+            and inv["unsupported"] == excluded and 2 < indexed <= inv["http"] <= inv["active"]
+            and (matched, alerts, multiple) == want):
+        raise ValueError("расхождение состава или срабатываний HTTP Host")
+    print(f"Теневой индекс HTTP Host {indexed}, профиль {version}, срабатываний {alerts}.")
+    return version
+
+
+def pair_evidence(text, wan, lan, deny, tcp):
+    single(r"^GFW pair owner=2 helper=1 shards=2$", text)
+    calls, claimed, reclaimed, owner, helper, local, wait = map(int, single(
+        r"^GFW pair calls=(\d+) claimed=(\d+) reclaimed=(\d+) owner=(\d+) helper=(\d+) local=(\d+) join_ns=(\d+)$", text))
+    confirmed = tuple(map(int, single(
+        r"paired inspection verified helper=(\d+) local=(\d+) owner=(\d+)$", text)))
+    if not (claimed+reclaimed == calls and 0 < claimed <= helper <= claimed*256
+            and reclaimed <= local and confirmed == (helper, local, owner)):
+        raise ValueError("нет подтверждения совместной обработки VPP")
+    totals = [0]*5
+    for i, count in enumerate((owner, helper+local)):
+        row = tuple(map(int, single(
+            rf"^GFW shard id={i} wan=(\d+) lan=(\d+) udp=(\d+) tcp=(\d+) deny=(\d+)$", text)))
+        if min(row) == 0 or row[0]+row[1] != count or row[2]+row[3] != count or row[4] > count:
+            raise ValueError("не совпали счётчики потока VPP")
+        totals = [a+b for a, b in zip(totals, row)]
+    if (totals != [wan, lan, wan+lan-tcp, tcp, deny] or
+            len(re.findall(r"^GFW shard ", text, re.M)) != 2 or
+            len(re.findall(r"^GFW pair ", text, re.M)) != 2):
+        raise ValueError("не совпали счётчики двух потоков VPP и журнала")
+    print(f"Помощник обработал {helper} пакетов. Суммарное ожидание владельца {wait/1e6:.2f} мс.")
+
+
+def http_evidence(text, reference, total, queries, host=0):
 
     frames = int(single(r"^test=web status=ok flows=4 bytes=200704 frames=(\d+) capture_loss=0$", text))
     single(r"^GFW HTTP evidence=http\.[a-zA-Z0-9]{8}\.pcap$", text)
     evidence = r"pcap=([0-9a-f]{64}) frames=(\d+) flows=4 objects=4 sha256_hits=3 clean=1"
-    digest, count = single(r"HTTP receipts " + evidence + r" missing=0 unexpected=0$", text)
+    profile = f" host_profile={host}" if host else r"(?: host_profile=0)?"
+    digest, count = single(r"HTTP receipts " + evidence + profile + r" missing=0 unexpected=0$", text)
     if frames != int(count) or not 1 <= frames <= 2048 or total != 2*queries+10009+frames:
         raise ValueError("не совпали захват HTTP, метки IOC и строки ClickHouse")
     print(f"Проверка TCP по захвату LAN. Кадров {frames}, объектов 4, совпадений SHA-256 3. PCAP {digest}")
     if reference is None:
         print("Сравнение с эталоном не проводилось.")
-        return
+        return frames
     if single(r"^HTTP reference " + evidence + "$", reference) != (digest, count):
         raise ValueError("эталон проверял другой захват")
     offsets = single(r"^HTTP alert frame delta 8060=(-?\d+) 8061=(-?\d+) 8063=(-?\d+)$", reference)
     if any(abs(int(v)) >= frames for v in offsets):
         raise ValueError("кадр срабатывания вне захвата")
     print("Состав файловых IOC совпал. Смещение событий эталона в кадрах " + ", ".join(offsets))
+    return frames
 
 
 def failed_delivery(source):
@@ -438,6 +504,11 @@ def runtime_profile(text, queries, replies):
                 "nat44-ed-in2out": queries, "nat44-ed-out2in": replies}
     mode = re.findall(r"^GFW TX owner=(\d+) sender=(\d+) ports=(wan|both)$", text, re.M)
     placement = {}
+    if "GFW pair owner=" in text:
+        if mode or "GFW pair owner=2 helper=1 shards=2" not in text.splitlines():
+            raise ValueError("неоднозначное распределение работы VPP")
+        # A helper can inspect packet bytes but never owns graph nodes.
+        placement = dict.fromkeys(required, "2")
     if mode:
         if len(mode) != 1 or mode[0][0] == mode[0][1]:
             raise ValueError("неоднозначная конфигурация TX")
@@ -478,6 +549,8 @@ def runtime_profile(text, queries, replies):
         if placement and core != workers.get(placement[name]):
             raise ValueError(f"{name} обработан вне назначенного потока")
         samples[name][core] = (calls, count, clocks)
+    if "GFW pair owner=" in text and "1" not in workers:
+        raise ValueError("нет второго потока VPP")
     for name, expected in required.items():
         if not expected or sum(v[1] for v in samples[name].values()) != expected:
             raise ValueError(f"объём пакетов {name} не совпал с трафиком нагрузки")
@@ -646,10 +719,16 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
             native_tx_counters(text, lan, wan, passed)
             captured = "GFW HTTP evidence=" in text or "HTTP receipts " in text or "capture_loss=" in text
             tls = any(marker in text for marker in ("GFW TLS ", "test=tls ", "specials=11", "TLS receipts ", '"tls":'))
+            host = '"http":' in text or 'GFW Host ' in text or bool(re.search(r"host_profile=[1-9]", text))
+            pair = any(k in text for k in ("GFW pair ", "GFW shard ", "paired inspection "))
+            check(not pair or (native and host and not remote and "GFW TX owner=" not in text),
+                  "неподдерживаемая схема совместной обработки")
+            check(not host or tls, "для HTTP Host нужен индекс TLS")
             check(not tls or captured, "нет парной проверки TLS и HTTP")
             if captured or re.search(r'^(?:GFW (?:MPM|IOC|regex|HTTP) |\{"active":)', text, re.M):
                 catalogs = [json.loads(row) for row in re.findall(r'^\{"active":.*\}$',text,re.M)]
-                check(len(catalogs) == 1+tls and "dns" in catalogs[0], "нет однозначного состава индекса")
+                if len(catalogs) != 1+tls+host or "dns" not in catalogs[0]:
+                    raise ValueError("нет однозначного состава индекса")
                 counts = catalogs[0]
                 inventory = re.findall(r"^GFW MPM .*", text, re.M)
                 indexed, skipped, states, entries = map(int, one(
@@ -672,7 +751,10 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
                           "не совпали счётчики сборки файлов")
                 if captured:
                     frames_tls = tls_evidence(text, catalogs) if tls else 0
-                    http_evidence(text, reference, n-frames_tls, queries)
+                    version = host_evidence(text, catalogs) if host else 0
+                    frames_http = http_evidence(text, reference, n-frames_tls, queries, version)
+                    if pair:
+                        pair_evidence(text, wan, lan, deny, frames_tls+frames_http)
                 expr = re.findall(r"^GFW regex sid=(\d+) hits=(\d+) states=(\d+) classes=(\d+)$", text, re.M)
                 check(len(expr) == 3 and len({(s, a) for _, _, s, a in expr}) == 1 and
                       [(int(sid), int(hits)) for sid, hits, _, _ in expr] ==
@@ -712,6 +794,14 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
                       "расхождение прямой записи VPP")
                 print(f"VPP записал {z['durable']} строк в WAL, подтвердил {z['confirmed']} в ClickHouse. "
                       f"Вызовов sendfile {z['calls']}, передано {z['send_bytes']} байт.")
+                if "GFW WAL LZ4" in text or "GFW requested WAL LZ4" in text:
+                    blocks, stored = map(int, single(
+                        r"^GFW WAL LZ4 blocks=(\d+) stored_bytes=(\d+)$", text))
+                    single(r"^GFW requested WAL LZ4$", text)
+                    check(formats == ["Native"] and 0 < blocks <= z["blocks"]
+                          and 0 < stored < z["send_bytes"], "не подтверждено сжатие WAL")
+                    print(f"LZ4 применён к {blocks} блокам. На диск передано {stored} байт данных "
+                          f"без заголовков, {100*stored/z['send_bytes']:.2f}% от исходного объёма.")
                 if "GFW WAL mapped" in text:
                     size, encode, sync = map(int, one(
                         r"^GFW WAL mapped row_bytes=(\d+) encode_us=(\d+) sync_us=(\d+)$"))

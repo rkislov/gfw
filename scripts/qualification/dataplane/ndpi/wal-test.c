@@ -147,6 +147,61 @@ static void mixed(u8 *rows,u64 *times) {
   rows[128]=0;
   puts("WAL mixed SIGKILL recovered=6 already_present=2 replay_insert=4 cross-format=ok mismatch=held");
 }
+static int no_savings(const char *src,char *out,int n,int cap) {
+  memset(out,'!',cap);
+  return 0;
+}
+
+static int bad_expansion(const char *src,char *out,int n,int cap) {
+  memset(out,0,cap);
+  return cap;
+}
+
+static void packed_replay(const u8 *rows,const u64 *at,unsigned n) {
+  assert(gw_codec() && gw.native_format && !gw.pack);
+  u64 recovered=gw.recovered,inserted=gw.inserted;
+  char name[64];
+  pid_t child=fork();
+  assert(child>=0);
+  if (!child) {
+    gw.pack=1;
+    assert(gw_freeze(rows,at,n,1000,name) && gw.packed==1);
+    kill(getpid(),SIGKILL);
+    _exit(1);
+  }
+  int status;
+  assert(waitpid(child,&status,0)==child && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+  // Fail closed on a missing decoder or a wrong same-length result.
+  int (*decode)(const char *,char *,int,int)=gw_unzip;
+  gw_unzip=NULL;
+  assert(!gw_recover() && gw.recovered==recovered && gw.inserted==inserted);
+  gw_unzip=bad_expansion;
+  assert(!gw_recover() && gw.recovered==recovered && gw.inserted==inserted);
+  gw_unzip=decode;
+  assert(gw_recover() && gw.recovered==recovered+n && gw.inserted==inserted+n);
+  // Recover the same block again after INSERT but before acknowledgement.
+  gw.pack=1;
+  assert(gw_freeze(rows,at,n,1000,name) && gw.packed==1);
+  assert(gw_recover() && gw.recovered==recovered+2*n && gw.inserted==inserted+n);
+  assert(gw_freeze(rows,at,n,1000,name));
+  int f=openat(gw.dir,name,O_RDWR|O_NOFOLLOW);
+  gw_header header;
+  struct stat st;
+  assert(f>=0 && !fstat(f,&st) && read(f,&header,sizeof header)==sizeof header);
+  assert((header.flags&GW_LZ4_BLOCK) && st.st_size-GW_DATA<header.bytes);
+  u8 byte;
+  assert(pread(f,&byte,1,GW_DATA)==1);
+  byte^=1;
+  assert(pwrite(f,&byte,1,GW_DATA)==1 && !close(f));
+  assert(!gw_recover() && gw.inserted==inserted+n && !unlinkat(gw.dir,name,0));
+  int (*encode)(const char *,char *,int,int)=gw_zip;
+  gw_zip=no_savings;
+  assert(gw_freeze(rows,at,n,1000,name) && gw.packed==2 && gw_deliver(name,1)==n);
+  gw_zip=encode;
+  gw.pack=0;
+  printf("WAL LZ4 SIGKILL recovered=%u replay_insert=0 missing_codec=held wrong_bytes=held corrupt=held fallback=ok\n",n);
+}
+
 int main(void) {
   assert(getenv("GFW_AUDIT_LAB") && !strcmp(getenv("GFW_AUDIT_LAB"),"isolated"));
   assert(!mkdir(GW_DIR,0700));
@@ -247,7 +302,8 @@ int main(void) {
   puts("WAL SIGKILL recovered=4 already_present=2 replay_insert=2 mismatch=held corrupt=held");
   assert(!unlinkat(gw.dir,name,0));
   mixed(rows,times);
-  assert(gw_freeze(bulk,at,BULK,1000,name) && gw_deliver(name,0)==BULK);
+  packed_replay(bulk,at,BULK);
+  assert(gw_freeze(bulk,at,BULK,1000,name) && gw_deliver(name,1)==BULK);
   gw.native_format=0;
   assert(gw_freeze(bulk,at,BULK,1000,name) && gw_deliver(name,1)==BULK);
   free(at);free(bulk);

@@ -22,6 +22,7 @@
 #define GW_MAGIC 0x57414c31u
 #define GW_TABLE_ORDER 1u
 #define GW_NATIVE_BLOCK 2u
+#define GW_LZ4_BLOCK 4u
 #define GW_SCHEMA_LIMIT 1024u
 
 // One worker owns NAT and both receive queues in this dedicated topology.
@@ -36,7 +37,8 @@ typedef struct {
 typedef struct {
   gfw_async_lane *lane;
   int dir;
-  unsigned native_format,grouping;
+  unsigned native_format,grouping,pack;
+  u64 packed,stored_bytes;
   u64 extended_groups,group_wait_ns;
   char run[33];
   pthread_t http[2];
@@ -49,6 +51,25 @@ typedef struct {
   char names[GW_FILES][64];
 } gw_journal;
 static gw_journal gw;
+_Static_assert(sizeof(gw_header)+32<=GW_DATA,"WAL expected decoded digest");
+
+// Optional for writing. Reading an existing compressed segment requires
+// the codec even if the new run will write uncompressed blocks.
+static int (*gw_zip)(const char *,char *,int,int);
+static int (*gw_unzip)(const char *,char *,int,int);
+static int
+gw_codec(void)
+{
+  if (gw_zip && gw_unzip) return 1;
+  void *lib=dlopen("liblz4.so.1",RTLD_NOW|RTLD_LOCAL);
+  if (!lib) return 0;
+  gw_zip=dlsym(lib,"LZ4_compress_default");
+  gw_unzip=dlsym(lib,"LZ4_decompress_safe");
+  if (gw_zip && gw_unzip) return 1;
+  gw_zip=gw_unzip=NULL;
+  dlclose(lib);
+  return 0;
+}
 
 // Keep the SHA-256 WAL format. Select the CPU-dispatched implementation
 // once before replay. Older images without libcrypto still use VPP.
@@ -401,12 +422,15 @@ gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *na
   size_t overhead=gw.native_format ? GW_SCHEMA_LIMIT : 0;
   size_t len=GW_DATA+count*GW_ROW_LIMIT+overhead;
   size_t prefault=GW_DATA+overhead+clib_min(count*GW_ROW_LIMIT,count*288u+GW_ROW_LIMIT);
+  int pack=gw.pack && gw.native_format && count>=128;
+  if (pack) prefault=GW_DATA+overhead+count*16u;
   size_t allocated=gw.native_format ? len : prefault;
   // An incomplete file never appears in the replay directory.
   int f=openat(gw.dir,".",O_RDWR|O_TMPFILE|O_CLOEXEC,0600);
   if (f<0) return 0;
   int ok=0;
-  size_t encoded=0;
+  size_t encoded=0,stored=0;
+  int compressed=0;
   if (posix_fallocate(f,0,allocated)) goto done;
   u8 *base=mmap(NULL,len,PROT_READ|PROT_WRITE,MAP_SHARED,f,0);
   if (base==MAP_FAILED) goto done;
@@ -456,16 +480,43 @@ gw_freeze (const u8 *rows, const u64 *times, unsigned count, u64 first, char *na
   }
   if (gw.native_format) {
     h->flags|=GW_NATIVE_BLOCK;
-    p=gw_native_write(p,rows,times,count,first,gw.run);
-    if (!p || (size_t)(p-base)>allocated) goto unmap;
+    if (pack) {
+      // Encode once into anonymous RAM. Only the compact representation
+      // dirties pages of the persistent file. Never compress in place.
+      size_t bound=len-GW_DATA;
+      u8 *plain=mmap(NULL,bound,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+      if (plain==MAP_FAILED) goto unmap;
+      u8 *end=gw_native_write(plain,rows,times,count,first,gw.run);
+      if (!end || end<=plain || (size_t)(end-plain)>bound) {
+        munmap(plain,bound);
+        goto unmap;
+      }
+      encoded=end-plain;
+      int size=gw_zip((const char *)plain,(char *)p,encoded,encoded-1);
+      if (size>0 && (size_t)size<encoded) {
+        compressed=1;
+        h->flags|=GW_LZ4_BLOCK;
+        // The WAL digest also covers this independent end-to-end digest.
+        gw_hash(plain,encoded,base+sizeof *h);
+        p+=size;
+      } else {
+        clib_memcpy(p,plain,encoded);
+        p+=encoded;
+      }
+      munmap(plain,bound);
+    } else {
+      p=gw_native_write(p,rows,times,count,first,gw.run);
+      if (!p || (size_t)(p-base)>allocated) goto unmap;
+    }
   }
-  h->bytes=p-base-GW_DATA;
+  stored=p-base-GW_DATA;
+  if (!encoded) encoded=stored;
+  h->bytes=encoded;
   u8 hash[32];
   gw_hash(base,p-base,hash);
   clib_memcpy(h->digest,hash,32);
   u64 syncing=gw_time_ns();
   __atomic_fetch_add(&gw.encode_ns,syncing-encoding,__ATOMIC_RELAXED);
-  encoded=p-base-GW_DATA;
   ok=!msync(base,p-base,MS_SYNC) && !ftruncate(f,p-base) && !fdatasync(f);
   __atomic_fetch_add(&gw.sync_ns,gw_time_ns()-syncing,__ATOMIC_RELAXED);
 unmap:
@@ -475,7 +526,11 @@ done:
     char path[64];
     snprintf(path,sizeof path,"/proc/self/fd/%d",f);
     ok=!linkat(AT_FDCWD,path,gw.dir,name,AT_SYMLINK_FOLLOW) && !fsync(gw.dir);
-    if (ok) __atomic_fetch_add(&gw.row_bytes,encoded,__ATOMIC_RELAXED);
+    if (ok) {
+      __atomic_fetch_add(&gw.row_bytes,encoded,__ATOMIC_RELAXED);
+      __atomic_fetch_add(&gw.stored_bytes,stored,__ATOMIC_RELAXED);
+      if (compressed) __atomic_fetch_add(&gw.packed,1,__ATOMIC_RELAXED);
+    }
   }
   close(f);
   return ok;
@@ -494,9 +549,15 @@ gw_deliver (const char *name, int replay)
       st.st_size>GW_DATA+GW_MAX_ROWS*GW_ROW_LIMIT+GW_SCHEMA_LIMIT) goto done;
   u8 *map=mmap(NULL,st.st_size,PROT_READ|PROT_WRITE,MAP_PRIVATE,f,0);
   if (map==MAP_FAILED) goto done;
+  int wire=f;
+  u8 *decoded=NULL;
+  const u8 *data=map+GW_DATA;
   gw_header *h=(gw_header *)map;
-  if (h->magic!=GW_MAGIC || (h->flags&~(GW_TABLE_ORDER|GW_NATIVE_BLOCK)) || !gw_run_valid(h->run) || h->count==0 || h->count>GW_MAX_ROWS ||
-      h->bytes!=st.st_size-GW_DATA || !h->first || h->first>UINT64_MAX-h->count ||
+  int packed=h->flags&GW_LZ4_BLOCK;
+  if (h->magic!=GW_MAGIC || (h->flags&~(GW_TABLE_ORDER|GW_NATIVE_BLOCK|GW_LZ4_BLOCK)) || !gw_run_valid(h->run) || h->count==0 || h->count>GW_MAX_ROWS ||
+      h->bytes>h->count*GW_ROW_LIMIT+GW_SCHEMA_LIMIT ||
+      (packed ? (!(h->flags&GW_NATIVE_BLOCK) || h->bytes<=st.st_size-GW_DATA) :
+                h->bytes!=st.st_size-GW_DATA) || !h->first || h->first>UINT64_MAX-h->count ||
       !h->low_ms || h->high_ms<h->low_ms) goto unmap;
   char want[64];
   snprintf(want,sizeof want,"%.32s-%020llu.wal",h->run,(unsigned long long)h->first);
@@ -506,16 +567,32 @@ gw_deliver (const char *name, int replay)
   clib_memset(h->digest,0,32); // private header page only
   gw_hash(map,st.st_size,hash);
   if (memcmp(hash,expected,32)) goto unmap;
+  if (packed) {
+    // Decompress directly into the descriptor used by sendfile, without
+    // rewriting the segment or trusting a partial or altered expansion.
+    if (!gw_unzip) goto unmap;
+    wire=memfd_create("gfw-native",MFD_CLOEXEC);
+    if (wire<0 || posix_fallocate(wire,0,GW_DATA+h->bytes)) goto unmap;
+    decoded=mmap(NULL,h->bytes,PROT_READ|PROT_WRITE,MAP_SHARED,wire,GW_DATA);
+    if (decoded==MAP_FAILED) goto unmap;
+    if (gw_unzip((const char *)data,(char *)decoded,st.st_size-GW_DATA,h->bytes)!=(int)h->bytes)
+      goto unmap;
+    gw_hash(decoded,h->bytes,hash);
+    if (memcmp(hash,map+sizeof *h,32)) goto unmap;
+    data=decoded;
+  }
   __atomic_fetch_add(&gw.flight,h->count,__ATOMIC_RELAXED);
-  int answer=replay ? gw_http(f,h,map+GW_DATA,GW_REPLAY) : GW_EMPTY;
-  if (answer==GW_EMPTY && replay) answer=gw_http(f,h,NULL,GW_COUNT);
+  int answer=replay ? gw_http(wire,h,data,GW_REPLAY) : GW_EMPTY;
+  if (answer==GW_EMPTY && replay) answer=gw_http(wire,h,NULL,GW_COUNT);
   if (answer==GW_EMPTY)
-    answer=gw_http(f,h,map+GW_DATA,GW_INSERT)==GW_MATCH ? gw_http(f,h,map+GW_DATA,GW_READBACK) : GW_FAILED;
+    answer=gw_http(wire,h,data,GW_INSERT)==GW_MATCH ? gw_http(wire,h,data,GW_READBACK) : GW_FAILED;
   __atomic_fetch_sub(&gw.flight,h->count,__ATOMIC_RELAXED);
   if (answer!=GW_MATCH) goto unmap;
   if (unlinkat(gw.dir,name,0) || fsync(gw.dir)) goto unmap;
   ok=h->count;
 unmap:
+  if (decoded && decoded!=MAP_FAILED) munmap(decoded,h->bytes);
+  if (wire>=0 && wire!=f) close(wire);
   munmap(map,st.st_size);
 done:
   close(f);
@@ -675,6 +752,8 @@ gw_start (unsigned workers,unsigned capacity,int huge)
   gw_init_hash();
   clib_memset(&gw,0,sizeof gw);
   gw.native_format=!access("/run/gfw-fast/native-format",F_OK);
+  gw.pack=gw.native_format && !access("/run/gfw-fast/pack-wal",F_OK);
+  if (!gw_codec() && gw.pack) return 0;
   gw.grouping=gw.native_format && capacity==524288 && !access("/run/gfw-fast/group-wal",F_OK);
   int run=open("/run/gfw-fast/wal-run",O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
   if (run<0) return 0;

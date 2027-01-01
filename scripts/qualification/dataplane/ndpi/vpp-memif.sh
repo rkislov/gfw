@@ -15,6 +15,7 @@ mkdir -m 700 /run/gfw-agent /run/gfw-fast /tmp/ips
 cd /run/gfw-fast
 native=${GFW_LAB_NATIVE:-0}
 tx_worker=${GFW_LAB_TX_WORKER:-off}
+pair=${GFW_LAB_PAIR:-0}
 xsk=${GFW_LAB_XSK_QUEUES:-}
 sample=${GFW_LAB_SHADOW:-0}
 if [[ $native == 1 ]];then
@@ -84,6 +85,10 @@ if [[ $native == 1 && ${GFW_LAB_WAL:-collector} == sendfile ]];then
  if [[ ${GFW_LAB_NATIVE_WAL:-0} == 1 ]];then
    encoding=Native
    touch /run/gfw-fast/native-format
+   if [[ ${GFW_LAB_PACK_WAL:-0} == 1 ]];then
+     touch /run/gfw-fast/pack-wal
+     echo 'GFW requested WAL LZ4'
+   fi
    if [[ ${GFW_LAB_GROUP_WAL:-0} == 1 ]];then
      touch /run/gfw-fast/group-wal
      echo 'GFW requested WAL grouping'
@@ -100,8 +105,8 @@ agent=$!
 responder=3
 if [[ $native == 1 ]];then
  responder=2
- if [[ $tx_worker != off ]];then
-   # CPU 2 now runs TX. Keep the socket receiver off its run queue.
+ if [[ $tx_worker != off || $pair != 0 ]];then
+   # CPU 2 is reserved for VPP. Use the same placement in the control run. Keep the socket receiver off its run queue.
    # CPU 7 also serves the two sleeping WAL uploaders, CPU 1 the pacer.
    responder=7
    rx=1
@@ -375,6 +380,10 @@ if [[ $tx_worker != off ]];then
  [[ $audit_test == TestNativeWAL && $tx_worker =~ ^(wan|both)$ ]]
  ctl gfw tx-worker "$tx_worker" |grep -Fx "GFW TX owner=2 sender=1 ports=$tx_worker"
 fi
+if [[ $pair == 1 ]];then
+ [[ $audit_test == TestNativeWAL && $tx_worker == off ]]
+ ctl gfw pair |grep -Fx "GFW pair owner=2 helper=1 shards=2"
+fi
 if [[ $native == 0 ]];then [[ $(head -1 policy-activate) == "gfw ips-credit queues $queues" ]];fi
 if [[ $lcp == 1 ]];then
  routed_activate
@@ -548,6 +557,7 @@ ips=
 grep -E '^(decoder.pkts|ips\.|capture\.)' /tmp/ips/stats.log|tail -12 || :
 grep -oE '1:100200[12]:1' /tmp/ips/fast.log|sort|uniq -c || :
 fi
+if [[ $pair == 1 ]];then ctl show gfw pair | tee pair-stats;fi
 touch /tmp/direct-stop
 wait "$agent" || result=1
 agent=
@@ -558,7 +568,7 @@ fi
 awk '/direct rows=/ {for (i=1;i<=NF;i++) if ($i ~ /^wal=/) {
     split($i,f,"="); if(f[2]+0>peak) peak=f[2]+0
 }} END{printf "Collector sampled_peak_wal_rows=%d\n",peak}' /tmp/audit
-grep -E 'TLS receipts|HTTP receipts|GFW direct rows=|direct committed|direct reconciled|direct identity|direct DNS|direct rate|direct shadow|direct unexpected|direct missing|mismatch' /tmp/audit | cut -c1-720 || result=1
+grep -E 'TLS receipts|HTTP receipts|GFW direct rows=|direct committed|direct reconciled|direct identity|direct DNS|direct rate|direct shadow|direct unexpected|direct missing|paired inspection|mismatch' /tmp/audit | cut -c1-720 || result=1
 if [[ ${GFW_LAB_HTTP_CAPTURE:-0} == 1 ]];then
  [[ $(grep -c 'HTTP receipts .*missing=0 unexpected=0' /tmp/audit) == 1 ]] || result=1
 fi

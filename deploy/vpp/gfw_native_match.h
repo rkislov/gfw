@@ -9,23 +9,39 @@
 // dynamic matcher libraries. Control plane runs under the worker barrier.
 static gfw_mp native_literals;
 static gfw_dns_index native_dns, native_tls, native_host;
-static gfw_tls_table *native_sni;
 static gfw_ioc_index native_ioc;
 static gfw_rx native_rx;
-static gfw_http_table native_http; // one owner for both RX queues
-static clib_sha2_ctx_t native_hash[GFW_HTTP_SLOTS];
+typedef struct {
+  uint64_t dns, candidates, domains, ips, files, invalid;
+  uint64_t signatures, multiple;
+  uint64_t regex[64];
+  uint32_t last;
+  uint64_t last_seq;
+} native_counts;
 
+typedef struct {
+  native_counts hits;
+  gfw_tls_table *sni;
+  gfw_http_table http;
+  clib_sha2_ctx_t hash[GFW_HTTP_SLOTS];
+} native_shard;
+
+// The two sides of each connection use one logical shard, even if a
+// pending batch is reclaimed by the NAT owner. Share immutable indexes.
+static native_shard native_primary, *native_second;
+static _Thread_local clib_sha2_ctx_t *native_hash;
 static void native_file_data(unsigned slot,unsigned offset,const uint8_t *p,unsigned n)
 {
   if (!offset) clib_sha2_init(native_hash+slot,CLIB_SHA2_256);
   clib_sha2_update(native_hash+slot,p,n);
 }
-static struct {
-  uint64_t dns, candidates, domains, ips, files, invalid;
-  uint64_t signatures, multiple;
-  uint64_t regex[64];
-  uint32_t last;
-} native_hits;
+
+static inline void native_merge_names(gfw_host_stats *a,const gfw_host_stats *b)
+{
+  for (unsigned i=0;i<=GT_LIMIT;i++) a->outcomes[i]+=b->outcomes[i];
+  a->matches+=b->matches; a->alerts+=b->alerts; a->multiple+=b->multiple;
+  a->incomplete+=b->incomplete; a->extra+=b->extra; a->omitted+=b->omitted;
+}
 
 static void native_bit(void *arg,uint32_t id,uint64_t end)
 {
@@ -87,18 +103,41 @@ native_report(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
 {
   if (!native_dns.rules || !native_ioc.entries)
     return clib_error_return(0,"no native index");
+  // Snapshot at the VPP CLI barrier after any borrowed frame has joined.
+  native_counts native_hits=native_primary.hits;
+  gfw_tls_table *native_sni=native_primary.sni;
+  gfw_host_stats tls={0},host={0};
+  uint64_t tcp_errors=0;
   if (native_sni) {
-    gfw_host_stats *t=&native_sni->tls;
+    tls=native_sni->tls; host=native_sni->http;
+    tcp_errors=native_sni->tcp.stats.unsupported;
+  }
+  if (native_second) {
+    const native_counts *v=&native_second->hits;
+    native_hits.dns+=v->dns; native_hits.candidates+=v->candidates;
+    native_hits.domains+=v->domains;native_hits.ips+=v->ips;
+    native_hits.files+=v->files;native_hits.invalid+=v->invalid;
+    native_hits.signatures+=v->signatures;native_hits.multiple+=v->multiple;
+    for (unsigned i=0;i<64;i++) native_hits.regex[i]+=v->regex[i];
+    if (v->last_seq>native_hits.last_seq) native_hits.last=v->last;
+    if (native_second->sni) {
+      native_merge_names(&tls,&native_second->sni->tls);
+      native_merge_names(&host,&native_second->sni->http);
+      tcp_errors+=native_second->sni->tcp.stats.unsupported;
+    }
+  }
+  if (native_sni) {
+    gfw_host_stats *t=&tls;
     vlib_cli_output(vm,"GFW TLS indexed=%u unsupported=%u names=%llu matched=%llu alerts=%llu multiple=%llu omitted=%llu tcp_errors=%llu incomplete=%llu invalid=%llu limited=%llu ech=%llu no_name=%llu other=%llu",
       native_tls.mp.count,native_tls.unsupported,(unsigned long long)t->outcomes[GT_NAME],
       (unsigned long long)t->matches,(unsigned long long)t->alerts,(unsigned long long)t->multiple,
-      (unsigned long long)t->omitted,(unsigned long long)native_sni->tcp.stats.unsupported,
+      (unsigned long long)t->omitted,(unsigned long long)tcp_errors,
       (unsigned long long)t->incomplete,(unsigned long long)t->outcomes[GT_BAD],
       (unsigned long long)t->outcomes[GT_LIMIT],(unsigned long long)t->outcomes[GT_ECH],
       (unsigned long long)t->outcomes[GT_NO_NAME],(unsigned long long)t->outcomes[GT_OTHER]);
   }
   if (native_host.rules && native_sni) {
-    gfw_host_stats *h=&native_sni->http;
+    gfw_host_stats *h=&host;
     vlib_cli_output(vm,"GFW Host version=%u indexed=%u unsupported=%u names=%llu matched=%llu alerts=%llu multiple=%llu omitted=%llu incomplete=%llu invalid=%llu limited=%llu no_name=%llu other=%llu extra=%llu",
       native_host.http_version,native_host.mp.count,native_host.unsupported,(unsigned long long)h->outcomes[GT_NAME],
       (unsigned long long)h->matches,(unsigned long long)h->alerts,(unsigned long long)h->multiple,
@@ -107,8 +146,16 @@ native_report(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
       (unsigned long long)h->outcomes[GT_OTHER],(unsigned long long)h->extra);
   }
   unsigned pending=0;
-  for (unsigned i=0;i<GFW_HTTP_SLOTS;i++)
-    pending+=native_http.slots[i].seen_ms && native_http.slots[i].phase<GH_END;
+  struct { uint64_t complete,unsupported,chunked,reordered,repeated,conflicts,body_bytes; } native_http={0};
+  for (unsigned j=0;j<(native_second?2:1);j++) {
+    const gfw_http_table *h=j ? &native_second->http:&native_primary.http;
+    native_http.complete+=h->complete;native_http.unsupported+=h->unsupported;
+    native_http.chunked+=h->chunked;native_http.reordered+=h->reordered;
+    native_http.repeated+=h->repeated;native_http.conflicts+=h->conflicts;
+    native_http.body_bytes+=h->body_bytes;
+    for (unsigned i=0;i<GFW_HTTP_SLOTS;i++)
+      pending+=h->slots[i].seen_ms && h->slots[i].phase<GH_END;
+  }
   vlib_cli_output(vm,"GFW HTTP completed=%llu chunked=%llu bytes=%llu reordered=%llu repeated=%llu conflicts=%llu pending=%u",
     (unsigned long long)native_http.complete,(unsigned long long)native_http.chunked,
     (unsigned long long)native_http.body_bytes,(unsigned long long)native_http.reordered,
@@ -155,7 +202,7 @@ native_load(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
     size_t nt=0;
     uint8_t *t=native_image("/run/gfw-fast/policy-tls",16u<<20,&nt);
     ok=t && gfw_name_build(&native_tls,t,nt,GFW_NAME_TLS) && native_tls.home==native_dns.home &&
-      native_tls.mask==native_dns.mask && (native_sni=calloc(1,sizeof *native_sni))!=NULL;
+      native_tls.mask==native_dns.mask && (native_primary.sni=calloc(1,sizeof *native_primary.sni))!=NULL;
     free(t);
   }
   if (host && ok) {
@@ -171,7 +218,7 @@ native_load(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
 #endif
   free(d);
   if (!ok || (native_ioc.files && (native_ioc.files!=1 || native_ioc.mode!=2))) {
-    free(native_sni);native_sni=NULL;gfw_dns_index_free(&native_tls);gfw_dns_index_free(&native_host);
+    free(native_primary.sni);native_primary.sni=NULL;gfw_dns_index_free(&native_tls);gfw_dns_index_free(&native_host);
     gfw_dns_index_free(&native_dns);gfw_ioc_free(&native_ioc);gfw_rx_free(&native_rx);free(i);
     return clib_error_return(0,"invalid index or unsupported file policy (requires SHA256 log)");
   }
@@ -226,8 +273,10 @@ static inline void native_name_label(uint8_t *r,const gfw_dns_hits *hits,
 // report cannot change a verdict. The separately configured IOC action
 // applies only to survivors of the ACL, L7 and enforced UDP signatures.
 static inline int
-native_check(const uint8_t *ip,unsigned n,uint64_t now,uint8_t *r)
+native_check(const uint8_t *ip,unsigned n,uint64_t now,uint8_t *r,native_shard *shard,uint64_t seq)
 {
+  native_counts *counts=&shard->hits;
+  gfw_tls_table *native_sni=shard->sni;
   if (!native_ioc.entries || n<20 || n<gfw_shadow_u16(ip+2) || ip[0]!=0x45 ||
       (ip[6]&0xbf) || ip[7]) return 0;
   n=gfw_shadow_u16(ip+2);
@@ -239,18 +288,18 @@ native_check(const uint8_t *ip,unsigned n,uint64_t now,uint8_t *r)
     unsigned kind=gfw_dns_parse(dns,n-28,gfw_shadow_u16(ip+20),gfw_shadow_u16(ip+22),1);
     uint8_t name[254];
     unsigned len=kind?gfw_dns_name(dns,n-28,name):0;
-    if (!len) native_hits.invalid++;
+    if (!len) counts->invalid++;
     else if (kind==1) {
-      native_hits.dns++;
+      counts->dns++;
       gfw_rx_stream scan={0};
-      if (!gfw_rx_scan(&native_rx,&scan,name+1,len-1,1)) native_hits.invalid++;
+      if (!gfw_rx_scan(&native_rx,&scan,name+1,len-1,1)) counts->invalid++;
       for (uint64_t hits=scan.hits;hits;hits&=hits-1)
-        native_hits.regex[__builtin_ctzll(hits)]++;
+        counts->regex[__builtin_ctzll(hits)]++;
       static _Thread_local gfw_dns_hits hits;
       uint32_t sid=gfw_dns_match(&native_dns,ip+12,name,len,&hits);
-      native_hits.signatures+=hits.count;
-      native_hits.multiple+=hits.count>1;
-      if (sid) { native_hits.candidates++;native_hits.last=sid; }
+      counts->signatures+=hits.count;
+      counts->multiple+=hits.count>1;
+      if (sid) { counts->candidates++;counts->last=sid;counts->last_seq=seq; }
       if (!match) match=gfw_ioc_domain(&native_ioc,name+1,len-1);
     } else if (!match && gfw_shadow_u16(dns+6)==1) {
       // The parser validated the RDLENGTH and both possible answer names.
@@ -259,7 +308,8 @@ native_check(const uint8_t *ip,unsigned n,uint64_t now,uint8_t *r)
       match=gfw_ioc_addr(&native_ioc,dns+at+10,gfw_shadow_u16(dns+at)==28);
     }
   } else if (ip[9]==6 && r[1] && n>=40 && native_ioc.files && gfw_shadow_u16(ip+20)==8080) {
-    unsigned object=gfw_http_segment(&native_http,ip,n,now,native_file_data);
+    native_hash=shard->hash;
+    unsigned object=gfw_http_segment(&shard->http,ip,n,now,native_file_data);
     if (object && !match) {
       uint8_t digest[32];
       clib_sha2_final(native_hash+object-1,digest);
@@ -282,14 +332,14 @@ native_check(const uint8_t *ip,unsigned n,uint64_t now,uint8_t *r)
   memcpy(r+132,"GFW-IOC",7);
   char *g=(char *)r+196;
   if (match[0]==3) {
-    native_hits.domains++;
+    counts->domains++;
     if (match[2]<=55) snprintf(g,60,"DNS %.*s",(int)match[2],(const char *)match+4);
     else snprintf(g,60,"DNS offset %u",(unsigned)(match-native_ioc.bytes));
   } else if (match[0]==4) {
-    native_hits.files++;native_sha_label(g,match+4);
+    counts->files++;native_sha_label(g,match+4);
   } else {
     char addr[INET6_ADDRSTRLEN];
-    native_hits.ips++;
+    counts->ips++;
     if (inet_ntop(match[0]==1?AF_INET:AF_INET6,match+4,addr,sizeof addr))
       snprintf(g,60,"IP %s/%u",addr,(unsigned)match[1]);
   }

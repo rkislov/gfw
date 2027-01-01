@@ -42,6 +42,15 @@ checked input={n} deny=9691 ips={n-9691} blocked=2 returned={n-9693}
 
 
 class RateTests(unittest.TestCase):
+    def test_load_intervals(self):
+        samples = [dict(monotonic_s=i, vpp=dict(cpu_pct=125+i),
+                        audit=dict(rows=rows, confirmed=ack, elapsed_ms=i*1000))
+                   for i, (rows, ack) in enumerate(((10, 10), (110, 10), (210, 10),
+                                                     (310, 260), (410, 410)))]
+        # Exclude controls and final drain, retain the whole stalled second.
+        self.assertEqual(list(module["load_intervals"](samples, 10, 410)),
+                         [(1, 127, 200), (1, 128, 50)])
+
     def test_runtime_profile(self):
         header = "Name State Calls Vectors Suspends Packet-Clocks Vectors/Call\n"
         log = ("GFW TX owner=2 sender=1 ports=wan\nThread 1 vpp_wk_0 (lcore 2)\n" + header +
@@ -64,6 +73,14 @@ class RateTests(unittest.TestCase):
                      ("ports=wan", "ports=both"), ("2 6 0", "0 6 0")):
             with self.subTest(a=a), self.assertRaises(ValueError):
                 module["runtime_profile"](log.replace(a, b), 6, 4)
+
+        tx = "host-wanp-tx active 2 6 0 2.08e4 3\n"
+        pair = re.sub(r"^GFW TX .*\n", "GFW pair owner=2 helper=1 shards=2\n", log)
+        pair = re.sub(r"^gfw-tx-.*\n", "", pair, flags=re.M)
+        with self.assertRaises(ValueError):
+            module["runtime_profile"](pair, 6, 4)
+        with redirect_stdout(io.StringIO()):
+            module["runtime_profile"](pair.replace(tx, "")+tx, 6, 4)
 
     def test_cpu_steal(self):
         relay = runpy.run_path(str(Path(__file__).parents[1] / "ndpi" / "relay.py"))
@@ -202,6 +219,14 @@ GFW buffer worker 1 queued 0 sent 0 acked 0 batches 0 high-water 0
             "GFW requested WAL grouping\n"
             "GFW WAL grouping target=32768 extend_min=8192 extended=1 wait_us=240000\n")
         self.assertEqual(self.result(grouped), 0)
+        packed = text.replace("encoding=RowBinary", "encoding=Native") + (
+            "GFW requested WAL LZ4\nGFW WAL LZ4 blocks=38 stored_bytes=20000000\n")
+        self.assertEqual(self.result(packed), 0)
+        for key, value in (("blocks=38", "blocks=41"), ("blocks=38", "blocks=0"),
+                           ("20000000", "456789123"), ("encoding=Native", "encoding=RowBinary"),
+                           ("GFW requested", "absent"), ("GFW WAL LZ4 blocks", "absent")):
+            self.assertEqual(self.result(packed.replace(key, value)), 1, key)
+        self.assertEqual(self.result(packed+packed.splitlines()[-1]), 1)
         for key in ("GFW requested", "extend_min=8192", "extended=1", "encoding=Native"):
             self.assertEqual(self.result(grouped.replace(key, "missing")), 1, key)
         self.assertEqual(self.result(grouped.replace("240000", "159999")), 1)
@@ -259,6 +284,30 @@ GFW WAL time freeze_us=500 insert_us=300 verify_us=222
                 'test=tls status=ok sessions=6 nat=ok frames=6 capture_loss=0\n'
                 f'TLS receipts pcap={"b"*64} frames=6 flows=6 matches=2 missing=0 unexpected=0\n')
         self.assertEqual(self.result(tls), 0)
+        modern = tls.replace("sessions=6 nat=ok", "sessions=6 source=ok")
+        self.assertEqual(self.result(modern.replace("clean=1 ", "clean=1 host_profile=0 ")), 0)
+        self.assertEqual(self.result(modern.replace("source=ok", "source=failed")), 1)
+        for version, counts in ((7, "matched=2 alerts=3 multiple=1"), (8, "matched=3 alerts=5 multiple=2")):
+            host = modern.replace("clean=1 ", f"clean=1 host_profile={version} ")
+            host += ('{"active":53266,"http":22487,"indexed":3163,"unsupported":50103}\n'
+                     f'GFW Host version={version} indexed=3163 unsupported=50103 names=4 {counts} '
+                     'omitted=0 incomplete=0 invalid=0 limited=0 no_name=0 other=0 extra=0\n')
+            self.assertEqual(self.result(host), 0)
+            for key in ("host_profile=", "GFW Host ", '"http":', '"indexed":3163', counts, "extra=0"):
+                self.assertEqual(self.result(host.replace(key, "missing")), 1, key)
+            owner, other = q+5000, q+5025
+            paired = host + (
+                "GFW pair owner=2 helper=1 shards=2\n"
+                f"GFW pair calls=1000 claimed=700 reclaimed=300 owner={owner} helper=2800 local={other-2800} join_ns=35\n"
+                f"GFW shard id=0 wan={owner-42} lan=42 udp={owner-8} tcp=8 deny=4850\n"
+                f"GFW shard id=1 wan=5056 lan={q-31} udp={other-8} tcp=8 deny=4843\n"
+                f"    native_wal_linux_test.go:90: paired inspection verified helper=2800 local={other-2800} owner={owner}\n")
+            self.assertEqual(self.result(paired), 0)
+            for before, after in (("calls=1000", "calls=999"), ("helper=2800", "helper=0"),
+                                  ("claimed=700", "claimed=0"), ("deny=4850", "deny=4851"),
+                                  ("tcp=8", "tcp=9"), ("id=1 wan", "id=0 wan"),
+                                  ("inspection verified", "unverified"), ("owner=2 helper=1", "owner=1 helper=2")):
+                self.assertEqual(self.result(paired.replace(before, after)), 1, before)
         for key in ("tls status=ok", "TLS receipts", "omitted=0", "ech=1", "alerts=3", "tcp_errors=0",
                     "specials=11", "frames=6", '"indexed":8340', "tests=9"):
             self.assertEqual(self.result(tls.replace(key, "absent")), 1, key)
