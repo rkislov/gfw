@@ -15,7 +15,7 @@ import (
 )
 
 // FeedCoverage describes the complete, ordered input shared by all four
-// projections. Host positions in GFU8, GFU9 and GFUA do not count as additional alerts.
+// projections. Host positions in GFU8, GFU9, GFUA and GFUB do not count as additional alerts.
 type FeedCoverage struct {
 	BaseSHA, LocalSHA    string
 	Base, Local, Indexed int
@@ -147,7 +147,7 @@ func MergeFeed(src, pinned, local io.Reader, home netip.Prefix, zipSHA string) (
 					prefix[2].add(rec)
 					prefix[3].add(binary.BigEndian.AppendUint32([]byte{0}, sid))
 				} else if sid, rec = uriLiteral(line); sid != 0 {
-					version = uriVersion(version, rec[0])
+					version = uriVersion(version, rec)
 					prefix[3].add(rec)
 				} else {
 					return nil, empty, fmt.Errorf("unsupported local rule %d", r.Local)

@@ -57,9 +57,17 @@ func TestHTTPAbsentHeaders(t *testing.T) {
 	if sid != 21 || u[0] != 64|32|2 || !bytes.HasSuffix(u, []byte("demo.test\x05")) {
 		t.Fatalf("%x", u)
 	}
+	folded := strings.ReplaceAll(headers, `";`, `"; nocase;`)
+	if id, got := httpLiteral(prefix + folded + end); id != 21 || !bytes.Equal(got, h) {
+		t.Errorf("redundant nocase changed Host mask")
+	}
+	if id, got := uriLiteral(uri + folded + end); id != 21 || !bytes.Equal(got, u) {
+		t.Errorf("redundant nocase changed URI mask")
+	}
 	for _, bad := range []string{
+		strings.Replace(headers, "to_lowercase;", "to_lowercase; nocase;", 1),
 		strings.Replace(headers, "to_lowercase;", "", 1), strings.Replace(headers, "!", "", 1),
-		strings.Replace(headers, "referer", "unknown", 1), headers + " nocase;", headers + " depth:8;",
+		strings.Replace(headers, "referer", "unknown", 1), headers + " nocase; nocase;", headers + " depth:8;",
 		headers + headers, headers + " flowbits:isset,x;", `http.header_names; to_lowercase;`,
 	} {
 		if s, _ := httpLiteral(prefix + bad + end); s != 0 {

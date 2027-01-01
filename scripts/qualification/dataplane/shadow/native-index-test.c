@@ -477,6 +477,57 @@ static void test_uri(void)
   gfw_uri_free(&d);gfw_dns_index_free(&h);
 }
 
+static void test_compound_uri(void)
+{
+  gfw_dns_index h={0};
+  gfw_uri_index d={0};
+  gfw_uri_work work={0};
+  gfw_uri_stats stats={0};
+  gfw_dns_hits empty={0};
+  uint8_t bytes[4097],ip[20]={0};
+  size_t n=read_image("hostB",bytes);
+  assert(gfw_name_build(&h,bytes,n,GFW_NAME_HTTP));
+  n=read_image("uriB",bytes);
+  for (size_t j=0;j<n;j++) assert(!gfw_uri_build(&d,bytes,j,&h));
+  bytes[3]='A';
+  assert(!gfw_uri_build(&d,bytes,n,&h));
+  bytes[3]='B';
+  size_t off=0;
+  while (off+20<n && memcmp(bytes+off,"GFR1",4)) off++;
+  assert(off+20<n);
+  bytes[off+19]^=1; // the DFA belongs to a different SID
+  assert(!gfw_uri_build(&d,bytes,n,&h));
+  bytes[off+19]^=1;
+  assert(gfw_uri_build(&d,bytes,n,&h));
+  memcpy(ip+12,(uint8_t[]){192,0,2,43,198,51,100,2},8);
+  const struct { const char *path,*host,*header;unsigned hits; } cases[]={
+    {"/a.dat","unit.invalid","",1},
+    {"/abcde.dat","unit.invalid","",1},
+    {"/abcdef.dat","unit.invalid","",0},
+    {"/longprefix/abcde.dat","unit.invalid","",1},
+    {"/abcde.dat?","unit.invalid","",0},
+    {"/abCde.dat","unit.invalid","",0},
+    {"/a.dat","a.SKIP.invalid:8080","",0},
+    {"/a.dat","skip.invalid","",1},
+    {"/a.dat","unit.invalid","Cookie: Omit\r\n",1},
+    {"/a.dat","unit.invalid","X-Note: Omit\r\n",0},
+    {"/a.dat","unit.invalid","X-Note: omit\r\n",1},
+  };
+  for (unsigned j=0;j<sizeof cases/sizeof *cases;j++) {
+    gfw_tls_stream s={.http=1};
+    s.used=s.line_end=snprintf((char *)s.payload,sizeof s.payload,"GET %s HTTP/1.1\r\n",cases[j].path);
+    assert(!gfw_uri_match(&d,&s,ip,&empty,&work,&stats));
+    if (cases[j].hits) assert(s.uri_pending);
+    s.used+=snprintf((char *)s.payload+s.used,sizeof s.payload-s.used,
+                     "Host: %s\r\n%s\r\n",cases[j].host,cases[j].header);
+    s.result=GT_NAME;
+    assert(gfw_uri_match(&d,&s,ip,&empty,&work,&stats)==cases[j].hits);
+    assert(!s.uri_pending);
+  }
+  gfw_uri_free(&d);
+  gfw_dns_index_free(&h);
+}
+
 static void test_request_line(void)
 {
   const uint8_t lan[]={192,0,2,43},wan[]={198,51,100,2};
@@ -554,6 +605,7 @@ static void test_old_segment(void)
 int main(void)
 {
   test_request_line();
+  test_compound_uri();
   test_old_segment();
   test_host_constraints();
   test_uri();

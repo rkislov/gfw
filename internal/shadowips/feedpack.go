@@ -104,6 +104,8 @@ func BindFeed(src io.Reader, home netip.Prefix, policySHA, zipSHA string) (map[s
 		maxURI = '9'
 	case "gfw-dev232-et8-v1":
 		maxURI = 'A'
+	case "gfw-dev236-et8-v1":
+		maxURI = 'B'
 	default:
 		return nil, errors.New("unsupported GFW snapshot compiler")
 	}
@@ -118,7 +120,7 @@ func BindFeed(src io.Reader, home netip.Prefix, policySHA, zipSHA string) (map[s
 		records := index.Rules
 		if name == "uri.bin" {
 			records += m.Files["host.bin"].Rules
-			if (index.Magic == "GFU9" || index.Magic == "GFUA") && index.Magic[3] <= maxURI {
+			if (index.Magic == "GFU9" || index.Magic == "GFUA" || index.Magic == "GFUB") && index.Magic[3] <= maxURI {
 				magic = index.Magic
 			}
 		}

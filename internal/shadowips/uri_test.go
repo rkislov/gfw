@@ -158,3 +158,56 @@ func TestURIExtensions(t *testing.T) {
 		}
 	}
 }
+
+func TestURIHomeAny(t *testing.T) {
+	const rule = `alert http $HOME_NET any -> any any (msg:"lab"; flow:established,to_server; http.uri; content:"/"; sid:31; rev:1;)`
+	for _, src := range []string{"$HOME_NET", "$HTTP_SERVERS", "[$HOME_NET,$HTTP_SERVERS]"} {
+		input := strings.Replace(rule, "$HOME_NET", src, 1)
+		b, inv, err := URICandidates(strings.NewReader(input), netip.MustParsePrefix("192.0.2.0/24"))
+		if err != nil || inv.URIs != 1 || string(b[:4]) != "GFUB" || b[20] != 2 || b[25] != uriHomeAny|1 {
+			t.Fatalf("scope %s: %x %v", src, b, err)
+		}
+	}
+	for _, src := range []string{"any", "[$HOME_NET,any]", "$OTHER"} {
+		if sid, _ := uriLiteral(strings.Replace(rule, "$HOME_NET", src, 1)); sid != 0 {
+			t.Errorf("widened scope for %s", src)
+		}
+	}
+}
+
+func TestURICompound(t *testing.T) {
+	const prefix = `alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"lab"; flow:established,to_server; http.uri; content:"/"; `
+	const window = `content:".dat"; distance:1; within:8; endswith; `
+	const suffix = `pcre:"/\/(?:[A-Z]|[0-9])?[a-z]{1,6}\.dat$/"; `
+	const except = `http.header; content:!"Omit"; http.host; content:!".skip.invalid"; endswith; `
+	const end = `sid:53; rev:1;)`
+	for _, clause := range []string{suffix, window + suffix, suffix + except, window + suffix + except,
+		`pcre:"/\/[a-z0-9A-Z]\.dat$/i";`} {
+		sid, rec := uriLiteral(prefix + clause + end)
+		if sid != 53 || rec[5]&128 == 0 || !strings.Contains(string(rec), "GFR1") {
+			t.Errorf("missing condition %s", clause)
+		}
+	}
+	for _, bad := range []string{
+		window, strings.Replace(window, "distance:1;", "", 1) + suffix,
+		strings.Replace(window, "endswith;", "", 1) + suffix,
+		strings.Replace(window, "within:8;", "within:3;", 1) + suffix,
+		strings.Replace(window, "within:8;", "within:8193;", 1) + suffix,
+		strings.Replace(window, "within:8;", "within:8; within:4;", 1) + suffix,
+		`content:"x"; ` + window + suffix, suffix + `nocase;`, suffix + suffix,
+		suffix + except + `content:"next";`, suffix + except + `flowbits:set,x;`,
+		suffix + strings.Replace(except, "endswith;", "", 1),
+		suffix + strings.Replace(except, "Omit", "X: Omit", 1),
+		suffix + strings.Replace(except, "skip", "SKIP", 1),
+		suffix + strings.Replace(except, "http.header;", "http.cookie;", 1),
+		suffix + strings.Replace(except, "http.host;", "http.host.raw;", 1),
+		suffix + strings.Replace(except, "http.host;", "nocase; http.host;", 1),
+		`pcre:"/\/item|else$/";`, `pcre:"/\/item$/R";`, `pcre:"/\/item$/mi";`,
+		`pcre:"/\/item/";`, `pcre:"/\/item.*$/";`, `pcre:"/\/item\s$/";`,
+		`pcre:"/\/(abc)\1$/";`, `pcre:"/\/a{0,7}$/";`, `pcre:"/\/a{1,}$/";`,
+	} {
+		if sid, rec := uriLiteral(prefix + bad + end); sid != 0 || rec != nil {
+			t.Errorf("incomplete condition accepted %s", bad)
+		}
+	}
+}

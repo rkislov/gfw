@@ -13,7 +13,7 @@ import (
 
 // The lab defines HTTP_SERVERS as HOME_NET and EXTERNAL_NET as its complement.
 // No implicit widening of a user-defined address or port group.
-var uriHeader = regexp.MustCompile(`^alert[ \t]+http[ \t]+((?:\$EXTERNAL_NET|any)[ \t]+any[ \t]+->[ \t]+(?:\$HTTP_SERVERS|\$HOME_NET|\[\$HOME_NET,\$HTTP_SERVERS\])|(?:\$HOME_NET|\$HTTP_SERVERS)[ \t]+any[ \t]+->[ \t]+\$EXTERNAL_NET|\$EXTERNAL_NET[ \t]+any[ \t]+->[ \t]+any)[ \t]+any[ \t]*\((.*)\)$`)
+var uriHeader = regexp.MustCompile(`^alert[ \t]+http[ \t]+((?:\$EXTERNAL_NET|any)[ \t]+any[ \t]+->[ \t]+(?:\$HTTP_SERVERS|\$HOME_NET|\[\$HOME_NET,\$HTTP_SERVERS\])|(?:\$HOME_NET|\$HTTP_SERVERS)[ \t]+any[ \t]+->[ \t]+\$EXTERNAL_NET|(?:\$EXTERNAL_NET|\$HOME_NET|\$HTTP_SERVERS|\[\$HOME_NET,\$HTTP_SERVERS\])[ \t]+any[ \t]+->[ \t]+any)[ \t]+any[ \t]*\((.*)\)$`)
 
 type URIInventory struct {
 	Active      int `json:"active"`
@@ -37,7 +37,16 @@ const (
 	externalToAny
 )
 
-func uriVersion(version, flags byte) byte {
+// GFUB reserves bits 6 and 7 of the term count. A local client
+// with any destination also covers traffic between local addresses.
+const uriHomeAny byte = 64
+const uriProgram byte = 128
+
+func uriVersion(version byte, rec []byte) byte {
+	if version == 'B' || rec[5]&(uriHomeAny|uriProgram) != 0 {
+		return 'B'
+	}
+	flags := rec[0]
 	if flags&128 != 0 {
 		return 'A'
 	}
@@ -60,7 +69,7 @@ func URICandidates(src io.Reader, home netip.Prefix) ([]byte, URIInventory, erro
 		sid, b := uriLiteral(line)
 		if sid != 0 {
 			count++
-			version = uriVersion(version, b[0])
+			version = uriVersion(version, b)
 		}
 		return sid, b
 	})
@@ -206,7 +215,8 @@ func uriLiteral(line string) (uint32, []byte) {
 	scope := byte(1)
 	var extension byte
 	var longer uint16
-	if strings.HasPrefix(h[1], "$HOME_NET") || strings.HasPrefix(h[1], "$HTTP_SERVERS") {
+	var condition uriCondition
+	if strings.HasPrefix(h[1], "$HOME_NET") || strings.HasPrefix(h[1], "$HTTP_SERVERS") || strings.HasPrefix(h[1], "[") {
 		scope = 2
 	} else if strings.HasPrefix(h[1], "any") {
 		scope = 3 // any client, HOME_NET server (includes a local client)
@@ -310,8 +320,24 @@ func uriLiteral(line string) (uint32, []byte) {
 			} else {
 				scope |= 32
 			}
+		case "within":
+			n, valid := positive(v, 16)
+			if !valid || n > 8192 || seen["pcre"] || len(parts) != 2 || parts[1].distance < 0 || int(n) < len(parts[1].text) {
+				return 0, nil
+			}
+			condition.within = uint16(n)
 		case "pcre":
-			if seen["endswith"] || !seen["http.uri"] || len(parts) == 0 || len(parts) > 6 {
+			if !seen["http.uri"] || len(parts) == 0 {
+				return 0, nil
+			}
+			if pattern := uriSuffix(v); pattern != "" {
+				if !condition.exclusions(&rest) {
+					return 0, nil
+				}
+				condition.pattern = pattern
+				break
+			}
+			if seen["endswith"] || len(parts) > 6 {
 				return 0, nil
 			}
 			gap, ok := uriGap(v)
@@ -366,6 +392,9 @@ func uriLiteral(line string) (uint32, []byte) {
 	}
 	rec := binary.BigEndian.AppendUint32([]byte{scope | method}, sid)
 	rec = append(rec, byte(len(parts)))
+	if scope&3 == 2 && strings.HasSuffix(h[1], "any") {
+		rec[5] |= uriHomeAny
+	}
 	for _, p := range parts {
 		flags := byte(0)
 		if p.nocase {
@@ -385,6 +414,15 @@ func uriLiteral(line string) (uint32, []byte) {
 		rec = append(rec, extension)
 		if longer != 0 {
 			rec = binary.BigEndian.AppendUint16(rec, longer)
+		}
+	}
+	if condition.within != 0 && (condition.pattern == "" || len(parts) != 2 || !seen["endswith"]) {
+		return 0, nil
+	}
+	if condition.pattern != "" {
+		rec = condition.appendTo(rec, sid)
+		if rec == nil {
+			return 0, nil
 		}
 	}
 	return sid, rec

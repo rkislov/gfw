@@ -10,20 +10,95 @@ CONFIG = tls["CONFIG"].replace("tls:", "http:").replace(
     "default-rule-path:", '    HTTP_SERVERS: "$HOME_NET"\ndefault-rule-path:')
 
 
+class Terms(list):
+    condition = None
+
+    def __eq__(self, other):
+        return self.condition == getattr(other, "condition", None) and super().__eq__(other)
+
+    def __ne__(self, other):
+        return not self == other
+
+
+def read_condition(image, pos, sid, scope, parts):
+    within, n = struct.unpack_from("!HB", image, pos)
+    pos += 3
+    if (scope & (1 << 16) or parts[-1][2] == 65535 or n > 64
+            or within and (len(parts) != 2 or not scope & 32 or not parts[-1][2]
+                           or not len(parts[-1][0]) <= within <= 8192)):
+        raise ValueError("invalid suffix conditions")
+    word, hosts = image[pos:pos+n], []
+    pos += n
+    count, = struct.unpack_from("!B", image, pos)
+    pos += 1
+    if count > 8 or word and not word.isalnum():
+        raise ValueError("invalid header predicate")
+    for _ in range(count):
+        size = image[pos]
+        host = image[pos+1:pos+1+size]
+        if not 1 <= size <= 253 or any(c not in b"abcdefghijklmnopqrstuvwxyz0123456789.-" for c in host):
+            raise ValueError("invalid host exclusion")
+        hosts.append(host)
+        pos += 1+size
+    size, = struct.unpack_from("!I", image, pos)
+    pos += 4
+    dfa = image[pos:pos+size]
+    magic, ids, states, cols, key = struct.unpack_from("!4sIIII", dfa)
+    if (magic != b"GFR1" or ids != 1 or key != sid or not 1 <= cols <= 256
+            or not 2 <= states <= 4096 or len(dfa) != size or size != 276+states*(16+2*cols)
+            or max(dfa[20:276]) >= cols):
+        raise ValueError("invalid suffix program")
+    accepting = False
+    for state in range(states):
+        accept, final, *edges = struct.unpack_from(f"!QQ{cols}H", dfa, 276+state*(16+2*cols))
+        if accept or final > bool(state) or not min(edges) or max(edges) >= states:
+            raise ValueError("invalid suffix transition")
+        accepting |= bool(final)
+    if not accepting:
+        raise ValueError("suffix has no final state")
+    parts.condition = within, word, hosts, dfa
+    return pos+size
+
+
+def suffix_example(dfa):
+    # Find a shortest printable witness without embedding a SID or pattern.
+    cols, = struct.unpack_from("!I", dfa, 12)
+    todo, seen = [(0, b"")], {0}
+    for state, prefix in todo:
+        row = 276+state*(16+2*cols)
+        if struct.unpack_from("!Q", dfa, row+8)[0] and prefix.startswith(b"/"):
+            return prefix
+        for c in (range(33, 127) if prefix else b"/"):
+            if c in b'%+#\\':
+                continue
+            edge, = struct.unpack_from("!H", dfa, row+16+2*dfa[20+c])
+            if edge not in seen:
+                seen.add(edge)
+                todo.append((edge, prefix+bytes([c])))
+    raise ValueError("no printable origin-form suffix")
+
+
 def inventory(image, magic):
     ident, count, skipped, home, bits = struct.unpack_from("!4sII4sI", image)
-    if ident not in (b"GFU8", b"GFU9", b"GFUA") or ident != magic or not 1 <= count <= 65536 or home != dns["HOME"] or bits != 24 << 24:
-        raise ValueError("expected GFU8, GFU9 or GFUA for the reference network")
+    if ident not in (b"GFU8", b"GFU9", b"GFUA", b"GFUB") or ident != magic or not 1 <= count <= 65536 or home != dns["HOME"] or bits != 24 << 24:
+        raise ValueError("expected GFU8, GFU9, GFUA or GFUB for the reference network")
     rows, pos = {}, 20
     for _ in range(count):
         scope, sid = struct.unpack_from("!BI", image, pos)
         pos += 5
-        if (not sid or sid in rows or scope > {b"GFU8": 2, b"GFU9": 127, b"GFUA": 255}[ident]
+        if (not sid or sid in rows or scope > {b"GFU8": 2, b"GFU9": 127, b"GFUA": 255, b"GFUB": 255}[ident]
                 or scope and not scope & 3):
             raise ValueError("ambiguous SID or scope")
-        parts = []
+        parts = Terms()
+        compound = False
         if scope:
-            n = image[pos]
+            n, compound = image[pos] & 63, image[pos] & 128
+            if image[pos] & 192 and ident != b"GFUB":
+                raise ValueError("unexpected GFUB flag")
+            if image[pos] & 64:
+                if scope & 3 != 2:
+                    raise ValueError("invalid local client scope")
+                scope |= 8 << 16
             pos += 1
             if not 1 <= n <= 8:
                 raise ValueError("invalid number of terms")
@@ -61,6 +136,8 @@ def inventory(image, magic):
                 if not 1 <= minimum < 8192:
                     raise ValueError("invalid URI size limit")
                 scope |= minimum << 24
+        if compound:
+            pos = read_condition(image, pos, sid, scope, parts)
         rows[sid] = scope, parts
     if pos != len(image) or not any(scope for scope, _ in rows.values()):
         raise ValueError("trailing bytes or no URI rules")
@@ -74,7 +151,7 @@ def fixtures(rows, stream, hosts=None):
     checks, flows = [], 0
     for sid, (criteria, parts) in rows.items():
         scope = criteria & 3
-        ext = (criteria >> 16) & 7
+        ext = (criteria >> 16) & 15
         minimum = criteria >> 24
         method = (None, b"GET", b"HEAD", b"POST")[(criteria >> 2) & 3]
         if not scope:
@@ -93,6 +170,14 @@ def fixtures(rows, stream, hosts=None):
                 out += b"~"
             return out
         target, varied = build(), build(True, b"%20%20")
+        condition = getattr(parts, "condition", None)
+        need_headers = bool(criteria & 64)
+        if condition:
+            within, word, exclusions, dfa = condition
+            need_headers |= bool(word or exclusions)
+            example = suffix_example(dfa)
+            target += b"~"+example
+            varied += b"~"+example
         boundary = None
         if minimum:
             def pad(value, size):
@@ -123,7 +208,32 @@ def fixtures(rows, stream, hosts=None):
             cases.append(target+b"~")
         if b"?q=" in target and target.startswith(b"/gfw~?q="):
             cases.append(target.replace(b"?q=", b"", 1)+b"tail")
-        headers = {}
+        headers, names, required = {}, {}, set()
+        if condition:
+            negative.add(len(cases))
+            cases.append(target+b"~")
+            if within:
+                # Single path component, upper window boundary, overrun,
+                # repeated slash, wrong case and an unrelated query tail.
+                for path in (b"/a.exe", b"/Abc1.exe", b"/Abcd1.exe", b"/prefix/a.exe",
+                             b"/prefix/abcde.exe", b"/a.Exe", b"/a.exe?"):
+                    cases.append(path)
+            for host in exclusions:
+                negative.add(len(cases))
+                names[len(cases)] = b"demo"+host.upper()+b":8080"
+                cases.append(target)
+                required.add(len(cases))
+                names[len(cases)] = b"demo"+host+b".invalid"
+                cases.append(target)
+            if word:
+                for key in (b"X-Test", b"Cookie", b"Set-Cookie", b"X-"+word):
+                    if key == b"X-Test":
+                        negative.add(len(cases))
+                    headers[len(cases)] = key+b": "+word+b"\r\n"
+                    cases.append(target)
+                required.add(len(cases))
+                headers[len(cases)] = b"X-Test: "+word.swapcase()+b"\r\n"
+                cases.append(target)
         raw_control = None
         if ext & 1 and all(b"/" not in t and b"?" not in t for t, _, _ in parts):
             # The raw line retains the old path component, http.uri removes it.
@@ -171,9 +281,11 @@ def fixtures(rows, stream, hosts=None):
                                          len(wire), len(wire))+wire)
                 # Other SIDs can match this same URI with another verb
                 # or with a less restrictive address or anchor condition.
-                forbidden = case in negative or case == 4 or (case == 2 and scope != 3)
-                positive = case in (0, 1, 6, 8, 9, 10, 11, raw_control) or (scope == 3 and case == 2)
-                ready = final if criteria & 64 else complete
+                local = scope == 3 or bool(ext & 8)
+                forbidden = case in negative or case == 4 or (case == 2 and not local)
+                positive = case in (0, 1, 6, 8, 9, 10, 11, raw_control) or (local and case == 2)
+                positive |= case in required
+                ready = final if need_headers else complete
                 if case == 7:
                     # Other SIDs can explicitly allow an external destination.
                     positive = bool(ext & 4)
@@ -186,7 +298,7 @@ def fixtures(rows, stream, hosts=None):
             verb = method or (b"HEAD" if case in (1, 9) else b"GET")
             if case == wrong_method:
                 verb = b"HEAD" if verb == b"GET" else b"GET"
-            data = verb+b" "+uri+b" HTTP/1.1\r\nHost: unit.invalid\r\n"+headers.get(case, b"")+b"\r\n"
+            data = verb+b" "+uri+b" HTTP/1.1\r\nHost: "+names.get(case, b"unit.invalid")+b"\r\n"+headers.get(case, b"")+b"\r\n"
             emitted = False
             if 8 <= case <= 11:
                 first = 3 if case == 11 else 7
@@ -228,8 +340,10 @@ def verify(rows, corpus, native, eve, generated=None):
                 method_negative=sum(bool(k & 12) for k, _ in rows.values()),
                 prefix_negative=sum(bool(k & 16) for k, _ in rows.values()),
                 suffix_negative=sum(bool(k & 32) for k, _ in rows.values()),
+                suffix_programs=sum(bool(getattr(p, "condition", None)) for _, p in rows.values()),
                 raw_line=sum(bool(k & (1 << 16)) for k, _ in rows.values()),
                 size_bound=sum(bool(k & (2 << 16)) for k, _ in rows.values()),
+                home_any=sum(bool(k & (8 << 16)) for k, _ in rows.values()),
                 external_any=sum(bool(k & (4 << 16)) for k, _ in rows.values()))
 
 

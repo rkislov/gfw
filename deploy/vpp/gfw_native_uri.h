@@ -2,7 +2,84 @@
 #define GFW_NATIVE_URI_H
 #include "gfw_native_tls.h"
 
-// GFU8, GFU9 and GFUA augment GFH8. All offsets are into one immutable policy image.
+#include "gfw_regex.h"
+
+// GFUB. The byte DFA and exclusion strings are immutable after loading.
+// Only matching anchor candidates consult the sparse condition table.
+typedef struct {
+  gfw_rx suffix;
+  const uint8_t *header,*hosts;
+  unsigned within;
+} gfw_uri_condition;
+
+static inline const uint8_t *
+gfw_uri_load_condition(gfw_uri_condition *c,const uint8_t *p,const uint8_t *end,
+                       unsigned sid,unsigned parts,unsigned criteria,const uint8_t *last)
+{
+  if (end-p<4 || !last || gfw_shadow_u16(last+2)==UINT16_MAX) return NULL;
+  c->within=gfw_shadow_u16(p);p+=2;
+  if (c->within && (parts!=2 || !(criteria&32) || !gfw_shadow_u16(last+2) ||
+                    c->within>GT_MAX || c->within<last[0])) return NULL;
+  if (*p>64 || end-p<2+*p) return NULL;
+  if (*p) c->header=p;
+  unsigned word=*p++;
+  for (unsigned i=0;i<word;i++) {
+    unsigned v=gfw_host_lower(*p++);
+    if (!(('a'<=v && v<='z') || ('0'<=v && v<='9'))) return NULL;
+  }
+  if (*p>8) return NULL;
+  if (*p) c->hosts=p;
+  unsigned hosts=*p++;
+  for (unsigned i=0;i<hosts;i++) {
+    if (p==end || !*p || *p>253 || end-p<1+*p) return NULL;
+    unsigned len=*p++;
+    for (unsigned j=0;j<len;j++) {
+      unsigned v=*p++;
+      if (!(('a'<=v && v<='z') || ('0'<=v && v<='9') || v=='.' || v=='-')) return NULL;
+    }
+  }
+  if (end-p<4) return NULL;
+  uint32_t size=gfw_shadow_u32(p);p+=4;
+  if (size>(size_t)(end-p) || !gfw_rx_build(&c->suffix,p,size) ||
+      c->suffix.count!=1 || c->suffix.ids[0]!=sid) return NULL;
+  unsigned accepting=0;
+  for (unsigned i=0;i<c->suffix.states;i++) {
+    if (c->suffix.masks[i].accept) return NULL; // only an end anchor may emit
+    accepting|=c->suffix.masks[i].final;
+  }
+  return accepting?p+size:NULL;
+}
+
+static inline int
+gfw_uri_exclusions(const gfw_uri_condition *c,const gfw_tls_stream *s)
+{
+  if (c->hosts) {
+    uint8_t name[254];
+    unsigned len;
+    if (gfw_host_request(8,s->payload,s->used,name,&len,0,NULL)!=GT_NAME) return 0;
+    const uint8_t *p=c->hosts+1;
+    for (unsigned i=0;i<c->hosts[0];i++,p+=1+p[0])
+      if (p[0]<len && !memcmp(name+len-p[0],p+1,p[0])) return 0; // omit synthetic dot
+  }
+  if (c->header) {
+    // GT_NAME guarantees complete, unambiguous CRLF-delimited headers.
+    // libhtp has a separate request Cookie buffer.
+    unsigned n=c->header[0];
+    for (unsigned pos=s->line_end;pos<s->used && s->payload[pos]!='\r';) {
+      unsigned start=pos;
+      while (pos<s->used && s->payload[pos]!='\r') pos++;
+      const uint8_t *line=s->payload+start;
+      unsigned len=pos-start;
+      pos+=2;
+      if (len>=7 && gfw_header_is(line,7,"cookie:")) continue;
+      for (unsigned j=0;j+n<=len;j++)
+        if (line[j]==c->header[1] && !memcmp(line+j,c->header+1,n)) return 0;
+    }
+  }
+  return 1;
+}
+
+// GFU8, GFU9, GFUA and GFUB augment GFH8. All offsets are into one immutable policy image.
 // GFUA reuses the otherwise unused length and size fields of URI predicates
 // for the extension bitmap and exclusive lower bound on normalized URI size.
 enum { GFW_URI_RAW_LINE=1, GFW_URI_LONGER=2, GFW_URI_EXTERNAL_ANY=4 };
@@ -12,6 +89,7 @@ typedef struct {
   uint8_t *image;
   uint32_t *offset,*host_ids;
   gfw_dns_predicate *rules;
+  gfw_uri_condition **conditions;
   uint32_t count,unsupported,home,mask,extensions;
 } gfw_uri_index;
 typedef struct { uint64_t checked,skipped,matched,alerts,overlap; } gfw_uri_stats;
@@ -20,6 +98,13 @@ typedef struct { gfw_dns_hits candidates,combined; uint8_t scratch[GT_MAX]; } gf
 static inline void gfw_uri_free(gfw_uri_index *d)
 {
   gfw_mp_free(&d->mp);
+  if (d->conditions) {
+    for (unsigned i=0;i<d->count;i++) if (d->conditions[i]) {
+      gfw_rx_free(&d->conditions[i]->suffix);
+      free(d->conditions[i]);
+    }
+    free(d->conditions);
+  }
   free(d->rules);free(d->image);free(d->offset);free(d->host_ids);
   memset(d,0,sizeof *d);
 }
@@ -36,7 +121,7 @@ static inline int
 gfw_uri_build(gfw_uri_index *d,const uint8_t *image,size_t n,const gfw_dns_index *host)
 {
   if (!d || d->image || !host || !host->rules || host->http_version!=8 ||
-      !image || n<20 || n>(16u<<20) || (memcmp(image,"GFU8",4) && memcmp(image,"GFU9",4) && memcmp(image,"GFUA",4)) ||
+      !image || n<20 || n>(16u<<20) || (memcmp(image,"GFU8",4) && memcmp(image,"GFU9",4) && memcmp(image,"GFUA",4) && memcmp(image,"GFUB",4)) ||
       !image[16] || image[16]>32 || image[17] || image[18] || image[19]) return 0;
   unsigned count=gfw_shadow_u32(image+4),unsupported=gfw_shadow_u32(image+8);
   unsigned hosts=host->mp.count;
@@ -50,6 +135,8 @@ gfw_uri_build(gfw_uri_index *d,const uint8_t *image,size_t n,const gfw_dns_index
   d->image=malloc(n);
   if (!sids || !d->rules || !d->offset || !d->host_ids || !d->image ||
       !gfw_mp_init(&d->mp,count-hosts)) goto fail;
+  d->count=count;
+  if (image[3]=='B' && !(d->conditions=calloc(count,sizeof *d->conditions))) goto fail;
   memcpy(d->image,image,n);
   const uint8_t *p=d->image+20,*end=d->image+n;
   unsigned k=0;
@@ -63,10 +150,13 @@ gfw_uri_build(gfw_uri_index *d,const uint8_t *image,size_t n,const gfw_dns_index
       p+=5;
       continue;
     }
-    if (end-p<6 || !p[5] || p[5]>8) goto fail;
+    if (end-p<6) goto fail;
+    unsigned parts=p[5]&63,compound=p[5]&128;
+    if (!parts || parts>8 || ((p[5]&192) && image[3]!='B') ||
+        ((p[5]&64) && (p[0]&3)!=2)) goto fail;
     d->offset[id]=p-d->image;
     const uint8_t *anchor=NULL,*prior=NULL;
-    unsigned parts=p[5], criteria=p[0];
+    unsigned criteria=p[0];
     p+=6;
     for (unsigned j=0;j<parts;j++) {
       if (end-p<4 || !p[0] || end-p<4+p[0] || p[1]>1) goto fail;
@@ -98,6 +188,12 @@ gfw_uri_build(gfw_uri_index *d,const uint8_t *image,size_t n,const gfw_dns_index
         if (end-p<2 || !(d->rules[id].size=gfw_shadow_u16(p)) || d->rules[id].size>=GT_MAX) goto fail;
         p+=2;
       }
+    }
+    if (compound) {
+      if ((d->rules[id].length&GFW_URI_RAW_LINE) ||
+          !(d->conditions[id]=calloc(1,sizeof *d->conditions[id]))) goto fail;
+      p=gfw_uri_load_condition(d->conditions[id],p,end,sids[id],parts,criteria,prior);
+      if (!p) goto fail;
     }
     if (!anchor || !gfw_mp_add(&d->mp,anchor+4,anchor[0],anchor[1],id)) goto fail;
   }
@@ -203,9 +299,9 @@ gfw_uri_spaces(const uint8_t *left,const uint8_t *right,const uint8_t *uri,unsig
 // Without a relative modifier, search the full buffer. With non-negative
 // distance and no upper bound, the earliest prior end is sufficient.
 static inline int
-gfw_uri_verify(const uint8_t *r,const uint8_t *uri,unsigned n)
+gfw_uri_verify(const uint8_t *r,const uint8_t *uri,unsigned n,unsigned within)
 {
-  unsigned prev=0,count=r[5];
+  unsigned prev=0,count=r[5]&63;
   const uint8_t *p=r+6;
   for (unsigned i=0;i<count;i++) {
     unsigned dist=gfw_shadow_u16(p+2);
@@ -214,6 +310,14 @@ gfw_uri_verify(const uint8_t *r,const uint8_t *uri,unsigned n)
       return gfw_uri_spaces(p,p+4+len,uri,n);
     if (len>n || start>n-len) return 0;
     unsigned last=n-len;
+    // For two terms with endswith, the second match must end at n.
+    // Suricata 8 measures within from the previous end PLUS distance.
+    // Skip only those first matches whose shifted window ends before n.
+    if (!i && within) {
+      unsigned distance=gfw_shadow_u16(p+4+len+2)-1;
+      unsigned reach=len+distance+within;
+      if (n>reach) start=n-reach;
+    }
     if (!i && (r[0]&16)) last=0;
     if (i+1==count && (r[0]&32)) start=n-len;
     for (;;start++) {
@@ -257,8 +361,8 @@ gfw_uri_match(const gfw_uri_index *d,gfw_tls_stream *s,const uint8_t *ip,
   int from_home=(gfw_shadow_u32(ip+12)&d->mask)==d->home;
   int to_home=(gfw_shadow_u32(ip+16)&d->mask)==d->home;
   if (!from_home && !to_home && !(d->extensions&GFW_URI_EXTERNAL_ANY)) return out->count;
-  // 1 external -> home, 2 home -> external, 3 any -> home, 4 external -> any.
-  unsigned scopes=from_home ? 0u : (1u<<4);
+  // 1 external -> home, 2 home -> external, 3 any -> home, 4 external -> any, 5 home -> any.
+  unsigned scopes=from_home ? (1u<<5) : (1u<<4);
   if (to_home) scopes|=(1u<<3) | (!from_home<<1);
   else if (from_home) scopes|=1u<<2;
   unsigned method=gfw_http_method(s->payload,s->line_end);
@@ -282,14 +386,21 @@ gfw_uri_match(const gfw_uri_index *d,gfw_tls_stream *s,const uint8_t *ip,
         const uint8_t *r=d->image+d->offset[id];
         unsigned verb=r[0]&12;
         unsigned absent=d->rules[id].flags;
-        if (pending && !absent) continue;
-        unsigned ext=d->rules[id].length,scope=(ext&GFW_URI_EXTERNAL_ANY)?4:(r[0]&3);
+        const gfw_uri_condition *condition=(r[5]&128)?d->conditions[id]:NULL;
+        unsigned headers=absent || (condition && (condition->hosts || condition->header));
+        if (pending && !headers) continue;
+        unsigned ext=d->rules[id].length,scope=(r[5]&64)?5:(ext&GFW_URI_EXTERNAL_ANY)?4:(r[0]&3);
         if (!(scopes&(1u<<scope)) || (verb && verb!=method) || n<=d->rules[id].size) continue;
         int raw=ext&GFW_URI_RAW_LINE;
-        if (!gfw_uri_verify(r,raw?s->payload:uri,raw?line:n)) continue;
-        if (absent) {
+        if (!gfw_uri_verify(r,raw?s->payload:uri,raw?line:n,condition?condition->within:0)) continue;
+        if (condition) {
+          gfw_rx_stream rx={0};
+          if (!gfw_rx_scan(&condition->suffix,&rx,uri,n,1) || !rx.hits) continue;
+        }
+        if (headers) {
           if (!s->result) s->uri_pending=1;
           if (s->result!=GT_NAME || (s->headers&absent)) continue;
+          if (condition && !gfw_uri_exclusions(condition,s)) continue;
         }
         gfw_dns_record(out,id);
       }

@@ -12,6 +12,7 @@ func headerAbsence(options string) (string, byte, bool) {
 	var out strings.Builder
 	var mask byte
 	state := 0
+	canFold := false
 	for rest := strings.TrimSpace(options); rest != ""; {
 		token, tail, end := strings.Cut(rest, ";")
 		if !end {
@@ -32,6 +33,12 @@ func headerAbsence(options string) (string, byte, bool) {
 			state = 2
 			continue
 		case 2:
+			// A redundant nocase is safe only directly after one of
+			// the lowercase literals in this transformed buffer.
+			if token == "nocase" && canFold {
+				canFold = false
+				continue
+			}
 			var bit byte
 			switch token {
 			case `content:!"|0d 0a|referer|0d 0a|"`:
@@ -54,6 +61,7 @@ func headerAbsence(options string) (string, byte, bool) {
 					return "", 0, false
 				}
 				mask |= bit
+				canFold = true
 				continue
 			}
 		}

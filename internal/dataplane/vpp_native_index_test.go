@@ -92,6 +92,16 @@ alert http $HTTP_SERVERS any -> $EXTERNAL_NET any (msg:"hex"; flow:established,t
 	if err != nil || us.Hosts != 1 || us.URIs != 4 || us.Unsupported != 0 {
 		t.Fatal(us, err)
 	}
+	const compound = `alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"window"; flow:established,to_server; http.uri; content:"/"; content:".dat"; distance:1; within:8; endswith; pcre:"/\/[a-z]{1,9}\.dat$/"; http.header; content:!"Omit"; http.host; content:!".skip.invalid"; endswith; sid:905; rev:1;)`
+	windowRules := strings.Split(requestRules, "\n")[0] + "\n" + compound
+	hostB, hs, err := shadowips.HTTPCandidates(strings.NewReader(windowRules), lab, 8)
+	if err != nil || hs.Indexed != 1 {
+		t.Fatal(hs, err)
+	}
+	uriB, us, err := shadowips.URICandidates(strings.NewReader(windowRules), lab)
+	if err != nil || us.Hosts != 1 || us.URIs != 1 || us.Unsupported != 0 || string(uriB[:4]) != "GFUB" {
+		t.Fatal(us, err)
+	}
 	sha := strings.Repeat("ab", 32)
 	ioc, err := shadowips.CompileIOC(shadowips.Indicators{
 		Action:  "log",
@@ -112,7 +122,7 @@ alert http $HTTP_SERVERS any -> $EXTERNAL_NET any (msg:"hex"; flow:established,t
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, b := range map[string][]byte{"dns": dns, "filtered": filtered, "tls": tls, "host": host, "ioc": ioc, "rx": rx, "uri": uri, "hostA": hostA, "uriA": uriA} {
+	for name, b := range map[string][]byte{"dns": dns, "filtered": filtered, "tls": tls, "host": host, "ioc": ioc, "rx": rx, "uri": uri, "hostA": hostA, "uriA": uriA, "hostB": hostB, "uriB": uriB} {
 		if err := os.WriteFile(filepath.Join(dir, name), b, 0600); err != nil {
 			t.Fatal(err)
 		}

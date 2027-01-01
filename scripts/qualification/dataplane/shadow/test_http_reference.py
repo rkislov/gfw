@@ -68,6 +68,26 @@ class ReferenceTests(unittest.TestCase):
         self.assertIn(b"POST /test HTTP/1.1", stream.getvalue())
         self.assertTrue(any(sid == -22 for sid, _, _ in checks))
 
+    def test_uri_suffix_validation(self):
+        def read(sid=23, final=1, accept=0, flags=128, scope=2, magic=b"GFUB", within=0):
+            image = struct.pack("!4sII4sI", magic, 1, 0, bytes((192,0,2,0)), 24 << 24)
+            image += struct.pack("!BIBBBH", scope, 23, flags | 1, 1, 0, 0)+b"/"
+            if flags & 128:
+                dfa = struct.pack("!4sIIII", b"GFR1", 1, 2, 1, sid)+bytes(256)
+                dfa += struct.pack("!QQHQQH", 0, 0, 1, accept, final, 1)
+                image += struct.pack("!HBBI", within, 0, 0, len(dfa))+dfa
+            return uri["inventory"](image, magic)[0]
+
+        rows = read()
+        self.assertEqual(uri["suffix_example"](rows[23][1].condition[-1]), b"/")
+        self.assertNotEqual(rows, read(flags=0))
+        self.assertEqual(read(flags=64)[23][0], 2 | (8 << 16))
+        for params in (dict(sid=22), dict(final=0), dict(accept=1), dict(within=5),
+                       dict(magic=b"GFUA"), dict(flags=64, magic=b"GFUA"),
+                       dict(flags=64, scope=1), dict(flags=192, scope=3)):
+            with self.assertRaises(ValueError):
+                read(**params)
+
     def test_request_line_and_size_extensions(self):
         def read(flags, details, magic=b"GFUA"):
             image = struct.pack("!4sII4sI", magic, 1, 0, bytes((192,0,2,0)), 24 << 24)
