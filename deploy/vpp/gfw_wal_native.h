@@ -192,6 +192,9 @@ typedef struct {
   char names[GW_VOLUME_FILES][64];
 } gw_journal;
 static gw_journal gw;
+#ifdef GFW_VPP_JOURNAL
+#include "gfw_wal_cpu.h"
+#endif
 
 static inline unsigned
 gw_slots(void)
@@ -1353,7 +1356,10 @@ gw_upload (void *arg)
   sigset_t signals;
   sigemptyset(&signals); sigaddset(&signals,SIGPIPE);
   pthread_sigmask(SIG_BLOCK,&signals,NULL);
-  gw_pin(7);
+#ifdef GFW_VPP_JOURNAL
+  if (!gw_cpu.n)
+#endif
+    gw_pin(7);
   char thread_name[]="gfw-insert-0";
   thread_name[sizeof(thread_name)-2]+=(char)stream;
   prctl(PR_SET_NAME,thread_name,0L,0L,0L);
@@ -1361,6 +1367,9 @@ gw_upload (void *arg)
   gw_wire cache[2]={0};
   gw_transfer x={0};
   while (!GFW_READ(q->stopping) && !GFW_READ(gw.fence_error)) {
+#ifdef GFW_VPP_JOURNAL
+    if (gw_cpu.n) gw_repin(GW_CPU_INSERT+stream);
+#endif
     u64 idx=GFW_READ(gw.next[stream]);
     if (!retry) {
       u64 ready=GFW_READ(gw.written);
@@ -1649,7 +1658,12 @@ gw_pipe_encode(void *arg)
   gw_encoder *w=arg;
   unsigned id=(w-gw_pipe.lane)&1;
   unsigned long mask=1ul<<(id?3:6);
-  int pinned=!syscall(SYS_sched_setaffinity,0,sizeof mask,&mask);
+  int pinned;
+#ifdef GFW_VPP_JOURNAL
+  if (gw_cpu.n) pinned=gw_repin(GW_EVEN+id);
+  else
+#endif
+    pinned=!syscall(SYS_sched_setaffinity,0,sizeof mask,&mask);
   prctl(PR_SET_NAME,id?"gfw-wal-odd":"gfw-wal-even",0L,0L,0L);
   void *scratch=mmap(NULL,GW_SCRATCH,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
   pthread_mutex_lock(&gw_pipe.lock);
@@ -1661,6 +1675,9 @@ gw_pipe_encode(void *arg)
     if (gw_pipe.stop) break;
     pthread_mutex_unlock(&gw_pipe.lock);
     u64 cpu=gw_thread_ns();
+#ifdef GFW_VPP_JOURNAL
+    if (gw_cpu.n) gw_repin(GW_EVEN+id);
+#endif
     gw_encode_job(gw.lane,&w->job,scratch,0);
     __atomic_fetch_add(gw.pipeline_cpu_ns+id,gw_thread_ns()-cpu,__ATOMIC_RELAXED);
     pthread_mutex_lock(&gw_pipe.lock);
@@ -1724,6 +1741,12 @@ gw_pipe_run(gfw_async_lane *q)
   unsigned pending=0;
   pthread_mutex_lock(&gw_pipe.lock);
   while (!GFW_READ(q->stopping) && !GFW_READ(gw.fence_error)) {
+#ifdef GFW_VPP_JOURNAL
+    if (gw_cpu.n) {
+      gw_sample(gw_time_ns(),GFW_READ(q->head),GFW_READ(q->acked));
+      gw_repin(GW_DISK);
+    }
+#endif
     gw_encoder *front=gw_pipe.lane+(next-pending)%gw.pipeline;
     int failed=0;
     if (pending && front->state==GW_DONE) {
@@ -1800,7 +1823,10 @@ static void *
 gw_disk (void *arg)
 {
   gfw_async_lane *q=arg;
-  gw_pin(6);
+#ifdef GFW_VPP_JOURNAL
+  if (!gw_cpu.n)
+#endif
+    gw_pin(6);
   unsigned cooldown=0;
   prctl(PR_SET_NAME,"gfw-wal",0L,0L,0L);
   if (gw.pipeline) { gw_pipe_run(q);return NULL; }
@@ -1953,6 +1979,8 @@ gw_start (unsigned workers,unsigned capacity,int huge)
   gw_codec(); // Also allow recovery of older LZ4 segments when available.
   gw.native_format=gw.pack=gw.zstd=gw.bounded=gw.large=gw.paired=1;
   gw.adjacent=gw.join=gw.quad=gw.read_pair=gw.reuse_wire=1;
+  if (!gw_plan(getenv("GFW_JOURNAL_PLAN"))) return 0;
+  if (gw_cpu.n && (gw_cpu.n<5 || gw_cpu.memory<=8192)) gw.quad=0;
   gw.pipeline=2;
   int measure=1;
 #else

@@ -76,3 +76,9 @@ docs/proxies.md
 docs/prometheus.md
 docs/gfw-grafana.json
 docs/release-0.22.7.md
+docs/release-0.22.8.md
+docs/debian-migration.md
+docs/vpp-audit.md
+docs/0.22.8-preparation.md
+docs/dev252.md
+docs/dev252-mix.md

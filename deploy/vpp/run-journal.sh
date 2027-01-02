@@ -8,9 +8,45 @@ if [[ $# != 2 || $1 != /* || $2 != /* || ! -f $1 || -e $2 ]]; then
   exit 2
 fi
 socket=$2
+config=$1
+unset GFW_JOURNAL_PLAN
+# Resolve the inherited cpuset before VPP pins its main thread. A literal
+# CPU stanza remains an explicit administrator override.
+if grep -Eq '^[[:space:]]*cpu[[:space:]]*\{[[:space:]]*gfw-auto[[:space:]]*\}[[:space:]]*$' "$config"; then
+  list=$(awk '/^Cpus_allowed_list:/{print $2}' /proc/self/status)
+  cpus=()
+  for span in ${list//,/ }; do
+    for ((i=${span%-*};i<=${span#*-};i++)); do
+      ((i==0)) || cpus+=("$i")
+    done
+  done
+  (( ${#cpus[@]} >= 3 )) || { echo "GFW requires three CPUs besides management CPU 0" >&2; exit 1; }
+  memory=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)
+  quota=${#cpus[@]}
+  if [[ -r /sys/fs/cgroup/memory.max ]]; then
+    read -r cap </sys/fs/cgroup/memory.max
+    if [[ $cap != max ]] && (( cap/1048576 < memory )); then memory=$((cap/1048576)); fi
+  fi
+  if [[ -r /sys/fs/cgroup/cpu.max ]]; then
+    read -r cap period </sys/fs/cgroup/cpu.max
+    if [[ $cap != max ]] && (( cap/period < quota )); then quota=$((cap/period)); fi
+  fi
+  (( quota >= 3 )) || { echo "GFW CPU quota too low" >&2; exit 1; }
+  # First worker handles auxiliary work. The second owns all flow state.
+  # The main thread can share a CPU with the background journal.
+  main=${cpus[2]}
+  workers=${cpus[0]},${cpus[1]}
+  pool=$(IFS=,; echo "${cpus[*]:0:quota}")
+  export GFW_JOURNAL_PLAN="$memory:$pool"
+  umask 077
+  config=$(mktemp "$(dirname "$socket")/startup.XXXXXXXX")
+  trap 'rm -f -- "$config"' EXIT
+  sed -E "s/^[[:space:]]*cpu[[:space:]]*\\{[[:space:]]*gfw-auto[[:space:]]*\\}[[:space:]]*$/cpu { main-core $main corelist-workers $workers }/" "$1" >"$config"
+  echo "GFW auto workers=$workers main=$main pool=$pool memory_mib=$memory" >&2
+fi
 requested=0
 trap 'requested=1' TERM INT
-/usr/bin/vpp -c "$1" &
+/usr/bin/vpp -c "$config" &
 child=$!
 code=0
 if (( ! requested )); then wait "$child" || code=$?; fi

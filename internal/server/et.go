@@ -21,6 +21,7 @@ const etBudget = 15 * time.Minute
 type etCache struct {
 	Summary *ids.Catalog
 	Key     string
+	PT      []byte
 	Archive []byte
 	Updated time.Time
 }
@@ -53,7 +54,7 @@ func (m *etManager) load(source string) (etCache, error) {
 	return data, nil
 }
 
-func (m *etManager) download(ctx context.Context, source, key string) (etCache, *ids.Catalog, error) {
+func (m *etManager) download(ctx context.Context, source, key string, withPT bool) (etCache, *ids.Catalog, error) {
 	if !m.mu.TryLock() {
 		return etCache{}, nil, errors.New("Уже идёт обновление ET")
 	}
@@ -86,10 +87,24 @@ func (m *etManager) download(ctx context.Context, source, key string) (etCache, 
 	if err != nil {
 		return empty, nil, fmt.Errorf("ET: %w", err)
 	}
-	cat, err := ids.ParseET(source, raw)
+	var pt []byte
+	if withPT {
+		// No ET credentials or customer identifiers on this independent request.
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://ptrules.com/files/ptopen.rules.tar.gz", nil)
+		if err != nil {
+			return empty, nil, err
+		}
+		req.Header.Set("Accept-Encoding", "identity")
+		pt, _, err = feed.Fetch(ctx, m.client, req, 2<<20)
+		if err != nil || len(pt) == 0 {
+			return empty, nil, errors.New("PT Rules: загрузка не удалась, предыдущий снимок сохранён")
+		}
+	}
+	cat, err := ids.WithPT(source, raw, pt)
 	if err != nil {
 		return empty, nil, errors.New("ET: нет активных правил или некорректный архив")
 	}
+	data.PT = pt
 	data.Summary = cat
 	data.Archive = raw
 	data.Updated = time.Now().UTC()
@@ -115,6 +130,7 @@ func (s *Server) etCatalog(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "POST" {
 		var in struct {
 			Key string `json:"key"`
+			PT  bool   `json:"pt"`
 		}
 		if decode(w, r, &in) != nil {
 			fail(w, 400, "Проверьте параметры подписки")
@@ -125,12 +141,12 @@ func (s *Server) etCatalog(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(etBudget + time.Minute))
-		data, cat, err = m.download(r.Context(), source, in.Key)
+		data, cat, err = m.download(r.Context(), source, in.Key, in.PT)
 	} else {
 		data, err = m.load(source)
 		cat = data.Summary
 		if err == nil && cat == nil && len(data.Archive) > 0 {
-			cat, err = ids.ParseET(source, data.Archive)
+			cat, err = ids.WithPT(source, data.Archive, data.PT)
 		}
 	}
 	if err != nil {
@@ -166,7 +182,7 @@ func (s *Server) resolveET(selection, old *ids.Subscription) (*ids.Subscription,
 	if err != nil {
 		return nil, err
 	}
-	cat, err := ids.ParseET(selection.Source, data.Archive)
+	cat, err := ids.WithPT(selection.Source, data.Archive, data.PT)
 	if err != nil || cat.Digest != selection.Digest {
 		if same {
 			return old, nil

@@ -38,11 +38,13 @@ type etRule struct {
 }
 
 type Catalog struct {
-	Source  string         `json:"source"`
-	Digest  string         `json:"digest"`
-	Counts  map[string]int `json:"counts"`
-	Skipped int            `json:"skipped"`
-	rules   map[string][]etRule
+	PTCount   int            `json:"pt_count,omitempty"`
+	PTNeedsDC int            `json:"pt_needs_dc,omitempty"`
+	Source    string         `json:"source"`
+	Digest    string         `json:"digest"`
+	Counts    map[string]int `json:"counts"`
+	Skipped   int            `json:"skipped"`
+	rules     map[string][]etRule
 }
 
 var categoryFile = regexp.MustCompile(`^(?:\./)?(?:rules/)?([a-zA-Z0-9][a-zA-Z0-9._-]{0,95})\.rules$`)
@@ -217,6 +219,11 @@ func (s *Subscription) render(inline bool, local string) (string, error) {
 	}
 	if scanner.Err() != nil || reader.N == 0 || count != s.Count {
 		return "", errors.New("ET: повреждённый снимок")
+	}
+	if s.HasPT() {
+		for line := range strings.SplitSeq(ptNotice, "\n") {
+			out.WriteString("# " + line + "\n")
+		}
 	}
 	return out.String(), nil
 }

@@ -28,12 +28,15 @@ type etTransport func(*http.Request) (*http.Response, error)
 func (f etTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func etArchive(t *testing.T, rev int) []byte {
+	return categoryArchive(t, "example", 1234, rev)
+}
+func categoryArchive(t *testing.T, category string, sid, rev int) []byte {
 	t.Helper()
 	var b bytes.Buffer
 	gzipWriter := gzip.NewWriter(&b)
 	w := tar.NewWriter(gzipWriter)
-	data := fmt.Sprintf("alert icmp any any -> any any (msg:\"fixture\";sid:1234;rev:%d;)\n", rev)
-	if err := w.WriteHeader(&tar.Header{Name: "rules/example.rules", Mode: 0600, Size: int64(len(data))}); err != nil {
+	data := fmt.Sprintf("alert icmp any any -> any any (msg:\"fixture\";sid:%d;rev:%d;)\n", sid, rev)
+	if err := w.WriteHeader(&tar.Header{Name: "rules/" + category + ".rules", Mode: 0600, Size: int64(len(data))}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := io.WriteString(w, data); err != nil {
@@ -224,5 +227,50 @@ func TestRebuildLegacyETOnlyWithSameArchive(t *testing.T) {
 		if err != nil || out.Digest != old.Digest || (out.Dependencies != nil) != tc.rebuild {
 			t.Fatal(err, tc.rebuild)
 		}
+	}
+}
+
+func TestPTUpdatePreservesCatalog(t *testing.T) {
+	s := etServer(t)
+	m := s.feed.et
+	et := etArchive(t, 1)
+	pt := categoryArchive(t, "ptopen-tools", 10101010, 1)
+	broken := false
+	m.client.Transport = etTransport(func(req *http.Request) (*http.Response, error) {
+		raw := et
+		if req.URL.Host == "ptrules.com" {
+			if req.URL.String() != "https://ptrules.com/files/ptopen.rules.tar.gz" || req.Header.Get("Authorization") != "" || req.Header.Get("Referer") != "" {
+				t.Fatal("unexpected PT request")
+			}
+			if broken {
+				return nil, errors.New("offline")
+			}
+			raw = pt
+		} else if req.URL.Host != "rules.emergingthreatspro.com" {
+			t.Fatal("unexpected source")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(raw))}, nil
+	})
+	_, cat, e := m.download(t.Context(), "et-pro", "test-only", true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	old, e := s.resolveET(&ids.Subscription{Source: "et-pro", Digest: cat.Digest, Categories: map[string]string{"example": "drop", "ptopen-tools": "alert"}}, nil)
+	if e != nil || old.Count != 2 {
+		t.Fatal(e)
+	}
+	broken = true
+	et = etArchive(t, 2)
+	if _, e = s.nextET(t.Context(), old); e == nil {
+		t.Fatal("partial download accepted")
+	}
+	saved, e := m.load("et-pro")
+	if e != nil || saved.Summary.Digest != old.Digest || !bytes.Equal(saved.PT, pt) {
+		t.Fatal("lost cached snapshot")
+	}
+	broken = false
+	next, e := s.nextET(t.Context(), old)
+	if e != nil || next == nil || next.Count != 2 || next.Digest == old.Digest || next.Categories["example"] != "drop" || next.Categories["ptopen-tools"] != "alert" {
+		t.Fatal("selection changed", e)
 	}
 }

@@ -1,6 +1,6 @@
-# Единый пакет GFW для ALT Linux и Ubuntu
+# Единый пакет GFW для ALT Linux, Debian и Ubuntu
 
-Результат сборки — **один пакет `gfw` для выбранной системы и архитектуры**. Для ALT Linux p10 и p11 выпускаются RPM aarch64 и x86_64. Для Ubuntu 26.04 LTS выпускаются DEB arm64 и amd64. Контроллер, агент, Go DNS, GoDHCP и FESS входят в состав пакета.
+Результат сборки — **один пакет `gfw` для выбранной системы и архитектуры**. Для ALT Linux p10 и p11 выпускаются RPM aarch64 и x86_64. Для Debian 13 и Ubuntu 26.04 LTS выпускаются DEB arm64 и amd64. Контроллер, агент, Go DNS, GoDHCP и FESS входят в состав пакета.
 
 В пакете находятся `gfwd`, `gfw-agent` со встроенными DNS/DHCP и WireGuard, CA/ACME в контроллере и управление OpenVPN, IPsec и Suricata IDS/IPS через агент, встроенный Tailwind-интерфейс без CDN, четыре systemd-службы (включая [резервирование](backups.md) и [центр обновлений](updates.md)), команды `gfw-setup` и `gfw-sysctl`, документация и лицензии. Для ALT системные зависимости (`nftables`, `etcnet`, `iproute2`, `systemd`, `shadow-utils`, `openssl`, `openvpn >= 2.6`, `strongswan >= 5.9.13`, `suricata >= 8.0.4`, `tcpdump`) разрешаются пакетным менеджером. Для запуска GFW не требуются Go, Node.js или отдельный веб-сервер. Для долговременного журнала подключается отдельный экземпляр ClickHouse. [Журнал трафика](traffic.md). [Захват пакетов](capture.md). [Ранняя фильтрация XDP](xdp.md). [Ускорение транзита](flowtable.md).
 
@@ -13,24 +13,27 @@ make test check
 GFW_PACKAGE_ARCH=amd64 make rpm
 GFW_PACKAGE_ARCH=amd64 make rpm-alt-p11
 GFW_PACKAGE_ARCH=amd64 make deb-ubuntu-26.04
+GFW_PACKAGE_ARCH=amd64 scripts/build-package.sh debian13
 # Для ARM64 задайте GFW_PACKAGE_ARCH=arm64.
 ```
 
-Если nfpm отсутствует в PATH, передайте абсолютный путь через `GFW_NFPM`. Версия по умолчанию — 0.22.7. `GFW_PACKAGE_VERSION` позволяет задать следующую версию. Готовые файлы находятся в `dist/`. Сборки для разработки поставляются без подписи пакета.
+Если nfpm отсутствует в PATH, передайте абсолютный путь через `GFW_NFPM`. Версия по умолчанию — 0.22.8. `GFW_PACKAGE_VERSION` позволяет задать следующую версию. Готовые файлы находятся в `dist/`. Сборки для разработки поставляются без подписи пакета.
 
 ## Установка
 
-Скачайте [пакет 0.22.7](https://github.com/rkislov/gfw/releases/tag/v0.22.7), `SHA256SUMS` и `SHA256SUMS.sig`. До установки [проверьте подпись и контрольную сумму](updates.md). Примеры ниже приведены для x86-64. Для ARM64 выберите RPM с суффиксом `aarch64` или DEB с суффиксом `arm64`.
+Скачайте [пакет 0.22.8](https://github.com/rkislov/gfw/releases/tag/v0.22.8), `SHA256SUMS` и `SHA256SUMS.sig`. До установки [проверьте подпись и контрольную сумму](updates.md). Примеры ниже приведены для x86-64. Для ARM64 выберите RPM с суффиксом `aarch64` или DEB с суффиксом `arm64`.
 
 На выделенном шлюзе с уже настроенным статическим LAN выполните одну команду установки для вашей системы, затем запустите `gfw-setup`:
 
 ```sh
 # ALT p10
-apt-get install ./gfw-0.22.7-1.altp10.x86_64.rpm
+apt-get install ./gfw-0.22.8-1.altp10.x86_64.rpm
 # ALT p11
-apt-get install ./gfw-0.22.7-1.altp11.x86_64.rpm
+apt-get install ./gfw-0.22.8-1.altp11.x86_64.rpm
 # Ubuntu 26.04
-apt install --no-install-recommends ./gfw_0.22.7-1.ubuntu26.04_amd64.deb
+apt install --no-install-recommends ./gfw_0.22.8-1.ubuntu26.04_amd64.deb
+# Debian 13
+apt install --no-install-recommends ./gfw_0.22.8-1.debian13_amd64.deb
 
 # Первичная настройка на интерфейсе управления LAN
 gfw-setup br-lan

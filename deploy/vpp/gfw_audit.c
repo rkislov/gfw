@@ -331,6 +331,14 @@ show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 {
 #ifdef GFW_VPP_WAL
 #ifdef GFW_VPP_JOURNAL
+  if (async_enabled && unformat(input,"cpu")) {
+    if (!gw_cpu.n) { vlib_cli_output(vm,"GFW cpu manual");return 0; }
+    unsigned busy=GFW_READ(gw_cpu.busy);
+    vlib_cli_output(vm,"GFW cpu auto memory=%u pool=%u owner=%u busy=%u encoders=%u,%u upload=%u pps=%llu mbps=%llu changes=%u errors=%u",
+      gw_cpu.memory,gw_cpu.n,gw_cpu.cpu[1],busy,gw_target(GW_EVEN,busy),gw_target(GW_ODD,busy),gw_target(GW_CPU_INSERT,busy),
+      (unsigned long long)GFW_READ(gw_cpu.pps),(unsigned long long)GFW_READ(gw_cpu.mbps),GFW_READ(gw_cpu.changes),GFW_READ(gw_cpu.errors));
+    return 0;
+  }
   if (async_enabled && unformat(input,"journal")) {
     vlib_cli_output(vm,"GFW journal backend=vpp collector=none table=%s revision=%llu run=%s pipeline=%u uploaders=%u",
                     GW_DEST,journal_revision,gw.run,gw.pipeline,gw_uploaders());
@@ -1331,6 +1339,9 @@ gfw_audit_frame (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame
   gfw_pair_batch batches[2];
   batches[0].count=batches[1].count=0;
   unsigned lan_count=0, deny_count=0;
+#ifdef GFW_VPP_JOURNAL
+  unsigned frame_bytes=0;
+#endif
   u64 start=GFW_READ(lane->head);
   u64 room=lane->capacity-(start-GFW_READ(lane->tail));
   u8 *rows=lane->data;
@@ -1384,6 +1395,9 @@ gfw_audit_frame (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame
           len + 14 > vlib_buffer_length_in_chain (vm, b))
         goto invalid;
 #ifdef GFW_VPP_WAL
+#ifdef GFW_VPP_JOURNAL
+      frame_bytes+=len+38;
+#endif
       // Even at wrap-around, encode directly in the final RAM slot.
       // Keep filtering if the disk is unavailable and the ring fills.
       u8 *r = (u64)n<room ? rows+((start+n)&(lane->capacity-1))*width : lane->scratch+n*width;
@@ -1545,6 +1559,9 @@ invalid:
       }
     }
   }
+#ifdef GFW_VPP_JOURNAL
+  if (gw_cpu.n) __atomic_fetch_add(&gw_cpu.bytes,frame_bytes,__ATOMIC_RELAXED);
+#endif
   __atomic_fetch_add(&gw.lan,lan_count,__ATOMIC_RELAXED);
   __atomic_fetch_add(&gw.denied,deny_count,__ATOMIC_RELAXED);
 #endif

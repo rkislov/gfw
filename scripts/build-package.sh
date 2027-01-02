@@ -2,7 +2,7 @@
 set -eu
 cd "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 gfw_arch=${GFW_PACKAGE_ARCH:-$(go env GOARCH)}
-gfw_version=${GFW_PACKAGE_VERSION:-0.22.7-dev.252}
+gfw_version=${GFW_PACKAGE_VERSION:-0.22.8}
 gfw_build=${GFW_PACKAGE_RELEASE:-1}
 case "$gfw_build" in ''|0*|*[!0-9]*) echo 'Invalid package release' >&2; exit 1;; esac
 gfw_target=${1:-altp10}
@@ -95,7 +95,7 @@ for integration in dpdk vpp qemu-guest-agent open-vm-tools nut ndpi frr sd-wan; 
         for src in build-journal.sh run-journal.sh journal.sql journal.service.example \
             gfw_native_flow.h gfw_native_web.h gfw_audit.c gfw_policy.h gfw_acl_index.h gfw_async.h gfw_pair.h \
             gfw_l7.h gfw_l7_flow.h gfw_l7_host_shadow.h gfw_l7_services.h \
-            gfw_wal_native.h gfw_wal_columns.h gfw_wal_tag.c gfw_mpm.h gfw_regex.h \
+            gfw_wal_native.h gfw_wal_cpu.h gfw_wal_columns.h gfw_wal_tag.c gfw_mpm.h gfw_regex.h \
             gfw_native_index.h gfw_native_host.h gfw_native_uri.h gfw_native_tls.h \
             gfw_native_file.h gfw_native_match.h gfw_memif.h gfw_shadow.h \
             gfw_shadow_hs.h gfw_shadow_dns.h gfw_shadow_tcp.h gfw_ndpi.h; do

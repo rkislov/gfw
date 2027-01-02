@@ -120,22 +120,54 @@ func generate(ctx context.Context, base map[string]File, file *File) (map[string
 			return nil, err
 		}
 	}
-	// Run the two Netplan 1.2 stages used by generate --root-dir.
+	// Debian 13 Netplan 1.1 uses one generator. Netplan 1.2 splits generation
+	// and configuration. Identify the installed layout before running anything.
 	// The CLI wrapper additionally reloads the host udev daemon.
+	if err := runNetplanStages(ctx, dir, "/usr/lib/systemd/system-generators/netplan", "/usr/libexec/netplan"); err != nil {
+		return nil, err
+	}
+	return readNetplanUnits(dir)
+}
+
+func runNetplanStages(ctx context.Context, dir, generator, libexec string) error {
+	configure := filepath.Join(libexec, "configure")
+	// A systemd file bind mount may leave a zero-length, non-executable
+	// placeholder in the host namespace. Never skip a real second stage.
+	info, err := os.Lstat(configure)
+	if errors.Is(err, os.ErrNotExist) || (err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 == 0 && info.Size() == 0) {
+		legacy := filepath.Join(libexec, "generate")
+		entry, err := os.Stat(generator)
+		if err != nil {
+			return err
+		}
+		bin, err := os.Stat(legacy)
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(entry, bin) {
+			return errors.New("неизвестная структура генератора Netplan")
+		}
+		_, err = command(ctx, legacy, "--root-dir", dir)
+		return err
+	} else if err != nil {
+		return err
+	}
 	args := []string{"--root-dir", dir}
 	for _, suffix := range []string{"generator", "generator.early", "generator.late"} {
 		path := filepath.Join(dir, "run/systemd", suffix)
-		if err = os.MkdirAll(path, 0700); err != nil {
-			return nil, err
+		if err := os.MkdirAll(path, 0700); err != nil {
+			return err
 		}
 		args = append(args, path)
 	}
-	if _, err = command(ctx, "/usr/lib/systemd/system-generators/netplan", args...); err != nil {
-		return nil, err
+	if _, err := command(ctx, generator, args...); err != nil {
+		return err
 	}
-	if _, err = command(ctx, "/usr/libexec/netplan/configure", "--root-dir", dir); err != nil {
-		return nil, err
-	}
+	_, err = command(ctx, configure, "--root-dir", dir)
+	return err
+}
+
+func readNetplanUnits(dir string) (map[string]File, error) {
 	result := map[string]File{}
 	entries, err := os.ReadDir(filepath.Join(dir, networkdDir))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {

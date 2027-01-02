@@ -84,7 +84,7 @@ func (s *Server) checkIDSUpdate(ctx context.Context) {
 }
 
 func (s *Server) nextET(ctx context.Context, current *ids.Subscription) (*ids.Subscription, error) {
-	_, cat, err := s.feed.et.download(ctx, current.Source, "")
+	_, cat, err := s.feed.et.download(ctx, current.Source, "", current.HasPT())
 	if err != nil {
 		return nil, err
 	}

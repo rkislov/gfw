@@ -330,8 +330,11 @@ outputs:
 	if c.FileIOC != nil {
 		b.WriteString("        - files:\n            force-magic: no\n")
 	}
-	if c.TLSLog {
+	if c.TLSLog || c.ET.HasPT() {
 		b.WriteString("app-layer:\n  protocols:\n    tls:\n      enabled: yes\n      ja3-fingerprints: yes\n      ja4-fingerprints: yes\n")
+		if c.ET.HasPT() {
+			b.WriteString("      encryption-handling: full\n")
+		}
 	}
 	if c.Inline() {
 		fmt.Fprintf(&b, "nfq:\n  mode: accept\n  fail-open: %s\n", yesNo(c.FailurePolicy == "open"))

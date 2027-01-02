@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestGeoRange(t *testing.T) {
@@ -115,5 +116,67 @@ func TestCountryNetworks(t *testing.T) {
 		if _, e := c.CountryNetworks(t.Context(), snap, code); e == nil {
 			t.Fatal(code)
 		}
+	}
+}
+
+type geoTransport func(*http.Request) (*http.Response, error)
+
+func (f geoTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestGeoRetriesIncompleteBodyBeforeParsing(t *testing.T) {
+	n := 0
+	c := &http.Client{Transport: geoTransport(func(r *http.Request) (*http.Response, error) {
+		n++
+		if r.URL.Host != "download.db-ip.com" || r.Header.Get("Accept-Encoding") != "identity" {
+			t.Fatal("unexpected DB-IP request")
+		}
+		status := 200
+		raw := "whole"
+		if n == 1 {
+			if !strings.HasSuffix(r.URL.Path, "2027-01.csv.gz") {
+				t.Fatal("wrong month")
+			}
+			status = 404
+		} else if !strings.HasSuffix(r.URL.Path, "2026-12.csv.gz") {
+			t.Fatal("wrong fallback month")
+		} else if n == 2 {
+			raw = "bad"
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(raw)), ContentLength: 5}, nil
+	})}
+	raw, edition, err := fetchGeoEdition(t.Context(), time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), c)
+	if err != nil || edition != "2026-12" || string(raw) != "whole" || n != 3 {
+		t.Fatal(edition, err, n)
+	}
+}
+
+func TestGeoRedialsForEachAttempt(t *testing.T) {
+	peers := make(chan string, 2)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peers <- r.RemoteAddr
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	client := geoDownloadClient()
+	defer client.CloseIdleConnections()
+	tr := client.Transport.(*http.Transport)
+	tr.TLSClientConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	for i := 0; i < 2; i++ {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = io.Copy(io.Discard, res.Body)
+		res.Body.Close()
+		if err != nil || res.StatusCode != 503 {
+			t.Fatal(res.StatusCode, err)
+		}
+	}
+	if <-peers == <-peers {
+		t.Fatal("GeoIP retry reused the failed connection")
 	}
 }

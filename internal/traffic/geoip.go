@@ -9,10 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"strings"
 	"time"
+
+	"github.com/rkislov/gfw/internal/feed/transfer"
 )
 
 // GeoSnapshot identifies a verified dictionary. Empty Slot keeps the legacy
@@ -30,7 +33,31 @@ const maxGeoArchive = 24 << 20
 var badGeo = errors.New("Некорректная или неполная база DB-IP")
 
 func downloadGeo(ctx context.Context, now time.Time) ([]byte, string, error) {
-	client := http.Client{Timeout: 90 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	// Allow a slow transfer to make progress while bounding all attempts.
+	// Keep time in the five-minute job for ingestion and dictionary reload.
+	ctx, cancel := context.WithTimeout(ctx, 135*time.Second)
+	defer cancel()
+	client := geoDownloadClient()
+	defer client.CloseIdleConnections()
+	return fetchGeoEdition(ctx, now, client)
+}
+
+// A stalled HTTP/2 session can outlive a cancelled stream. The infrequent
+// archive fetch should redial on each retry, without closing other clients.
+func geoDownloadClient() *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           (&net.Dialer{Timeout: 12 * time.Second}).DialContext,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 20 * time.Second,
+			DisableKeepAlives:     true,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
+func fetchGeoEdition(ctx context.Context, now time.Time, client *http.Client) ([]byte, string, error) {
 	for i := 0; i < 2; i++ {
 		edition := time.Date(now.Year(), now.Month()-time.Month(i), 1, 0, 0, 0, 0, time.UTC).Format("2006-01")
 		req, err := http.NewRequestWithContext(ctx, "GET", "https://download.db-ip.com/free/dbip-country-lite-"+edition+".csv.gz", nil)
@@ -38,21 +65,12 @@ func downloadGeo(ctx context.Context, now time.Time) ([]byte, string, error) {
 			return nil, "", err
 		}
 		req.Header.Set("Accept-Encoding", "identity")
-		resp, err := client.Do(req)
+		data, _, err := transfer.Fetch(ctx, client, req, maxGeoArchive)
+		if errors.Is(err, transfer.HTTPError(http.StatusNotFound)) && i == 0 {
+			continue
+		}
 		if err != nil {
-			return nil, "", errors.New("Не удалось загрузить базу с download.db-ip.com")
-		}
-		if resp.StatusCode != 200 {
-			resp.Body.Close()
-			if resp.StatusCode == 404 && i == 0 {
-				continue
-			}
-			return nil, "", fmt.Errorf("DB-IP вернул HTTP %d", resp.StatusCode)
-		}
-		data, err := io.ReadAll(io.LimitReader(resp.Body, maxGeoArchive+1))
-		resp.Body.Close()
-		if err != nil || len(data) > maxGeoArchive {
-			return nil, "", badGeo
+			return nil, "", fmt.Errorf("Загрузка DB-IP: %w", err)
 		}
 		return data, edition, nil
 	}

@@ -4,9 +4,11 @@ GFW объединяет правила nftables, NAT, VPN и мониторин
 
 **[Посмотреть интерфейс](https://rkislov.github.io/gfw/#panel)** · [Выбрать пакет](https://rkislov.github.io/gfw/#download) · [Зеркало плагинов](https://rkislov.github.io/gfw/#plugins) · [Все выпуски](https://github.com/rkislov/gfw/releases)
 
-**[Стабильный выпуск 0.22.7](https://github.com/rkislov/gfw/releases/tag/v0.22.7)** · [Установка и проверка пакетов](docs/single-package.md) · [Обновление и восстановление](docs/release-0.22.7.md) · [Администратору](docs/administrator.md) · [Пользователю](docs/user.md)
+**[Стабильный выпуск 0.22.8](https://github.com/rkislov/gfw/releases/tag/v0.22.8)** · [Установка и проверка пакетов](docs/single-package.md) · [Обновление и восстановление](docs/release-0.22.8.md) · [Администратору](docs/administrator.md) · [Пользователю](docs/user.md)
 
-Для ALT Linux p10 и p11 выберите RPM, для Ubuntu 26.04 LTS выберите DEB. Поддерживаются x86-64 и ARM64. Начните с базового пакета `gfw`. В dev.124 в комплект входят 11 [системных плагинов](docs/plugins.md), включая Nginx, HAProxy и SD-WAN.
+Для ALT Linux p10 и p11 выберите RPM, для Debian 13 и Ubuntu 26.04 LTS выберите DEB. Поддерживаются x86-64 и ARM64. Начните с базового пакета `gfw`. В комплект входят 11 [системных плагинов](docs/plugins.md), включая Nginx, HAProxy и SD-WAN.
+
+В **0.22.8** доступны пакеты Debian 13, подключение PT Rules к Emerging Threats, повторная загрузка GeoIP при обрыве связи и автоматическое распределение потоков журнала VPP. [Как мы создали Control Plane GFW и как проходит пакет](https://rkislov.github.io/gfw/vpp/).
 
 В **0.22.7-dev.252** добавлен автономный журнал VPP с кольцом событий на 1 ГиБ в HugePages, параллельной записью WAL и завершением после сверки с ClickHouse. [Замеры на Debian и границы применения](docs/dev252.md).
 

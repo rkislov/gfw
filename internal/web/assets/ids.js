@@ -84,6 +84,7 @@ function etRender() {
   const names = new Set([...Object.keys(etCatalog?.counts || {}), ...Object.keys(etSelection)]);
   for (const name of [...names].sort()) {
     if (!name.toLowerCase().includes(query)) continue;
+    if (name.startsWith('ptopen-') && !$('et-pt').checked && !etSelection[name]) continue;
     const row = node('tr','');
     const select = node('select','');
     select.setAttribute('aria-label',name);
@@ -122,7 +123,8 @@ async function etLoad(download = false) {
   try {
     const key = source === 'et-pro' ? $('et-key').value.trim() : '';
     if (download) $('et-key').value = '';
-    const options = download ? {method:'POST', body:JSON.stringify({key})} : {};
+    const pt = $('et-pt').checked;
+    const options = download ? {method:'POST', body:JSON.stringify({key,pt})} : {};
     const data = await api('/ids/et?source=' + (source || 'et-open'),options);
     if (req !== etRequest) return;
     $('et-key').value = '';
@@ -139,9 +141,17 @@ async function etLoad(download = false) {
     $('et-update').classList.toggle('text-red-700',!!u?.failed);
     if (!source) return;
     etCatalog = data.catalog || null;
+    if (download && etCatalog) {
+      if (pt && etCatalog.pt_count && !Object.keys(etSelection).some(k => k.startsWith('ptopen-'))) {
+        for (const k of Object.keys(etCatalog.counts)) if (k.startsWith('ptopen-')) etSelection[k] = 'alert';
+      }
+      if (!pt) for (const k of Object.keys(etSelection)) if (k.startsWith('ptopen-')) delete etSelection[k];
+      idsChanged();
+    }
     $('et-info').textContent = etCatalog ? [
       new Date(data.updated_at).toLocaleString('ru-RU'), Object.keys(etCatalog.counts).length + ' кат.',
-      'Пропущено строк · ' + etCatalog.skipped
+      'Пропущено строк · ' + etCatalog.skipped,
+      ...(etCatalog.pt_count ? ['PT Rules · ' + etCatalog.pt_count, 'Требуют DC_SERVERS · ' + etCatalog.pt_needs_dc] : [])
     ].join(' · ') : 'Загрузите каталог и выберите нужные категории.';
     if (download && etCatalog && etDigest !== etCatalog.digest && Object.keys(etSelection).length) {
       etDigest = etCatalog.digest;
@@ -164,6 +174,7 @@ function etReset(et) {
   etLoading = false;
   etCatalog = null;
   etSelection = {...et?.categories};
+  $('et-pt').checked = Object.keys(etSelection).some(k => k.startsWith('ptopen-'));
   etDigest = et?.digest || '';
   $('et-source').value = et?.source || '';
   $('et-search').value = $('et-key').value = '';
@@ -180,10 +191,23 @@ $('et-source').onchange = () => {
 };
 $('et-download').onclick = () => etLoad(true);
 $('et-search').oninput = etRender;
+$('et-pt').onchange = () => {
+  if (!$('et-pt').checked) {
+    for (const k of Object.keys(etSelection)) if (k.startsWith('ptopen-')) delete etSelection[k];
+  } else if (etCatalog?.pt_count) {
+    for (const k of Object.keys(etCatalog.counts)) if (k.startsWith('ptopen-')) etSelection[k] = 'alert';
+    etDigest = etCatalog.digest;
+  } else {
+    $('et-info').textContent = 'Для добавления PT Rules нажмите «Загрузить каталог».';
+  }
+  etRender();
+  idsChanged();
+};
 for (const id of ['et-all','et-none']) $(id).onclick = () => {
   const query = $('et-search').value.toLowerCase().trim();
   for (const name of new Set([...Object.keys(etCatalog?.counts || {}), ...Object.keys(etSelection)])) {
     if (!name.toLowerCase().includes(query)) continue;
+    if (name.startsWith('ptopen-') && !$('et-pt').checked) continue;
     if (id === 'et-all' && etCatalog?.counts[name]) etSelection[name] = 'alert';
     else delete etSelection[name];
   }
@@ -240,6 +264,7 @@ function idsButtons() {
   for (const field of idsForm.elements) if (field.matches('input,textarea,select')) field.disabled = idsBusy;
   $('ips-options').hidden = !idsPolicies().some(s => s.value === 'ips');
   $('et-download').disabled = etLoading || idsBusy || !idsDraft;
+  $('et-pt').disabled = $('et-download').disabled || !$('et-source').value;
   $('et-key').disabled = etLoading || idsBusy;
   $('et-source').disabled = idsBusy || !idsDraft;
   for (const id of ['et-all','et-none']) $(id).disabled = etLoading || idsBusy;
