@@ -179,6 +179,11 @@ button:hover,select:hover{border-color:var(--teal);color:var(--teal);background:
 .base-news h3{margin:0;font-size:19px;line-height:1.35}
 .base-news strong{color:var(--ink)}
 .base-news a{color:var(--teal);text-decoration:underline;text-underline-offset:3px}
+#gpu .gpu-rate{display:flex;flex-wrap:wrap;gap:0 10px;align-items:baseline;color:var(--ink);font-weight:600}
+#gpu .gpu-rate strong{font-size:clamp(30px,3vw,40px);line-height:1.2;color:var(--teal);letter-spacing:-.04em}
+#gpu details{margin-top:16px;border-top:1px solid var(--line);padding-top:14px}
+#gpu summary{cursor:pointer;color:var(--teal);font-weight:600}
+#gpu summary:focus-visible{outline:3px solid #3095ef;outline-offset:4px}
 .base-news + .topics{padding-top:56px}
 @media(max-width:850px){.base-news{grid-template-columns:1fr;padding:36px 0}.base-news aside{padding:20px}.base-news + .topics{padding-top:36px}}
 .vpp-news{display:grid;grid-template-columns:1.55fr 1fr;gap:6%;padding:54px 0;align-items:center;border-bottom:1px solid var(--line)}

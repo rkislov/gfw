@@ -37,7 +37,7 @@
 }</script>
 <meta name="theme-color" content="#071827">
 <link rel="icon" href="img/mark.svg" type="image/svg+xml">
-<link rel="stylesheet" href="site.css?v=228">
+<link rel="stylesheet" href="site.css?v=228gpu">
 <script defer src="site.js?v=227-203"></script>
 </head>
 <body>
@@ -109,6 +109,23 @@
 <h3>Debian 13 в стабильном выпуске</h3>
 <p>GFW 0.22.8 доступен для Debian 13, Ubuntu 26.04, ALT Linux p10 и p11. В выпуск вошли PT Rules, восстановление загрузки GeoIP и распределение потоков журнала VPP по ядрам.</p>
 <p><a href="#download">Выбрать пакет для своей системы ↓</a></p>
+</aside>
+</section>
+<section class="wrap base-news" id="gpu" aria-labelledby="gpu-title">
+<div>
+<p class="over">В разработке · OpenCL</p>
+<h2 id="gpu-title">Как ускорить проверку HTTPS с помощью GPU</h2>
+<p>Мы разрабатываем способ проверять файлы в высокоскоростном HTTPS-трафике. В первом прототипе GPU параллельно сверяет тысячи хешей с базой индикаторов угроз (IOC).</p>
+<p>В GFW 0.22.8 можно сравнить CPU и GPU в разделе <strong>Система → Производительность → Ускорители</strong>. Тест использует синтетические данные. Рабочий трафик и ключи TLS на GPU не передаются.</p>
+</div>
+<aside aria-labelledby="gpu-result">
+<h3 id="gpu-result">Поиск по 65 536 тестовым индикаторам</h3>
+<p class="gpu-rate"><strong>70,7 млн</strong> проверок в секунду</p>
+<p>Медиана пяти запусков на Apple M4 с учётом передачи запросов и результатов. Замер охватывает только поиск совпадений. TLS в штатном режиме обрабатывает CPU.</p>
+<details><summary>Как мы измеряли</summary>
+<p>В каждом запуске после прогрева GPU обработал 20 партий по 65 536 запросов. Половина запросов совпадала с индикаторами. Результаты пяти запусков в млн проверок в секунду — 68,0 · 70,7 · 75,9 · 77,3 · 62,7.</p>
+<p><a href="https://github.com/rkislov/gfw/blob/v0.22.8/internal/tuning/opencl.py">Исходный код теста ↗</a></p>
+</details>
 </aside>
 </section>
 <section class="wrap topics" id="topics"><p class="over">Практические руководства</p><h2>Настройка GFW</h2>
