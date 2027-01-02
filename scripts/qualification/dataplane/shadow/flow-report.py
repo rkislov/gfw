@@ -37,12 +37,13 @@ def drain_breakdown(stats):
     last = blocks[-1][2]
     stride = 2 if stats["adjacent"] else 1
     final = max(range(len(blocks)), key=lambda i: blocks[i][4])
-    lane = final // stride % 2
+    senders = stats.get("senders", 2)
+    lane = final // stride % senders
     phases = ("распаковка и проверка", "INSERT", "сверка", "удаление")
     spent = dict(wait_ns=0, unpack_ns=0, insert_ns=0, readback_ns=0, unlink_ns=0)
     cursor, previous, requests = last, None, 0
     for i, (_, _, _, durable, ack) in enumerate(blocks):
-        if i // stride % 2 != lane or ack <= last:
+        if i // stride % senders != lane or ack <= last:
             continue
         durations = [round(stats["phases"][name][i]*1e6) for name in phases]
         start = ack-sum(durations)
@@ -274,7 +275,7 @@ def part_io(lines, parts, history, stats, windows, costs):
 
 
 def merge_cost(history, intervals):
-    """Sum wall times on the two senders, attributing only the intersection."""
+    """Sum wall times on all senders, attributing only the intersection."""
     from bisect import bisect_right
     starts, totals = [], [0]
     for a, b in history["intervals"]:
@@ -316,9 +317,10 @@ def release_breakdown(lines, stats, drain, history=None):
     stages = {name: [] for name in names}
     intervals = {name: [] for name in ("insert", "readback", "fence")}
     tail = dict.fromkeys(names, 0)
-    prior = [None, None]
+    senders = stats.get("senders", 2)
+    prior = [None] * senders
     # At most two memfds per uploader, never shared across threads.
-    capacities = [[0, 0], [0, 0]]
+    capacities = [[0, 0] for _ in range(senders)]
     hits = allocated = requests = 0
     last = blocks[-1][2]
     for i, line in enumerate(records):
@@ -329,7 +331,7 @@ def release_breakdown(lines, stats, drain, history=None):
         bounds = [begin, *times, ack]
         require(idx == i and bounds == sorted(bounds) and 0 <= cap <= 65536*768+1024,
                 "invalid release sequence")
-        lane = (i // 2 if stats["adjacent"] else i) % 2
+        lane = (i // 2 if stats["adjacent"] else i) % senders
         second = prior[lane] and prior[lane][-1] == ack
         if second:
             require(bounds == prior[lane], "release times disagree within pair")
@@ -468,6 +470,46 @@ def delay_bounds(blocks, data, column):
     return (max(lo, value*1000), hi if value == 4096 else min(hi, value*1000+999))
 
 
+PLACEMENTS = {"shared": ("4,5,7", "4,5,7"), "helper": ("4,5,7", "3"),
+              "elastic": ("3,4,5,7", "3,4,5,7")}
+
+
+def sender_placement(lines, encoders, count):
+    """Distinguish historical shared runs from measured CPU placement."""
+    hosts = [s for s in lines if s.startswith("GFW file db_spread")]
+    masks = [s for s in lines if s.startswith("GFW file senders=")]
+    profiles = [s for s in lines if s.startswith("GFW file placement=")]
+    samples = [s for s in lines if s.startswith("GFW file sender ")]
+    if not profiles:
+        require(count == 2 and not samples and (not hosts and not masks or
+                hosts == ["GFW file db_spread=1"] and masks == ["GFW file senders=2 cpus=4,5,7"]),
+                "incomplete CPU placement")
+        return bool(hosts), None
+    require(len(profiles) == 1 and not hosts and encoders == 2, "wrong CPU profile")
+    name = profiles[0].split("=")[1].split(" ")[0]
+    require(name in PLACEMENTS, "unknown CPU placement")
+    db, senders = PLACEMENTS[name]
+    require(profiles == [f"GFW file placement={name} db={db}"] and
+            masks == [f"GFW file senders={count} cpus={senders}"], "CPU masks disagree")
+    require(len(samples) == 2*count, "missing sender scheduler counters")
+    previous, deltas = {}, []
+    for i, line in enumerate(samples):
+        phase = "begin" if i < count else "drain"
+        m = re.fullmatch(rf"GFW file sender {phase} ([1-9][0-9]*) (\d+) (\d+) (\d+)", line)
+        require(m, "bad scheduler sample")
+        tid, *values = map(int, m.groups())
+        if i < count:
+            require(tid not in previous, "duplicate sender")
+            previous[tid] = values
+        else:
+            require(tid in previous, "sender replaced during replay")
+            cpu, wait, slices = (v-p for v, p in zip(values, previous.pop(tid)))
+            require(cpu >= 0 and wait >= 0 and slices >= 0, "scheduler counter decreased")
+            deltas.append(dict(cpu_ns=cpu, wait_ns=wait, slices=slices))
+    require(any(d["cpu_ns"] > 0 for d in deltas), "missing sender CPU time")
+    return True, dict(mode=name, db=db, senders=senders, threads=deltas)
+
+
 def result(log, audit, reference, encoders, full):
     def counters(prefix):
         lines = [line for line in log.splitlines() if line.startswith(prefix)]
@@ -486,8 +528,6 @@ def result(log, audit, reference, encoders, full):
         require(full and settings in (["GFW file merge_base=12"], ["GFW file merge_base=24"]),
                 "wrong merge selection setting")
         merge_base = int(settings[0].split("=")[1])
-    spread = "GFW file db_spread=1" in lines
-    require(spread == ("GFW file senders=2 cpus=4,5,7" in lines), "incomplete CPU placement")
     require(re.fullmatch("[0-9a-f]{64}", audit["pcap"]) and audit["pcap"] == reference["pcap"]
             and "GFW loaded image uri " + reference["index"] in lines, "wrong fixture or index")
     r, work = counters("GFW replay rows="), counters("GFW WAL encoders=")
@@ -509,6 +549,7 @@ def result(log, audit, reference, encoders, full):
             r["processing_us"] > 0 and r["drain_us"] >= 0 and r["wire_bits"] > 0 and
             cpu["cpu_us"] > 0 and cpu["maxrss_kib"] > 0, "invalid measurements")
     stats = rate["wal_timeline"](log, n, expected_slots=128)
+    spread, placement = sender_placement(lines, encoders, stats["senders"])
     require(stats["blocks"] == r["blocks"] and stats["ext4"], "missing segment")
     latency = {}
     for key in ("confirmed", "durable"):
@@ -536,7 +577,7 @@ def result(log, audit, reference, encoders, full):
     mean = occupancy(stats)
     require(mean["total"] <= (max(b[4] for b in blocks)-blocks[0][1])/1e6, "invalid mean delay")
     costs = database_costs(lines, r["blocks"], n, stats["joined"], stats["read_pair"])
-    upload = dict(read_pair=stats["read_pair"], adjacent=stats["adjacent"], limit=stats["join_limit"], pairs=stats["joined"], rows=stats["joined_rows"])
+    upload = dict(senders=stats["senders"], read_pair=stats["read_pair"], adjacent=stats["adjacent"], limit=stats["join_limit"], pairs=stats["joined"], rows=stats["joined_rows"])
     parts = part_counts(lines, n, r["blocks"]-stats["joined"])
     require(not parts or costs, "missing query log for physical counters")
     if "passes" in audit and costs:
@@ -564,7 +605,7 @@ def result(log, audit, reference, encoders, full):
     return dict(native=native_checks(lines, r["blocks"], n), db=costs, upload=upload, io=io,
                 storage=storage_evidence(lines, parts, io),
                 passes=passes, parts=parts, large=bool(large), pressure=pressure, replay=r, work=work, cpu=cpu, full=full,
-                spread=spread, merge_base=merge_base, latency=latency, mean_ms=mean,
+                spread=spread, placement=placement, merge_base=merge_base, latency=latency, mean_ms=mean,
                 wal=wal, stages=counters("GFW WAL time "),
                 slots=stats["touched"], ram=pending_ram, disk=pending_disk, drain=drain, release=release,
                 wal_ms=stats["wal_ms"], ack_ms=stats["ack_ms"], windows=windows,
@@ -580,6 +621,8 @@ if __name__ == "__main__":
     parser.add_argument("--encoders", required=True, choices=(1, 2), type=int)
     parser.add_argument("--passes", type=int, default=1, choices=range(1, 17))
     parser.add_argument("--spread", action="store_true", help="require shared CPUs 4,5,7")
+    parser.add_argument("--senders", type=int, default=2, choices=(2, 4))
+    parser.add_argument("--placement", choices=tuple(PLACEMENTS))
     parser.add_argument("--large", action="store_true", help="require the 65536-row pressure target")
     parser.add_argument("--merge-base", type=int, choices=(12, 24))
     parser.add_argument("--merges", choices=("paused", "enabled", "observed"))
@@ -597,8 +640,11 @@ if __name__ == "__main__":
                    json.loads(args.reference.read_text().splitlines()[-1]), args.encoders, args.full)
     require(proof["passes"] == args.passes, "unexpected pass count")
     require(proof["large"] == args.large, "unexpected pressure mode")
+    require(proof["upload"]["senders"] == args.senders, "unexpected WAL sender count")
     if args.spread:
-        require(proof["spread"], "shared CPU placement missing")
+        require(proof["spread"] and not args.placement and not proof["placement"], "shared CPU placement missing")
+    if args.placement:
+        require(proof["placement"] and proof["placement"]["mode"] == args.placement, "wrong CPU placement")
     if args.merge_base is not None:
         require(proof["merge_base"] == args.merge_base, "unverified merge selection setting")
     if args.merges:

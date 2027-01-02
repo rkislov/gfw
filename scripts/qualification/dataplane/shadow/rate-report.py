@@ -1259,6 +1259,12 @@ def wal_timeline(text, total, expected_slots=None):
         single(r"^GFW WAL adjacent=1$", text)
         if text.count("GFW WAL adjacent=") != 1 or join_limit != 131072:
             raise ValueError("неверный режим соседних блоков WAL")
+    senders = 2
+    if "GFW WAL uploaders=" in text:
+        if not adjacent or text.count("GFW WAL uploaders=") != 1:
+            raise ValueError("неверный режим отправителей WAL")
+        single(r"^GFW WAL uploaders=4$", text)
+        senders = 4
     read_pair = "GFW WAL paired_reads=" in text
     if read_pair:
         reads, read_rows = map(int, single(r"^GFW WAL paired_reads=(\d+) paired_read_rows=(\d+)$", text))
@@ -1296,10 +1302,10 @@ def wal_timeline(text, total, expected_slots=None):
     series = {key: [] for key in phases}
     rows = previous = newest = 0
     joined = assisted = combined = combined_rows = 0
-    last_request = [None, None]
+    last_request = [None] * senders
     pair_start = None
-    lanes = [0, 0]
-    pending, older, residence = [], [], []
+    lanes = [0] * senders
+    pending, older, residence, taken = [], [], [], []
     for i, line in enumerate(lines):
         if paged:
             line, _, area = line.partition(" ram_ns=")
@@ -1321,7 +1327,7 @@ def wal_timeline(text, total, expected_slots=None):
         # A joint request shares all five timestamps from claim to ACK.
         # Adjacent senders own aligned pairs. A trailing single cannot
         # join the next pair, even if it belongs to the same sender.
-        lane = (i // 2 if adjacent else i) % 2
+        lane = (i // 2 if adjacent else i) % senders
         if times[5] < lanes[lane]:
             if not claimed or not last_request[lane] or last_request[lane][0] != times[5:]:
                 raise ValueError("перекрытие отправок WAL")
@@ -1356,6 +1362,7 @@ def wal_timeline(text, total, expected_slots=None):
         older.append(sum(n for _, n in pending))
         pending.append((times[-1], count))
         residence.append((count, first, final, times[4], times[-1]))
+        taken.append(times[5])
         for key, begin, end in zip(phases, [first, final]+times, [final]+times):
             series[key].append((end-begin)/1e6)
     if (combined, combined_rows) != (claimed, claimed_rows):
@@ -1369,9 +1376,9 @@ def wal_timeline(text, total, expected_slots=None):
         raise ValueError("неверный остаток за пределами выборки WAL")
     if touched and touched > blocks:
         raise ValueError("слотов использовано больше, чем блоков WAL")
-    return dict(blocks=blocks, joined=combined, joined_rows=combined_rows, join_limit=join_limit, adjacent=adjacent, read_pair=read_pair,
+    return dict(blocks=blocks, senders=senders, joined=combined, joined_rows=combined_rows, join_limit=join_limit, adjacent=adjacent, read_pair=read_pair,
                 sampled=len(lines), slots=slots, touched=touched, wal_ms=(durable-last)/1e6,
-                ack_ms=(confirmed-last)/1e6, phases=series, older=older, ext4=disk, residence=residence, ram_ns=areas)
+                ack_ms=(confirmed-last)/1e6, phases=series, older=older, ext4=disk, residence=residence, taken=taken, ram_ns=areas)
 
 
 def queue_history(stats, controls):
@@ -1385,6 +1392,9 @@ def queue_history(stats, controls):
     blocks, areas = stats["residence"], stats["ram_ns"]
     if not 0 <= controls < sum(b[0] for b in blocks) or len(areas) != len(blocks):
         raise ValueError("неверное число строк в хронологии WAL")
+    taken = stats.get("taken", ())
+    if len(taken) != len(blocks) or any(not b[3] <= t <= b[4] for b, t in zip(blocks, taken)):
+        raise ValueError("нет согласованных отметок начала выгрузки WAL")
     # Skip a block mixing controls and load. Carry over its remaining
     # occupancy along with any earlier blocks still awaiting confirmation.
     pos, skipped = 0, 0
@@ -1415,7 +1425,7 @@ def queue_history(stats, controls):
     ram_start = sum(n for n, _, _, durable, _ in blocks[:pos] if durable > start)
     disk_start = sum(n for n, _, _, durable, ack in blocks[:pos] if durable <= start < ack)
     for (begin, lo), (end, hi) in zip(cuts, cuts[1:]):
-        ram = disk = ram_end = disk_end = 0
+        ram = disk = ram_end = disk_end = waiting = waiting_end = 0
         while pending < begin and blocks[pending][4] <= lo:
             pending += 1
         for i in range(pending, end):
@@ -1425,10 +1435,15 @@ def queue_history(stats, controls):
             else:
                 ram += areas[i]-n*max(0, durable-hi)
             disk += n*max(0, min(ack, hi)-max(durable, lo))
+            # Rows remain on disk during INSERT, readback and release.
+            # Only the prefix before a sender takes ownership is waiting.
+            waiting += n*max(0, min(taken[i], hi)-max(durable, lo))
             if durable > hi:
                 ram_end += n
             elif ack > hi:
                 disk_end += n
+                if taken[i] > hi:
+                    waiting_end += n
         arrivals = sum(b[0] for b in blocks[begin:end])
         wal_rows = ram_start + arrivals - ram_end
         ack_rows = disk_start + wal_rows - disk_end
@@ -1436,6 +1451,9 @@ def queue_history(stats, controls):
             raise ValueError("нарушен баланс очередей WAL")
         windows.append(dict(begin_ns=lo-start, end_ns=hi-start, rows=arrivals,
                             wal_rows=wal_rows, ack_rows=ack_rows, ram_end=ram_end, disk_end=disk_end,
+                            waiting_end=waiting_end, inflight_end=disk_end-waiting_end,
+                            waiting_ns=waiting, inflight_ns=disk-waiting,
+                            waiting=waiting/(hi-lo), inflight=(disk-waiting)/(hi-lo),
                             ram_ns=ram, disk_ns=disk, ram=ram/(hi-lo), disk=disk/(hi-lo)))
         ram_start, disk_start = ram_end, disk_end
     return windows
@@ -1647,7 +1665,8 @@ def report(text, hour=False, measurements=False, require_windows=False, source=N
                 seconds = (w["end_ns"]-w["begin_ns"])/1e9
                 print(f"Поступило {w['rows']/seconds:.0f}, записано в WAL {w['wal_rows']/seconds:.0f}, "
                       f"подтверждено {w['ack_rows']/seconds:.0f} строк/с. "
-                      f"Остаток в RAM {w['ram_end']}, в WAL {w['disk_end']} строк.")
+                      f"Остаток в RAM {w['ram_end']}, в WAL {w['disk_end']} строк. "
+                      f"Из них в WAL ждут отправителя {w['waiting_end']}, в работе {w['inflight_end']}.")
         if db_layout:
             disk = storage_evidence(text, vpp, db_layout, wal_volume)
             mean = durable_occupancy(timeline, vpp-totals["q"][0]-totals["r"][0])

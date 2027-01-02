@@ -17,6 +17,7 @@
 #define GW_MAX_ROWS 65536u
 #define GW_ROW_LIMIT 768u
 #define GW_FILES 16u
+#define GW_MAX_UPLOADERS 4u
 // Only on the reserved 8 GiB lab volume. Even 128 uncompressed
 // worst-case blocks leave more than 1 GiB for metadata and rounding.
 #define GW_VOLUME_FILES 128u
@@ -62,8 +63,8 @@ typedef struct {
 } gw_trace;
 typedef struct {
   gw_trace trace[GW_TRACE_LIMIT];
-  u64 last_input,last_sync,last_ack[2];
-  gw_latency durable, confirmed[2];
+  u64 last_input,last_sync,last_ack[GW_MAX_UPLOADERS];
+  gw_latency durable, confirmed[GW_MAX_UPLOADERS];
   u64 segment[GW_FILES][GW_MAX_ROWS];
   u64 *overflow[GW_VOLUME_FILES-GW_FILES];
   u64 stamp[];
@@ -159,9 +160,10 @@ typedef struct {
   unsigned packed_hint; // bytes per row, owned by that same encoder
   u64 extended_groups,group_wait_ns;
   char run[33];
-  pthread_t http[2];
+  unsigned quad;
+  pthread_t http[GW_MAX_UPLOADERS];
   u64 *at;
-  u64 lan, denied, inserted, calls, retries, recovered, written, next[2];
+  u64 lan, denied, inserted, calls, retries, recovered, written, next[GW_MAX_UPLOADERS];
   u64 flight, send_bytes, disk_errors;
   u64 exact_blocks,exact_rows,split_blocks,split_rows;
   u64 freeze_ns, insert_ns, verify_ns, encode_ns, sync_ns, row_bytes;
@@ -182,29 +184,48 @@ gw_slots(void)
   return gw.volume ? GW_VOLUME_FILES : GW_FILES;
 }
 
-// Each sender owns either alternating segments or alternating pairs.
+static inline unsigned
+gw_uploaders(void)
+{
+  return gw.quad ? GW_MAX_UPLOADERS:2;
+}
+
+static inline u64
+gw_last_ack(const gw_clock *c)
+{
+  u64 last=0;
+  for (unsigned i=0;i<gw_uploaders();i++) {
+    u64 t=GFW_READ(c->last_ack[i]);
+    if (t>last) last=t;
+  }
+  return last;
+}
+
+// Stripe whole aligned pairs, never individual rows, across uploaders.
 // If the first half leaves alone, the same sender still owns the second.
 static inline unsigned
 gw_owner(u64 idx)
 {
-  return (idx >> gw.adjacent) & 1;
+  return (idx >> gw.adjacent) & (gw_uploaders()-1);
 }
 
 static inline u64
 gw_advance(u64 idx,unsigned count)
 {
   if (!gw.adjacent) return idx+2*count;
-  return (idx&1) ? idx+3 : idx+(count==2 ? 4:1);
+  if (!(idx&1) && count==1) return idx+1;
+  return idx-(idx&1)+2*gw_uploaders();
 }
 
 // Single writer. A slot never changes owner. Each residue has its own
 // stamp pool so a concurrent encode cannot claim its partner's slot.
 // The order ring has the same owner after wrap as before wrap.
-_Static_assert(!(GW_FILES%4) && !(GW_VOLUME_FILES%4),"WAL order must preserve both lanes");
+_Static_assert(!(GW_FILES%(2*GW_MAX_UPLOADERS)) && !(GW_VOLUME_FILES%(2*GW_MAX_UPLOADERS)),
+               "WAL order must preserve uploader ownership");
 static inline unsigned
 gw_available_slot(u64 idx)
 {
-  unsigned stride=gw.adjacent ? 4:2, slots=gw_slots();
+  unsigned stride=gw_uploaders()<<gw.adjacent, slots=gw_slots();
   u64 next=GFW_READ(gw.next[gw_owner(idx)]);
   if (idx>=next+slots) return slots;
   for (unsigned i=idx%stride;i<slots;i+=stride)
@@ -1238,7 +1259,9 @@ gw_upload (void *arg)
   sigemptyset(&signals); sigaddset(&signals,SIGPIPE);
   pthread_sigmask(SIG_BLOCK,&signals,NULL);
   gw_pin(7);
-  prctl(PR_SET_NAME,stream?"gfw-insert-1":"gfw-insert-0",0L,0L,0L);
+  char thread_name[]="gfw-insert-0";
+  thread_name[sizeof(thread_name)-2]+=(char)stream;
+  prctl(PR_SET_NAME,thread_name,0L,0L,0L);
   unsigned retry=0,count=0,slot[2]={0};
   gw_wire cache[2]={0};
   gw_transfer x={0};
@@ -1502,8 +1525,12 @@ gw_disk (void *arg)
       u64 begin=gw_time_ns(), first=gw.clock->stamp[off];
       // Never wait once a boundary is reached or the oldest row is due.
       u64 even=GFW_READ(gw.next[0]), odd=GFW_READ(gw.next[1]);
-      // In the optional large mode use both senders' outstanding work
-      // to avoid oscillating between tiny fsyncs and large inserts.
+      // Keep the pressure test tied to the oldest outstanding segment,
+      // including a slow third or fourth uploader.
+      if (gw.quad) {
+        u64 a=GFW_READ(gw.next[2]),b=GFW_READ(gw.next[3]);
+        even=clib_min(even,a); odd=clib_min(odd,b);
+      }
       int pressure=(gw.adaptive || gw.large) ? gw_pressure(idx,even,odd,&cooldown) :
                    (idx>even+2 && idx>odd+2);
       if (pressure) __atomic_fetch_add(&gw.backoffs,1,__ATOMIC_RELAXED);
@@ -1640,6 +1667,8 @@ gw_start (unsigned workers,unsigned capacity,int huge)
   gw.adjacent=!access("/run/gfw-fast/join-adjacent-wal",F_OK);
   gw.read_pair=!access("/run/gfw-fast/read-pair-wal",F_OK);
   if (gw.read_pair && !gw.adjacent) return 0;
+  gw.quad=!access("/run/gfw-fast/quad-wal",F_OK);
+  if (gw.quad && (!gw.adjacent || !gw.large)) return 0;
   gw.reuse_wire=!access("/run/gfw-fast/reuse-wire-wal",F_OK);
   if (gw.reuse_wire && (!gw.bounded || !gw.pack)) return 0;
   if (gw.adjacent) {
@@ -1686,12 +1715,12 @@ gw_start (unsigned workers,unsigned capacity,int huge)
     gw.clock=calloc(1,sizeof(gw_clock)+capacity*sizeof(u64));
     if (!gw.clock) { if (!huge) free(gw.at); goto fail; }
   }
-  gw.next[1]=gw.adjacent ? 2:1;
-  unsigned active=0;
-  while (active<2 && !pthread_create(&gw.http[active],NULL,gw_upload,(void *)(uintptr_t)active))
+  unsigned senders=gw_uploaders(),active=0;
+  for (unsigned i=0;i<senders;i++) gw.next[i]=i<<gw.adjacent;
+  while (active<senders && !pthread_create(&gw.http[active],NULL,gw_upload,(void *)(uintptr_t)active))
     active++;
-  int helper=active==2 && gw.paired && gw_pair_start();
-  if (active!=2 || (gw.paired && !helper) || pthread_create(&gw.lane->sender,NULL,gw_disk,gw.lane)) {
+  int helper=active==senders && gw.paired && gw_pair_start();
+  if (active!=senders || (gw.paired && !helper) || pthread_create(&gw.lane->sender,NULL,gw_disk,gw.lane)) {
     if (helper) gw_pair_stop();
     GFW_WRITE(gw.lane->stopping,1);
     while (active) pthread_join(gw.http[--active],NULL);

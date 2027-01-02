@@ -53,6 +53,20 @@ fi
 (cd smoke && sha256sum -c hashes) >&2
 db_cpus=4,5
 if [[ ${GFW_LAB_DB_SPREAD:-0} == 1 ]]; then db_cpus=4,5,7; fi
+placement=${GFW_LAB_DB_PLACEMENT:-}
+if [[ -n $placement ]]; then
+  [[ ${GFW_LAB_DB_SPREAD:-0} == 1 && ${GFW_LAB_WAL_PAIR:-0} == 1 ]]
+  case "$placement" in
+    shared|helper) ;;
+    elastic) db_cpus=3,4,5,7 ;;
+    *) exit 2 ;;
+  esac
+fi
+quad=${GFW_LAB_WAL_QUAD:-0}
+[[ $quad =~ ^[01]$ ]]
+if [[ $quad == 1 ]]; then
+  [[ -n $placement && $large == 1 && ${GFW_LAB_WAL_JOIN:-0} =~ ^adjacent(-read)?$ ]]
+fi
 db=$(podman run -d --rm --network none --pull=never --memory=2g --cpuset-cpus="$db_cpus" docker.io/clickhouse/clickhouse-server:25.8 "${server_args[@]}")
 [[ $db =~ ^[0-9a-f]{64}$ ]]
 wal_dir=
@@ -106,8 +120,14 @@ else
 fi
 if [[ $merges == 0 ]]; then sql "SYSTEM STOP MERGES gfw_traffic_v1"; fi
 if [[ ${GFW_LAB_DB_SPREAD:-0} == 1 ]]; then
-  [[ $(podman exec "$db" awk '/^Cpus_allowed_list:/{print $2}' /proc/self/status) == 4-5,7 ]]
-  echo 'GFW file db_spread=1' >&2
+  db_mask=4-5,7
+  if [[ $placement == elastic ]]; then db_mask=3-5,7; fi
+  [[ $(podman exec "$db" awk '/^Cpus_allowed_list:/{print $2}' /proc/self/status) == "$db_mask" ]]
+  if [[ -n $placement ]]; then
+    echo "GFW file placement=$placement db=$db_cpus" >&2
+  else
+    echo 'GFW file db_spread=1' >&2
+  fi
 fi
 # Monotonic VPP and realtime part_log share the host clocks. Bracket
 # the run and record a bound on the clock read interval, without packets.
@@ -134,7 +154,7 @@ storage_sample() {
 storage_sample begin
 db_clock
 podman run --rm --network "container:$db" --pull=never --memory=2g --cpuset-cpus=1-7 \
-  -e GFW_LAB_WAL_ZSTD="${GFW_LAB_WAL_ZSTD:-0}" -e GFW_LAB_WAL_REUSE="$reuse" -e GFW_LAB_WAL_LARGE="$large" -e GFW_FILE_PASSES="$passes" -e GFW_LAB_DB_SPREAD="${GFW_LAB_DB_SPREAD:-0}" \
+  -e GFW_LAB_WAL_QUAD="$quad" -e GFW_LAB_DB_PLACEMENT="$placement" -e GFW_LAB_WAL_ZSTD="${GFW_LAB_WAL_ZSTD:-0}" -e GFW_LAB_WAL_REUSE="$reuse" -e GFW_LAB_WAL_LARGE="$large" -e GFW_FILE_PASSES="$passes" -e GFW_LAB_DB_SPREAD="${GFW_LAB_DB_SPREAD:-0}" \
   -e GFW_LAB_WAL_PAIR="${GFW_LAB_WAL_PAIR:-0}" -e GFW_LAB_WAL_JOIN="${GFW_LAB_WAL_JOIN:-0}" \
   "${profile[@]}" -e GFW_AUDIT_LAB=isolated -e GFW_FILE_MBPS="${GFW_FILE_MBPS:-1000}" -v "$PWD:/tmp/gfwinput:ro" --entrypoint bash localhost/gfw-vpp:202nft \
   /tmp/gfwinput/flow-boot.sh >&2

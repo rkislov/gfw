@@ -907,7 +907,7 @@ static void pair_failure(const u8 *rows,u64 at) {
   puts("WAL pair wrap first_failed=held second_failed=prefix_only early_ack=0 solo_retry=ok");
 }
 
-// Exercise the real disk thread and both uploaders. While block one is
+// Exercise the real disk thread and all uploaders. While block one is
 // stalled, continue to publish two directions into the bounded RAM ring.
 static void slow_sync(const u8 *rows,u64 at) {
   enum { FIRST=32768, CHUNK=4096, TOTAL=131072 };
@@ -929,6 +929,8 @@ static void slow_sync(const u8 *rows,u64 at) {
     mode_file("/run/gfw-fast/read-pair-wal","");
     assert(!gw_start(2,524288,0));
   }
+  int quad=getenv("GFW_LAB_WAL_QUAD")!=NULL;
+  if (quad) mode_file("/run/gfw-fast/quad-wal","");
   if (adjacent) mode_file("/run/gfw-fast/join-adjacent-wal","");
   else if (join) mode_file(join==2?"/run/gfw-fast/join-small-wal":"/run/gfw-fast/join-wal","");
   if (pair) mode_file("/run/gfw-fast/pair-wal","");
@@ -944,6 +946,7 @@ static void slow_sync(const u8 *rows,u64 at) {
   mode_file("/run/gfw-fast/wal-run","11111111111111111111111111111111");
   assert(gw_start(2,524288,0) && gw.native_format && gw.pack && (gw.grouping==!bounded));
   assert(gw.zstd==(getenv("GFW_LAB_WAL_ZSTD")!=NULL));
+  assert(gw.quad==quad && gw_uploaders()==(quad?4:2));
   assert(gw.paired==pair && gw.join==join && gw.adjacent==adjacent && gw.large==large);
   assert(gw.read_pair==read_pair && gw.reuse_wire==reuse);
   assert((gw.clock!=NULL)==bounded && gw.bounded==bounded);
@@ -1003,7 +1006,7 @@ static void slow_sync(const u8 *rows,u64 at) {
       // Wait past the longest normal flush timeout. The next batch must
       // remain intact in RAM until a durable slot is confirmed and freed.
       gw_sleep(400);
-      assert(GFW_READ(waiting_db)==2 && GFW_READ(q->acked)==TOTAL &&
+      assert(GFW_READ(waiting_db)==gw_uploaders() && GFW_READ(q->acked)==TOTAL &&
              GFW_READ(gw.written)==3+slots && GFW_READ(q->tail)==base);
       u64 bytes=0;
       for (unsigned k=GW_FILES;k<GW_VOLUME_FILES;k++)
@@ -1013,8 +1016,8 @@ static void slow_sync(const u8 *rows,u64 at) {
         assert(!fstatat(gw.dir,gw.names[k],&st,AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode));
         bytes+=st.st_size;
       }
-      printf("WAL blocked lanes=2 segments=%u file_bytes=%llu durable_pending=%u ram_pending=%u early_ack=0\n",
-             slots,(unsigned long long)bytes,base-TOTAL,size);
+      printf("WAL blocked lanes=%u segments=%u file_bytes=%llu durable_pending=%u ram_pending=%u early_ack=0\n",
+             gw_uploaders(),slots,(unsigned long long)bytes,base-TOTAL,size);
       release_ns=gw_time_ns();
       GFW_WRITE(hold_db,0);
     }
@@ -1024,10 +1027,10 @@ static void slow_sync(const u8 *rows,u64 at) {
   for (unsigned i=0;i<6000 && GFW_READ(q->acked)!=total;i++) gw_sleep(5);
   GFW_WRITE(q->stopping,1);
   assert(!pthread_join(q->sender,NULL));
-  for (unsigned i=0;i<2;i++) assert(!pthread_join(gw.http[i],NULL));
+  for (unsigned i=0;i<gw_uploaders();i++) assert(!pthread_join(gw.http[i],NULL));
   if (bounded) {
     for (unsigned k=GW_FILES;k<GW_VOLUME_FILES;k++) assert(!gw.clock->overflow[k-GW_FILES]);
-    gw_percentiles wal=gw_latency_read(&gw.clock->durable,1), ch=gw_latency_read(gw.clock->confirmed,2);
+    gw_percentiles wal=gw_latency_read(&gw.clock->durable,1), ch=gw_latency_read(gw.clock->confirmed,gw_uploaders());
     assert(wal.rows==total && ch.rows==total && !wal.invalid && !ch.invalid);
     assert(!gw_trace_at(GW_TRACE_LIMIT));
     u64 sum=0,hits=0;
@@ -1059,7 +1062,7 @@ static void slow_sync(const u8 *rows,u64 at) {
   free(expected);
   assert(!backlog || gw.peak_slot==slots);
   if (backlog) {
-    u64 ack=clib_max(gw.clock->last_ack[0],gw.clock->last_ack[1]);
+    u64 ack=gw_last_ack(gw.clock);
     assert(release_ns && ack>release_ns && q->acked==total);
     printf("WAL resume rows=%u blocks=%u pairs=%llu ack_us=%llu early_ack=0\n",
            total-TOTAL,extra,(unsigned long long)(gw.joined-pairs_before),
@@ -1085,9 +1088,9 @@ static void slow_sync(const u8 *rows,u64 at) {
   assert(q->head==total && q->tail==total && q->acked==total && gw.inserted==total);
   assert(gw.written==blocks && q->batches==blocks && gw.packed==blocks &&
          !gw.disk_errors && !gw.retries && !gw.flight);
-  for (unsigned lane=0;lane<2;lane++) {
+  for (unsigned lane=0;lane<gw_uploaders();lane++) {
     unsigned next=blocks;
-    while ((adjacent ? next/2:next)%2!=lane) next++;
+    while ((adjacent ? next/2:next)%gw_uploaders()!=lane) next++;
     assert(gw.next[lane]==next);
   }
   if (large && backlog) {
@@ -1097,8 +1100,8 @@ static void slow_sync(const u8 *rows,u64 at) {
   }
   if (extra) printf("WAL timeline blocks=%u verified_rows=%u exact_ram_area=1\n",blocks,total);
   printf("WAL slow sync hold_ms=%.2f incoming=%u pending=%u early_ack=0 drain_ms=%.2f "
-         "acked=%u streams=2 packed=3 errors=0 retries=0\n",
-         (resume-start)/1e6,TOTAL-FIRST,TOTAL,(done-resume)/1e6,TOTAL);
+         "acked=%u streams=%u packed=3 errors=0 retries=0\n",
+         (resume-start)/1e6,TOTAL-FIRST,TOTAL,(done-resume)/1e6,TOTAL,gw_uploaders());
   assert(!close(gw.dir));
 }
 
@@ -1133,6 +1136,19 @@ static void join_width(void) {
     assert(gw_available_slot(slots)==0 && gw_available_slot(slots+1)==slots);
     gw.next[0]=4;
     assert(gw_available_slot(slots+1)==1 && gw_available_slot(slots+4)==slots);
+    gw.quad=1;
+    for (u64 i=0;i<slots*3;i+=2) {
+      assert(gw_owner(i)==(i/2)%4 && gw_owner(i+1)==gw_owner(i));
+      assert(gw_advance(i,2)==i+8 && gw_advance(i,1)==i+1 && gw_advance(i+1,1)==i+8);
+    }
+    // A stalled fourth sender owns the last pair on every ring turn.
+    for (unsigned j=0;j<4;j++) gw.next[j]=slots+j*2;
+    gw.next[3]=6;
+    for (unsigned j=0;j<slots;j++)
+      assert(gw_available_slot(slots+j)==(j%8>=6 ? slots:j%8));
+    gw.next[3]=7;
+    assert(gw_available_slot(slots+6)==6 && gw_available_slot(slots+7)==slots);
+    gw.quad=0;
   }
   memset(&gw,0,sizeof gw);
 }

@@ -269,10 +269,9 @@ show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
       return clib_error_return(0,"expected timeline offset in steps of %u below %u",GW_TRACE_PAGE,GW_TRACE_LIMIT);
     u64 written=GFW_READ(gw.written);
     if (!offset) {
-      u64 a=GFW_READ(c->last_ack[0]),b=GFW_READ(c->last_ack[1]);
       vlib_cli_output(vm,"GFW drain last=%llu durable=%llu confirmed=%llu segments=%llu limit=%u",
          (unsigned long long)GFW_READ(c->last_input), (unsigned long long)GFW_READ(c->last_sync),
-         (unsigned long long)(a>b?a:b),(unsigned long long)written,GW_TRACE_LIMIT);
+         (unsigned long long)gw_last_ack(c),(unsigned long long)written,GW_TRACE_LIMIT);
     }
     u32 end=clib_min(written,offset+GW_TRACE_PAGE);
     if (offset>end) return clib_error_return(0,"timeline offset exceeds written blocks");
@@ -304,6 +303,7 @@ show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
        (unsigned long long)(GFW_READ(gw.pair_cpu_ns)/1000));
     vlib_cli_output(vm,"GFW WAL release_v1 reuse=%u",gw.reuse_wire);
     if (gw.adjacent) vlib_cli_output(vm,"GFW WAL adjacent=1");
+    if (gw.quad) vlib_cli_output(vm,"GFW WAL uploaders=%u",gw_uploaders());
     if (gw.read_pair)
       vlib_cli_output(vm,"GFW WAL paired_reads=%llu paired_read_rows=%llu",
         (unsigned long long)GFW_READ(gw.paired_reads),(unsigned long long)GFW_READ(gw.paired_read_rows));
@@ -343,7 +343,7 @@ show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
          gw.adaptive?GW_MID_MS:(gw.bounded?GW_SHORT_MS:160u),
          (unsigned long long)GFW_READ(gw.backoffs),(unsigned long long)(GFW_READ(gw.group_wait_ns)/1000));
       for (unsigned j=0;j<2;j++) {
-        gw_percentiles p=j ? gw_latency_read(gw.clock->confirmed,2) : gw_latency_read(&gw.clock->durable,1);
+        gw_percentiles p=j ? gw_latency_read(gw.clock->confirmed,gw_uploaders()) : gw_latency_read(&gw.clock->durable,1);
         vlib_cli_output(vm,"GFW latency stage=%s rows=%llu invalid=%llu p50_ms=%u p95_ms=%u p99_ms=%u max_us=%llu ge4096=%llu",
           j?"confirmed":"durable",(unsigned long long)p.rows,(unsigned long long)p.invalid,
           p.p50,p.p95,p.p99,(unsigned long long)p.maximum_us,(unsigned long long)p.tail);

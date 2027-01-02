@@ -80,7 +80,12 @@ def verify(passes=1):
             src, dst = socket.inet_ntoa(ip[12:16]), socket.inet_ntoa(ip[16:20])
             sport, dport = struct.unpack_from("!HH", ip, 20)
             length = int.from_bytes(ip[2:4], "big")
-            columns = sys.stdin.readline().rstrip("\n").split("\t")
+            line = sys.stdin.readline()
+            if not line:
+                raise SystemExit(f"incomplete ClickHouse export: received {seq-1} of {passes*per_pass} rows")
+            if not line.endswith("\n"):
+                raise SystemExit(f"truncated ClickHouse export at row {seq}")
+            columns = line[:-1].split("\t")
             assert columns[:-1] == [RUN+str(seq), side, action, rule, src, dst, str(sport), str(dport),
                                     str(length), "1", "6", "238"], ("wrong event", seq)
             tag = b"\x04\x06"+ip[2:6]+b"\0"+ip[33:34]+ip[24:32]

@@ -263,6 +263,47 @@ class TimelineTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 costs(invalid, 2, 19)
 
+    def test_upload_cpu_placement_requires_the_same_tasks_and_masks(self):
+        check = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["sender_placement"]
+        self.assertEqual(check([], 1, 2), (False, None))
+        legacy = ["GFW file db_spread=1", "GFW file senders=2 cpus=4,5,7"]
+        self.assertEqual(check(legacy, 2, 2), (True, None))
+        for mode, db, cpu in (("helper", "4,5,7", "3"), ("shared", "4,5,7", "4,5,7"),
+                              ("elastic", "3,4,5,7", "3,4,5,7")):
+            for n in (2, 4):
+                lines = [f"GFW file placement={mode} db={db}", f"GFW file senders={n} cpus={cpu}"]
+                lines += [f"GFW file sender begin {i+1} 20 12 3" for i in range(n)]
+                lines += [f"GFW file sender drain {i+1} 25 14 4" for i in reversed(range(n))]
+                spread, proof = check(lines, 2, n)
+                self.assertTrue(spread)
+                self.assertEqual(proof["threads"], [dict(cpu_ns=5, wait_ns=2, slices=1)]*n)
+                for bad in (lines[1:], lines+legacy, lines[:-1], lines+[lines[-1]],
+                            [lines[0]+",0"]+lines[1:], [lines[0], lines[1]+",0"]+lines[2:],
+                            lines[:-1]+[lines[-2]], lines[:-1]+[lines[-1].replace("25", "10")]):
+                    with self.assertRaises(ValueError):
+                        check(bad, 2, n)
+                with self.assertRaises(ValueError):
+                    check(lines, 2, 6-n)
+
+    def test_four_uploaders_keep_inflight_pairs_independent(self):
+        verify = module["wal_timeline"]
+        flow = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))
+        head = ("GFW WAL uploaders=4\nGFW WAL adjacent=1\nGFW WAL joined=4 joined_rows=8 limit_rows=131072\n"
+                "GFW drain last=8 durable=13 confirmed=31 segments=8 limit=65536\nGFW page begin=0 end=8\n")
+        # Lane 2 starts before lane 0 finishes. Lane 3 returns the last ACK.
+        for i in range(8):
+            a = i+1
+            start = (16, 17, 18, 27)[i//2]
+            head += "GFW segment " + " ".join(map(str, [i, 1, a, a, a+4, a+4, a+4, a+4, a+5,
+                                                         *range(start, start+5)])) + " ram_ns=5\n"
+        stats = verify(head, 8)
+        self.assertEqual(stats["senders"], 4)
+        self.assertEqual(flow["drain_breakdown"](stats)["lane"], 3)
+        for bad in (head.split("\n", 1)[1], head.replace("uploaders=4", "uploaders=3"),
+                    head.replace("GFW WAL adjacent=1\n", ""), "GFW WAL uploaders=4\n"+head):
+            with self.assertRaises(ValueError):
+                verify(bad, 8)
+
     def test_adjacent_upload_preserves_lane_boundaries(self):
         verify = module["wal_timeline"]
         log = ("GFW WAL adjacent=1\nGFW WAL joined=1 joined_rows=2 limit_rows=131072\n"
@@ -582,7 +623,7 @@ class TimelineTests(unittest.TestCase):
         for i, (batch, (sync, ack)) in enumerate(zip(data, stamps)):
             areas.append(sum(sync-x for x in batch))
             rows.extend((x, sync, ack) for x in batch)
-            times = [sync]*5 + [ack]*5
+            times = [sync]*5 + [(sync+ack)//2] + [ack]*4
             seq = [i, len(batch), batch[0], batch[-1], *times]
             lines.append("GFW segment "+" ".join(map(str, seq))+f" ram_ns={areas[-1]}")
         log = ("GFW drain last=18 durable=20 confirmed=24 segments=6 limit=65536\n"
@@ -590,6 +631,10 @@ class TimelineTests(unittest.TestCase):
         verify, history = module["wal_timeline"], module["queue_history"]
         stats = verify(log, len(rows))
         self.assertEqual(stats["ram_ns"], areas)
+        self.assertEqual(stats["taken"], [(s+a)//2 for s, a in stamps])
+        for bad in ([], [x-10 for x in stats["taken"]], [x+10 for x in stats["taken"]]):
+            with self.assertRaises(ValueError):
+                history(dict(stats, taken=bad), 0)
         for controls, start in [(0, 1), (2, 3), (3, 7), (5, 7)]:
             parts = history(stats, controls)
             self.assertEqual(parts[0]["begin_ns"], 0)
@@ -605,6 +650,11 @@ class TimelineTests(unittest.TestCase):
                 admitted = [r for r in rows if r[0] < ticks.stop or ticks.stop == 18]
                 self.assertEqual(w["ram_end"], sum(ticks.stop < s for _, s, _ in admitted))
                 self.assertEqual(w["disk_end"], sum(s <= ticks.stop < a for _, s, a in admitted))
+                waiting = sum(s <= t < (s+a)//2 for t in ticks for _, s, a in rows)
+                self.assertEqual(w["waiting_ns"], waiting)
+                self.assertEqual(w["inflight_ns"], disk-waiting)
+                self.assertEqual(w["waiting_end"], sum(s <= ticks.stop < (s+a)//2 for _, s, a in admitted))
+                self.assertEqual(w["inflight_end"], sum((s+a)//2 <= ticks.stop < a for _, s, a in admitted))
         for bad in (log.replace("ram_ns=11", "ram_ns=10", 1), log.replace("ram_ns=11", "ram_ns=12", 1),
                     log.replace("ram_ns=", "ns="), log.replace("end=6", "end=7"),
                     log.replace("limit=65536", "limit=512"), log.replace("segments=6", "segments=65537"),

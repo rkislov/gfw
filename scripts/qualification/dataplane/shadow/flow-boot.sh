@@ -65,26 +65,52 @@ if [[ ${GFW_LAB_WAL_JOIN:-0} == adjacent ]]; then touch join-adjacent-wal; fi
 if [[ ${GFW_LAB_WAL_JOIN:-0} == adjacent-read ]]; then touch join-adjacent-wal read-pair-wal; fi
 if [[ ${GFW_LAB_WAL_PAIR:-0} == 1 ]]; then touch pair-wal; fi
 if [[ ${GFW_LAB_WAL_LARGE:-0} == 1 ]]; then touch large-pressure-wal; fi
+expected=2
+if [[ ${GFW_LAB_WAL_QUAD:-0} == 1 ]]; then
+  touch quad-wal
+  expected=4
+fi
 printf '%032d' 238 >wal-run
 ctl gfw wal-async backlog 524288 | grep '^GFW WAL async'
 if [[ ${GFW_LAB_DB_SPREAD:-0} == 1 ]]; then
+  placement=${GFW_LAB_DB_PLACEMENT:-}
+  case "$placement" in
+    ""|shared) cpus=4,5,7; mask=4-5,7 ;;
+    helper) cpus=3; mask=3 ;;
+    elastic) cpus=3,4,5,7; mask=3-5,7 ;;
+    *) exit 2 ;;
+  esac
+  # The encoder helper is idle unless a second segment is ready.
+  # Use only the lab's existing CPU set. Never include the management CPU.
   senders=0
+  declare -a sender_task
+  sample_senders() {
+    local task ns delay slices
+    for task in "${sender_task[@]}"; do
+      [[ $(awk '/^Cpus_allowed_list:/{print $2}' "$task/status") == "$mask" ]]
+      read -r ns delay slices <"$task/schedstat"
+      echo "GFW file sender $1 ${task##*/} $ns $delay $slices"
+    done
+  }
   for t in /proc/"$vpid"/task/*; do
     case $(<"$t/comm") in
-      gfw-insert-0|gfw-insert-1)
-        taskset -pc 4,5,7 "${t##*/}" >/dev/null
-        grep -Eq '^Cpus_allowed_list:[[:space:]]+4-5,7$' "$t/status"
+      gfw-insert-[0-3])
+        taskset -pc "$cpus" "${t##*/}" >/dev/null
+        [[ $(awk '/^Cpus_allowed_list:/{print $2}' "$t/status") == "$mask" ]]
+        sender_task+=("$t")
         senders=$((senders+1))
         ;;
     esac
   done
-  [[ $senders == 2 ]]
-  echo "GFW file senders=$senders cpus=4,5,7"
+  [[ $senders == "$expected" ]]
+  echo "GFW file senders=$senders cpus=$cpus"
+  if [[ -n $placement ]]; then sample_senders begin; fi
 fi
 passes=${GFW_FILE_PASSES:-1}
 [[ $passes =~ ^([1-9]|1[0-6])$ ]]
 ctl gfw test-flow-replay "$GFW_FILE_MBPS" "$passes" | tee replay.log
 grep -q '^GFW replay rows=' replay.log
+if [[ -n ${GFW_LAB_DB_PLACEMENT:-} ]]; then sample_senders drain; fi
 ctl show gfw native-index | tee after.log
 grep -q 'tcp_errors=0 ' after.log
 grep -q 'GFW Flowbits .* alerts=[1-9][0-9]* deferred=0 incomplete=0' after.log
