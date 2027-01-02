@@ -510,6 +510,38 @@ def sender_placement(lines, encoders, count):
     return True, dict(mode=name, db=db, senders=senders, threads=deltas)
 
 
+def preparation(lines, replay, work, wal):
+    """Charge work through completion of each block, including concurrent encoders."""
+    samples = [line for line in lines if line.startswith("GFW replay prepare")]
+    hashes = [line for line in lines if line.startswith("GFW replay overlap")]
+    if not samples:
+        require(not hashes, "digest without preparation counters")
+        return None  # pre-dev.249
+    require(len(samples) == 1, "duplicate preparation counters")
+    keys = "layout rows blocks columns_ns codec_ns digest_ns encode_ns sync_ns helper_rows".split()
+    match = re.fullmatch("GFW replay prepare"+"".join(rf" {key}=(\d+)" for key in keys), samples[0])
+    require(match, "bad preparation counters")
+    x = dict(zip(keys, map(int, match.groups())))
+    require(x["layout"] in (1, 2) and x["rows"] == replay["rows"] and x["blocks"] == replay["blocks"] and
+            x["helper_rows"] == work["helper_rows"] <= x["rows"], "wrong encoder sample")
+    require(x["columns_ns"] + x["codec_ns"] + x["digest_ns"] == x["encode_ns"] and
+            min(x["columns_ns"], x["digest_ns"], x["sync_ns"]) > 0 and
+            (not wal.get("compressed") or x["codec_ns"] > 0) and
+            x["encode_ns"]//1000 == wal["encode_us"] and x["sync_ns"]//1000 == wal["sync_us"],
+            "inconsistent encoder timing")
+    if hashes:
+        require(len(hashes) == 1 and work["encoders"] == 2, "wrong overlap configuration")
+        hit = re.fullmatch(r"GFW replay overlap blocks=(\d+) rows=(\d+) cpu_ns=(\d+) wait_ns=(\d+)", hashes[0])
+        require(hit, "bad overlap counters")
+        h = dict(zip(("blocks", "rows", "cpu_ns", "wait_ns"), map(int, hit.groups())))
+        # Small raw blocks (<128 rows) have no inner digest.
+        require(0 < h["blocks"] <= x["blocks"]-2*work["pairs"] and
+                128*h["blocks"] <= h["rows"] <= min(x["rows"]-work["helper_rows"], 65536*h["blocks"]) and
+                h["cpu_ns"] > 0 and h["wait_ns"] <= x["digest_ns"], "inconsistent overlap counters")
+        x["overlap"] = h
+    return x
+
+
 def result(log, audit, reference, encoders, full):
     def counters(prefix):
         lines = [line for line in log.splitlines() if line.startswith(prefix)]
@@ -606,7 +638,7 @@ def result(log, audit, reference, encoders, full):
                 storage=storage_evidence(lines, parts, io),
                 passes=passes, parts=parts, large=bool(large), pressure=pressure, replay=r, work=work, cpu=cpu, full=full,
                 spread=spread, placement=placement, merge_base=merge_base, latency=latency, mean_ms=mean,
-                wal=wal, stages=counters("GFW WAL time "),
+                wal=wal, prepare=preparation(lines, r, work, wal), stages=counters("GFW WAL time "),
                 slots=stats["touched"], ram=pending_ram, disk=pending_disk, drain=drain, release=release,
                 wal_ms=stats["wal_ms"], ack_ms=stats["ack_ms"], windows=windows,
                 wan=wan, lan=lan, drops=deny*passes, alerts=audit["alerts"], pcap=audit["pcap"],
@@ -621,6 +653,8 @@ if __name__ == "__main__":
     parser.add_argument("--encoders", required=True, choices=(1, 2), type=int)
     parser.add_argument("--passes", type=int, default=1, choices=range(1, 17))
     parser.add_argument("--spread", action="store_true", help="require shared CPUs 4,5,7")
+    parser.add_argument("--overlap", action="store_true")
+    parser.add_argument("--layout", choices=("legacy", "fused"))
     parser.add_argument("--senders", type=int, default=2, choices=(2, 4))
     parser.add_argument("--placement", choices=tuple(PLACEMENTS))
     parser.add_argument("--large", action="store_true", help="require the 65536-row pressure target")
@@ -652,6 +686,11 @@ if __name__ == "__main__":
         require(parts and parts["enabled"] == int(args.merges != "paused"), "missing or wrong merge mode")
         if args.merges == "observed":
             require(parts["concurrent"] > 0, "no merge during write and readback")
+    require(bool(proof["prepare"] and proof["prepare"].get("overlap")) == args.overlap,
+            "unexpected or missing digest overlap")
+    if args.layout:
+        require(proof["prepare"] and proof["prepare"]["layout"] == {"legacy": 1, "fused": 2}[args.layout],
+                "wrong WAL encoder layout")
     if args.wal_codec:
         require(proof["wal"].get("codec") == args.wal_codec, "missing requested WAL codec")
     if args.codec:

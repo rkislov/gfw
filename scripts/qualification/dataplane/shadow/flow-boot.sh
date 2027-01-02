@@ -64,6 +64,7 @@ if [[ ${GFW_LAB_WAL_JOIN:-0} == small ]]; then touch join-small-wal; fi
 if [[ ${GFW_LAB_WAL_JOIN:-0} == adjacent ]]; then touch join-adjacent-wal; fi
 if [[ ${GFW_LAB_WAL_JOIN:-0} == adjacent-read ]]; then touch join-adjacent-wal read-pair-wal; fi
 if [[ ${GFW_LAB_WAL_PAIR:-0} == 1 ]]; then touch pair-wal; fi
+if [[ ${GFW_LAB_WAL_OVERLAP:-0} == 1 ]]; then touch overlap-wal; fi
 if [[ ${GFW_LAB_WAL_LARGE:-0} == 1 ]]; then touch large-pressure-wal; fi
 expected=2
 if [[ ${GFW_LAB_WAL_QUAD:-0} == 1 ]]; then
@@ -80,7 +81,7 @@ if [[ ${GFW_LAB_DB_SPREAD:-0} == 1 ]]; then
     elastic) cpus=3,4,5,7; mask=3-5,7 ;;
     *) exit 2 ;;
   esac
-  # The encoder helper is idle unless a second segment is ready.
+  # The encoder helper can also hash a single block with overlap enabled.
   # Use only the lab's existing CPU set. Never include the management CPU.
   senders=0
   declare -a sender_task
@@ -116,7 +117,7 @@ grep -q 'tcp_errors=0 ' after.log
 grep -q 'GFW Flowbits .* alerts=[1-9][0-9]* deferred=0 incomplete=0' after.log
 ctl show gfw wal stats
 ctl show gfw wal timing
-blocks=$(sed -n 's/^GFW replay .* blocks=\([0-9][0-9]*\) .*/\1/p' replay.log)
+blocks=$(sed -n 's/^GFW replay rows=.* blocks=\([0-9][0-9]*\) .*/\1/p' replay.log)
 [[ $blocks =~ ^[1-9][0-9]*$ && $blocks -le 65536 ]]
 for ((start=0; start<blocks; start+=128)); do
   ctl show gfw wal timeline "$start"

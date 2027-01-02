@@ -167,10 +167,14 @@ typedef struct {
   u64 flight, send_bytes, disk_errors;
   u64 exact_blocks,exact_rows,split_blocks,split_rows;
   u64 freeze_ns, insert_ns, verify_ns, encode_ns, sync_ns, row_bytes;
+  // Per-segment phase totals. Each encoder charges its own work, so
+  // intervals on the disk and helper threads may overlap.
+  u64 columns_ns,codec_ns,digest_ns;
   u64 prefault_ns, prefault_bytes, prefault_fallback;
   size_t huge_bytes;
-  unsigned volume,paired,retry_solo,join,adjacent,read_pair,reuse_wire;
+  unsigned volume,paired,overlap,retry_solo,join,adjacent,read_pair,reuse_wire;
   u64 joined,joined_rows,paired_reads,paired_read_rows;
+  u64 hash_blocks,hash_rows,hash_cpu_ns,hash_wait_ns;
   u64 pairs,pair_rows,pair_wait_ns,pair_cpu_ns,disk_cpu_ns;
   unsigned order[GW_VOLUME_FILES], slot_rows[GW_VOLUME_FILES], peak_slot;
   u64 reuse_after[GW_VOLUME_FILES];
@@ -779,9 +783,19 @@ typedef struct {
   unsigned grew,compressed,hint;
 } gw_file;
 
+// A single-block batch can lend its immutable Native buffer to the idle
+// encoder. Join before any resize, fallback, unmap or scratch reuse.
+typedef struct {
+  u8 *data;
+  size_t bytes;
+  u8 value[32];
+} gw_digest_job;
+static void gw_digest_start(gw_digest_job *d);
+static void gw_digest_wait(void);
+
 static int
 gw_prepare(gw_file *file,const u8 *rows,const u64 *times,unsigned count,u64 first,
-           unsigned hint,u8 *scratch,gw_trace *trace)
+           unsigned hint,u8 *scratch,gw_trace *trace,int overlap)
 {
   file->fd=-1;
   if (GFW_READ(gw.fence_error)) return 0;
@@ -839,7 +853,7 @@ gw_prepare(gw_file *file,const u8 *rows,const u64 *times,unsigned count,u64 firs
   h->low_ms=h->high_ms=times[0];
   clib_memcpy(h->run,gw.run,33);
   u8 *p=base+GW_DATA;
-  u64 encoding=gw_time_ns();
+  u64 encoding=gw_time_ns(),columns_end=0,codec_end=0,wait_ns=0;
   if (trace) trace->encode=encoding;
   for (unsigned i=0;i<count;i++) {
     if (!gw.native_format && (size_t)(p-base)+GW_ROW_LIMIT>allocated) {
@@ -871,10 +885,21 @@ gw_prepare(gw_file *file,const u8 *rows,const u64 *times,unsigned count,u64 firs
         goto unmap;
       }
       encoded=end-plain;
+      columns_end=gw_time_ns();
       // Give the codec only the reserved output range. On heterogeneous traffic
       // grow the backing file before retrying or copying the raw block.
       size_t cap=clib_min(encoded-1,allocated-GW_DATA);
+      gw_digest_job d={.data=plain,.bytes=encoded};
+      if (overlap) gw_digest_start(&d);
       int size=gw_compress(plain,encoded,p,cap);
+      if (overlap) {
+        u64 wait=gw_time_ns();
+        gw_digest_wait();
+        wait_ns=gw_time_ns()-wait;
+        __atomic_fetch_add(&gw.hash_wait_ns,wait_ns,__ATOMIC_RELAXED);
+        __atomic_fetch_add(&gw.hash_blocks,1,__ATOMIC_RELAXED);
+        __atomic_fetch_add(&gw.hash_rows,count,__ATOMIC_RELAXED);
+      }
       if ((size<=0 || (size_t)size>cap) && allocated<GW_DATA+encoded) {
         size_t extra=GW_DATA+encoded-allocated;
         if (posix_fallocate(f,allocated,extra)) {
@@ -886,11 +911,13 @@ gw_prepare(gw_file *file,const u8 *rows,const u64 *times,unsigned count,u64 firs
         cap=encoded-1;
         size=gw_compress(plain,encoded,p,cap);
       }
+      codec_end=gw_time_ns();
       if (size>0 && (size_t)size<=cap) {
         compressed=1;
         h->flags|=gw.zstd ? GW_ZSTD_BLOCK : GW_LZ4_BLOCK;
         // The WAL digest also covers this independent end-to-end digest.
-        gw_hash(plain,encoded,base+sizeof *h);
+        if (overlap) clib_memcpy(base+sizeof *h,d.value,32);
+        else gw_hash(plain,encoded,base+sizeof *h);
         p+=size;
       } else {
         clib_memcpy(p,plain,encoded);
@@ -902,6 +929,7 @@ gw_prepare(gw_file *file,const u8 *rows,const u64 *times,unsigned count,u64 firs
       if (!p || (size_t)(p-base)>allocated) goto unmap;
     }
   }
+  if (!pack) columns_end=codec_end=gw_time_ns();
   stored=p-base-GW_DATA;
   if (!encoded) encoded=stored;
   h->bytes=encoded;
@@ -911,6 +939,9 @@ gw_prepare(gw_file *file,const u8 *rows,const u64 *times,unsigned count,u64 firs
   u64 syncing=gw_time_ns();
   if (trace) trace->sync=syncing;
   __atomic_fetch_add(&gw.encode_ns,syncing-encoding,__ATOMIC_RELAXED);
+  __atomic_fetch_add(&gw.columns_ns,columns_end-encoding,__ATOMIC_RELAXED);
+  __atomic_fetch_add(&gw.codec_ns,codec_end-columns_end-wait_ns,__ATOMIC_RELAXED);
+  __atomic_fetch_add(&gw.digest_ns,syncing-codec_end+wait_ns,__ATOMIC_RELAXED);
   // Finalize the size before flushing so data and truncation can share
   // one commit. No mapped bytes are accessed past this point. Keep both
   // barriers: on a stacked filesystem the shared VMA and file descriptor
@@ -955,7 +986,7 @@ gw_freeze(const u8 *rows,const u64 *times,unsigned count,u64 first,char *name)
 {
   gw_file file;
   snprintf(name,64,"%.32s-%020llu.wal",gw.run,(unsigned long long)first);
-  return gw_prepare(&file,rows,times,count,first,gw.packed_hint,gw.scratch,gw_trace_at(GFW_READ(gw.written))) &&
+  return gw_prepare(&file,rows,times,count,first,gw.packed_hint,gw.scratch,gw_trace_at(GFW_READ(gw.written)),0) &&
          gw_publish(&file,name);
 }
 
@@ -1340,8 +1371,28 @@ static struct {
   pthread_cond_t cv;
   pthread_t thread;
   gw_job *job;
+  gw_digest_job *digest;
   int stop,ready;
 } gw_helper={.lock=PTHREAD_MUTEX_INITIALIZER,.cv=PTHREAD_COND_INITIALIZER};
+
+// Only gw_disk dispatches work. A pair always takes precedence over a
+// digest. The same lock publishes the input and the completed digest.
+static void
+gw_digest_start(gw_digest_job *d)
+{
+  pthread_mutex_lock(&gw_helper.lock);
+  gw_helper.digest=d;
+  pthread_cond_signal(&gw_helper.cv);
+  pthread_mutex_unlock(&gw_helper.lock);
+}
+
+static void
+gw_digest_wait(void)
+{
+  pthread_mutex_lock(&gw_helper.lock);
+  while (gw_helper.digest) pthread_cond_wait(&gw_helper.cv,&gw_helper.lock);
+  pthread_mutex_unlock(&gw_helper.lock);
+}
 
 static u64
 gw_thread_ns(void)
@@ -1352,10 +1403,10 @@ gw_thread_ns(void)
 }
 
 static void
-gw_encode_job(gfw_async_lane *q,gw_job *j,u8 *scratch)
+gw_encode_job(gfw_async_lane *q,gw_job *j,u8 *scratch,int overlap)
 {
   gw_prepare(&j->file,q->data+256*j->off,gw.at+j->off,j->n,j->tail+1,
-             j->hint,scratch,gw_trace_at(j->idx));
+             j->hint,scratch,gw_trace_at(j->idx),overlap);
 }
 
 static void *
@@ -1370,16 +1421,23 @@ gw_second(void *arg)
   gw_helper.ready=pinned && scratch!=MAP_FAILED ? 1 : -1;
   pthread_cond_signal(&gw_helper.cv);
   while (gw_helper.ready==1 && !gw_helper.stop) {
-    while (!gw_helper.job && !gw_helper.stop)
+    while (!gw_helper.job && !gw_helper.digest && !gw_helper.stop)
       pthread_cond_wait(&gw_helper.cv,&gw_helper.lock);
     if (gw_helper.stop) break;
     gw_job *j=gw_helper.job;
+    gw_digest_job *d=gw_helper.digest;
     pthread_mutex_unlock(&gw_helper.lock);
     u64 t=gw_thread_ns();
-    gw_encode_job(gw.lane,j,scratch);
-    __atomic_fetch_add(&gw.pair_cpu_ns,gw_thread_ns()-t,__ATOMIC_RELAXED);
+    if (d) {
+      gw_hash(d->data,d->bytes,d->value);
+      __atomic_fetch_add(&gw.hash_cpu_ns,gw_thread_ns()-t,__ATOMIC_RELAXED);
+    } else {
+      gw_encode_job(gw.lane,j,scratch,0);
+      __atomic_fetch_add(&gw.pair_cpu_ns,gw_thread_ns()-t,__ATOMIC_RELAXED);
+    }
     pthread_mutex_lock(&gw_helper.lock);
     gw_helper.job=NULL;
+    gw_helper.digest=NULL;
     pthread_cond_signal(&gw_helper.cv);
   }
   pthread_mutex_unlock(&gw_helper.lock);
@@ -1391,6 +1449,7 @@ static int
 gw_pair_start(void)
 {
   gw_helper.stop=gw_helper.ready=0;
+  gw_helper.digest=NULL;
   gw_helper.job=NULL;
   if (pthread_create(&gw_helper.thread,NULL,gw_second,NULL)) return 0;
   pthread_mutex_lock(&gw_helper.lock);
@@ -1473,7 +1532,7 @@ gw_batch(gfw_async_lane *q,u64 idx,u64 tail,u64 avail,unsigned slot,unsigned n)
     pthread_cond_signal(&gw_helper.cv);
     pthread_mutex_unlock(&gw_helper.lock);
   }
-  gw_encode_job(q,&a,gw.scratch);
+  gw_encode_job(q,&a,gw.scratch,gw.overlap && !b.n);
   int ok=gw_commit_job(q,&a,start);
   free(a.spill);
   if (b.n) {
@@ -1659,6 +1718,8 @@ gw_start (unsigned workers,unsigned capacity,int huge)
   gw.volume=!access("/run/gfw-fast/volume-wal",F_OK);
   if (gw.volume && (!gw.native_format || capacity!=524288)) return 0;
   gw.paired=!access("/run/gfw-fast/pair-wal",F_OK);
+  gw.overlap=!access("/run/gfw-fast/overlap-wal",F_OK);
+  if (gw.overlap && !gw.paired) return 0;
   gw.join=!access("/run/gfw-fast/join-wal",F_OK);
   if (!access("/run/gfw-fast/join-small-wal",F_OK)) {
     if (gw.join) return 0;

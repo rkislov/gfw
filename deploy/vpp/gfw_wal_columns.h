@@ -1,5 +1,6 @@
 #ifndef GFW_WAL_COLUMNS_H
 #define GFW_WAL_COLUMNS_H
+#define GW_WAL_LAYOUT 2
 
 // ClickHouse Native over HTTP, revision 0. Keep the table's exact column
 // order. LowCardinality columns are exchanged as ordinary strings.
@@ -52,6 +53,11 @@ gw_native_write(u8 *p,const u8 *rows,const u64 *at,unsigned n,u64 first,const ch
     *p++=(v&127)|(v>=128 ? 128:0);
     if (v<128) break;
   }
+  // Inputs are immutable until publication. Plan the variable-size rule
+  // and action columns while fetching flow data. Fixed-width columns can
+  // then be filled together without rereading a 256-byte row per field.
+  size_t rules=0,actions=0;
+  u8 *dst[GW_COLUMNS]={0};
   for (unsigned c=0;c<GW_COLUMNS;c++) {
     p=gw_column_header(p,c);
     // Write directly to the WAL mapping. No intermediate row or transpose.
@@ -69,18 +75,20 @@ gw_native_write(u8 *p,const u8 *rows,const u64 *at,unsigned n,u64 first,const ch
     // for them or use an address-only cache for verdicts or identity.
     switch (c) {
     case 0:
-      for (unsigned i=0;i<n;i++) {
-        if (!gw_valid_row(rows+256*i)) return NULL;
-        p=gw_event_id(p,first+i,run);
-      }
+      for (unsigned i=0;i<n;i++) p=gw_event_id(p,first+i,run);
       break;
     case 1: gw_str(p,"gfw-vpp-lab",11); p=gw_repeat(p,12,n); break;
     case 2: gw_str(p,run,32); p=gw_repeat(p,33,n); break;
     case 3: gw_str(p,"isolated",8); p=gw_repeat(p,9,n); break;
     case 5: gw_str(p,"vpp",3); p=gw_repeat(p,4,n); break;
     case 6:
-      for (unsigned i=0;i<n;i++)
-        if (!(p=gw_flow_id(p,rows+256*i))) return NULL;
+      for (unsigned i=0;i<n;i++) {
+        const u8 *r=rows+256*i;
+        // Validate before gw_flow_id indexes its action table.
+        if (!gw_valid_row(r) || !(p=gw_flow_id(p,r))) return NULL;
+        rules+=1+strnlen((const char *)r+48,64);
+        actions+=gw_drop(r) ? 5:7;
+      }
       break;
     case 8: case 9:
       for (unsigned i=0;i<n;i++) {
@@ -88,46 +96,32 @@ gw_native_write(u8 *p,const u8 *rows,const u64 *at,unsigned n,u64 first,const ch
         if (!(p=gw_ip(p,r+(c==8?8:24),r[2]==4))) return NULL;
       }
       break;
-    case 10: case 11:
-      for (unsigned i=0;i<n;i++) {
-        const u8 *port=rows+256*i+(c==10?40:42);
-        *p++=port[1]; *p++=port[0];
-      }
-      break;
-    case 16:
-      for (unsigned i=0;i<n;i++) *p++=rows[256*i+3];
-      break;
-    case 18:
-      for (unsigned i=0;i<n;i++) {
-        const u8 *r=rows+256*i;
-        p=gw_le(p,r[4]*256u+r[5],8);
-      }
+    case 10: case 11: case 16: case 18: case 23: case 27:
+      dst[c]=p;
+      // The null map for bytes has already been emitted.
+      p+=n*(c==18 ? 8:gw_fields[c].width);
       break;
     case 19: gw_le(p,1,8); p=gw_repeat(p,8,n); break;
-    case 22:
-      for (unsigned i=0;i<n;i++) {
-        const u8 *id=rows+256*i+48;
-        p=gw_str(p,id,strnlen((const char *)id,64));
-      }
-      break;
-    case 23:
-      for (unsigned i=0;i<n;i++) p=gw_le(p,gw_revision(rows+256*i),8);
-      break;
-    case 24:
-      for (unsigned i=0;i<n;i++)
-        p=gw_drop(rows+256*i) ? gw_str(p,"drop",4) : gw_str(p,"egress",6);
-      break;
-    case 25:
-      for (unsigned i=0;i<n;i++)
-        p=gw_str(p,rows[256*i+1]?"lan":"wan",3);
-      break;
-    case 27:
-      for (unsigned i=0;i<n;i++)
-        p=gw_le(p,gw_out_ifindex(rows+256*i),4);
-      break;
+    case 22: dst[c]=p; p+=rules; break;
+    case 24: dst[c]=p; p+=actions; break;
+    case 25: dst[c]=p; p+=4*n; break;
     default: return NULL;
     }
   }
+  u8 *rule=dst[22],*action=dst[24];
+  for (unsigned i=0;i<n;i++) {
+    const u8 *r=rows+256*i;
+    gw_le(dst[10]+2*i,r[40]*256u+r[41],2);
+    gw_le(dst[11]+2*i,r[42]*256u+r[43],2);
+    dst[16][i]=r[3];
+    gw_le(dst[18]+8*i,r[4]*256u+r[5],8);
+    rule=gw_str(rule,r+48,strnlen((const char *)r+48,64));
+    gw_le(dst[23]+8*i,gw_revision(r),8);
+    action=gw_drop(r) ? gw_str(action,"drop",4) : gw_str(action,"egress",6);
+    gw_str(dst[25]+4*i,r[1]?"lan":"wan",3);
+    gw_le(dst[27]+4*i,gw_out_ifindex(r),4);
+  }
+  if (rule!=dst[22]+rules || action!=dst[24]+actions) return NULL;
   return p;
 }
 

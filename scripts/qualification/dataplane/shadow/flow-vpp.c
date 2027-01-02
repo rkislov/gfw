@@ -106,6 +106,13 @@ flow_replay(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
   u64 end=gw_time_ns();
   if (!count || GFW_READ(q->acked)!=count || GFW_READ(q->tail)!=count ||
       gw.inserted!=count || gw.disk_errors || gw.retries || q->lost) goto failed;
+  // Print even on saturation, after the accepted prefix has drained.
+  // Never count the drain as time available to the file source.
+  vlib_cli_output(vm,"GFW replay prepare layout=%u rows=%llu blocks=%llu columns_ns=%llu codec_ns=%llu digest_ns=%llu encode_ns=%llu sync_ns=%llu helper_rows=%llu",
+    GW_WAL_LAYOUT,count,gw.written,gw.columns_ns,gw.codec_ns,gw.digest_ns,gw.encode_ns,gw.sync_ns,gw.pair_rows);
+  if (gw.overlap)
+    vlib_cli_output(vm,"GFW replay overlap blocks=%llu rows=%llu cpu_ns=%llu wait_ns=%llu",
+                    gw.hash_blocks,gw.hash_rows,gw.hash_cpu_ns,gw.hash_wait_ns);
   if (saturated) {
     vlib_cli_output(vm,"GFW replay pressure target_mbps=%u wire_bits=%llu processing_us=%llu durable=%llu confirmed=%llu drain_us=%llu",
                     mbps,bits,(loaded-start)/1000,full_durable,full_ack,(end-loaded)/1000);

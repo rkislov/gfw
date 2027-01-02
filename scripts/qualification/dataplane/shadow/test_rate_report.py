@@ -209,6 +209,37 @@ class DeliveryTests(unittest.TestCase):
                 verify(bad, 100, "bounded")
 
 
+class PreparationTests(unittest.TestCase):
+    def setUp(self):
+        self.measure = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["preparation"]
+        self.line = ("GFW replay prepare layout=2 rows=2048 blocks=4 columns_ns=7000 codec_ns=3000"
+                     " digest_ns=2000 encode_ns=12000 sync_ns=5999 helper_rows=512")
+        self.overlap = "GFW replay overlap blocks=2 rows=1024 cpu_ns=7777 wait_ns=900"
+        self.data = (dict(rows=2048, blocks=4), dict(encoders=2, pairs=1, helper_rows=512),
+                     dict(encode_us=12, sync_us=5, compressed=4))
+
+    def test_digest_accounting(self):
+        self.assertIsNone(self.measure([], *self.data))
+        old = self.measure([self.line.replace("layout=2", "layout=1")], *self.data)
+        self.assertNotIn("overlap", old)
+        self.assertEqual(self.measure([self.line, self.overlap], *self.data)["overlap"]["rows"], 1024)
+
+    def test_reject_inconsistent_breakdown(self):
+        for before, after in (("layout=2", "layout=3"), ("7000", "7001"), ("5999", "6000"),
+                              ("2048", "2047"), ("512", "0"), ("blocks=4", "blocks=3")):
+            with self.subTest(field=before), self.assertRaises(ValueError):
+                self.measure([self.line.replace(before, after)], *self.data)
+        for lines in ([self.line]*2, [self.overlap], [self.line, self.overlap, self.overlap]):
+            with self.assertRaises(ValueError):
+                self.measure(lines, *self.data)
+
+    def test_reject_inconsistent_overlap(self):
+        for before, after in (("900", "2001"), ("blocks=2", "blocks=3"), ("7777", "0"),
+                              ("1024", "1600"), ("1024", "250"), ("rows=", "unverified=")):
+            with self.subTest(field=before), self.assertRaises(ValueError):
+                self.measure([self.line, self.overlap.replace(before, after)], *self.data)
+
+
 class TimelineTests(unittest.TestCase):
     def test_tail_bounds_cover_out_of_order_ack_and_overflow_bin(self):
         bounds = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["delay_bounds"]

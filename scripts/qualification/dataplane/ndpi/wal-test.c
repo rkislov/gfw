@@ -933,6 +933,8 @@ static void slow_sync(const u8 *rows,u64 at) {
   if (quad) mode_file("/run/gfw-fast/quad-wal","");
   if (adjacent) mode_file("/run/gfw-fast/join-adjacent-wal","");
   else if (join) mode_file(join==2?"/run/gfw-fast/join-small-wal":"/run/gfw-fast/join-wal","");
+  int overlap=getenv("GFW_LAB_WAL_OVERLAP")!=NULL;
+  if (overlap) mode_file("/run/gfw-fast/overlap-wal","");
   if (pair) mode_file("/run/gfw-fast/pair-wal","");
   int reuse=getenv("GFW_LAB_WAL_REUSE")!=NULL;
   if (reuse) mode_file("/run/gfw-fast/reuse-wire-wal","");
@@ -947,7 +949,7 @@ static void slow_sync(const u8 *rows,u64 at) {
   assert(gw_start(2,524288,0) && gw.native_format && gw.pack && (gw.grouping==!bounded));
   assert(gw.zstd==(getenv("GFW_LAB_WAL_ZSTD")!=NULL));
   assert(gw.quad==quad && gw_uploaders()==(quad?4:2));
-  assert(gw.paired==pair && gw.join==join && gw.adjacent==adjacent && gw.large==large);
+  assert(gw.overlap==overlap && gw.paired==pair && gw.join==join && gw.adjacent==adjacent && gw.large==large);
   assert(gw.read_pair==read_pair && gw.reuse_wire==reuse);
   assert((gw.clock!=NULL)==bounded && gw.bounded==bounded);
   assert(gw.adaptive==(bounded && !strcmp(getenv("GFW_TEST_BOUNDED"),"adaptive")));
@@ -1084,6 +1086,13 @@ static void slow_sync(const u8 *rows,u64 at) {
            gw.clock->trace[1].durable<=gw.clock->trace[2].durable);
     puts("WAL paired ordered=1 helper_rows=32768");
   }
+  if (overlap) {
+    assert(gw.hash_blocks && gw.hash_blocks+2*gw.pairs==gw.written);
+    assert(gw.hash_rows>=FIRST && gw.hash_rows+gw.pair_rows<=total && gw.hash_cpu_ns);
+    printf("WAL overlap blocks=%llu rows=%llu cpu_ns=%llu wait_ns=%llu\n",
+           (unsigned long long)gw.hash_blocks,(unsigned long long)gw.hash_rows,
+           (unsigned long long)gw.hash_cpu_ns,(unsigned long long)gw.hash_wait_ns);
+  } else assert(!gw.hash_rows && !gw.hash_blocks && !gw.hash_cpu_ns && !gw.hash_wait_ns);
   assert(!gw.scratch && (extra || gw.allocated_bytes<GW_ROW_LIMIT*TOTAL/4));
   assert(q->head==total && q->tail==total && q->acked==total && gw.inserted==total);
   assert(gw.written==blocks && q->batches==blocks && gw.packed==blocks &&

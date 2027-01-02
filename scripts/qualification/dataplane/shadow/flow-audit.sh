@@ -5,6 +5,8 @@ set -euo pipefail
 umask 077
 [[ ${GFW_AUDIT_LAB:-} == isolated && -s test.pcap && -s smoke/hashes && -s ddl.sql ]]
 [[ ${GFW_LAB_WAL_DISK:-0} =~ ^[01]$ ]]
+[[ ${GFW_LAB_WAL_OVERLAP:-0} =~ ^[01]$ ]]
+[[ ${GFW_LAB_WAL_OVERLAP:-0} == 0 || ${GFW_LAB_WAL_PAIR:-0} == 1 ]]
 [[ ${GFW_LAB_WAL_PAIR:-0} =~ ^[01]$ && ${GFW_LAB_WAL_JOIN:-0} =~ ^(0|1|small|adjacent|adjacent-read)$ ]]
 [[ ${GFW_LAB_DB_FULL:-0} =~ ^[01]$ ]]
 passes=${GFW_FILE_PASSES:-1}
@@ -155,6 +157,7 @@ storage_sample begin
 db_clock
 podman run --rm --network "container:$db" --pull=never --memory=2g --cpuset-cpus=1-7 \
   -e GFW_LAB_WAL_QUAD="$quad" -e GFW_LAB_DB_PLACEMENT="$placement" -e GFW_LAB_WAL_ZSTD="${GFW_LAB_WAL_ZSTD:-0}" -e GFW_LAB_WAL_REUSE="$reuse" -e GFW_LAB_WAL_LARGE="$large" -e GFW_FILE_PASSES="$passes" -e GFW_LAB_DB_SPREAD="${GFW_LAB_DB_SPREAD:-0}" \
+  -e GFW_LAB_WAL_OVERLAP="${GFW_LAB_WAL_OVERLAP:-0}" \
   -e GFW_LAB_WAL_PAIR="${GFW_LAB_WAL_PAIR:-0}" -e GFW_LAB_WAL_JOIN="${GFW_LAB_WAL_JOIN:-0}" \
   "${profile[@]}" -e GFW_AUDIT_LAB=isolated -e GFW_FILE_MBPS="${GFW_FILE_MBPS:-1000}" -v "$PWD:/tmp/gfwinput:ro" --entrypoint bash localhost/gfw-vpp:202nft \
   /tmp/gfwinput/flow-boot.sh >&2
