@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Как проходит пакет через GFW — Control Plane и движок на VPP</title>
-<meta name="description" content="Почему мы создали собственный Control Plane и перенесли правила внутрь VPP. Проследите путь DNS-запроса, ответа и блокировки от сетевого порта до журнала ClickHouse.">
+<meta name="description" content="Почему мы создали собственный Control Plane и перенесли правила внутрь VPP. Проследите путь пакета от сетевого порта до записи решения в ClickHouse.">
 <link rel="canonical" href="https://rkislov.github.io/gfw/vpp/">
 <meta name="theme-color" content="#071827">
 <link rel="icon" href="../img/mark.svg" type="image/svg+xml">
@@ -19,7 +19,7 @@
 <div class="wide hero">
 <p class="eyebrow">Архитектура GFW &nbsp; / &nbsp; 0.22.8</p>
 <h1>От правила до <em>пакета</em></h1>
-<p>Администратор задаёт политику в GFW. Наш Control Plane готовит правила для VPP. Посмотрите, как модуль GFW внутри VPP применяет правило DNS к запросу и ответу и передаёт решение в журнал.</p>
+<p>Администратор задаёт политику в GFW. Наш Control Plane готовит правила для VPP. На схеме видно, как модуль GFW внутри VPP проверяет запрос, сопоставляет ответ с соединением и записывает решение в журнал.</p>
 </div>
 <figure class="wide board" id="engine">
 <figcaption><span>Как проходит пакет</span>
@@ -75,7 +75,7 @@
 <a href="https://github.com/rkislov/gfw/blob/v0.22.8/deploy/vpp/gfw_audit.c"><b>Обработка пакета ↗</b>Правила доступа, состояние соединения, разбор протоколов и поиск по индикаторам угроз.</a>
 <a href="https://github.com/rkislov/gfw/blob/v0.22.8/deploy/vpp/gfw_wal_native.h"><b>Журнал решений ↗</b>Буфер в памяти, запись на диск, отправка блоков в ClickHouse и подтверждение доставки.</a>
 </div></div></section>
-<section class="wide performance" id="bench"><div id="dns"><p class="eyebrow">GFW на VPP · DNS с NAT44</p><h2>1 Гбит/с в каждую сторону</h2><p class="summary">При 410 011 загруженных правилах движок обработал 15 756 302 запроса и столько же ответов. Вместе с контрольными событиями в ClickHouse сверили 31 523 606 записей.</p></div>
+<section class="wide performance" id="bench"><div id="dns"><p class="eyebrow">GFW на VPP · Нагрузочный тест</p><h2>1 Гбит/с в каждую сторону</h2><p class="summary">Для теста мы загрузили 410 011 правил ACL. Движок обработал более 31,5 млн пакетов без потерь. Вместе с контрольными событиями в ClickHouse сверили 31 523 606 записей.</p></div>
 <div id="mix"><a href="results.html#bench">Подробные замеры →</a><a href="results.html#mix">Профили IMIX и EMIX →</a></div></section>
 </main>
 <footer id="install"><div class="wide"><div><p class="eyebrow">Начало работы</p><h2>GFW 0.22.8</h2><p>Обновление пакетов сохраняет способ обработки трафика на шлюзе. Для подключения модуля VPP нужны выделенные порты и совместимая сборка VPP.</p></div>
