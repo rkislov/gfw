@@ -57,6 +57,25 @@ main p:not(.kicker){margin:12px 0 18px}
 .tests p+p{margin-top:0}
 .tests a{margin-top:auto}
 .scope{max-width:900px}
+#mix{margin:46px 0 42px;scroll-margin-top:28px}
+#mix h3{margin:10px 0 16px;font-size:clamp(27px,3vw,38px)}
+#mix p{max-width:920px}
+.mixlist{border-block:1px solid var(--line);margin:26px 0;font-size:16px}
+.mixrow{display:grid;grid-template-columns:1.55fr 1fr 1fr 1fr;gap:12px;padding:17px 6px;align-items:center}
+.mixrow+.mixrow{border-top:1px solid var(--line)}
+.mixrow b,.mixrow span{display:block}
+.mixrow span,.mixhead{color:var(--muted);font-size:14px}
+.mixrow strong{color:var(--green);font-size:20px;letter-spacing:-.02em}
+.mixrow div:not(:first-child){text-align:right}
+.mixrow i{font-style:normal;display:none}
+#mix .notes{font-size:15px}
+@media(max-width:850px){
+.mixhead{display:none}.mixrow{grid-template-columns:1fr 1fr}
+.mixrow div:first-child,.mixrow div:last-child{grid-column:1/-1}
+.mixrow div:not(:first-child){text-align:left}
+.mixrow i{display:block;color:var(--muted);font-size:14px}
+.mixrow div:last-child i{display:inline;margin-right:8px}
+}
 figure{padding:26px 32px;border-radius:14px}
 figcaption{font-size:19px;font-weight:700}
 .bar{margin-top:18px;display:flex;flex-wrap:wrap;font-size:15px}.bar b{margin-left:auto}.bar::after{content:'';flex-basis:100%;order:1}.bar i{order:2}

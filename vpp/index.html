@@ -3,25 +3,25 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>GFW на VPP — 1 Гбит/с в каждую сторону в тесте DNS с NAT44</title>
-<meta name="description" content="Как межсетевой экран GFW обработал непрерывный поток DNS через NAT44 с 410 011 загруженными правилами ACL. Возможности, замеры, журнал VPP и требования к стенду Debian 13.">
+<title>GFW на VPP — замеры DNS с NAT44, IMIX и EMIX</title>
+<meta name="description" content="Как межсетевой экран GFW обработал непрерывный поток DNS через NAT44 с 410 011 загруженными правилами ACL. Замеры IMIX и EMIX, журнал VPP и требования к стенду Debian 13.">
 <link rel="canonical" href="https://rkislov.github.io/gfw/vpp/">
 <meta name="theme-color" content="#071827">
 <link rel="icon" href="../img/mark.svg" type="image/svg+xml">
-<link rel="stylesheet" href="vpp.css">
+<link rel="stylesheet" href="vpp.css?mix=1">
 </head>
 <body>
 <header>
 <div class="wide nav">
 <a href="../" class="brand"><img src="../img/mark.svg" width="30" height="33" alt="">GFW</a>
-<nav aria-label="На странице"><a href="#engine">Движок</a><a href="#bench">Замеры</a><a href="#install">Ресурсы</a></nav>
+<nav aria-label="На странице"><a href="#engine">Движок</a><a href="#bench">Замеры</a><a href="#mix">IMIX и EMIX</a><a href="#install">Ресурсы</a></nav>
 <a href="../#preview" class="cta small">Скачать dev.252 ↓</a>
 </div>
 <div class="wide hero">
 <div>
 <p class="kicker">GFW на VPP <span> / </span> Предварительный выпуск</p>
 <h1><strong>1 Гбит/с</strong><br>в каждую сторону</h1>
-<p class="lead">В тесте с непрерывной нагрузкой DNS межсетевой экран GFW держал гигабит в обоих направлениях одновременно. VPP проверял правила и выполнял NAT44, пока журнал записывал решения в ClickHouse.</p>
+<p class="lead">GFW достиг гигабита в обе стороны одновременно в тесте DNS с NAT44 и в отдельных испытаниях IMIX и EMIX на виртуальных портах. Журнал VPP передал решения в ClickHouse.</p>
 <a class="cta" href="#bench">Как измеряли <span>↓</span></a>
 </div>
 <aside aria-label="Результаты испытания DNS через NAT44">
@@ -32,7 +32,7 @@
 </aside>
 </div>
 <div class="wide stats">
-<div><strong>410 011</strong>правил ACL загружено</div><div><strong>31 523 606</strong>уникальных записей в журнале</div><div><strong>0</strong>потерь и дублей</div><div><strong>7,05 мс</strong>задержка RTT на 99-м процентиле</div>
+<div><strong>410 011</strong>правил ACL в тесте DNS</div><div><strong>31 523 606</strong>уникальных записей в журнале</div><div><strong>0</strong>потерь и дублей</div><div><strong>7,05 мс</strong>задержка RTT на 99-м процентиле</div>
 </div>
 </header>
 <main>
@@ -58,7 +58,7 @@
 <div class="pale">
 <section class="wide" id="bench">
 <p class="kicker">Испытания / Debian 13</p>
-<h2>Три сценария нагрузки</h2>
+<h2>Испытания под нагрузкой</h2>
 <div class="tests">
 <article id="dns"><small>01 · dev.227</small><h3>Непрерывный DNS</h3>
 <strong>999,999 <em>Мбит/с</em></strong><p>Средняя скорость каждого направления за 180 секунд на одной ВМ. Минимум за секунду составил 995,476 для запросов и 993,054 Мбит/с для ответов.</p>
@@ -73,6 +73,26 @@
 <p>Сценарий с большим числом мелких пакетов нагружает журнал сильнее. В удлинённом базовом прогоне кольцо заполнилось через 11,30 секунды.</p>
 <a href="https://github.com/rkislov/gfw/blob/v0.22.7-dev.252/docs/dev252.md">Протокол dev.252 ↗</a></article>
 </div>
+<article id="mix" aria-labelledby="mix-title">
+<small>04 · dev.252 · 64 двусторонних потока UDP</small>
+<h3 id="mix-title">IMIX и EMIX на виртуальных портах</h3>
+<p>Когда обработка пакетов и подготовка журнала делили одно виртуальное ядро, IMIX проходил со скоростью около 883 Мбит/с. Мы развели эти задачи по ядрам. При том же лимите генератора все четыре профиля достигли в среднем около 1 Гбит/с в каждую сторону.</p>
+<p><b>LAN → WAN / WAN → LAN</b> в Мбит/с. Число событий указано за один прогон с учётом 4 160 контрольных пакетов.</p>
+<div class="mixlist">
+<div class="mixrow mixhead" aria-hidden="true"><div>Профиль и размеры кадров</div><div>Общее ядро</div><div>Раздельные ядра</div><div>Событий за прогон</div></div>
+<div class="mixrow"><div><b>IMIX · Cisco PCAP</b><span>64 / 594 / 1 518 Б · 58∶33∶9</span></div><div><i>Общее ядро</i>884,2 / 884,7</div><div><i>Раздельные ядра</i><strong>1000,2 / 1000,2</strong></div><div><i>Событий за прогон</i>19 245 760</div></div>
+<div class="mixrow"><div><b>EMIX · abceg</b><span>64 / 128 / 256 / 1 024 / 1 518 Б</span></div><div><i>Общее ядро</i>934,7 / 934,9</div><div><i>Раздельные ядра</i><strong>1000,0 / 1000,0</strong></div><div><i>Событий за прогон</i>12 139 840</div></div>
+<div class="mixrow"><div><b>IMIX · Cisco STL</b><span>64 / 594 / 1 518 Б · 7∶4∶1</span></div><div><i>Общее ядро</i>883,4 / 883,9</div><div><i>Раздельные ядра</i><strong>1000,0 / 1000,0</strong></div><div><i>Событий за прогон</i>19 646 528</div></div>
+<div class="mixrow"><div><b>IMIX · 570</b><span>64 / 570 / 1 518 Б · 7∶4∶1</span></div><div><i>Общее ядро</i>882,3 / 882,8</div><div><i>Раздельные ядра</i><strong>1000,2 / 1000,2</strong></div><div><i>Событий за прогон</i>20 065 856</div></div>
+</div>
+<p>В восьми прогонах ClickHouse подтвердил <b>142 195 968 событий</b>. На выходах VPP потерь не обнаружили. В каждой серии номера записей шли без пропусков и дублей. К моменту остановки оставалось до 601 664 неподтверждённых записей. Дозапись и остановка заняли до 0,779 с.</p>
+<p class="notes">Встроенный генератор VPP на одной ВМ воспроизвёл размеры кадров из <a href="https://github.com/cisco-system-traffic-generator/trex-core/blob/master/scripts/exp/imix.pcap">Cisco PCAP</a>, пропорции <a href="https://github.com/cisco-system-traffic-generator/trex-core/blob/master/scripts/stl/imix.py">Cisco STL</a> и две другие смеси. Для <a href="https://www.itu.int/rec/T-REC-Y.1564-201602-I/en">EMIX</a> повторяли пять кадров по порядку. Скорость рассчитана по меткам времени с учётом FCS, преамбулы и межкадрового интервала. Объём каждого потока соответствовал 30 с при 1 Гбит/с. Фактическое время подачи составило от 29,99 до 34,01 с.</p>
+<p class="notes">Загружено 4 102 правила ACL. Перед каждой серией проверены 4 096 запретов и открыты 64 потока. Под нагрузкой работали разрешение UDP и контроль обратного трафика. NAT44, внешние сетевые карты и прикладную инспекцию в этих замерах не проверяли.</p>
+<h4>Две дополнительные серии по 90 секунд</h4>
+<p>На IMIX из Cisco PCAP через каждый выход VPP прошло 28 864 000 пакетов, на EMIX — 18 203 840. В самой медленной полной секунде получили 999,975 и 999,999 Мбит/с соответственно. В каждой серии проверили по 89 полных секунд в обоих направлениях.</p>
+<p>В конце подачи IMIX подтверждения ждали 1 436 736 событий, на EMIX — 130 013. Остановка с дозаписью заняла 2,062 и 0,522 с соответственно. После неё ClickHouse подтвердил все 94 144 000 событий двух серий. Обе очереди опустели. Для вывода о круглосуточной работе нужно проверить, как меняется очередь на более длинном интервале.</p>
+<a href="mix.json">Счётчики по направлениям и журналу · JSON ↗</a>
+</article>
 <div class="scope"><h3>Какие правила проверялись</h3>
 <p>На стенде DNS загружены <b>210 007 правил WAN и 200 004 LAN</b>. Из них 400 000 проверены поиском адресов по индексу. Отдельные пакеты проверили 10 000 правил и 12 специальных сценариев. Весь набор ET Open на каждом пакете не применялся.</p>
 <p>В тесте HTTP задействованы 4 096 запрещающих правил и две разрешающие ветви TCP. В каждой короткой серии сверены 65 536 запретов и 887 760 срабатываний сигнатур. Часовая работа с полной политикой на 1 Гбит/с остаётся целью испытаний.</p>

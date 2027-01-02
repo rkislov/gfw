@@ -1,0 +1,743 @@
+{
+  "release": "0.22.7-dev.252",
+  "vpp": "26.06",
+  "clickhouse": "25.8",
+  "generator": "VPP PG, two virtual ports, single Debian 13 VM, UDP, no NAT",
+  "acl_per_side": 2051,
+  "control_packets_per_run": 4160,
+  "clock": "at_ms",
+  "rate": "sum(ip_bytes + 38) * 8 / (max(at_ms) - min(at_ms) + 1) / 1000 Mbps; control packets excluded",
+  "direction_labels": [
+    "LAN -> WAN",
+    "WAN -> LAN"
+  ],
+  "layout_cpu": {
+    "shared": {
+      "main": 1,
+      "workers": [
+        2,
+        3
+      ],
+      "pg_and_audit": 3
+    },
+    "split": {
+      "main": 3,
+      "workers": [
+        1,
+        2
+      ],
+      "pg_and_audit": 2
+    },
+    "wal_encoders": [
+      3,
+      6
+    ]
+  },
+  "frames_including_fcs": {
+    "exp": {
+      "source": "cisco-system-traffic-generator/trex-core/scripts/exp/imix.pcap",
+      "git_blob": "4f2fdd2783b72fb8e26d38bec333439f3bb3ad2e",
+      "sizes": [
+        64,
+        594,
+        1518,
+        64,
+        594,
+        64,
+        64,
+        594,
+        64,
+        64,
+        594,
+        64,
+        64,
+        594,
+        1518,
+        64,
+        594,
+        64,
+        64,
+        594,
+        64,
+        64,
+        594,
+        64,
+        64,
+        594,
+        1518,
+        64,
+        594,
+        64,
+        64,
+        594,
+        64,
+        64,
+        594,
+        64,
+        64,
+        594,
+        1518,
+        64,
+        594,
+        64,
+        64,
+        594,
+        64,
+        64,
+        594,
+        64,
+        64,
+        594,
+        1518,
+        64,
+        594,
+        64,
+        64,
+        594,
+        64,
+        64,
+        594,
+        64,
+        64,
+        594,
+        1518,
+        64,
+        594,
+        64,
+        64,
+        594,
+        64,
+        64,
+        594,
+        64,
+        64,
+        594,
+        1518,
+        64,
+        594,
+        64,
+        64,
+        594,
+        64,
+        64,
+        594,
+        64,
+        64,
+        594,
+        1518,
+        64,
+        594,
+        64,
+        64,
+        594,
+        64,
+        64,
+        594,
+        64,
+        64,
+        594,
+        1518,
+        64
+      ]
+    },
+    "trex": {
+      "source": "cisco-system-traffic-generator/trex-core/scripts/stl/imix.py",
+      "git_blob": "1bd8ad83ff933cfe6724247679078bfcb1dd649e",
+      "sizes": [
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        594,
+        594,
+        594,
+        594,
+        1518
+      ]
+    },
+    "imix": {
+      "sizes": [
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        570,
+        570,
+        570,
+        570,
+        1518
+      ]
+    },
+    "emix": {
+      "sizes": [
+        64,
+        128,
+        256,
+        1024,
+        1518
+      ]
+    }
+  },
+  "nominal_30s": [
+    {
+      "profile": "exp",
+      "layout": "shared",
+      "configured_pps": 320710,
+      "directions": [
+        {
+          "direction": 0,
+          "packets": 9620800,
+          "ms": 33926,
+          "mbps": 884.231,
+          "pps": 283582,
+          "tuples": 64
+        },
+        {
+          "direction": 1,
+          "packets": 9620800,
+          "ms": 33907,
+          "mbps": 884.727,
+          "pps": 283741,
+          "tuples": 64
+        }
+      ],
+      "before_stop": {
+        "rows": 19245760,
+        "durable": 19202048,
+        "confirmed": 19005440,
+        "retries": 0,
+        "disk_errors": 0,
+        "lost": 0,
+        "high_water": 188300
+      },
+      "stop_ms": 525,
+      "after_stop": {
+        "received": 19245760,
+        "durable": 19245760,
+        "confirmed": 19245760,
+        "flight": 0,
+        "lost": 0,
+        "fence": 0
+      },
+      "clickhouse": {
+        "total": 19245760,
+        "unique": 19245760,
+        "min": 1,
+        "max": 19245760,
+        "boots": 1,
+        "denied": 4096,
+        "deny_rules": 4096,
+        "warm": 64,
+        "passed": 19241600
+      }
+    },
+    {
+      "profile": "emix",
+      "layout": "shared",
+      "configured_pps": 202265,
+      "directions": [
+        {
+          "direction": 0,
+          "packets": 6067840,
+          "ms": 32096,
+          "mbps": 934.677,
+          "pps": 189053,
+          "tuples": 64
+        },
+        {
+          "direction": 1,
+          "packets": 6067840,
+          "ms": 32088,
+          "mbps": 934.91,
+          "pps": 189100,
+          "tuples": 64
+        }
+      ],
+      "before_stop": {
+        "rows": 12139840,
+        "durable": 12133537,
+        "confirmed": 12015754,
+        "retries": 0,
+        "disk_errors": 0,
+        "lost": 0,
+        "high_water": 90570
+      },
+      "stop_ms": 268,
+      "after_stop": {
+        "received": 12139840,
+        "durable": 12139840,
+        "confirmed": 12139840,
+        "flight": 0,
+        "lost": 0,
+        "fence": 0
+      },
+      "clickhouse": {
+        "total": 12139840,
+        "unique": 12139840,
+        "min": 1,
+        "max": 12139840,
+        "boots": 1,
+        "denied": 4096,
+        "deny_rules": 4096,
+        "warm": 64,
+        "passed": 12135680
+      }
+    },
+    {
+      "profile": "trex",
+      "layout": "shared",
+      "configured_pps": 327368,
+      "directions": [
+        {
+          "direction": 0,
+          "packets": 9821184,
+          "ms": 33959,
+          "mbps": 883.431,
+          "pps": 289207,
+          "tuples": 64
+        },
+        {
+          "direction": 1,
+          "packets": 9821184,
+          "ms": 33941,
+          "mbps": 883.9,
+          "pps": 289360,
+          "tuples": 64
+        }
+      ],
+      "before_stop": {
+        "rows": 19646528,
+        "durable": 19595264,
+        "confirmed": 19398656,
+        "retries": 0,
+        "disk_errors": 0,
+        "lost": 0,
+        "high_water": 113233
+      },
+      "stop_ms": 522,
+      "after_stop": {
+        "received": 19646528,
+        "durable": 19646528,
+        "confirmed": 19646528,
+        "flight": 0,
+        "lost": 0,
+        "fence": 0
+      },
+      "clickhouse": {
+        "total": 19646528,
+        "unique": 19646528,
+        "min": 1,
+        "max": 19646528,
+        "boots": 1,
+        "denied": 4096,
+        "deny_rules": 4096,
+        "warm": 64,
+        "passed": 19642368
+      }
+    },
+    {
+      "profile": "imix",
+      "layout": "shared",
+      "configured_pps": 334374,
+      "directions": [
+        {
+          "direction": 0,
+          "packets": 10030848,
+          "ms": 34001,
+          "mbps": 882.295,
+          "pps": 295016,
+          "tuples": 64
+        },
+        {
+          "direction": 1,
+          "packets": 10030848,
+          "ms": 33982,
+          "mbps": 882.789,
+          "pps": 295181,
+          "tuples": 64
+        }
+      ],
+      "before_stop": {
+        "rows": 20065856,
+        "durable": 20054016,
+        "confirmed": 19791872,
+        "retries": 0,
+        "disk_errors": 0,
+        "lost": 0,
+        "high_water": 113362
+      },
+      "stop_ms": 523,
+      "after_stop": {
+        "received": 20065856,
+        "durable": 20065856,
+        "confirmed": 20065856,
+        "flight": 0,
+        "lost": 0,
+        "fence": 0
+      },
+      "clickhouse": {
+        "total": 20065856,
+        "unique": 20065856,
+        "min": 1,
+        "max": 20065856,
+        "boots": 1,
+        "denied": 4096,
+        "deny_rules": 4096,
+        "warm": 64,
+        "passed": 20061696
+      }
+    },
+    {
+      "profile": "exp",
+      "layout": "split",
+      "configured_pps": 320710,
+      "directions": [
+        {
+          "direction": 0,
+          "packets": 9620800,
+          "ms": 29992,
+          "mbps": 1000.214,
+          "pps": 320779,
+          "tuples": 64
+        },
+        {
+          "direction": 1,
+          "packets": 9620800,
+          "ms": 29992,
+          "mbps": 1000.214,
+          "pps": 320779,
+          "tuples": 64
+        }
+      ],
+      "before_stop": {
+        "rows": 19245760,
+        "durable": 19202048,
+        "confirmed": 18874368,
+        "retries": 0,
+        "disk_errors": 0,
+        "lost": 0,
+        "high_water": 215951
+      },
+      "stop_ms": 527,
+      "after_stop": {
+        "received": 19245760,
+        "durable": 19245760,
+        "confirmed": 19245760,
+        "flight": 0,
+        "lost": 0,
+        "fence": 0
+      },
+      "clickhouse": {
+        "total": 19245760,
+        "unique": 19245760,
+        "min": 1,
+        "max": 19245760,
+        "boots": 1,
+        "denied": 4096,
+        "deny_rules": 4096,
+        "warm": 64,
+        "passed": 19241600
+      }
+    },
+    {
+      "profile": "emix",
+      "layout": "split",
+      "configured_pps": 202265,
+      "directions": [
+        {
+          "direction": 0,
+          "packets": 6067840,
+          "ms": 29999,
+          "mbps": 1000.013,
+          "pps": 202268,
+          "tuples": 64
+        },
+        {
+          "direction": 1,
+          "packets": 6067840,
+          "ms": 29999,
+          "mbps": 1000.013,
+          "pps": 202268,
+          "tuples": 64
+        }
+      ],
+      "before_stop": {
+        "rows": 12139840,
+        "durable": 12089963,
+        "confirmed": 11960380,
+        "retries": 0,
+        "disk_errors": 0,
+        "lost": 0,
+        "high_water": 94488
+      },
+      "stop_ms": 269,
+      "after_stop": {
+        "received": 12139840,
+        "durable": 12139840,
+        "confirmed": 12139840,
+        "flight": 0,
+        "lost": 0,
+        "fence": 0
+      },
+      "clickhouse": {
+        "total": 12139840,
+        "unique": 12139840,
+        "min": 1,
+        "max": 12139840,
+        "boots": 1,
+        "denied": 4096,
+        "deny_rules": 4096,
+        "warm": 64,
+        "passed": 12135680
+      }
+    },
+    {
+      "profile": "trex",
+      "layout": "split",
+      "configured_pps": 327368,
+      "directions": [
+        {
+          "direction": 0,
+          "packets": 9821184,
+          "ms": 30000,
+          "mbps": 1000.015,
+          "pps": 327373,
+          "tuples": 64
+        },
+        {
+          "direction": 1,
+          "packets": 9821184,
+          "ms": 30000,
+          "mbps": 1000.015,
+          "pps": 327373,
+          "tuples": 64
+        }
+      ],
+      "before_stop": {
+        "rows": 19646528,
+        "durable": 19595264,
+        "confirmed": 19267584,
+        "retries": 0,
+        "disk_errors": 0,
+        "lost": 0,
+        "high_water": 112308
+      },
+      "stop_ms": 525,
+      "after_stop": {
+        "received": 19646528,
+        "durable": 19646528,
+        "confirmed": 19646528,
+        "flight": 0,
+        "lost": 0,
+        "fence": 0
+      },
+      "clickhouse": {
+        "total": 19646528,
+        "unique": 19646528,
+        "min": 1,
+        "max": 19646528,
+        "boots": 1,
+        "denied": 4096,
+        "deny_rules": 4096,
+        "warm": 64,
+        "passed": 19642368
+      }
+    },
+    {
+      "profile": "imix",
+      "layout": "split",
+      "configured_pps": 334374,
+      "directions": [
+        {
+          "direction": 0,
+          "packets": 10030848,
+          "ms": 29993,
+          "mbps": 1000.197,
+          "pps": 334440,
+          "tuples": 64
+        },
+        {
+          "direction": 1,
+          "packets": 10030848,
+          "ms": 29993,
+          "mbps": 1000.197,
+          "pps": 334440,
+          "tuples": 64
+        }
+      ],
+      "before_stop": {
+        "rows": 20065856,
+        "durable": 19988480,
+        "confirmed": 19464192,
+        "retries": 0,
+        "disk_errors": 0,
+        "lost": 0,
+        "high_water": 111505
+      },
+      "stop_ms": 779,
+      "after_stop": {
+        "received": 20065856,
+        "durable": 20065856,
+        "confirmed": 20065856,
+        "flight": 0,
+        "lost": 0,
+        "fence": 0
+      },
+      "clickhouse": {
+        "total": 20065856,
+        "unique": 20065856,
+        "min": 1,
+        "max": 20065856,
+        "boots": 1,
+        "denied": 4096,
+        "deny_rules": 4096,
+        "warm": 64,
+        "passed": 20061696
+      }
+    }
+  ],
+  "nominal_90s": [
+    {
+      "profile": "exp",
+      "full_seconds": [
+        {
+          "direction": 0,
+          "count": 89,
+          "min_mbps": 999.998656,
+          "avg_mbps": 1000.046,
+          "max_mbps": 1000.132768
+        },
+        {
+          "direction": 1,
+          "count": 89,
+          "min_mbps": 999.975184,
+          "avg_mbps": 1000.046,
+          "max_mbps": 1000.132768
+        }
+      ],
+      "layout": "split",
+      "configured_pps": 320710,
+      "directions": [
+        {
+          "direction": 0,
+          "packets": 28864000,
+          "ms": 89997,
+          "mbps": 1000.036,
+          "pps": 320722,
+          "tuples": 64
+        },
+        {
+          "direction": 1,
+          "packets": 28864000,
+          "ms": 89997,
+          "mbps": 1000.036,
+          "pps": 320722,
+          "tuples": 64
+        }
+      ],
+      "before_stop": {
+        "rows": 57732160,
+        "durable": 57344000,
+        "confirmed": 56295424,
+        "retries": 0,
+        "disk_errors": 0,
+        "lost": 0,
+        "high_water": 711512
+      },
+      "stop_ms": 2062,
+      "after_stop": {
+        "received": 57732160,
+        "durable": 57732160,
+        "confirmed": 57732160,
+        "flight": 0,
+        "lost": 0,
+        "fence": 0
+      },
+      "clickhouse": {
+        "total": 57732160,
+        "unique": 57732160,
+        "min": 1,
+        "max": 57732160,
+        "boots": 1,
+        "denied": 4096,
+        "deny_rules": 4096,
+        "warm": 64,
+        "passed": 57728000
+      }
+    },
+    {
+      "profile": "emix",
+      "full_seconds": [
+        {
+          "direction": 0,
+          "count": 89,
+          "min_mbps": 999.998832,
+          "avg_mbps": 1000.04,
+          "max_mbps": 1000.118368
+        },
+        {
+          "direction": 1,
+          "count": 89,
+          "min_mbps": 1000.000016,
+          "avg_mbps": 1000.04,
+          "max_mbps": 1000.118368
+        }
+      ],
+      "layout": "split",
+      "configured_pps": 202265,
+      "directions": [
+        {
+          "direction": 0,
+          "packets": 18203840,
+          "ms": 89997,
+          "mbps": 1000.031,
+          "pps": 202272,
+          "tuples": 64
+        },
+        {
+          "direction": 1,
+          "packets": 18203840,
+          "ms": 89997,
+          "mbps": 1000.031,
+          "pps": 202272,
+          "tuples": 64
+        }
+      ],
+      "before_stop": {
+        "rows": 36411840,
+        "durable": 36346798,
+        "confirmed": 36281827,
+        "retries": 0,
+        "disk_errors": 0,
+        "lost": 0,
+        "high_water": 97746
+      },
+      "stop_ms": 522,
+      "after_stop": {
+        "received": 36411840,
+        "durable": 36411840,
+        "confirmed": 36411840,
+        "flight": 0,
+        "lost": 0,
+        "fence": 0
+      },
+      "clickhouse": {
+        "total": 36411840,
+        "unique": 36411840,
+        "min": 1,
+        "max": 36411840,
+        "boots": 1,
+        "denied": 4096,
+        "deny_rules": 4096,
+        "warm": 64,
+        "passed": 36407680
+      }
+    }
+  ]
+}
