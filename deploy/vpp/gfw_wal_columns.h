@@ -1,5 +1,17 @@
 #ifndef GFW_WAL_COLUMNS_H
 #define GFW_WAL_COLUMNS_H
+#ifdef GFW_WAL_PACKET_V1
+// Physical table for the isolated VPP producer only. Keep each packet
+// individually addressable. See wal-packets.sh for the 28-column view.
+#define GW_WAL_LAYOUT 3
+static const struct { const char *name,*type; u8 width; } gw_fields[]={
+  {"boot","FixedString(32)",32}, {"seq","UInt64",8}, {"at_ms","Int64",8},
+  {"flow_id","String",0}, {"src","String",0}, {"dst","String",0},
+  {"sport","UInt16",2}, {"dport","UInt16",2}, {"proto","UInt8",1},
+  {"bytes","UInt16",2}, {"rule","String",0}, {"revision","Int64",8},
+  {"action","UInt8",1}, {"direction","UInt8",1}, {"out_ifindex","UInt32",4}
+};
+#else
 #define GW_WAL_LAYOUT 2
 
 // ClickHouse Native over HTTP, revision 0. Keep the table's exact column
@@ -18,8 +30,9 @@ static const struct { const char *name,*type; u8 width; } gw_fields[]={
   {"revision","Int64",8}, {"action","String",0}, {"direction","String",0},
   {"in_ifindex","UInt32",4}, {"out_ifindex","UInt32",4}
 };
+#endif
 enum { GW_COLUMNS=sizeof gw_fields/sizeof gw_fields[0] };
-_Static_assert(GW_COLUMNS==28,"WAL expected 28 columns");
+_Static_assert(GW_COLUMNS==(GW_WAL_LAYOUT==3 ? 15:28),"WAL column count");
 
 static inline u8 *
 gw_column_header(u8 *p,unsigned c)
@@ -53,6 +66,53 @@ gw_native_write(u8 *p,const u8 *rows,const u64 *at,unsigned n,u64 first,const ch
     *p++=(v&127)|(v>=128 ? 128:0);
     if (v<128) break;
   }
+#ifdef GFW_WAL_PACKET_V1
+  // The byte count originates in the 16-bit IP length. All other
+  // nonconstant fields, including the complete variable flow label,
+  // remain lossless. Comparison uses the same Native split reader.
+  u8 *dst[GW_COLUMNS]={0};
+  size_t rules=0;
+  for (unsigned c=0;c<GW_COLUMNS;c++) {
+    p=gw_column_header(p,c);
+    switch (c) {
+    case 0: clib_memcpy(p,run,32); p=gw_repeat(p,32,n); break;
+    case 1:
+      for (unsigned i=0;i<n;i++) p=gw_le(p,first+i,8);
+      break;
+    case 2: clib_memcpy(p,at,n*8); p+=n*8; break;
+    case 3:
+      for (unsigned i=0;i<n;i++) {
+        const u8 *r=rows+256*i;
+        if (!gw_valid_row(r) || !(p=gw_flow_id(p,r))) return NULL;
+        rules+=1+strnlen((const char *)r+48,64);
+      }
+      break;
+    case 4: case 5:
+      for (unsigned i=0;i<n;i++) {
+        const u8 *r=rows+256*i;
+        if (!(p=gw_ip(p,r+(c==4?8:24),r[2]==4))) return NULL;
+      }
+      break;
+    default:
+      dst[c]=p;
+      p+=c==10 ? rules:n*gw_fields[c].width;
+    }
+  }
+  u8 *rule=dst[10];
+  for (unsigned i=0;i<n;i++) {
+    const u8 *r=rows+256*i;
+    gw_le(dst[6]+2*i,r[40]*256u+r[41],2);
+    gw_le(dst[7]+2*i,r[42]*256u+r[43],2);
+    dst[8][i]=r[3];
+    gw_le(dst[9]+2*i,r[4]*256u+r[5],2);
+    rule=gw_str(rule,r+48,strnlen((const char *)r+48,64));
+    gw_le(dst[11]+8*i,gw_revision(r),8);
+    dst[12][i]=gw_drop(r);
+    dst[13][i]=r[1];
+    gw_le(dst[14]+4*i,gw_out_ifindex(r),4);
+  }
+  if (rule!=dst[10]+rules) return NULL;
+#else
   // Inputs are immutable until publication. Plan the variable-size rule
   // and action columns while fetching flow data. Fixed-width columns can
   // then be filled together without rereading a 256-byte row per field.
@@ -122,6 +182,7 @@ gw_native_write(u8 *p,const u8 *rows,const u64 *at,unsigned n,u64 first,const ch
     gw_le(dst[27]+4*i,gw_out_ifindex(r),4);
   }
   if (rule!=dst[22]+rules || action!=dst[24]+actions) return NULL;
+#endif
   return p;
 }
 

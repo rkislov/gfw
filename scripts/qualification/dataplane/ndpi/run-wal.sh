@@ -8,7 +8,13 @@ for path in gfw_wal_native.h gfw_wal_columns.h wal-test.c ddl.sql; do
   [[ -f $stage/$path && -s $stage/$path ]]
 done
 codec=${GFW_LAB_DB_CODEC:-}
-if [[ -n $codec ]]; then
+physical=gfw_traffic_v1
+if [[ $codec == packets || $codec == packets-delta ]]; then
+  [[ ${GFW_LAB_DB_FULL:-0} == 1 && ${GFW_LAB_WAL_PAIR:-0} == 1 && ${GFW_LAB_WAL_JOIN:-0} == adjacent-read ]]
+  source "$(dirname "$0")/wal-packets.sh"
+  physical=gfw_vpp_packets_v1
+  ddl=$(gfw_packets_ddl "$codec")
+elif [[ -n $codec ]]; then
   [[ ${GFW_LAB_DB_FULL:-0} == 1 ]]
   source "$(dirname "$0")/wal-codec.sh"
   ddl=$(gfw_codec_ddl "$codec" "$(<"$stage/ddl.sql")")
@@ -94,25 +100,30 @@ if [[ ${GFW_LAB_DB_FULL:-0} == 1 ]]; then
   [[ ${GFW_TEST_BOUNDED:-0} == volume || ${GFW_TEST_BOUNDED:-0} == backlog ]]
   sql "$ddl, merge_selector_base=12,min_bytes_for_wide_part=67108864,
        fsync_after_insert=1,fsync_part_directory=1,min_rows_to_fsync_after_merge=1"
-  schema=$(sql "SHOW CREATE TABLE gfw_traffic_v1 FORMAT TSVRaw")
+  schema=$(sql "SHOW CREATE TABLE $physical FORMAT TSVRaw")
   for option in merge_selector_base=12 min_bytes_for_wide_part=67108864 fsync_after_insert=1 fsync_part_directory=1 min_rows_to_fsync_after_merge=1; do
     [[ ${schema// /} == *"$option"* ]]
   done
-  if [[ -n $codec ]]; then gfw_codec_check "$codec"; fi
+  if [[ $codec == packets || $codec == packets-delta ]]; then
+    (cd "$stage" && gfw_packets_view "$codec")
+  elif [[ -n $codec ]]; then
+    gfw_codec_check "$codec"
+  fi
   echo 'WAL database full=1'
 else
   sql "$ddl"
 fi
 if [[ ( ${GFW_LAB_WAL_JOIN:-0} != 0 || ${GFW_LAB_DB_FULL:-0} == 1 ) && ${GFW_TEST_BOUNDED:-0} != pages ]]; then
-  sql "SYSTEM STOP MERGES gfw_traffic_v1"
+  sql "SYSTEM STOP MERGES $physical"
 fi
 podman run --rm --network "container:$db" --pull=never --memory=1g --cpuset-cpus="$cpus" \
-  "${profile[@]}" -e GFW_AUDIT_LAB=isolated -v "$stage:/lab:ro" -w /lab --entrypoint bash \
+  "${profile[@]}" -e GFW_TEST_DB_CODEC="$codec" -e GFW_AUDIT_LAB=isolated -v "$stage:/lab:ro" -w /lab --entrypoint bash \
   localhost/gfw-vpp:202nft -euc '
     tag=()
+    if [[ $GFW_TEST_DB_CODEC == packets || $GFW_TEST_DB_CODEC == packets-delta ]]; then tag+=(-DGFW_WAL_PACKET_V1);fi
     if [[ -f gfw_wal_tag.c && $(uname -m) == x86_64 ]]; then
       cc -O3 -march=x86-64 -msha -mssse3 -msse4.2 -mno-popcnt -fPIC -c gfw_wal_tag.c -o /tmp/wal-tag.o
-      tag=(/tmp/wal-tag.o)
+      tag+=(/tmp/wal-tag.o)
     fi
     cc -std=gnu11 -O3 -Wall -o /tmp/wal-test wal-test.c "${tag[@]}" -pthread -ldl -lvppinfra
     timeout 150 stdbuf -oL /tmp/wal-test
@@ -130,7 +141,7 @@ if [[ ${GFW_LAB_WAL_JOIN:-0} != 0 ]]; then
   fi
 fi
 wire="startsWith(event_id,'33333333333333333333333333333333-v-')"
-if [[ ${GFW_LAB_WAL_REUSE:-0} == 1 ]]; then
+if [[ $codec != packets && $codec != packets-delta && ${GFW_LAB_WAL_REUSE:-0} == 1 ]]; then
   checked=$(sql "SELECT count(),uniqExact(event_id),min(toUInt64(substring(event_id,36))),max(toUInt64(substring(event_id,36)))
     FROM gfw_traffic_v1 WHERE $wire")
   printf 'WAL wire rows, unique, first, last\t%s\n' "$checked"
@@ -141,7 +152,11 @@ fi
 rows=$(sql "SELECT count(),uniqExact(event_id),countIf(action='drop'),countIf(direction='wan')
  FROM gfw_traffic_v1 WHERE NOT $slow AND NOT $joined AND NOT $wire")
 printf 'WAL rows, unique, drop, wan\t%s\n' "$rows"
-[[ $rows == $'65552\t65552\t8\t65544' ]]
+if [[ $codec == packets || $codec == packets-delta ]]; then
+  [[ $rows == $'65538\t65538\t32769\t32769' ]]
+else
+  [[ $rows == $'65552\t65552\t8\t65544' ]]
+fi
 held=$(sql "SELECT count(),uniqExact(event_id),min(seq),max(seq),
  countIf(direction='wan' AND action='egress' AND seq%2=1),
  countIf(direction='lan' AND action='drop' AND seq%2=0)

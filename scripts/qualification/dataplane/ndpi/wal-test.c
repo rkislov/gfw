@@ -1212,6 +1212,96 @@ static void stage_receipts(void) {
   puts("WAL stage proof IOC over L7=ok legacy=ok invalid=held");
 }
 
+#ifdef GFW_WAL_PACKET_V1
+// Exercise the real SQL projection against the old independent RowBinary
+// encoder. Compare the entire ordered wire response, not a row checksum.
+static void packet_view_bytes(const u8 *expected,size_t len) {
+  int s=lab_query("","SELECT * FROM gfw_traffic_v1 WHERE boot='0123456789abcdef0123456789abcdef' "
+                    "AND toUInt64(substring(event_id,36))>=1000 "
+                    "ORDER BY toUInt64(substring(event_id,36)) FORMAT RowBinary");
+  char buf[32768];
+  size_t used=0,offset=0;
+  int header=1;
+  for (;;) {
+    ssize_t got=recv(s,buf+used,sizeof buf-used-1,0);
+    if (got<0 && errno==EINTR) continue;
+    assert(got>=0);
+    if (!got) break;
+    used+=got;
+    const char *p=buf;
+    if (header) {
+      buf[used]=0;
+      char *end=strstr(buf,"\r\n\r\n");
+      if (!end) { assert(used<sizeof buf-1);continue; }
+      *end=0;
+      assert((!strncmp(buf,"HTTP/1.0 200 ",13) || !strncmp(buf,"HTTP/1.1 200 ",13)) &&
+             !strstr(buf,"Transfer-Encoding:") && !strstr(buf,"X-ClickHouse-Exception-Code:"));
+      header=0;
+      p=end+4;
+      used-=p-buf;
+    }
+    assert(used<=len-offset && !memcmp(expected+offset,p,used));
+    offset+=used;used=0;
+  }
+  assert(!close(s) && !header && offset==len);
+}
+
+static void packet_tests(u8 *rows,u64 *times) {
+  char name[64];
+  assert(GW_COLUMNS==15 && GW_MAGIC!=0x57414c31u && !gw.native_format);
+  open_dir();
+  assert(!gw_freeze(rows,times,2,1,name));
+  gw.native_format=1;
+  gw_init_hash();
+  split_prefix();
+  assert(gw_freeze(rows,times,2,1,name));
+  int f=openat(gw.dir,name,O_RDWR|O_NOFOLLOW);
+  u32 wrong=0x57414c31u,right=GW_MAGIC;
+  assert(f>=0 && pwrite(f,&wrong,4,0)==4);
+  assert(!gw_recover() && !gw.inserted && !gw.recovered);
+  assert(pwrite(f,&right,4,0)==4 && !close(f));
+  assert(gw_recover() && gw.inserted==2 && gw.recovered==2);
+  directory_faults(rows,times);
+  u64 shifted[]={times[0]+3000,times[1]+3000};
+  assert(gw_freeze(rows,shifted,2,1,name) && !gw_deliver(name,1));
+  assert(gw.inserted==2 && !unlinkat(gw.dir,name,0));
+  puts("WAL packet old_magic=held changed_time=held native_only=ok");
+  enum { N=65536 };
+  u8 *bulk=calloc(N,256), *oracle=malloc(N*GW_ROW_LIMIT);
+  u64 *at=calloc(N,sizeof *at);
+  assert(bulk && oracle && at);
+  u8 *cursor=oracle;
+  for (unsigned i=0;i<N;i++) {
+    u8 *r=bulk+i*256;
+    memcpy(r,rows+256*(i%2),256);
+    r[3]=i%3?6:17;
+    r[4]=i>>8;r[5]=i;
+    r[40]=i;r[41]=i>>8;r[42]=i>>8;r[43]=i;
+    memset(r+44,i%256,4);
+    memset(r+48,'r',64);
+    if (i%4>=2) {
+      r[2]=6;r[130]=0;
+      assert(inet_pton(AF_INET6,"2001:db8:45::7",r+8)==1);
+      assert(inet_pton(AF_INET6,"2001:db8:45::ffff",r+24)==1);
+    }
+    r[112]=4;r[113]=i;r[128]=i%6;r[129]=32;
+    memset(r+132,'a',63);memset(r+196,'b',59);
+    if (r[2]==4) memcpy(r+20,"GID1",4);
+    at[i]=times[0]+i/4096;
+    cursor=gw_encode(cursor,r,1000+i,at[i],gw.run);
+    assert(cursor && cursor<=oracle+(i+1)*GW_ROW_LIMIT);
+  }
+  assert(gw_freeze(bulk,at,N,1000,name) && gw_deliver(name,0)==N);
+  zstd_replay(bulk,at,N);
+  packet_view_bytes(oracle,cursor-oracle);
+  printf("WAL packet view columns=28 rows=%u bytes=%zu ipv4=ok ipv6=ok labels=ok\n",N,(size_t)(cursor-oracle));
+  free(oracle);free(bulk);free(at);
+  join_recovery(rows,times);
+  pair_failure(rows,times[0]);
+  slow_sync(rows,times[0]);
+}
+#endif
+
 int main(void) {
   assert(getenv("GFW_AUDIT_LAB") && !strcmp(getenv("GFW_AUDIT_LAB"),"isolated"));
   if (getenv("GFW_TEST_VOLUME")) {
@@ -1235,6 +1325,10 @@ int main(void) {
   gw_stamp_stages(rows+256,218,0,0,0,2);
   u64 times[2]={(u64)time(NULL)*1000,0};
   times[1]=times[0]+1;
+#ifdef GFW_WAL_PACKET_V1
+  packet_tests(rows,times);
+  return 0;
+#endif
   char name[64];
   pid_t child=fork();
   assert(child>=0);

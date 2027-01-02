@@ -31,6 +31,35 @@ def occupancy(stats):
     return {name: ns/(samples*1e6) for name, ns in times.items()}
 
 
+def publication_path(stats):
+    """Attribute wall time before the last input to the next ordered WAL publication.
+
+    Two encoders can share a start time. Clip the second interval at the
+    first receipt so overlapping work never inflates wall time. Time before
+    dispatch includes batch formation and any wait for a reusable slot.
+    """
+    blocks = stats["residence"]
+    begin, stop = blocks[0][1], blocks[-1][2]
+    stages = {"setup": "подготовка", "encode": "кодирование", "sync": "синхронизация", "publish": "публикация"}
+    totals = dict(dispatch=0, **dict.fromkeys(stages, 0))
+    previous, gaps = begin, []
+    for i, (_, _, newest, durable, _) in enumerate(blocks):
+        if previous >= stop:
+            break
+        durations = {key: round(stats["phases"][name][i]*1e6) for key, name in stages.items()}
+        start = durable-sum(durations.values())
+        require(newest <= start and previous <= durable and min(durations.values()) >= 0, "bad WAL dispatch time")
+        span = min(stop, durable)-previous
+        gaps.append(span)
+        totals["dispatch"] += max(0, min(stop, start)-previous)
+        for key, ns in durations.items():
+            totals[key] += max(0, min(stop, start+ns)-max(previous, start))
+            start += ns
+        previous = durable
+    require(0 < stop-begin == sum(totals.values()) == sum(gaps), "missing WAL publication time")
+    return dict(duration_ns=stop-begin, stages_ns=totals, longest_gap_ns=max(gaps))
+
+
 def sender_state(stats, window):
     """Count rows by stage at the stamp of the last admitted event, before drain."""
     blocks = stats["residence"]
@@ -137,7 +166,8 @@ IO_MODES = {
 }
 
 
-CODECS = {"stock": (0, 0), "event": (1, 0), "flow": (0, 1), "ids": (1, 1)}
+CODECS = {"stock": (28, 0, 0, 0), "event": (28, 1, 1, 0), "flow": (28, 1, 0, 1),
+          "ids": (28, 2, 1, 1), "packets": (15, 1, 1, 1), "packets-delta": (15, 2, 1, 1)}
 
 
 def wal_compression(lines, blocks, raw):
@@ -161,8 +191,8 @@ def storage_evidence(lines, parts, io):
     require(len(fields) == 6 and fields[0] == "GFW file db_codec" and fields[1] in CODECS,
             "unexpected column profile")
     name = fields[1]
-    expected = CODECS[name]
-    require(fields[2:] == list(map(str, (28, sum(expected), *expected))), "column codec mismatch")
+    shape = CODECS[name]
+    require(fields[2:] == list(map(str, shape)), "column codec mismatch")
     require(re.fullmatch(r"GFW file db_volume(?:\t[0-9]{1,20}){5}", sizes[0]), "invalid storage metrics")
     active, rows, total, packed, raw = map(int, sizes[0].split("\t")[1:])
     require((active, rows) == (parts["active"], parts["active_rows"]) and
@@ -557,7 +587,7 @@ def preparation(lines, replay, work, wal):
     match = re.fullmatch("GFW replay prepare"+"".join(rf" {key}=(\d+)" for key in keys), samples[0])
     require(match, "bad preparation counters")
     x = dict(zip(keys, map(int, match.groups())))
-    require(x["layout"] in (1, 2) and x["rows"] == replay["rows"] and x["blocks"] == replay["blocks"] and
+    require(x["layout"] in (1, 2, 3) and x["rows"] == replay["rows"] and x["blocks"] == replay["blocks"] and
             x["helper_rows"] == work["helper_rows"] <= x["rows"], "wrong encoder sample")
     require(x["columns_ns"] + x["codec_ns"] + x["digest_ns"] == x["encode_ns"] and
             min(x["columns_ns"], x["digest_ns"], x["sync_ns"]) > 0 and
@@ -588,6 +618,40 @@ def companion_wait(lines, stats):
             and tries-hits <= stats["blocks"]-2*stats["joined"] and bool(tries) == bool(wait),
             "companion wait mismatch")
     return dict(budget_ms=120, tries=tries, hits=hits, wait_ns=wait)
+
+
+def packet_view(lines, prep, n):
+    markers = [s for s in lines if s.startswith(("GFW file packet_", "GFW file db_codec\tpackets"))]
+    if prep and prep["layout"] == 3:
+        require(sum(s.startswith("GFW file db_codec") for s in lines) == 1, "ambiguous packet codec")
+        require(len(markers) == 3 and markers[0] in ("GFW file db_codec\tpackets\t15\t1\t1\t1",
+                                                    "GFW file db_codec\tpackets-delta\t15\t2\t1\t1") and
+                markers[1:] == ["GFW file packet_schema=15 view=28", f"GFW file packet_view\t{n}\t0"],
+                "incomplete packet view audit")
+        return dict(columns=15, view_columns=28, rows=n, mismatches=0, codec=markers[0].split("\t")[1])
+    require(not markers, "unexpected packet schema")
+    return None
+
+
+def release_gap(stats, pressure, windows):
+    """Distinguish a synced WAL block from a slot the producer could reuse.
+
+    The writer timestamps the publication, saves latency samples and only
+    then advances tail. The next publication cannot precede this advance.
+    The input timestamp precedes the failed admission, when tail was read.
+    """
+    frontier = pressure["durable"]
+    synced = sum(w["wal_rows"] for w in windows)
+    released = 0
+    for count, _, _, durable, _ in stats["residence"]:
+        if released == frontier:
+            pending = synced - frontier
+            require(pending in (0, count) and
+                    (pending == count) == (durable <= stats["residence"][-1][2]),
+                    "invalid ring release gap")
+            return dict(released=frontier, synced=synced, pending=pending, next_block=count)
+        released += count
+    raise ValueError("tail is not an ordered WAL boundary")
 
 
 def rejected_prefix(log, audit, reference, passes):
@@ -647,8 +711,10 @@ def rejected_prefix(log, audit, reference, passes):
             sum(w["wal_rows"] for w in windows) + windows[-1]["ram_end"] == n and
             sum(w["ack_rows"] for w in windows) + windows[-1]["disk_end"] + windows[-1]["ram_end"] == n,
             "inconsistent prefix queue history")
-    return dict(status="rejected", coalesce=companion_wait(lines, stats), audit=audit,
+    return dict(status="rejected", release_gap=release_gap(stats, pressure, windows),
+                packet_view=packet_view(lines, prep, n), coalesce=companion_wait(lines, stats), audit=audit,
                 stop=stop, pressure=pressure, prepare=prep, placement=placement, windows=windows,
+                publication=publication_path(stats), wal=wal,
                 inflight=sender_state(stats, windows[-1]), drain=drain_breakdown(stats),
                 adjacent=stats["adjacent"], senders=stats["senders"], db=db, parts=parts, native=native)
 
@@ -747,12 +813,14 @@ def result(log, audit, reference, encoders, full):
     wal = counters("GFW WAL mapped ")
     if io:
         wal.update(wal_compression(lines, r["blocks"], wal["row_bytes"]))
+    prep = preparation(lines, r, work, wal)
     return dict(native=native_checks(lines, r["blocks"], n), db=costs, upload=upload, io=io,
+                packet_view=packet_view(lines, prep, n), publication=publication_path(stats),
                 coalesce=companion_wait(lines, stats), inflight=sender_state(stats, windows[-1]),
                 storage=storage_evidence(lines, parts, io),
                 passes=passes, parts=parts, large=bool(large), pressure=pressure, replay=r, work=work, cpu=cpu, full=full,
                 spread=spread, placement=placement, merge_base=merge_base, latency=latency, mean_ms=mean,
-                wal=wal, prepare=preparation(lines, r, work, wal), stages=counters("GFW WAL time "),
+                wal=wal, prepare=prep, stages=counters("GFW WAL time "),
                 slots=stats["touched"], ram=pending_ram, disk=pending_disk, drain=drain, release=release,
                 wal_ms=stats["wal_ms"], ack_ms=stats["ack_ms"], windows=windows,
                 wan=wan, lan=lan, drops=deny*passes, alerts=audit["alerts"], pcap=audit["pcap"],
@@ -770,7 +838,7 @@ if __name__ == "__main__":
     parser.add_argument("--spread", action="store_true", help="require shared CPUs 4,5,7")
     parser.add_argument("--overlap", action="store_true")
     parser.add_argument("--coalesce", action="store_true")
-    parser.add_argument("--layout", choices=("legacy", "fused"))
+    parser.add_argument("--layout", choices=("legacy", "fused", "packets"))
     parser.add_argument("--senders", type=int, default=2, choices=(2, 4))
     parser.add_argument("--placement", choices=tuple(PLACEMENTS))
     parser.add_argument("--large", action="store_true", help="require the 65536-row pressure target")
@@ -812,7 +880,7 @@ if __name__ == "__main__":
     require(bool(proof["prepare"] and proof["prepare"].get("overlap")) == args.overlap,
             "unexpected or missing digest overlap")
     if args.layout:
-        require(proof["prepare"] and proof["prepare"]["layout"] == {"legacy": 1, "fused": 2}[args.layout],
+        require(proof["prepare"] and proof["prepare"]["layout"] == {"legacy": 1, "fused": 2, "packets": 3}[args.layout],
                 "wrong WAL encoder layout")
     if args.wal_codec:
         require(proof["wal"].get("codec") == args.wal_codec, "missing requested WAL codec")

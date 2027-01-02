@@ -25,7 +25,15 @@ _Static_assert(GW_VOLUME_FILES*(4096ull+1024ull+GW_MAX_ROWS*GW_ROW_LIMIT) < (7ul
                "WAL window exceeds volume budget");
 #define GW_DIR "/var/lib/gfw-vpp-wal"
 #define GW_DATA 4096u
+#ifdef GFW_WAL_PACKET_V1
+// Distinct journal signature prevents either build from replaying
+// a segment into a table with a different physical representation.
+#define GW_MAGIC 0x57414c32u
+#define GW_DEST "gfw_vpp_packets_v1"
+#else
 #define GW_MAGIC 0x57414c31u
+#define GW_DEST "gfw_traffic_v1"
+#endif
 #define GW_TABLE_ORDER 1u
 #define GW_NATIVE_BLOCK 2u
 #define GW_LZ4_BLOCK 4u
@@ -600,7 +608,7 @@ gw_in_table_order(const gw_header *a,const gw_header *b)
   if (!(a->flags&GW_TABLE_ORDER)) return 0;
   if (!b) return 1;
   if (!(b->flags&GW_TABLE_ORDER) || a->high_ms>b->low_ms) return 0;
-  if (a->high_ms<b->low_ms) return 1;
+  if (a->high_ms<b->low_ms || GW_WAL_LAYOUT==3) return 1;
   u64 k=b->first;
   while (k>=10 && !(k%10)) k/=10;
   return k!=1;
@@ -614,6 +622,7 @@ gw_request(int file,const gw_header *h,const u8 *data,int operation,
   char query[1536], head[512], buf[32768];
   int qlen, insert=operation==GW_INSERT, count_only=operation==GW_COUNT;
   int native=(h->flags&GW_NATIVE_BLOCK)!=0;
+  if (GW_WAL_LAYOUT==3 && !native) return GW_FAILED;
   int joint=operation==GW_READBACK && next;
   if (next && ((!insert && !joint && operation!=GW_REPLAY) || !native || !(next->flags&GW_NATIVE_BLOCK) ||
                strcmp(h->run,next->run) || h->first+h->count>next->first)) return GW_FAILED;
@@ -635,8 +644,12 @@ gw_request(int file,const gw_header *h,const u8 *data,int operation,
     // A close-delimited response truncated immediately after HTTP 200 must
     // never turn a lost acknowledgement into a blind resubmission.
     qlen=snprintf(query,sizeof query,
-      "SELECT count() FROM gfw_traffic_v1 PREWHERE "
+#ifdef GFW_WAL_PACKET_V1
+      "SELECT count() FROM " GW_DEST " PREWHERE boot='%.32s' AND seq "
+#else
+      "SELECT count() FROM " GW_DEST " PREWHERE "
       "startsWith(event_id,'%.32s-v-') AND toUInt64OrZero(substring(event_id,36)) "
+#endif
       "BETWEEN %llu AND %llu FORMAT TabSeparated",
       h->run,
       (unsigned long long)h->first,(unsigned long long)(h->first+h->count-1));
@@ -645,17 +658,25 @@ gw_request(int file,const gw_header *h,const u8 *data,int operation,
     // One HTTP request, two immutable Native blocks. Keep both identities
     // in the token; the individual replay tokens remain disjoint.
     qlen=snprintf(query,sizeof query,
-      "INSERT INTO gfw_traffic_v1 SETTINGS async_insert=0,input_format_parallel_parsing=0,"
+      "INSERT INTO " GW_DEST " SETTINGS async_insert=0,input_format_parallel_parsing=0,"
       "input_format_native_allow_types_conversion=1,min_insert_block_size_rows=131072,"
       "min_insert_block_size_bytes=134217728,insert_deduplication_token='%.32s-%llu-%llu' FORMAT Native\n",
       h->run,(unsigned long long)h->first,(unsigned long long)next->first);
   } else if (insert)
     qlen=snprintf(query,sizeof query,
-      "INSERT INTO gfw_traffic_v1 SETTINGS async_insert=0,input_format_parallel_parsing=0,"
+      "INSERT INTO " GW_DEST " SETTINGS async_insert=0,input_format_parallel_parsing=0,"
       "%sinsert_deduplication_token='%.32s-%llu' FORMAT %s\n",
       native?"input_format_native_allow_types_conversion=1,":"",
       h->run,(unsigned long long)h->first,native?"Native":"RowBinary");
   else
+#ifdef GFW_WAL_PACKET_V1
+    qlen=snprintf(query,sizeof query,
+      "SELECT * FROM " GW_DEST " PREWHERE %sboot='%.32s' AND seq BETWEEN %llu AND %llu "
+      "ORDER BY %s FORMAT Native",
+      time_range,h->run,(unsigned long long)h->first,
+      (unsigned long long)(last->first+last->count-1),
+      gw_in_table_order(h,joint ? next:NULL) ? "at_ms,boot,seq":"seq");
+#else
     qlen=snprintf(query,sizeof query,
       "SELECT %s FROM gfw_traffic_v1 PREWHERE %sstartsWith(event_id,'%.32s-v-') "
       "AND toUInt64OrZero(substring(event_id,36)) BETWEEN %llu AND %llu "
@@ -669,6 +690,7 @@ gw_request(int file,const gw_header *h,const u8 *data,int operation,
       (unsigned long long)(last->first+last->count-1),
       gw_in_table_order(h,joint ? next:NULL) ? "at_ms,event_id":"toUInt64OrZero(substring(event_id,36))",
       native?"Native":"RowBinary");
+#endif
   if (qlen<=0 || qlen>=(int)sizeof query) return GW_FAILED;
   // A replay of the first member must not see a partially committed
   // group and send its sibling while the original request is running.
@@ -800,6 +822,7 @@ gw_prepare(gw_file *file,const u8 *rows,const u64 *times,unsigned count,u64 firs
 {
   file->fd=-1;
   if (GFW_READ(gw.fence_error)) return 0;
+  if (GW_WAL_LAYOUT==3 && !gw.native_format) return 0;
   if (!count || count>GW_MAX_ROWS || !first || first>UINT64_MAX-count) return 0;
   // Reserve virtual address space for the worst case, disk space for
   // the typical row. Grow the allocation before referencing any page
@@ -846,7 +869,7 @@ gw_prepare(gw_file *file,const u8 *rows,const u64 *times,unsigned count,u64 firs
   // preserve lexical order for equal widths. Use the numeric sort for
   // old segments, digit boundaries or a wall-clock step backwards.
   h->flags=GW_TABLE_ORDER;
-  for (u64 k=10;k<=first+count-1;) {
+  for (u64 k=10;GW_WAL_LAYOUT!=3 && k<=first+count-1;) {
     if (k>first) { h->flags=0; break; }
     if (k>UINT64_MAX/10) break;
     k*=10;
@@ -1742,6 +1765,7 @@ gw_start (unsigned workers,unsigned capacity,int huge)
   gw_init_hash();
   clib_memset(&gw,0,sizeof gw);
   gw.native_format=!access("/run/gfw-fast/native-format",F_OK);
+  if (GW_WAL_LAYOUT==3 && !gw.native_format) return 0;
   gw.pack=gw.native_format && !access("/run/gfw-fast/pack-wal",F_OK);
   gw.zstd=!access("/run/gfw-fast/zstd-wal",F_OK);
   if (gw.zstd && !gw.pack) return 0;

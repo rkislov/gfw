@@ -222,10 +222,11 @@ class PreparationTests(unittest.TestCase):
         self.assertIsNone(self.measure([], *self.data))
         old = self.measure([self.line.replace("layout=2", "layout=1")], *self.data)
         self.assertNotIn("overlap", old)
+        self.assertEqual(self.measure([self.line.replace("layout=2", "layout=3")], *self.data)["layout"], 3)
         self.assertEqual(self.measure([self.line, self.overlap], *self.data)["overlap"]["rows"], 1024)
 
     def test_reject_inconsistent_breakdown(self):
-        for before, after in (("layout=2", "layout=3"), ("7000", "7001"), ("5999", "6000"),
+        for before, after in (("layout=2", "layout=4"), ("7000", "7001"), ("5999", "6000"),
                               ("2048", "2047"), ("512", "0"), ("blocks=4", "blocks=3")):
             with self.subTest(field=before), self.assertRaises(ValueError):
                 self.measure([self.line.replace(before, after)], *self.data)
@@ -358,6 +359,33 @@ class TimelineTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify(bad, 8)
 
+    def test_publication_path_clips_paired_cpu_work_and_final_sync(self):
+        path = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["publication_path"]
+        # Blocks 1 and 2 start at t=5. Block 2 finishes encoding by
+        # t=11 while block 1 doesn't finish publishing until t=13.
+        stats = {"residence": [(3, 1, 2, 13, 30), (2, 3, 5, 16, 40), (3, 7, 23, 38, 50)],
+                 "phases": {"подготовка": [1e-6]*3, "кодирование": [3e-6, 5e-6, 4e-6],
+                            "синхронизация": [3e-6, 4e-6, 8e-6], "публикация": [1e-6, 1e-6, 2e-6]}}
+        self.assertEqual(path(stats), dict(duration_ns=22, longest_gap_ns=12,
+                         stages_ns=dict(dispatch=11, setup=1, encode=3, sync=5, publish=2)))
+        stats["residence"].append((2, 27, 31, 48, 51))
+        for values in stats["phases"].values():
+            values.append(1e-6)
+        self.assertEqual(path(stats)["stages_ns"]["sync"], 8)
+        stats["phases"]["подготовка"][0] = 100
+        with self.assertRaises(ValueError):
+            path(stats)
+
+    def test_saturated_ring_may_hold_only_one_already_synced_block(self):
+        measure = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["release_gap"]
+        stats = {"residence": [(3, 1, 2, 6, 12), (2, 3, 4, 9, 14), (3, 5, 10, 13, 16)]}
+        for frontier, gap in ((3, 2), (5, 0)):
+            self.assertEqual(measure(stats, {"durable": frontier}, [{"wal_rows": 3}, {"wal_rows": 2}]),
+                             dict(released=frontier, synced=5, pending=gap, next_block=2 if gap else 3))
+        for frontier, synced in ((0, 5), (1, 5), (3, 4), (3, 3), (5, 8), (8, 8)):
+            with self.assertRaises(ValueError):
+                measure(stats, {"durable": frontier}, [{"wal_rows": synced}])
+
     def test_inflight_snapshot_counts_joint_rows_and_phase_boundaries(self):
         flow = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))
         costs = ("распаковка и проверка", "INSERT", "сверка", "удаление")
@@ -485,6 +513,24 @@ class TimelineTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 measure(bad, 10, 20000)
 
+    def test_packet_schema_needs_both_physical_and_compatibility_checks(self):
+        verify = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["packet_view"]
+        old, new = {"layout": 2}, {"layout": 3}
+        self.assertIsNone(verify([], old, 77))
+        for mode, count in (("packets", 1), ("packets-delta", 2)):
+            rows = [f"GFW file db_codec\t{mode}\t15\t{count}\t1\t1", "GFW file packet_schema=15 view=28",
+                    "GFW file packet_view\t77\t0"]
+            self.assertEqual(verify(rows, new, 77)["codec"], mode)
+            with self.assertRaises(ValueError):
+                verify(rows, old, 77)
+            for bad in (rows[:-1], rows[1:], rows+rows, rows+["GFW file db_codec\tids\t28\t2\t1\t1"],
+                        rows[:2]+[rows[-1][:-1]+"1"],
+                        [rows[0].replace("15", "28"), *rows[1:]], [rows[0], rows[1].replace("28", "27"), rows[2]]):
+                with self.assertRaises(ValueError):
+                    verify(bad, new, 77)
+            with self.assertRaises(ValueError):
+                verify(rows, new, 78)
+
     def test_codec_checks_live_table_and_both_devices_before_external_audit(self):
         measure = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["storage_evidence"]
         parts = dict(active=2, active_rows=512)
@@ -495,6 +541,11 @@ class TimelineTests(unittest.TestCase):
                 rows.append(f"GFW file storage {layer} {stamp} {counters}")
         proof = measure(rows, parts, True)
         self.assertEqual(proof["codec"], "ids")
+        for mode, count in (("packets", 1), ("packets-delta", 2)):
+            header = f"GFW file db_codec\t{mode}\t15\t{count}\t1\t1"
+            self.assertEqual(measure([header]+rows[1:], parts, True)["codec"], mode)
+            with self.assertRaises(ValueError):
+                measure([header.replace(mode, "ids")]+rows[1:], parts, True)
         self.assertEqual(proof["disk"]["drain"]["write_sectors"], 4)
         self.assertEqual(proof["wal"]["frozen"]["write_sectors"], 2)
         self.assertIsNone(measure([], parts, None))

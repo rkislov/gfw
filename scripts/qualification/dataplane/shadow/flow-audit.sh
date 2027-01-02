@@ -17,7 +17,14 @@ reuse=${GFW_LAB_WAL_REUSE:-0}
 # Opt-in experiment, never set server-wide limits on an installed DB.
 merge_io=${GFW_LAB_DB_MERGE_IO:-}
 codec=${GFW_LAB_DB_CODEC:-}
-if [[ -n $codec ]]; then
+physical=gfw_traffic_v1
+read_prefix='SELECT * REPLACE'
+if [[ $codec == packets || $codec == packets-delta ]]; then
+  [[ -n $merge_io && ${GFW_LAB_DB_FULL:-0} == 1 && ${GFW_LAB_DB_COSTS:-0} == 1 ]]
+  physical=gfw_vpp_packets_v1
+  read_prefix='SELECT * FROM gfw_vpp_packets_v1'
+  source "$(dirname "$0")/../ndpi/wal-packets.sh"
+elif [[ -n $codec ]]; then
   [[ -n $merge_io && $codec =~ ^(stock|ids|event|flow)$ ]]
   source "$(dirname "$0")/../ndpi/wal-codec.sh"
 fi
@@ -107,10 +114,14 @@ if [[ ${GFW_LAB_DB_FULL:-0} == 1 ]]; then
     layout=",min_merge_bytes_to_use_direct_io=$direct,enable_vertical_merge_algorithm=$vertical"
   fi
   ddl=$(<ddl.sql)
-  if [[ -n $codec ]]; then ddl=$(gfw_codec_ddl "$codec" "$ddl"); fi
+  if [[ $codec == packets || $codec == packets-delta ]]; then
+    ddl=$(gfw_packets_ddl "$codec")
+  elif [[ -n $codec ]]; then
+    ddl=$(gfw_codec_ddl "$codec" "$ddl")
+  fi
   sql "$ddl, merge_selector_base=$merge_base,min_bytes_for_wide_part=$wide,
        fsync_after_insert=1,fsync_part_directory=1,min_rows_to_fsync_after_merge=1$layout"
-  schema=$(sql "SHOW CREATE TABLE gfw_traffic_v1 FORMAT TSVRaw")
+  schema=$(sql "SHOW CREATE TABLE $physical FORMAT TSVRaw")
   for option in merge_selector_base="$merge_base" min_bytes_for_wide_part="$wide" fsync_after_insert=1 fsync_part_directory=1 min_rows_to_fsync_after_merge=1; do
     [[ "${schema// /}," == *"$option,"* ]]
   done
@@ -119,13 +130,17 @@ if [[ ${GFW_LAB_DB_FULL:-0} == 1 ]]; then
     [[ "${schema// /}," == *"enable_vertical_merge_algorithm=$vertical,"* ]]
     echo "GFW file merge_io=$merge_io direct=$direct bandwidth=$bandwidth" >&2
   fi
-  if [[ -n $codec ]]; then gfw_codec_check "$codec" >&2; fi
+  if [[ $codec == packets || $codec == packets-delta ]]; then
+    gfw_packets_view "$codec" >&2
+  elif [[ -n $codec ]]; then
+    gfw_codec_check "$codec" >&2
+  fi
   echo 'GFW file db_full=1' >&2
   echo "GFW file merge_base=$merge_base" >&2
 else
   sql "$(<ddl.sql)"
 fi
-if [[ $merges == 0 ]]; then sql "SYSTEM STOP MERGES gfw_traffic_v1"; fi
+if [[ $merges == 0 ]]; then sql "SYSTEM STOP MERGES $physical"; fi
 if [[ ${GFW_LAB_DB_SPREAD:-0} == 1 ]]; then
   db_mask=4-5,7
   if [[ $placement == elastic || $placement == priority ]]; then db_mask=3-5,7; fi
@@ -191,7 +206,7 @@ if [[ ${GFW_LAB_DB_COSTS:-0} == 1 ]]; then
     # as concurrent. Interrupted or incomplete merges invalidate the run.
     deadline=$((SECONDS+90))
     while true; do
-      pending=$(sql "SELECT count() FROM system.merges WHERE database='default' AND table='gfw_traffic_v1'")
+      pending=$(sql "SELECT count() FROM system.merges WHERE database='default' AND table='$physical'")
       [[ $pending == 0 ]] && break
       if (( SECONDS >= deadline )); then
         echo "GFW file merge timeout pending=$pending" >&2
@@ -199,9 +214,9 @@ if [[ ${GFW_LAB_DB_COSTS:-0} == 1 ]]; then
       fi
       sleep .5
     done
-    sql "SYSTEM STOP MERGES gfw_traffic_v1"
+    sql "SYSTEM STOP MERGES $physical"
     storage_sample frozen
-    [[ $(sql "SELECT count() FROM system.merges WHERE database='default' AND table='gfw_traffic_v1'") == 0 ]]
+    [[ $(sql "SELECT count() FROM system.merges WHERE database='default' AND table='$physical'") == 0 ]]
   fi
   sql "SYSTEM FLUSH LOGS"
   # A ReplacingMergeTree can hide identical rows. Count physical inputs
@@ -218,33 +233,33 @@ if [[ ${GFW_LAB_DB_COSTS:-0} == 1 ]]; then
       sumIf(duration_ms,event_type='MergeParts'),
       sumIf(size_in_bytes,event_type='NewPart'), sumIf(size_in_bytes,event_type='MergeParts'),
       countIf(error!=0 OR event_type NOT IN ('NewPart','MergePartsStart','MergeParts','RemovePart')),
-      (SELECT count() FROM system.parts WHERE database='default' AND table='gfw_traffic_v1' AND active),
-      (SELECT sum(rows) FROM system.parts WHERE database='default' AND table='gfw_traffic_v1' AND active)
-    FROM system.part_log WHERE database='default' AND table='gfw_traffic_v1' FORMAT TSVRaw" >&2
+      (SELECT count() FROM system.parts WHERE database='default' AND table='$physical' AND active),
+      (SELECT sum(rows) FROM system.parts WHERE database='default' AND table='$physical' AND active)
+    FROM system.part_log WHERE database='default' AND table='$physical' FORMAT TSVRaw" >&2
   if [[ $merges == 1 ]]; then
     sql "SELECT 'GFW file db_merge', countIf(event_type='MergePartsStart'),
          countIf(event_type='MergeParts'),
          minIf(toUnixTimestamp64Micro(event_time_microseconds),event_type='MergePartsStart'),
          maxIf(toUnixTimestamp64Micro(event_time_microseconds),event_type='MergeParts'),
          sumIf(duration_ms,event_type='MergeParts')
-         FROM system.part_log WHERE database='default' AND table='gfw_traffic_v1'
+         FROM system.part_log WHERE database='default' AND table='$physical'
            AND event_type IN ('MergePartsStart','MergeParts')
          GROUP BY part_name ORDER BY 4 FORMAT TSVRaw" >&2
     if [[ -n $merge_io ]]; then
       if [[ -n $codec ]]; then
         sql "SELECT 'GFW file db_volume',count(),sum(rows),sum(bytes_on_disk),
             sum(data_compressed_bytes),sum(data_uncompressed_bytes)
-          FROM system.parts WHERE database='default' AND table='gfw_traffic_v1' AND active FORMAT TSVRaw" >&2
+          FROM system.parts WHERE database='default' AND table='$physical' AND active FORMAT TSVRaw" >&2
       fi
       sql "SELECT 'GFW file db_algorithm', $vertical,
              countIf(merge_algorithm='Horizontal'), countIf(merge_algorithm='Vertical')
-           FROM system.part_log WHERE database='default' AND table='gfw_traffic_v1'
+           FROM system.part_log WHERE database='default' AND table='$physical'
              AND event_type='MergeParts' FORMAT TSVRaw" >&2
       sql "SELECT 'GFW file db_layout', $wide,
              countIf(level=0), countIf(level>0 AND part_type='Compact'),
              countIf(level>0 AND part_type='Wide'), sumIf(rows, level=0),
              sumIf(rows, level>0 AND part_type='Compact'), sumIf(rows, level>0 AND part_type='Wide')
-           FROM system.parts WHERE database='default' AND table='gfw_traffic_v1' AND active FORMAT TSVRaw" >&2
+           FROM system.parts WHERE database='default' AND table='$physical' AND active FORMAT TSVRaw" >&2
       # Neither a setting nor an INSERT latency alone attests the I/O
       # path. Export per-part costs and timestamps, never part names.
       sql "SELECT 'GFW file db_io', toUnixTimestamp64Micro(event_time_microseconds),
@@ -255,7 +270,7 @@ if [[ ${GFW_LAB_DB_COSTS:-0} == 1 ]]; then
            ProfileEvents['FileSyncElapsedMicroseconds'],ProfileEvents['DirectorySyncElapsedMicroseconds'],
            ProfileEvents['OSReadBytes'],ProfileEvents['OSWriteBytes'],ProfileEvents['OSIOWaitMicroseconds'],
            ProfileEvents['UserTimeMicroseconds'],ProfileEvents['SystemTimeMicroseconds']
-           FROM system.part_log WHERE database='default' AND table='gfw_traffic_v1'
+           FROM system.part_log WHERE database='default' AND table='$physical'
              AND event_type IN ('NewPart','MergeParts')
            ORDER BY event_time_microseconds, event_type='MergeParts', part_name FORMAT TSVRaw" >&2
     fi
@@ -268,10 +283,21 @@ if [[ ${GFW_LAB_DB_COSTS:-0} == 1 ]]; then
     sum(ProfileEvents['FileSyncElapsedMicroseconds']),sum(ProfileEvents['DirectorySync']),
     sum(ProfileEvents['DirectorySyncElapsedMicroseconds']),sum(ProfileEvents['SelectedParts']),
     sum(ProfileEvents['SelectedMarks']),sum(read_rows),sum(read_bytes)
-    FROM system.query_log WHERE type='QueryFinish' AND is_initial_query AND position(query,'gfw_traffic_v1')!=0
-    AND (query_kind='Insert' OR (query_kind='Select' AND startsWith(query,'SELECT * REPLACE') AND position(query,'PREWHERE at_ms BETWEEN')!=0
+    FROM system.query_log WHERE type='QueryFinish' AND is_initial_query AND position(query,'$physical')!=0
+    AND (query_kind='Insert' OR (query_kind='Select' AND startsWith(query,'$read_prefix') AND position(query,'PREWHERE at_ms BETWEEN')!=0
       AND position(query,'FORMAT Native')!=0))
     GROUP BY stage ORDER BY stage FORMAT TSVRaw" >&2
+fi
+if [[ $codec == packets || $codec == packets-delta ]]; then
+  # The independent export below checks packet-specific columns. Verify
+  # every expanded invariant too, after the measured delivery window.
+  sql "SELECT 'GFW file packet_view',count(),countIf(device!='gfw-vpp-lab'
+        OR boot!='00000000000000000000000000000238' OR namespace!='isolated'
+        OR at_ms<=0 OR kind!='vpp' OR zone!=0 OR reply_src!='' OR reply_dst!=''
+        OR reply_sport!=0 OR reply_dport!=0 OR nat OR packets!=1 OR isNull(packets)
+        OR isNull(bytes) OR NOT isNull(reply_bytes) OR NOT isNull(reply_packets)
+        OR in_ifindex!=0 OR out_ifindex!=if(direction='wan',1,2))
+       FROM gfw_traffic_v1 SETTINGS max_threads=1 FORMAT TSVRaw" >&2
 fi
 # Use a numeric serial for the memory-bounded cardinality check on long
 # captures. The independent stream verifier also checks every full ID.
