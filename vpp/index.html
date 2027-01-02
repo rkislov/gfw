@@ -9,7 +9,7 @@
 <meta name="theme-color" content="#071827">
 <link rel="icon" href="../img/mark.svg" type="image/svg+xml">
 <link rel="stylesheet" href="engine.css?v=228">
-<script src="engine.js?v=228" defer></script>
+<script src="engine.js?v=228dns" defer></script>
 </head>
 <body>
 <header>
@@ -19,7 +19,7 @@
 <div class="wide hero">
 <p class="eyebrow">Архитектура GFW &nbsp; / &nbsp; 0.22.8</p>
 <h1>От правила до <em>пакета</em></h1>
-<p>Администратор задаёт политику в GFW. Наш модуль внутри VPP пропускает или блокирует пакет и записывает причину решения в журнал. Проследите этот путь на примере DNS.</p>
+<p>Администратор задаёт политику в GFW. Наш Control Plane готовит правила для VPP. Посмотрите, как модуль GFW внутри VPP применяет правило DNS к запросу и ответу и передаёт решение в журнал.</p>
 </div>
 <figure class="wide board" id="engine">
 <figcaption><span>Как проходит пакет</span>
@@ -41,7 +41,7 @@
 <div class="vertical down"></div>
 <div class="source node"><svg><use href="#computer"/></svg><div><b>Клиент LAN</b><span>10.0.0.8</span></div></div>
 <div class="arrow left"><small>UDP · 53</small></div>
-<div class="decision node"><img src="../img/mark.svg" alt="" width="38" height="42"><div><b>GFW внутри VPP</b><span>Правило DNS · разрешить</span></div></div>
+<div class="decision node"><img src="../img/mark.svg" alt="" width="38" height="42"><div><b>Правило VPP · DNS</b><span>Разрешить запрос</span></div></div>
 <div class="arrow right"><small>Пересылка</small></div>
 <div class="target node"><svg><use href="#world"/></svg><div><b>DNS-сервер</b><span>192.0.2.53</span></div></div>
 <div class="vertical audit"></div>
@@ -49,7 +49,7 @@
 </div>
 <div class="example" role="status" aria-live="polite" aria-atomic="true">
 <b id="outcome">Запрос разрешён</b>
-<span id="explain">Клиент обращается к разрешённому DNS-серверу по UDP на порт 53. GFW запоминает соединение для ответа и передаёт пакет дальше. В журнал уходит решение по ревизии 42.</span>
+<span id="explain">Правило VPP «DNS» разрешает запросы к 192.0.2.53 по UDP на порт 53. Модуль GFW запоминает соединение для ответа. В журнал попадают действие, имя правила и ревизия 42.</span>
 </div>
 </figure>
 </header>
