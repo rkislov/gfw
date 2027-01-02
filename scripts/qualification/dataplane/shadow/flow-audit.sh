@@ -60,14 +60,19 @@ if [[ -n $placement ]]; then
   [[ ${GFW_LAB_DB_SPREAD:-0} == 1 && ${GFW_LAB_WAL_PAIR:-0} == 1 ]]
   case "$placement" in
     shared|helper) ;;
-    elastic) db_cpus=3,4,5,7 ;;
+    elastic|priority) db_cpus=3,4,5,7 ;;
     *) exit 2 ;;
   esac
+fi
+coalesce=${GFW_LAB_WAL_COALESCE:-0}
+[[ $coalesce =~ ^[01]$ ]]
+if [[ $coalesce == 1 ]]; then
+  [[ $large == 1 && ${GFW_LAB_WAL_JOIN:-0} =~ ^adjacent(-read)?$ ]]
 fi
 quad=${GFW_LAB_WAL_QUAD:-0}
 [[ $quad =~ ^[01]$ ]]
 if [[ $quad == 1 ]]; then
-  [[ -n $placement && $large == 1 && ${GFW_LAB_WAL_JOIN:-0} =~ ^adjacent(-read)?$ ]]
+  [[ -n $placement && $large == 1 && ${GFW_LAB_WAL_JOIN:-0} =~ ^(0|adjacent(-read)?)$ ]]
 fi
 db=$(podman run -d --rm --network none --pull=never --memory=2g --cpuset-cpus="$db_cpus" docker.io/clickhouse/clickhouse-server:25.8 "${server_args[@]}")
 [[ $db =~ ^[0-9a-f]{64}$ ]]
@@ -123,7 +128,15 @@ fi
 if [[ $merges == 0 ]]; then sql "SYSTEM STOP MERGES gfw_traffic_v1"; fi
 if [[ ${GFW_LAB_DB_SPREAD:-0} == 1 ]]; then
   db_mask=4-5,7
-  if [[ $placement == elastic ]]; then db_mask=3-5,7; fi
+  if [[ $placement == elastic || $placement == priority ]]; then db_mask=3-5,7; fi
+  if [[ $placement == priority ]]; then
+    # Change only the disposable VPP cgroup. The senders run on 4,5,7,
+    # leaving CPU 3 to the encoder and the ClickHouse worker pool.
+    weight=$(podman exec "$db" cat /sys/fs/cgroup/cpu.weight)
+    [[ $weight == 100 ]]
+    echo "GFW file db_weight=$weight" >&2
+    profile+=(--cpu-shares=16384)
+  fi
   [[ $(podman exec "$db" awk '/^Cpus_allowed_list:/{print $2}' /proc/self/status) == "$db_mask" ]]
   if [[ -n $placement ]]; then
     echo "GFW file placement=$placement db=$db_cpus" >&2
@@ -155,12 +168,19 @@ storage_sample() {
 }
 storage_sample begin
 db_clock
+status=0
 podman run --rm --network "container:$db" --pull=never --memory=2g --cpuset-cpus=1-7 \
   -e GFW_LAB_WAL_QUAD="$quad" -e GFW_LAB_DB_PLACEMENT="$placement" -e GFW_LAB_WAL_ZSTD="${GFW_LAB_WAL_ZSTD:-0}" -e GFW_LAB_WAL_REUSE="$reuse" -e GFW_LAB_WAL_LARGE="$large" -e GFW_FILE_PASSES="$passes" -e GFW_LAB_DB_SPREAD="${GFW_LAB_DB_SPREAD:-0}" \
-  -e GFW_LAB_WAL_OVERLAP="${GFW_LAB_WAL_OVERLAP:-0}" \
+  -e GFW_LAB_WAL_COALESCE="$coalesce" -e GFW_LAB_WAL_OVERLAP="${GFW_LAB_WAL_OVERLAP:-0}" \
   -e GFW_LAB_WAL_PAIR="${GFW_LAB_WAL_PAIR:-0}" -e GFW_LAB_WAL_JOIN="${GFW_LAB_WAL_JOIN:-0}" \
   "${profile[@]}" -e GFW_AUDIT_LAB=isolated -e GFW_FILE_MBPS="${GFW_FILE_MBPS:-1000}" -v "$PWD:/tmp/gfwinput:ro" --entrypoint bash localhost/gfw-vpp:202nft \
-  /tmp/gfwinput/flow-boot.sh >&2
+  /tmp/gfwinput/flow-boot.sh | while IFS= read -r line; do
+    printf '%s\n' "$line" >&2
+    if [[ $line == 'GFW rejected prefix='* ]]; then printf '%s\n' "$line"; fi
+  done || status=$?
+# Exit 42 still rejects the rate. Keep this isolated database alive long
+# enough to independently check its physical inputs and export the prefix.
+[[ $status == 0 || $status == 42 ]] || exit "$status"
 db_clock
 storage_sample drain
 if [[ ${GFW_LAB_DB_COSTS:-0} == 1 ]]; then
@@ -261,3 +281,4 @@ sql "SELECT count(),uniqExact($key),countIf(action='drop') FROM gfw_traffic_v1 S
 sql "SELECT event_id,direction,action,rule,src,dst,sport,dport,bytes,packets,proto,revision,flow_id
      FROM gfw_traffic_v1 ORDER BY toUInt64(substring(event_id,36))
      SETTINGS max_threads=1,max_bytes_before_external_sort=268435456 FORMAT TSVRaw"
+exit "$status"

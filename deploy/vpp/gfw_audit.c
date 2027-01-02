@@ -303,7 +303,10 @@ show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
        (unsigned long long)(GFW_READ(gw.pair_cpu_ns)/1000));
     vlib_cli_output(vm,"GFW WAL release_v1 reuse=%u",gw.reuse_wire);
     if (gw.adjacent) vlib_cli_output(vm,"GFW WAL adjacent=1");
-    if (gw.quad) vlib_cli_output(vm,"GFW WAL uploaders=%u",gw_uploaders());
+    if (gw.quad) {
+      vlib_cli_output(vm,"GFW WAL uploaders=%u",gw_uploaders());
+      if (!gw.adjacent) vlib_cli_output(vm,"GFW WAL stripe=single");
+    }
     if (gw.read_pair)
       vlib_cli_output(vm,"GFW WAL paired_reads=%llu paired_read_rows=%llu",
         (unsigned long long)GFW_READ(gw.paired_reads),(unsigned long long)GFW_READ(gw.paired_read_rows));

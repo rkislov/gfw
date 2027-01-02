@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import runpy
 import socket
@@ -52,7 +53,14 @@ def verify(passes=1):
     rules = set()
     with open("test.pcap", "rb") as frames, open("reference.txt", "rb") as expected:
         per_pass = count+2*DENIES
-        for seq in range(1, passes*per_pass+1):
+        first = sys.stdin.readline()
+        limit = passes*per_pass
+        prefix = re.fullmatch(r"GFW rejected prefix=(\d+) lan=(\d+) drops=(\d+) bits=(\d+) passes=(\d+)\n", first)
+        if prefix:
+            limit, admitted_lan, admitted_drops, admitted_bits, planned = map(int, prefix.groups())
+            assert planned == passes and 0 < limit < passes*per_pass
+        bits = 0
+        for seq in range(1, limit+1):
             local = (seq-1) % per_pass+1
             if local == 1:
                 frames.seek(0)
@@ -65,6 +73,7 @@ def verify(passes=1):
             assert 54 <= size <= 1514
             packet = frames.read(size)
             assert len(packet) == size
+            bits += (size+24)*8
             if local <= count:
                 digest.update(record)
                 digest.update(packet)
@@ -80,9 +89,9 @@ def verify(passes=1):
             src, dst = socket.inet_ntoa(ip[12:16]), socket.inet_ntoa(ip[16:20])
             sport, dport = struct.unpack_from("!HH", ip, 20)
             length = int.from_bytes(ip[2:4], "big")
-            line = sys.stdin.readline()
+            line = first if seq == 1 and not prefix else sys.stdin.readline()
             if not line:
-                raise SystemExit(f"incomplete ClickHouse export: received {seq-1} of {passes*per_pass} rows")
+                raise SystemExit(f"incomplete ClickHouse export: received {seq-1} of {limit} rows")
             if not line.endswith("\n"):
                 raise SystemExit(f"truncated ClickHouse export at row {seq}")
             columns = line[:-1].split("\t")
@@ -107,7 +116,25 @@ def verify(passes=1):
                 alerts += len(hits)
             else:
                 assert not any(fields[k] for k in (2, 4, 10, 11))
-        assert not sys.stdin.read(1) and not frames.read(1) and not expected.read(1)
+        assert not sys.stdin.read(1)
+        if prefix:
+            assert (lan, drops, bits) == (admitted_lan, admitted_drops, admitted_bits)
+            # Finish hashing the reference even if saturation interrupted
+            # the first pass. Do not count unadmitted frames as verified.
+            for _ in range(local, count):
+                record = frames.read(16)
+                size = struct.unpack("<4I", record)[2]
+                assert 54 <= size <= 1514
+                packet = frames.read(size)
+                assert len(packet) == size
+                digest.update(record)
+                digest.update(packet)
+            assert digest.hexdigest() == REPORT["pcap"]
+            print(json.dumps(dict(status="rejected", rows=seq, wan=seq-lan, lan=lan,
+                                  drops=drops, deny_rules=len(rules), alerts=alerts, wire_bits=bits,
+                                  passes=passes, pcap=REPORT["pcap"]), sort_keys=True))
+            raise SystemExit(42)
+        assert not frames.read(1) and not expected.read(1)
     assert alerts == passes*REPORT["alerts"] and drops == passes*2*DENIES and len(rules) == 2*DENIES
     print(json.dumps(dict(rows=seq, wan=seq-lan, lan=lan, drops=drops, deny_rules=len(rules),
                           alerts=alerts, passes=passes, pcap=REPORT["pcap"]), sort_keys=True))

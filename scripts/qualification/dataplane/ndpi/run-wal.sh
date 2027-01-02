@@ -46,9 +46,14 @@ if [[ ${GFW_LAB_WAL_JOIN:-0} != 0 ]]; then
   [[ ${GFW_TEST_BOUNDED:-0} != 0 ]]
   profile+=(-e GFW_LAB_WAL_JOIN="$GFW_LAB_WAL_JOIN")
 fi
+[[ ${GFW_LAB_WAL_COALESCE:-0} =~ ^[01]$ ]]
+if [[ ${GFW_LAB_WAL_COALESCE:-0} == 1 ]]; then
+  [[ ${GFW_LAB_WAL_JOIN:-0} =~ ^adjacent(-read)?$ && ${GFW_LAB_WAL_LARGE:-0} == 1 ]]
+  profile+=(-e GFW_LAB_WAL_COALESCE=1)
+fi
 [[ ${GFW_LAB_WAL_QUAD:-0} =~ ^[01]$ ]]
 if [[ ${GFW_LAB_WAL_QUAD:-0} == 1 ]]; then
-  [[ ${GFW_LAB_WAL_JOIN:-0} =~ ^adjacent(-read)?$ && ${GFW_LAB_WAL_LARGE:-0} == 1 ]]
+  [[ ${GFW_LAB_WAL_JOIN:-0} =~ ^(0|adjacent(-read)?)$ && ${GFW_LAB_WAL_LARGE:-0} == 1 ]]
   profile+=(-e GFW_LAB_WAL_QUAD=1)
 fi
 [[ ${GFW_LAB_WAL_OVERLAP:-0} =~ ^[01]$ ]]

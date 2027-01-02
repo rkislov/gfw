@@ -929,6 +929,8 @@ static void slow_sync(const u8 *rows,u64 at) {
     mode_file("/run/gfw-fast/read-pair-wal","");
     assert(!gw_start(2,524288,0));
   }
+  int coalesce=getenv("GFW_LAB_WAL_COALESCE")!=NULL;
+  if (coalesce) mode_file("/run/gfw-fast/coalesce-wal","");
   int quad=getenv("GFW_LAB_WAL_QUAD")!=NULL;
   if (quad) mode_file("/run/gfw-fast/quad-wal","");
   if (adjacent) mode_file("/run/gfw-fast/join-adjacent-wal","");
@@ -948,7 +950,7 @@ static void slow_sync(const u8 *rows,u64 at) {
   mode_file("/run/gfw-fast/wal-run","11111111111111111111111111111111");
   assert(gw_start(2,524288,0) && gw.native_format && gw.pack && (gw.grouping==!bounded));
   assert(gw.zstd==(getenv("GFW_LAB_WAL_ZSTD")!=NULL));
-  assert(gw.quad==quad && gw_uploaders()==(quad?4:2));
+  assert(gw.coalesce==coalesce && gw.quad==quad && gw_uploaders()==(quad?4:2));
   assert(gw.overlap==overlap && gw.paired==pair && gw.join==join && gw.adjacent==adjacent && gw.large==large);
   assert(gw.read_pair==read_pair && gw.reuse_wire==reuse);
   assert((gw.clock!=NULL)==bounded && gw.bounded==bounded);
@@ -1102,6 +1104,12 @@ static void slow_sync(const u8 *rows,u64 at) {
     while ((adjacent ? next/2:next)%gw_uploaders()!=lane) next++;
     assert(gw.next[lane]==next);
   }
+  if (coalesce) {
+    assert(gw.coalesce_hits<=gw.coalesce_tries && gw.coalesce_hits<=gw.joined);
+    printf("WAL coalesce tries=%llu hits=%llu wait_ns=%llu\n",
+           (unsigned long long)gw.coalesce_tries,(unsigned long long)gw.coalesce_hits,
+           (unsigned long long)gw.coalesce_ns);
+  } else assert(!gw.coalesce_tries && !gw.coalesce_hits && !gw.coalesce_ns);
   if (large && backlog) {
     assert(gw.backoffs>0 && gw.exact_rows+gw.split_rows==total);
     printf("WAL pressure goal=65536 charged=%llu confirmed=%u early_ack=0\n",
@@ -1119,6 +1127,17 @@ static void join_width(void) {
   gw.order[14]=2; gw.order[0]=4;
   gw.slot_rows[2]=8191; gw.slot_rows[4]=8193;
   gw.join=2;
+  gw_trace first={.durable=1000000000ull,.count=32768};
+  assert(gw_companion_budget(4,5,16384,&first,first.durable)==120);
+  assert(gw_companion_budget(4,5,16384,&first,first.durable+119000000)==1);
+  assert(!gw_companion_budget(4,5,16384,&first,first.durable+120000000));
+  assert(!gw_companion_budget(4,5,16384,&first,first.durable-1));
+  assert(!gw_companion_budget(4,5,16383,&first,first.durable));
+  assert(!gw_companion_budget(4,6,16384,&first,first.durable));
+  assert(!gw_companion_budget(5,6,16384,&first,first.durable));
+  assert(!gw_companion_budget(4,5,16384,NULL,first.durable));
+  first.count--;
+  assert(!gw_companion_budget(4,5,16384,&first,first.durable));
   assert(gw_upload_width(14,16)==1 && gw_upload_width(14,17)==2);
   gw.slot_rows[2]++;
   assert(gw_upload_width(14,17)==1);
@@ -1157,6 +1176,18 @@ static void join_width(void) {
       assert(gw_available_slot(slots+j)==(j%8>=6 ? slots:j%8));
     gw.next[3]=7;
     assert(gw_available_slot(slots+6)==6 && gw_available_slot(slots+7)==slots);
+    gw.adjacent=gw.join=0;
+    for (u64 i=0;i<slots*3;i++) {
+      assert(gw_owner(i)==i%4 && gw_advance(i,1)==i+4);
+      assert(gw_upload_width(i,i+slots)==1);
+    }
+    for (unsigned j=0;j<4;j++) gw.next[j]=slots+j;
+    gw.next[3]=3;
+    for (unsigned j=0;j<slots;j++)
+      assert(gw_available_slot(slots+j)==(j%4==3 ? slots:j%4));
+    gw.next[3]=7;
+    assert(gw_available_slot(slots+3)==3 && gw_available_slot(slots+7)==slots);
+    gw.adjacent=gw.join=1;
     gw.quad=0;
   }
   memset(&gw,0,sizeof gw);

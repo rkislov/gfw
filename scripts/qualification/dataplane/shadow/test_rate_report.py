@@ -316,6 +316,65 @@ class TimelineTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     check(lines, 2, 6-n)
 
+    def test_companion_wait_tied_to_real_pairs(self):
+        check = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["companion_wait"]
+        stats = dict(adjacent=True, blocks=5, joined=2)
+        line = "GFW replay coalesce budget_ms=120 tries=3 hits=2 wait_ns=456"
+        self.assertIsNone(check([], stats))
+        self.assertEqual(check([line], stats)["tries"], 3)
+        for bad in ([line]*2, [line.replace("120", "121")], [line.replace("456", "0")],
+                    [line.replace("hits=2", "hits=1")], [line.replace("hits=2", "hits=3")]):
+            with self.assertRaises(ValueError):
+                check(bad, stats)
+        with self.assertRaises(ValueError):
+            check([line], dict(stats, adjacent=False))
+
+    def test_priority_placement_requires_effective_weights(self):
+        check = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["sender_placement"]
+        lines = ["GFW file placement=priority db=3,4,5,7", "GFW file senders=4 cpus=4,5,7"]
+        lines += [f"GFW file sender begin {i+1} 20 12 3" for i in range(4)]
+        lines += [f"GFW file sender drain {i+1} 25 14 4" for i in reversed(range(4))]
+        weights = ["GFW file db_weight=100", "GFW file vpp_weight=625"]
+        self.assertEqual(check(lines+weights, 2, 4)[1]["vpp_weight"], 625)
+        for bad in (weights[:1], weights[1:], weights[::-1], weights*2, [],
+                    [weights[0], "GFW file vpp_weight=100"], [weights[0], "GFW file vpp_weight=10001"]):
+            with self.assertRaises(ValueError):
+                check(lines+bad, 2, 4)
+
+    def test_single_block_stripe_rotates_every_segment(self):
+        verify = module["wal_timeline"]
+        head = ("GFW WAL uploaders=4\nGFW WAL stripe=single\n"
+                "GFW drain last=8 durable=13 confirmed=31 segments=8 limit=65536\nGFW page begin=0 end=8\n")
+        for i in range(8):
+            a = i+1
+            start = (16, 17, 18, 19, 20, 21, 22, 27)[i]
+            head += "GFW segment " + " ".join(map(str, [i, 1, a, a, a+4, a+4, a+4, a+4, a+5,
+                                                         *range(start, start+5)])) + " ram_ns=5\n"
+        stats = verify(head, 8)
+        self.assertEqual((stats["senders"], stats["adjacent"], stats["joined"]), (4, False, 0))
+        for bad in (head.replace("20 21 22 23 24 ram_ns", "19 20 21 22 23 ram_ns"),
+                    head.replace("GFW WAL stripe=single\n", ""), head.split("\n",1)[1],
+                    "GFW WAL stripe=single\n"+head, "GFW WAL joined=0 joined_rows=0 limit_rows=131072\n"+head):
+            with self.assertRaises(ValueError):
+                verify(bad, 8)
+
+    def test_inflight_snapshot_counts_joint_rows_and_phase_boundaries(self):
+        flow = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))
+        costs = ("распаковка и проверка", "INSERT", "сверка", "удаление")
+        snapshot = flow["sender_state"]
+        stats = {"taken": [7, 7, 9, 10, 11, 12, 14],
+                 "residence": [(3, 1, 1, 4, 11), (4, 2, 2, 4, 11), (5, 3, 3, 5, 13),
+                               (6, 4, 4, 6, 14), (7, 5, 5, 7, 15), (8, 6, 6, 8, 16), (9, 10, 10, 13, 18)],
+                 "phases": {name: [1e-6]*7 for name in costs}}
+        w = dict(inflight_end=18, waiting_end=15, disk_end=33)
+        self.assertEqual(snapshot(stats, w), dict(unpack=6, insert=5, readback=0, unlink=7))
+        for key in w:
+            with self.assertRaisesRegex(ValueError, "balance"):
+                snapshot(stats, {**w, key: w[key]+1})
+        stats["phases"]["INSERT"][0] *= 2
+        with self.assertRaisesRegex(ValueError, "timing"):
+            snapshot(stats, w)
+
     def test_four_uploaders_keep_inflight_pairs_independent(self):
         verify = module["wal_timeline"]
         flow = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))

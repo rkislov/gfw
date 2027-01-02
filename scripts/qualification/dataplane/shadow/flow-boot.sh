@@ -62,6 +62,7 @@ if [[ ${GFW_LAB_WAL_REUSE:-0} == 1 ]]; then touch reuse-wire-wal; fi
 if [[ ${GFW_LAB_WAL_JOIN:-0} == 1 ]]; then touch join-wal; fi
 if [[ ${GFW_LAB_WAL_JOIN:-0} == small ]]; then touch join-small-wal; fi
 if [[ ${GFW_LAB_WAL_JOIN:-0} == adjacent ]]; then touch join-adjacent-wal; fi
+if [[ ${GFW_LAB_WAL_COALESCE:-0} == 1 ]]; then touch coalesce-wal; fi
 if [[ ${GFW_LAB_WAL_JOIN:-0} == adjacent-read ]]; then touch join-adjacent-wal read-pair-wal; fi
 if [[ ${GFW_LAB_WAL_PAIR:-0} == 1 ]]; then touch pair-wal; fi
 if [[ ${GFW_LAB_WAL_OVERLAP:-0} == 1 ]]; then touch overlap-wal; fi
@@ -76,11 +77,16 @@ ctl gfw wal-async backlog 524288 | grep '^GFW WAL async'
 if [[ ${GFW_LAB_DB_SPREAD:-0} == 1 ]]; then
   placement=${GFW_LAB_DB_PLACEMENT:-}
   case "$placement" in
-    ""|shared) cpus=4,5,7; mask=4-5,7 ;;
+    ""|shared|priority) cpus=4,5,7; mask=4-5,7 ;;
     helper) cpus=3; mask=3 ;;
     elastic) cpus=3,4,5,7; mask=3-5,7 ;;
     *) exit 2 ;;
   esac
+  if [[ $placement == priority ]]; then
+    weight=$(</sys/fs/cgroup/cpu.weight)
+    [[ $weight =~ ^[0-9]+$ && $weight -gt 100 && $weight -le 10000 ]]
+    echo "GFW file vpp_weight=$weight"
+  fi
   # The encoder helper can also hash a single block with overlap enabled.
   # Use only the lab's existing CPU set. Never include the management CPU.
   senders=0
@@ -109,18 +115,35 @@ if [[ ${GFW_LAB_DB_SPREAD:-0} == 1 ]]; then
 fi
 passes=${GFW_FILE_PASSES:-1}
 [[ $passes =~ ^([1-9]|1[0-6])$ ]]
-ctl gfw test-flow-replay "$GFW_FILE_MBPS" "$passes" | tee replay.log
-grep -q '^GFW replay rows=' replay.log
+rc=0
+ctl gfw test-flow-replay "$GFW_FILE_MBPS" "$passes" | tee replay.log || rc=$?
+if grep -q '^GFW replay saturated ' replay.log; then
+  # The VPP CLI returns an error on saturation. Only this fully drained
+  # prefix may be exported for diagnosis. Keep the final status nonzero.
+  [[ $(grep -c '^GFW rejected prefix=' replay.log) == 1 ]]
+  grep -Eq '^GFW replay saturated capacity=524288 accepted=[0-9]+ acked=[0-9]+$' replay.log
+  rc=42
+  blocks=$(sed -n 's/^GFW replay prepare .* blocks=\([0-9][0-9]*\) .*/\1/p' replay.log)
+else
+  [[ $rc == 0 ]]
+  grep -q '^GFW replay rows=' replay.log
+  blocks=$(sed -n 's/^GFW replay rows=.* blocks=\([0-9][0-9]*\) .*/\1/p' replay.log)
+fi
 if [[ -n ${GFW_LAB_DB_PLACEMENT:-} ]]; then sample_senders drain; fi
 ctl show gfw native-index | tee after.log
 grep -q 'tcp_errors=0 ' after.log
-grep -q 'GFW Flowbits .* alerts=[1-9][0-9]* deferred=0 incomplete=0' after.log
+if [[ $rc == 0 ]]; then
+  grep -q 'GFW Flowbits .* alerts=[1-9][0-9]* deferred=0 incomplete=0' after.log
+else
+  # The source may stop before the first matching response.
+  grep -q 'GFW Flowbits .* alerts=[0-9][0-9]* deferred=0 incomplete=0' after.log
+fi
 ctl show gfw wal stats
 ctl show gfw wal timing
-blocks=$(sed -n 's/^GFW replay rows=.* blocks=\([0-9][0-9]*\) .*/\1/p' replay.log)
 [[ $blocks =~ ^[1-9][0-9]*$ && $blocks -le 65536 ]]
 for ((start=0; start<blocks; start+=128)); do
   ctl show gfw wal timeline "$start"
 done
 find /var/lib/gfw-vpp-wal -mindepth 1 | grep . && exit 1
+if [[ $rc == 42 ]]; then exit 42; fi
 echo "GFW VPP smoke verified"

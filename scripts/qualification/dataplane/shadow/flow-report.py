@@ -31,6 +31,30 @@ def occupancy(stats):
     return {name: ns/(samples*1e6) for name, ns in times.items()}
 
 
+def sender_state(stats, window):
+    """Count rows by stage at the stamp of the last admitted event, before drain."""
+    blocks = stats["residence"]
+    last = blocks[-1][2]
+    stages = {"unpack": "распаковка и проверка", "insert": "INSERT", "readback": "сверка", "unlink": "удаление"}
+    rows = dict.fromkeys(stages, 0)
+    for i, (n, _, _, durable, ack) in enumerate(blocks):
+        start = stats["taken"][i]
+        if not durable <= start <= last < ack:
+            continue
+        # Both members of a joint request are in flight. Unlike elapsed
+        # time, the row count includes each member's own contribution.
+        for key, name in stages.items():
+            end = start + round(stats["phases"][name][i]*1e6)
+            if start <= last < end:
+                rows[key] += n
+            start = end
+        require(start == ack, "bad in-flight phase timing")
+    require(sum(rows.values()) == window["inflight_end"] and
+            window["waiting_end"] + sum(rows.values()) == window["disk_end"],
+            "bad in-flight row balance")
+    return rows
+
+
 def drain_breakdown(stats):
     """Wall time on the last sender after the final input. Count a joint request only once."""
     blocks = stats["residence"]
@@ -471,7 +495,7 @@ def delay_bounds(blocks, data, column):
 
 
 PLACEMENTS = {"shared": ("4,5,7", "4,5,7"), "helper": ("4,5,7", "3"),
-              "elastic": ("3,4,5,7", "3,4,5,7")}
+              "elastic": ("3,4,5,7", "3,4,5,7"), "priority": ("3,4,5,7", "4,5,7")}
 
 
 def sender_placement(lines, encoders, count):
@@ -480,7 +504,9 @@ def sender_placement(lines, encoders, count):
     masks = [s for s in lines if s.startswith("GFW file senders=")]
     profiles = [s for s in lines if s.startswith("GFW file placement=")]
     samples = [s for s in lines if s.startswith("GFW file sender ")]
+    weights = [s for s in lines if s.startswith(("GFW file db_weight", "GFW file vpp_weight"))]
     if not profiles:
+        require(not weights, "missing weighted profile")
         require(count == 2 and not samples and (not hosts and not masks or
                 hosts == ["GFW file db_spread=1"] and masks == ["GFW file senders=2 cpus=4,5,7"]),
                 "incomplete CPU placement")
@@ -489,6 +515,12 @@ def sender_placement(lines, encoders, count):
     name = profiles[0].split("=")[1].split(" ")[0]
     require(name in PLACEMENTS, "unknown CPU placement")
     db, senders = PLACEMENTS[name]
+    if name == "priority":
+        require(len(weights) == 2 and weights[0] == "GFW file db_weight=100" and
+                re.fullmatch(r"GFW file vpp_weight=[1-9][0-9]{2,4}", weights[1]) and
+                100 < int(weights[1].split("=")[1]) <= 10000, "wrong CPU weights")
+    else:
+        require(not weights, "unexpected CPU weights")
     require(profiles == [f"GFW file placement={name} db={db}"] and
             masks == [f"GFW file senders={count} cpus={senders}"], "CPU masks disagree")
     require(len(samples) == 2*count, "missing sender scheduler counters")
@@ -507,7 +539,10 @@ def sender_placement(lines, encoders, count):
             require(cpu >= 0 and wait >= 0 and slices >= 0, "scheduler counter decreased")
             deltas.append(dict(cpu_ns=cpu, wait_ns=wait, slices=slices))
     require(any(d["cpu_ns"] > 0 for d in deltas), "missing sender CPU time")
-    return True, dict(mode=name, db=db, senders=senders, threads=deltas)
+    placement = dict(mode=name, db=db, senders=senders, threads=deltas)
+    if weights:
+        placement.update(db_weight=100, vpp_weight=int(weights[1].split("=")[1]))
+    return True, placement
 
 
 def preparation(lines, replay, work, wal):
@@ -542,7 +577,85 @@ def preparation(lines, replay, work, wal):
     return x
 
 
+def companion_wait(lines, stats):
+    samples = [s for s in lines if s.startswith("GFW replay coalesce")]
+    if not samples:
+        return None
+    match = re.fullmatch(r"GFW replay coalesce budget_ms=120 tries=(\d+) hits=(\d+) wait_ns=(\d+)", samples[0])
+    require(len(samples) == 1 and match and stats["adjacent"], "bad companion wait profile")
+    tries, hits, wait = map(int, match.groups())
+    require(hits <= stats["joined"] <= stats["blocks"]//2 and hits <= tries <= (stats["blocks"]+1)//2
+            and tries-hits <= stats["blocks"]-2*stats["joined"] and bool(tries) == bool(wait),
+            "companion wait mismatch")
+    return dict(budget_ms=120, tries=tries, hits=hits, wait_ns=wait)
+
+
+def rejected_prefix(log, audit, reference, passes):
+    """Diagnose saturation without ever turning the rejected rate into a pass."""
+    lines = log.splitlines()
+
+    def sample(prefix, keys):
+        matches = [line for line in lines if line.startswith(prefix+" "+keys.split()[0]+"=")]
+        require(len(matches) == 1, prefix)
+        pattern = re.escape(prefix)+"".join(rf" {key}=(\d+)" for key in keys.split())
+        match = re.fullmatch(pattern, matches[0])
+        require(match, "bad rejection sample")
+        return dict(zip(keys.split(), map(int, match.groups())))
+
+    require("GFW VPP smoke verified" not in lines and "GFW replay rows=" not in log and
+            "GFW WAL volume detached" in lines and "GFW file db_full=1" in lines and
+            "GFW file pollers=2 cpu=2" in lines, "ambiguous prefix")
+    flowbits = [s for s in lines if s.startswith("GFW Flowbits ")]
+    require(flowbits and re.search(r" alerts=\d+ deferred=0 incomplete=0$", flowbits[-1]),
+            "missing or incomplete response inspection")
+    stop = sample("GFW replay saturated", "capacity accepted acked")
+    pressure = sample("GFW replay pressure", "target_mbps wire_bits processing_us durable confirmed drain_us")
+    prefix = sample("GFW rejected", "prefix lan drops bits passes")
+    n = stop["accepted"]
+    per = reference["packets"]+4096
+    laps, last = divmod(n, per)
+    partial_denies = max(0, last-reference["packets"])
+    require(audit.get("status") == "rejected" and audit["pcap"] == reference["pcap"] and
+            "GFW loaded image uri " + reference["index"] in lines and
+            1 <= passes == prefix["passes"] == audit["passes"] <= 16 and
+            0 < n < per*passes and n == stop["acked"] == prefix["prefix"] == audit["rows"] and
+            n == audit["wan"]+audit["lan"] and audit["lan"] == prefix["lan"] and
+            audit["wire_bits"] == pressure["wire_bits"] == prefix["bits"] and
+            audit["drops"] == prefix["drops"] == 4096*laps+partial_denies and
+            audit["deny_rules"] == min(audit["drops"], 4096) and
+            laps*reference["alerts"] <= audit["alerts"] <= (laps+int(last > 0))*reference["alerts"],
+            "rejected prefix disagrees with source")
+    require(stop["capacity"] == n-pressure["durable"] == 524288 and
+            0 <= pressure["confirmed"] <= pressure["durable"] and
+            min(pressure["processing_us"], pressure["drain_us"], pressure["wire_bits"]) > 0 and
+            lines.count(f"{n}\t{n}\t{audit['drops']}") == 1 and
+            f"GFW WAL async acked {n} pending 0 lost 0 uncertain 0 errors 0 " in log,
+            "incomplete rejected WAL or duplicate")
+    rate["volume_evidence"](log)
+    stats = rate["wal_timeline"](log, n, expected_slots=128)
+    work = sample("GFW WAL", "encoders pairs helper_rows wait_us disk_cpu_us helper_cpu_us")
+    wal = sample("GFW WAL mapped", "row_bytes encode_us sync_us")
+    prep = preparation(lines, dict(rows=n, blocks=stats["blocks"]), work, wal)
+    _, placement = sender_placement(lines, work["encoders"], stats["senders"])
+    db = database_costs(lines, stats["blocks"], n, stats["joined"], stats["read_pair"])
+    parts = part_counts(lines, n, stats["blocks"]-stats["joined"])
+    native = native_checks(lines, stats["blocks"], n)
+    require(prep and parts and db and native and db["insert"]["file_syncs"] and
+            db["insert"]["dir_syncs"] and parts["enabled"], "missing physical proof")
+    windows = rate["queue_history"](stats, 0)
+    require(sum(w["rows"] for w in windows) == n and
+            sum(w["wal_rows"] for w in windows) + windows[-1]["ram_end"] == n and
+            sum(w["ack_rows"] for w in windows) + windows[-1]["disk_end"] + windows[-1]["ram_end"] == n,
+            "inconsistent prefix queue history")
+    return dict(status="rejected", coalesce=companion_wait(lines, stats), audit=audit,
+                stop=stop, pressure=pressure, prepare=prep, placement=placement, windows=windows,
+                inflight=sender_state(stats, windows[-1]), drain=drain_breakdown(stats),
+                adjacent=stats["adjacent"], senders=stats["senders"], db=db, parts=parts, native=native)
+
+
 def result(log, audit, reference, encoders, full):
+    require("GFW rejected " not in log and "GFW replay saturated" not in log and "status" not in audit,
+            "saturated source cannot pass")
     def counters(prefix):
         lines = [line for line in log.splitlines() if line.startswith(prefix)]
         require(len(lines) == 1, prefix)
@@ -635,6 +748,7 @@ def result(log, audit, reference, encoders, full):
     if io:
         wal.update(wal_compression(lines, r["blocks"], wal["row_bytes"]))
     return dict(native=native_checks(lines, r["blocks"], n), db=costs, upload=upload, io=io,
+                coalesce=companion_wait(lines, stats), inflight=sender_state(stats, windows[-1]),
                 storage=storage_evidence(lines, parts, io),
                 passes=passes, parts=parts, large=bool(large), pressure=pressure, replay=r, work=work, cpu=cpu, full=full,
                 spread=spread, placement=placement, merge_base=merge_base, latency=latency, mean_ms=mean,
@@ -650,10 +764,12 @@ if __name__ == "__main__":
     parser.add_argument("log", type=Path)
     parser.add_argument("audit", type=Path)
     parser.add_argument("reference", type=Path)
-    parser.add_argument("--encoders", required=True, choices=(1, 2), type=int)
+    parser.add_argument("--encoders", choices=(1, 2), type=int)
+    parser.add_argument("--rejected", action="store_true", help="diagnose a saturated prefix and exit 42")
     parser.add_argument("--passes", type=int, default=1, choices=range(1, 17))
     parser.add_argument("--spread", action="store_true", help="require shared CPUs 4,5,7")
     parser.add_argument("--overlap", action="store_true")
+    parser.add_argument("--coalesce", action="store_true")
     parser.add_argument("--layout", choices=("legacy", "fused"))
     parser.add_argument("--senders", type=int, default=2, choices=(2, 4))
     parser.add_argument("--placement", choices=tuple(PLACEMENTS))
@@ -670,6 +786,12 @@ if __name__ == "__main__":
     parser.add_argument("--release", choices=("fresh", "reuse"))
     parser.add_argument("--join", choices=("all", "small", "adjacent", "adjacent-read"))
     args = parser.parse_args()
+    if args.rejected:
+        prefix = rejected_prefix(args.log.read_text(), json.loads(args.audit.read_text()),
+                                 json.loads(args.reference.read_text().splitlines()[-1]), args.passes)
+        print(json.dumps(prefix, sort_keys=True))
+        raise SystemExit(42)
+    require(args.encoders, "--encoders required for a normal replay")
     proof = result(args.log.read_text(), json.loads(args.audit.read_text()),
                    json.loads(args.reference.read_text().splitlines()[-1]), args.encoders, args.full)
     require(proof["passes"] == args.passes, "unexpected pass count")
@@ -686,6 +808,7 @@ if __name__ == "__main__":
         require(parts and parts["enabled"] == int(args.merges != "paused"), "missing or wrong merge mode")
         if args.merges == "observed":
             require(parts["concurrent"] > 0, "no merge during write and readback")
+    require(bool(proof["coalesce"]) == args.coalesce, "missing or unexpected companion wait")
     require(bool(proof["prepare"] and proof["prepare"].get("overlap")) == args.overlap,
             "unexpected or missing digest overlap")
     if args.layout:

@@ -110,6 +110,9 @@ flow_replay(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
   // Never count the drain as time available to the file source.
   vlib_cli_output(vm,"GFW replay prepare layout=%u rows=%llu blocks=%llu columns_ns=%llu codec_ns=%llu digest_ns=%llu encode_ns=%llu sync_ns=%llu helper_rows=%llu",
     GW_WAL_LAYOUT,count,gw.written,gw.columns_ns,gw.codec_ns,gw.digest_ns,gw.encode_ns,gw.sync_ns,gw.pair_rows);
+  if (gw.coalesce)
+    vlib_cli_output(vm,"GFW replay coalesce budget_ms=%u tries=%llu hits=%llu wait_ns=%llu",
+                    GW_COALESCE_MS,gw.coalesce_tries,gw.coalesce_hits,gw.coalesce_ns);
   if (gw.overlap)
     vlib_cli_output(vm,"GFW replay overlap blocks=%llu rows=%llu cpu_ns=%llu wait_ns=%llu",
                     gw.hash_blocks,gw.hash_rows,gw.hash_cpu_ns,gw.hash_wait_ns);
@@ -118,6 +121,10 @@ flow_replay(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
                     mbps,bits,(loaded-start)/1000,full_durable,full_ack,(end-loaded)/1000);
     vlib_cli_output(vm,"GFW replay saturated capacity=%u accepted=%llu acked=%llu",
                     q->capacity,count,q->acked);
+    // Retain a diagnostic fence for an independent read of every
+    // admitted packet. Never emit a success marker for this run.
+    vlib_cli_output(vm,"GFW rejected prefix=%llu lan=%llu drops=%llu bits=%llu passes=%u",
+                    count,lan_rows,denied,bits,passes);
     goto failed;
   }
   if (getrusage(RUSAGE_SELF,&after)) goto failed;

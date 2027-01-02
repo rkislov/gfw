@@ -172,7 +172,8 @@ typedef struct {
   u64 columns_ns,codec_ns,digest_ns;
   u64 prefault_ns, prefault_bytes, prefault_fallback;
   size_t huge_bytes;
-  unsigned volume,paired,overlap,retry_solo,join,adjacent,read_pair,reuse_wire;
+  unsigned volume,paired,overlap,retry_solo,join,adjacent,read_pair,reuse_wire,coalesce;
+  u64 coalesce_tries,coalesce_hits,coalesce_ns;
   u64 joined,joined_rows,paired_reads,paired_read_rows;
   u64 hash_blocks,hash_rows,hash_cpu_ns,hash_wait_ns;
   u64 pairs,pair_rows,pair_wait_ns,pair_cpu_ns,disk_cpu_ns;
@@ -205,7 +206,7 @@ gw_last_ack(const gw_clock *c)
   return last;
 }
 
-// Stripe whole aligned pairs, never individual rows, across uploaders.
+// Stripe complete blocks (or whole aligned pairs), never individual rows.
 // If the first half leaves alone, the same sender still owns the second.
 static inline unsigned
 gw_owner(u64 idx)
@@ -216,7 +217,7 @@ gw_owner(u64 idx)
 static inline u64
 gw_advance(u64 idx,unsigned count)
 {
-  if (!gw.adjacent) return idx+2*count;
+  if (!gw.adjacent) return idx+gw_uploaders()*count;
   if (!(idx&1) && count==1) return idx+1;
   return idx-(idx&1)+2*gw_uploaders();
 }
@@ -1281,6 +1282,41 @@ gw_upload_width(u64 idx,u64 ready)
   return gw.slot_rows[a]+gw.slot_rows[b]<=GW_SHORT_ROWS ? 2:1;
 }
 
+// A high-rate producer can have the next block in RAM while the first
+// segment is already durable. Only the uploader waits, never the producer
+// or the disk writer. Age is measured from the first durable timestamp,
+// including scheduler delays. Never start a new window on retry.
+enum { GW_COALESCE_MS=120 };
+static unsigned
+gw_companion_budget(u64 idx,u64 ready,u64 depth,const gw_trace *first,u64 now)
+{
+  if ((idx&1) || ready!=idx+1 || depth<GW_SHORT_ROWS || !first ||
+      first->count<GW_MAX_ROWS/2 || !first->durable || now<first->durable)
+    return 0;
+  u64 age=now-first->durable;
+  if (age>=GW_COALESCE_MS*1000000ull) return 0;
+  return (GW_COALESCE_MS*1000000ull-age)/1000000ull;
+}
+
+static u64
+gw_wait_companion(gfw_async_lane *q,u64 idx,u64 ready)
+{
+  u64 start=gw_time_ns(),tail=GFW_READ(q->tail),head=GFW_READ(q->head);
+  const gw_trace *first=gw_trace_at(idx);
+  if (head<tail || !gw_companion_budget(idx,ready,head-tail,first,start)) return ready;
+  for (unsigned j=0;j<GW_COALESCE_MS && !GFW_READ(q->stopping) && !GFW_READ(gw.fence_error);j++) {
+    ready=GFW_READ(gw.written);
+    unsigned ms=gw_companion_budget(idx,ready,head-tail,first,gw_time_ns());
+    if (!ms) break;
+    gw_sleep(clib_min(ms,2u));
+  }
+  ready=GFW_READ(gw.written);
+  __atomic_fetch_add(&gw.coalesce_tries,1,__ATOMIC_RELAXED);
+  if (ready>idx+1) __atomic_fetch_add(&gw.coalesce_hits,1,__ATOMIC_RELAXED);
+  __atomic_fetch_add(&gw.coalesce_ns,gw_time_ns()-start,__ATOMIC_RELAXED);
+  return ready;
+}
+
 static void *
 gw_upload (void *arg)
 {
@@ -1301,7 +1337,9 @@ gw_upload (void *arg)
     if (!retry) {
       u64 ready=GFW_READ(gw.written);
       if (idx>=ready) { gw_sleep(5); continue; }
-      // Never wait for a partner or change membership on retry.
+      // Only a new request can select its members. A retry retains
+      // the original durable binding even if more blocks are ready.
+      if (gw.coalesce) ready=gw_wait_companion(q,idx,ready);
       count=gw_upload_width(idx,ready);
       x=(gw_transfer){.cache=gw.reuse_wire ? cache:NULL};
       u64 taken=gw_time_ns();
@@ -1728,8 +1766,12 @@ gw_start (unsigned workers,unsigned capacity,int huge)
   gw.adjacent=!access("/run/gfw-fast/join-adjacent-wal",F_OK);
   gw.read_pair=!access("/run/gfw-fast/read-pair-wal",F_OK);
   if (gw.read_pair && !gw.adjacent) return 0;
+  gw.coalesce=!access("/run/gfw-fast/coalesce-wal",F_OK);
+  if (gw.coalesce && (!gw.adjacent || !gw.large)) return 0;
   gw.quad=!access("/run/gfw-fast/quad-wal",F_OK);
-  if (gw.quad && (!gw.adjacent || !gw.large)) return 0;
+  // In single-block mode the stride is four. Legacy interleaved
+  // grouping uses a stride of two, so it remains a two-sender profile.
+  if (gw.quad && ((!gw.adjacent && gw.join) || !gw.large)) return 0;
   gw.reuse_wire=!access("/run/gfw-fast/reuse-wire-wal",F_OK);
   if (gw.reuse_wire && (!gw.bounded || !gw.pack)) return 0;
   if (gw.adjacent) {

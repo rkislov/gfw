@@ -1260,8 +1260,13 @@ def wal_timeline(text, total, expected_slots=None):
         if text.count("GFW WAL adjacent=") != 1 or join_limit != 131072:
             raise ValueError("неверный режим соседних блоков WAL")
     senders = 2
+    striped = "GFW WAL stripe=" in text
+    if striped:
+        single(r"^GFW WAL stripe=single$", text)
+        if adjacent or join_limit or text.count("GFW WAL stripe=") != 1 or "GFW WAL uploaders=" not in text:
+            raise ValueError("неверный режим одиночных сегментов WAL")
     if "GFW WAL uploaders=" in text:
-        if not adjacent or text.count("GFW WAL uploaders=") != 1:
+        if not (adjacent or striped) or text.count("GFW WAL uploaders=") != 1:
             raise ValueError("неверный режим отправителей WAL")
         single(r"^GFW WAL uploaders=4$", text)
         senders = 4
