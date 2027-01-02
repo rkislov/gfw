@@ -37,7 +37,18 @@ static int lab_msync(void *addr,size_t length,int flags) {
   if (fail_map_sync) { fail_map_sync=0;errno=EIO;return -1; }
   return msync(addr,length,flags);
 }
+static u64 fault_serial;
+static unsigned fault_wait,fault_continue;
 static int lab_fdatasync(int fd) {
+  if (fault_serial) {
+    u64 serial;
+    assert(pread(fd,&serial,sizeof serial,16)==sizeof serial);
+    if (serial==fault_serial) {
+      unsigned attempt=__atomic_add_fetch(&fault_wait,1,__ATOMIC_RELEASE);
+      while (GFW_READ(fault_continue)<attempt) usleep(1000);
+      if (attempt==1) { errno=EIO;return -1; }
+    }
+  }
   if (GFW_READ(delay_enabled)) {
     GFW_WRITE(delay_enabled,0);
     GFW_WRITE(delay_entered,1);
@@ -909,6 +920,17 @@ static void pair_failure(const u8 *rows,u64 at) {
 
 // Exercise the real disk thread and all uploaders. While block one is
 // stalled, continue to publish two directions into the bounded RAM ring.
+static void wait_prepared(unsigned lane) {
+  for (unsigned i=0;i<5000;i++) {
+    pthread_mutex_lock(&gw_pipe.lock);
+    int done=gw_pipe.lane[lane].state==GW_DONE && gw_pipe.lane[lane].job.file.fd>=0;
+    pthread_mutex_unlock(&gw_pipe.lock);
+    if (done) return;
+    gw_sleep(1);
+  }
+  assert(!"second anonymous file did not finish");
+}
+
 static void slow_sync(const u8 *rows,u64 at) {
   enum { FIRST=32768, CHUNK=4096, TOTAL=131072 };
   assert(!close(gw.dir) && !mkdir("/run/gfw-fast",0700));
@@ -935,6 +957,8 @@ static void slow_sync(const u8 *rows,u64 at) {
   if (quad) mode_file("/run/gfw-fast/quad-wal","");
   if (adjacent) mode_file("/run/gfw-fast/join-adjacent-wal","");
   else if (join) mode_file(join==2?"/run/gfw-fast/join-small-wal":"/run/gfw-fast/join-wal","");
+  unsigned pipeline=getenv("GFW_LAB_WAL_PIPELINE") ? atoi(getenv("GFW_LAB_WAL_PIPELINE")):0;
+  if (pipeline) mode_file(pipeline==4?"/run/gfw-fast/pipeline4-wal":"/run/gfw-fast/pipeline-wal","");
   int overlap=getenv("GFW_LAB_WAL_OVERLAP")!=NULL;
   if (overlap) mode_file("/run/gfw-fast/overlap-wal","");
   if (pair) mode_file("/run/gfw-fast/pair-wal","");
@@ -951,6 +975,7 @@ static void slow_sync(const u8 *rows,u64 at) {
   assert(gw_start(2,524288,0) && gw.native_format && gw.pack && (gw.grouping==!bounded));
   assert(gw.zstd==(getenv("GFW_LAB_WAL_ZSTD")!=NULL));
   assert(gw.coalesce==coalesce && gw.quad==quad && gw_uploaders()==(quad?4:2));
+  assert(gw.pipeline==pipeline);
   assert(gw.overlap==overlap && gw.paired==pair && gw.join==join && gw.adjacent==adjacent && gw.large==large);
   assert(gw.read_pair==read_pair && gw.reuse_wire==reuse);
   assert((gw.clock!=NULL)==bounded && gw.bounded==bounded);
@@ -959,7 +984,10 @@ static void slow_sync(const u8 *rows,u64 at) {
   assert(TOTAL<=q->capacity);
   GFW_WRITE(delay_enabled,1);
   u64 start=0;
-  for (unsigned end=FIRST;end<=TOTAL;end+=CHUNK) {
+  // A running encoder can pick up a partial block on its age deadline.
+  // Publish the full remaining burst in one step while sync one is held,
+  // so the expected three blocks do not depend on scheduler jitter.
+  for (unsigned end=FIRST;end<=TOTAL;end+=pipeline ? TOTAL-FIRST:CHUNK) {
     u64 tick=gw_time_ns();
     for (unsigned i=GFW_READ(q->head);i<end;i++) {
       if (gw.clock) gw.clock->stamp[i]=tick;
@@ -971,9 +999,13 @@ static void slow_sync(const u8 *rows,u64 at) {
       for (unsigned i=0;i<1000 && !GFW_READ(delay_entered);i++) gw_sleep(5);
       assert(GFW_READ(delay_entered));
       start=gw_time_ns();
-    } else gw_sleep(20);
+    } else gw_sleep(pipeline ? 480:20);
     assert(!GFW_READ(q->tail) && !GFW_READ(q->acked) &&
            !GFW_READ(gw.written) && !GFW_READ(gw.inserted));
+  }
+  if (pipeline) {
+    wait_prepared(1);
+    assert(!GFW_READ(q->tail) && !GFW_READ(q->acked) && !GFW_READ(gw.written));
   }
   u64 resume=gw_time_ns();
   GFW_WRITE(delay_release,1);
@@ -1010,6 +1042,9 @@ static void slow_sync(const u8 *rows,u64 at) {
       // Wait past the longest normal flush timeout. The next batch must
       // remain intact in RAM until a durable slot is confirmed and freed.
       gw_sleep(400);
+      fprintf(stderr,"held: waiting=%u ack=%llu written=%llu tail=%llu base=%u slots=%u\n",
+              GFW_READ(waiting_db),(unsigned long long)GFW_READ(q->acked),
+              (unsigned long long)GFW_READ(gw.written),(unsigned long long)GFW_READ(q->tail),base,slots);
       assert(GFW_READ(waiting_db)==gw_uploaders() && GFW_READ(q->acked)==TOTAL &&
              GFW_READ(gw.written)==3+slots && GFW_READ(q->tail)==base);
       u64 bytes=0;
@@ -1082,7 +1117,16 @@ static void slow_sync(const u8 *rows,u64 at) {
     printf("WAL joined pairs=%llu rows=%llu blocks=%llu\n",
            (unsigned long long)gw.joined,(unsigned long long)gw.joined_rows,(unsigned long long)gw.written);
   }
-  if (pair) {
+  if (pipeline) {
+    assert(!gw.pairs && !gw.pair_rows && gw.pipeline_cpu_ns[0] && gw.pipeline_cpu_ns[1]);
+    assert(gw.clock->trace[1].start<resume && gw.clock->trace[1].publish<resume);
+    for (unsigned i=1;i<blocks;i++) {
+      const gw_trace *t=gw.clock->trace+i;
+      assert(t[-1].start<t->start && t[-1].durable<=t->durable);
+      if (i>=pipeline) assert(gw.clock->trace[i-pipeline].durable<=t->start);
+    }
+    printf("WAL pipeline depth=%u second_synced_before_release=1 early_ack=0 ordered=%u\n",pipeline,blocks);
+  } else if (pair) {
     assert(gw.pairs==1 && gw.pair_rows==32768 && gw.pair_cpu_ns>0);
     assert(gw.clock->trace[1].start==gw.clock->trace[2].start &&
            gw.clock->trace[1].durable<=gw.clock->trace[2].durable);
@@ -1213,6 +1257,67 @@ static void stage_receipts(void) {
 }
 
 #ifdef GFW_WAL_PACKET_V1
+// Hold the oldest anonymous file until its successor has completed both
+// data barriers. Force EIO, pause the retry, then verify the untouched
+// ring and directory before allowing an ordered retry across wrap.
+static void pipe_failure(const u8 *rows,u64 at) {
+  unsigned depth=atoi(getenv("GFW_LAB_WAL_PIPELINE"));
+  pid_t child=fork();
+  assert(child>=0);
+  if (!child) {
+    enum { N=GW_MAX_ROWS };
+    int dir=gw.dir;
+    memset(&gw,0,sizeof gw);
+    gw.dir=dir;
+    memset(gw.run,'9',32);
+    gw.native_format=gw.pack=gw.paired=gw.large=gw.quad=1;
+    gw.pipeline=depth;
+    for (unsigned i=0;i<4;i++) gw.next[i]=i;
+    unsigned cap=N*depth, start=cap-N;
+    gw.at=calloc(cap,sizeof(u64));
+    gw.clock=calloc(1,sizeof(gw_clock)+cap*sizeof(u64));
+    gfw_async_lane *q=gw.lane=calloc(1,sizeof(*q)+cap*256);
+    assert(gw.at && gw.clock && q);
+    q->capacity=cap;q->head=start+cap;q->tail=start;
+    u64 tick=gw_time_ns();
+    for (unsigned i=0;i<cap;i++) {
+      memcpy(q->data+i*256,rows+(i%2)*256,256);
+      gw.clock->stamp[i]=tick;
+      gw.at[i]=at;
+    }
+    fault_serial=start+1;
+    assert(gw_pipe_start() && !pthread_create(&q->sender,NULL,gw_disk,q));
+    for (unsigned i=0;i<5000 && !GFW_READ(fault_wait);i++) gw_sleep(1);
+    assert(GFW_READ(fault_wait)==1);
+    wait_prepared(1);
+    for (unsigned attempt=1;attempt<=2;attempt++) {
+      for (unsigned i=0;i<5000 && GFW_READ(fault_wait)!=attempt;i++) gw_sleep(1);
+      assert(GFW_READ(fault_wait)==attempt && GFW_READ(q->tail)==start);
+      assert(!GFW_READ(gw.written) && !GFW_READ(q->acked) && GFW_READ(gw.disk_errors)==attempt-1);
+      for (unsigned i=0;i<depth;i++) {
+        char name[64];
+        snprintf(name,sizeof name,"%.32s-%020u.wal",gw.run,start+i*N+1);
+        assert(faccessat(dir,name,F_OK,0)<0 && errno==ENOENT);
+      }
+      GFW_WRITE(fault_continue,attempt);
+    }
+    for (unsigned i=0;i<5000 && GFW_READ(gw.written)!=depth;i++) gw_sleep(1);
+    assert(GFW_READ(gw.written)==depth && GFW_READ(q->tail)==q->head && !q->acked);
+    GFW_WRITE(q->stopping,1);
+    assert(!pthread_join(q->sender,NULL) && !gw_pipe.active && gw.disk_errors==1);
+    for (unsigned i=0;i<depth;i++) {
+      int f=openat(dir,gw.names[i],O_RDONLY);
+      gw_header h;
+      assert(f>=0 && read(f,&h,sizeof h)==sizeof h && !close(f));
+      assert(h.first==start+i*N+1 && h.count==N && !unlinkat(dir,gw.names[i],0));
+    }
+    _exit(0);
+  }
+  int status;
+  assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+  printf("WAL pipeline first_sync=failed successor=held wrap=ok retry=%u early_ack=0\n",depth);
+}
+
 // Exercise the real SQL projection against the old independent RowBinary
 // encoder. Compare the entire ordered wire response, not a row checksum.
 static void packet_view_bytes(const u8 *expected,size_t len) {
@@ -1298,6 +1403,7 @@ static void packet_tests(u8 *rows,u64 *times) {
   free(oracle);free(bulk);free(at);
   join_recovery(rows,times);
   pair_failure(rows,times[0]);
+  if (getenv("GFW_LAB_WAL_PIPELINE")) pipe_failure(rows,times[0]);
   slow_sync(rows,times[0]);
 }
 #endif

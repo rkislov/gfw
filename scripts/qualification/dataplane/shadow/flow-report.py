@@ -528,6 +528,16 @@ PLACEMENTS = {"shared": ("4,5,7", "4,5,7"), "helper": ("4,5,7", "3"),
               "elastic": ("3,4,5,7", "3,4,5,7"), "priority": ("3,4,5,7", "4,5,7")}
 
 
+def ring_capacity(log):
+    sizes = [s for s in log.splitlines() if s.startswith("GFW WAL HugeTLB=")]
+    if not sizes:
+        require(" capacity 4194304 high-water " not in log, "missing HugeTLB evidence")
+        return 524288
+    require(sizes == ["GFW WAL HugeTLB=1083392 KiB"] and
+            " capacity 4194304 high-water " in log, "inconsistent HugeTLB ring")
+    return 4194304
+
+
 def sender_placement(lines, encoders, count):
     """Distinguish historical shared runs from measured CPU placement."""
     hosts = [s for s in lines if s.startswith("GFW file db_spread")]
@@ -541,7 +551,7 @@ def sender_placement(lines, encoders, count):
                 hosts == ["GFW file db_spread=1"] and masks == ["GFW file senders=2 cpus=4,5,7"]),
                 "incomplete CPU placement")
         return bool(hosts), None
-    require(len(profiles) == 1 and not hosts and encoders == 2, "wrong CPU profile")
+    require(len(profiles) == 1 and not hosts and encoders in (2, 4), "wrong CPU profile")
     name = profiles[0].split("=")[1].split(" ")[0]
     require(name in PLACEMENTS, "unknown CPU placement")
     db, senders = PLACEMENTS[name]
@@ -681,7 +691,7 @@ def rejected_prefix(log, audit, reference, passes):
     partial_denies = max(0, last-reference["packets"])
     require(audit.get("status") == "rejected" and audit["pcap"] == reference["pcap"] and
             "GFW loaded image uri " + reference["index"] in lines and
-            1 <= passes == prefix["passes"] == audit["passes"] <= 16 and
+            1 <= passes == prefix["passes"] == audit["passes"] <= 32 and
             0 < n < per*passes and n == stop["acked"] == prefix["prefix"] == audit["rows"] and
             n == audit["wan"]+audit["lan"] and audit["lan"] == prefix["lan"] and
             audit["wire_bits"] == pressure["wire_bits"] == prefix["bits"] and
@@ -689,7 +699,7 @@ def rejected_prefix(log, audit, reference, passes):
             audit["deny_rules"] == min(audit["drops"], 4096) and
             laps*reference["alerts"] <= audit["alerts"] <= (laps+int(last > 0))*reference["alerts"],
             "rejected prefix disagrees with source")
-    require(stop["capacity"] == n-pressure["durable"] == 524288 and
+    require(stop["capacity"] == n-pressure["durable"] == ring_capacity(log) and
             0 <= pressure["confirmed"] <= pressure["durable"] and
             min(pressure["processing_us"], pressure["drain_us"], pressure["wire_bits"]) > 0 and
             lines.count(f"{n}\t{n}\t{audit['drops']}") == 1 and
@@ -699,6 +709,8 @@ def rejected_prefix(log, audit, reference, passes):
     stats = rate["wal_timeline"](log, n, expected_slots=128)
     work = sample("GFW WAL", "encoders pairs helper_rows wait_us disk_cpu_us helper_cpu_us")
     wal = sample("GFW WAL mapped", "row_bytes encode_us sync_us")
+    if stats["pipeline"]:
+        wal.update(wal_compression(lines, stats["blocks"], wal["row_bytes"]))
     prep = preparation(lines, dict(rows=n, blocks=stats["blocks"]), work, wal)
     _, placement = sender_placement(lines, work["encoders"], stats["senders"])
     db = database_costs(lines, stats["blocks"], n, stats["joined"], stats["read_pair"])
@@ -711,7 +723,7 @@ def rejected_prefix(log, audit, reference, passes):
             sum(w["wal_rows"] for w in windows) + windows[-1]["ram_end"] == n and
             sum(w["ack_rows"] for w in windows) + windows[-1]["disk_end"] + windows[-1]["ram_end"] == n,
             "inconsistent prefix queue history")
-    return dict(status="rejected", release_gap=release_gap(stats, pressure, windows),
+    return dict(status="rejected", release_gap=release_gap(stats, pressure, windows), pipeline=stats["pipeline"],
                 packet_view=packet_view(lines, prep, n), coalesce=companion_wait(lines, stats), audit=audit,
                 stop=stop, pressure=pressure, prepare=prep, placement=placement, windows=windows,
                 publication=publication_path(stats), wal=wal,
@@ -750,13 +762,13 @@ def result(log, audit, reference, encoders, full):
         source = counters("GFW file passes=")
         require("passes" in audit and source == dict(passes=passes, per_pass=reference["packets"]+deny),
                 "capture pass mismatch")
-    require(1 <= passes <= 16 and n == r["rows"] == r["inserted"] == r["acked"] == wan + lan
+    require(1 <= passes <= 32 and n == r["rows"] == r["inserted"] == r["acked"] == wan + lan
             == passes*(reference["packets"]+deny) and min(wan, lan) > 0 and lan == r["lan"]
             and deny == 4096 and r["deny"] == audit["drops"] == deny*passes
             and audit["alerts"] == reference["alerts"]*passes, "decision audit mismatch")
     require(lines.count(f"{n}\t{n}\t{deny*passes}") == 1 and
             f"GFW WAL async acked {n} pending 0 lost 0 uncertain 0 errors 0 " in log, "incomplete WAL or duplicate")
-    require(0 < r["peak"] < 524288 and work["encoders"] == encoders and
+    require(0 < r["peak"] < ring_capacity(log) and work["encoders"] == encoders and
             r["processing_us"] > 0 and r["drain_us"] >= 0 and r["wire_bits"] > 0 and
             cpu["cpu_us"] > 0 and cpu["maxrss_kib"] > 0, "invalid measurements")
     stats = rate["wal_timeline"](log, n, expected_slots=128)
@@ -814,7 +826,7 @@ def result(log, audit, reference, encoders, full):
     if io:
         wal.update(wal_compression(lines, r["blocks"], wal["row_bytes"]))
     prep = preparation(lines, r, work, wal)
-    return dict(native=native_checks(lines, r["blocks"], n), db=costs, upload=upload, io=io,
+    return dict(native=native_checks(lines, r["blocks"], n), db=costs, upload=upload, io=io, pipeline=stats["pipeline"],
                 packet_view=packet_view(lines, prep, n), publication=publication_path(stats),
                 coalesce=companion_wait(lines, stats), inflight=sender_state(stats, windows[-1]),
                 storage=storage_evidence(lines, parts, io),
@@ -832,11 +844,12 @@ if __name__ == "__main__":
     parser.add_argument("log", type=Path)
     parser.add_argument("audit", type=Path)
     parser.add_argument("reference", type=Path)
-    parser.add_argument("--encoders", choices=(1, 2), type=int)
+    parser.add_argument("--encoders", choices=(1, 2, 4), type=int)
     parser.add_argument("--rejected", action="store_true", help="diagnose a saturated prefix and exit 42")
-    parser.add_argument("--passes", type=int, default=1, choices=range(1, 17))
+    parser.add_argument("--passes", type=int, default=1, choices=range(1, 33))
     parser.add_argument("--spread", action="store_true", help="require shared CPUs 4,5,7")
     parser.add_argument("--overlap", action="store_true")
+    parser.add_argument("--pipeline", action="store_true")
     parser.add_argument("--coalesce", action="store_true")
     parser.add_argument("--layout", choices=("legacy", "fused", "packets"))
     parser.add_argument("--senders", type=int, default=2, choices=(2, 4))
@@ -857,11 +870,13 @@ if __name__ == "__main__":
     if args.rejected:
         prefix = rejected_prefix(args.log.read_text(), json.loads(args.audit.read_text()),
                                  json.loads(args.reference.read_text().splitlines()[-1]), args.passes)
+        require(bool(prefix["pipeline"]) == args.pipeline, "unexpected WAL pipeline")
         print(json.dumps(prefix, sort_keys=True))
         raise SystemExit(42)
     require(args.encoders, "--encoders required for a normal replay")
     proof = result(args.log.read_text(), json.loads(args.audit.read_text()),
                    json.loads(args.reference.read_text().splitlines()[-1]), args.encoders, args.full)
+    require(bool(proof["pipeline"]) == args.pipeline, "unexpected WAL pipeline")
     require(proof["passes"] == args.passes, "unexpected pass count")
     require(proof["large"] == args.large, "unexpected pressure mode")
     require(proof["upload"]["senders"] == args.senders, "unexpected WAL sender count")

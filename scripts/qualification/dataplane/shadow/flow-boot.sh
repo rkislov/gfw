@@ -65,6 +65,8 @@ if [[ ${GFW_LAB_WAL_JOIN:-0} == adjacent ]]; then touch join-adjacent-wal; fi
 if [[ ${GFW_LAB_WAL_COALESCE:-0} == 1 ]]; then touch coalesce-wal; fi
 if [[ ${GFW_LAB_WAL_JOIN:-0} == adjacent-read ]]; then touch join-adjacent-wal read-pair-wal; fi
 if [[ ${GFW_LAB_WAL_PAIR:-0} == 1 ]]; then touch pair-wal; fi
+if [[ ${GFW_LAB_WAL_PIPELINE:-0} == 2 ]]; then touch pipeline-wal; fi
+if [[ ${GFW_LAB_WAL_PIPELINE:-0} == 4 ]]; then touch pipeline4-wal; fi
 if [[ ${GFW_LAB_WAL_OVERLAP:-0} == 1 ]]; then touch overlap-wal; fi
 if [[ ${GFW_LAB_WAL_LARGE:-0} == 1 ]]; then touch large-pressure-wal; fi
 expected=2
@@ -73,7 +75,15 @@ if [[ ${GFW_LAB_WAL_QUAD:-0} == 1 ]]; then
   expected=4
 fi
 printf '%032d' 238 >wal-run
-ctl gfw wal-async backlog 524288 | grep '^GFW WAL async'
+capacity=524288
+if [[ ${GFW_LAB_WAL_GIB:-0} == 1 ]]; then
+  capacity=4194304
+  ctl gfw wal-async huge backlog "$capacity" | grep '^GFW WAL async'
+  ctl show gfw wal memory | grep -Fx 'GFW WAL HugeTLB=1083392 KiB'
+  grep -Eq '^HugetlbPages:[[:space:]]+1083392 kB$' /proc/"$vpid"/status
+else
+  ctl gfw wal-async backlog "$capacity" | grep '^GFW WAL async'
+fi
 if [[ ${GFW_LAB_DB_SPREAD:-0} == 1 ]]; then
   placement=${GFW_LAB_DB_PLACEMENT:-}
   case "$placement" in
@@ -114,14 +124,14 @@ if [[ ${GFW_LAB_DB_SPREAD:-0} == 1 ]]; then
   if [[ -n $placement ]]; then sample_senders begin; fi
 fi
 passes=${GFW_FILE_PASSES:-1}
-[[ $passes =~ ^([1-9]|1[0-6])$ ]]
+[[ $passes =~ ^([1-9]|[12][0-9]|3[0-2])$ ]]
 rc=0
 ctl gfw test-flow-replay "$GFW_FILE_MBPS" "$passes" | tee replay.log || rc=$?
 if grep -q '^GFW replay saturated ' replay.log; then
   # The VPP CLI returns an error on saturation. Only this fully drained
   # prefix may be exported for diagnosis. Keep the final status nonzero.
   [[ $(grep -c '^GFW rejected prefix=' replay.log) == 1 ]]
-  grep -Eq '^GFW replay saturated capacity=524288 accepted=[0-9]+ acked=[0-9]+$' replay.log
+  grep -Eq "^GFW replay saturated capacity=$capacity accepted=[0-9]+ acked=[0-9]+$" replay.log
   rc=42
   blocks=$(sed -n 's/^GFW replay prepare .* blocks=\([0-9][0-9]*\) .*/\1/p' replay.log)
 else

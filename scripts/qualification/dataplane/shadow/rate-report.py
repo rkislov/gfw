@@ -1279,11 +1279,21 @@ def wal_timeline(text, total, expected_slots=None):
     workers, paired, helper_rows = 1, 0, 0
     if "GFW WAL encoders=" in text:
         workers, paired, helper_rows, wait, cpu, helper_cpu = map(int, single(
-            r"^GFW WAL encoders=([12]) pairs=(\d+) helper_rows=(\d+) wait_us=(\d+) disk_cpu_us=(\d+) helper_cpu_us=(\d+)$", text))
+            r"^GFW WAL encoders=([124]) pairs=(\d+) helper_rows=(\d+) wait_us=(\d+) disk_cpu_us=(\d+) helper_cpu_us=(\d+)$", text))
         if (text.count("GFW WAL encoders=") != 1 or paired*2 > blocks or
                 (paired and (workers != 2 or not paged or not helper_cpu or not cpu)) or
                 (not paired and (wait or helper_rows or helper_cpu))):
             raise ValueError("расхождение счётчиков кодировщиков WAL")
+    pipeline = None
+    if "GFW replay pipeline" in text:
+        depth, even, odd = map(int, single(r"^GFW replay pipeline depth=([24]) even_cpu_ns=(\d+) odd_cpu_ns=(\d+)$", text))
+        if (text.count("GFW replay pipeline") != 1 or not paged or workers != depth or paired
+                or depth > senders*(2 if adjacent else 1)
+                or not even or not odd or blocks < 2 or "GFW replay overlap" in text):
+            raise ValueError("неверный режим конвейера WAL")
+        pipeline = dict(depth=depth, even_cpu_ns=even, odd_cpu_ns=odd, concurrent=0, concurrent_ns=0)
+    elif workers == 4:
+        raise ValueError("нет параметров конвейера WAL")
     lines, areas = [], []
     if (not 0 < last <= durable <= confirmed < 2**64 or not 1 <= blocks <= total
             or (paged and blocks > limit) or text.count("GFW drain ") != 1):
@@ -1322,7 +1332,14 @@ def wal_timeline(text, total, expected_slots=None):
         idx, count, first, final, *times = map(int, line.split())
         # A pair shares one dispatch timestamp. Both ranges must already
         # exist at that time, and the second publication must follow the first.
-        concurrent = workers == 2 and times[0] == pair_start
+        concurrent = workers == 2 and times[0] == pair_start and not pipeline
+        if pipeline:
+            # A lane cannot be reused until its predecessor is durable.
+            if (i and times[0] <= pair_start) or (i >= depth and times[0] < residence[i-depth][3]):
+                raise ValueError("повторное назначение занятого кодировщика WAL")
+            if times[0] < previous:
+                pipeline["concurrent"] += 1
+                pipeline["concurrent_ns"] += previous-times[0]
         if concurrent:
             joined += 1
             assisted += count
@@ -1347,7 +1364,7 @@ def wal_timeline(text, total, expected_slots=None):
             last_request[lane] = (times[5:], count, i)
         if (idx != i or not 1 <= count <= 65536 or not 0 < first <= final <= last
                 or first < newest or times[0] < final or not previous <= times[4] <= durable
-                or (not concurrent and times[0] < previous)
+                or (not pipeline and not concurrent and times[0] < previous)
                 or times[-1] > confirmed or times != sorted(times)):
             raise ValueError("нарушена последовательность этапов WAL")
         if paged:
@@ -1381,7 +1398,7 @@ def wal_timeline(text, total, expected_slots=None):
         raise ValueError("неверный остаток за пределами выборки WAL")
     if touched and touched > blocks:
         raise ValueError("слотов использовано больше, чем блоков WAL")
-    return dict(blocks=blocks, senders=senders, joined=combined, joined_rows=combined_rows, join_limit=join_limit, adjacent=adjacent, read_pair=read_pair,
+    return dict(blocks=blocks, senders=senders, pipeline=pipeline, joined=combined, joined_rows=combined_rows, join_limit=join_limit, adjacent=adjacent, read_pair=read_pair,
                 sampled=len(lines), slots=slots, touched=touched, wal_ms=(durable-last)/1e6,
                 ack_ms=(confirmed-last)/1e6, phases=series, older=older, ext4=disk, residence=residence, taken=taken, ram_ns=areas)
 

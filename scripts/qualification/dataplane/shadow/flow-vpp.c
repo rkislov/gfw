@@ -19,8 +19,8 @@ flow_replay(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
   unsigned mbps=0,passes=1;
   if (!unformat(input,"%u",&mbps) || mbps>1000) return clib_error_return(0,"expected 0..1000 Mbit/s");
   if (unformat_check_input(input)!=UNFORMAT_END_OF_INPUT &&
-      (!unformat(input,"%u",&passes) || !passes || passes>16))
-    return clib_error_return(0,"expected 1..16 capture passes");
+      (!unformat(input,"%u",&passes) || !passes || passes>32))
+    return clib_error_return(0,"expected 1..32 capture passes");
   if (!async_enabled || !gw.lane || !native_uri.reads || !native_primary.sni ||
       native_second || !shadow_policy.count || gw.lane->head ||
       unformat_check_input(input)!=UNFORMAT_END_OF_INPUT)
@@ -113,6 +113,9 @@ flow_replay(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
   if (gw.coalesce)
     vlib_cli_output(vm,"GFW replay coalesce budget_ms=%u tries=%llu hits=%llu wait_ns=%llu",
                     GW_COALESCE_MS,gw.coalesce_tries,gw.coalesce_hits,gw.coalesce_ns);
+  if (gw.pipeline)
+    vlib_cli_output(vm,"GFW replay pipeline depth=%u even_cpu_ns=%llu odd_cpu_ns=%llu",gw.pipeline,
+                    GFW_READ(gw.pipeline_cpu_ns[0]),GFW_READ(gw.pipeline_cpu_ns[1]));
   if (gw.overlap)
     vlib_cli_output(vm,"GFW replay overlap blocks=%llu rows=%llu cpu_ns=%llu wait_ns=%llu",
                     gw.hash_blocks,gw.hash_rows,gw.hash_cpu_ns,gw.hash_wait_ns);

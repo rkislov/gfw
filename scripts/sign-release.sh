@@ -12,8 +12,8 @@ case "$version" in ''|*[!0-9a-zA-Z.-]*) echo "Expected a vVERSION directory" >&2
 set -- *.rpm *.deb
 case "$#" in
     6) packages=gfw ;;
-    18) packages="gfw gfw-nginx gfw-haproxy" ;;
-    *) echo "Expected 6 core packages or 18 packages with proxies" >&2; exit 1 ;;
+    18|24) packages="gfw gfw-nginx gfw-haproxy" ;;
+    *) echo "Expected 6 core packages, 18 packages with proxies, or 24 including Debian 13" >&2; exit 1 ;;
 esac
 check_file() {
     if [ ! -f "$1" ] || [ -L "$1" ]; then
@@ -29,6 +29,7 @@ for package in $packages; do
     done
     for arch in amd64 arm64; do
         check_file "${package}_$version-1.ubuntu26.04_${arch}.deb"
+        if [ "$#" = 24 ]; then check_file "${package}_$version-1.debian13_${arch}.deb"; fi
     done
 done
 tmp=$(mktemp -d .sign.XXXXXX)

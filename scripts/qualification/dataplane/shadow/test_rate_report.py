@@ -707,6 +707,24 @@ class TimelineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             costs([write,read.replace("3","2")], 3, 5, 1)
 
+    def test_pipeline_overlaps_next_lane_only_and_preserves_publication_order(self):
+        verify = module["wal_timeline"]
+        marker = "GFW replay pipeline depth=2 even_cpu_ns=11 odd_cpu_ns=9\n"
+        log = (marker+"GFW WAL encoders=2 pairs=0 helper_rows=0 wait_us=0 disk_cpu_us=4 helper_cpu_us=0\n"
+               "GFW drain last=11 durable=19 confirmed=24 segments=3 limit=65536\n"
+               "GFW page begin=0 end=3\n"
+               "GFW segment 0 2 1 4 9 10 11 13 14 15 16 17 18 19 ram_ns=23\n"
+               "GFW segment 1 2 6 8 10 10 11 12 16 17 18 19 20 21 ram_ns=18\n"
+               "GFW segment 2 1 11 11 14 17 18 19 19 19 20 21 22 24 ram_ns=8\n")
+        self.assertEqual(verify(log, 5)["pipeline"],
+                         dict(depth=2, even_cpu_ns=11, odd_cpu_ns=9, concurrent=2, concurrent_ns=6))
+        for bad in (log[len(marker):], marker+log, log.replace("depth=2", "depth=3"),
+                    log.replace("odd_cpu_ns=9","odd_cpu_ns=0"), log.replace("14 17 18","13 17 18"),
+                    log.replace("8 10 10", "8 9 10"), "GFW replay overlap\n"+log,
+                    log.replace("12 16 17","12 13 17").replace("ram_ns=18","ram_ns=12")):
+            with self.assertRaises(ValueError):
+                verify(bad, 5)
+
     def test_paired_preparation_requires_ordered_publication(self):
         verify = module["wal_timeline"]
         log = ("GFW WAL encoders=2 pairs=1 helper_rows=2 wait_us=1 disk_cpu_us=4 helper_cpu_us=3\n"

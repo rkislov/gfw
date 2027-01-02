@@ -46,7 +46,7 @@ def prepare():
 
 
 def verify(passes=1):
-    assert 1 <= passes <= 16
+    assert 1 <= passes <= 32
     count = REPORT["packets"]
     rows, _ = ref["inventory"](Path("flow").read_bytes(), b"GFUD")
     alerts = lan = drops = 0

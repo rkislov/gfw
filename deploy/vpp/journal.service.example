@@ -1,0 +1,16 @@
+# Example for a dedicated VPP instance only. Its startup file must set
+# nodaemon, the private CLI socket, both test ports, policy and the WAL.
+[Unit]
+Description=GFW standalone VPP journal
+After=clickhouse-server.service network.target
+RequiresMountsFor=/var/lib/gfw-vpp-wal
+
+[Service]
+Type=simple
+RuntimeDirectory=gfw-fast
+RuntimeDirectoryMode=0700
+ExecStart=/bin/bash /usr/share/gfw/integrations/vpp/run-journal.sh /etc/gfw/vpp-journal.conf /run/gfw-fast/cli.sock
+KillMode=mixed
+TimeoutStopSec=infinity
+SendSIGKILL=no
+LimitMEMLOCK=infinity

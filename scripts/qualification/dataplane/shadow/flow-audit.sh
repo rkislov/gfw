@@ -17,6 +17,13 @@ reuse=${GFW_LAB_WAL_REUSE:-0}
 # Opt-in experiment, never set server-wide limits on an installed DB.
 merge_io=${GFW_LAB_DB_MERGE_IO:-}
 codec=${GFW_LAB_DB_CODEC:-}
+pipeline=${GFW_LAB_WAL_PIPELINE:-0}
+[[ $pipeline =~ ^[024]$ ]]
+if [[ $pipeline != 0 ]]; then
+  [[ $pipeline == 2 || ${GFW_LAB_WAL_QUAD:-0} == 1 || ${GFW_LAB_WAL_JOIN:-0} =~ ^adjacent(-read)?$ ]]
+  [[ $codec =~ ^packets(-delta)?$ && ${GFW_LAB_WAL_PAIR:-0} == 1 &&
+     ${GFW_LAB_WAL_LARGE:-0} == 1 && ${GFW_LAB_WAL_OVERLAP:-0} == 0 ]]
+fi
 physical=gfw_traffic_v1
 read_prefix='SELECT * REPLACE'
 if [[ $codec == packets || $codec == packets-delta ]]; then
@@ -53,7 +60,7 @@ merge_base=${GFW_LAB_DB_MERGE_BASE:-12}
 # Keep the same durable DDL in an explicit no-merge control as in
 # observed runs. Only the disposable container sees SYSTEM STOP MERGES.
 [[ $merge_base == 12 || ( $merge_base == 24 && ${GFW_LAB_DB_FULL:-0} == 1 ) ]]
-[[ $passes =~ ^([1-9]|1[0-6])$ && $merges =~ ^[01]$ && $large =~ ^[01]$ ]]
+[[ $passes =~ ^([1-9]|[12][0-9]|3[0-2])$ && $merges =~ ^[01]$ && $large =~ ^[01]$ ]]
 if [[ $merges == 1 || $passes != 1 ]]; then
   [[ ${GFW_LAB_DB_COSTS:-0} == 1 && ${GFW_LAB_DB_FULL:-0} == 1 && ${GFW_LAB_WAL_DISK:-0} == 1 ]]
 fi
@@ -184,9 +191,14 @@ storage_sample() {
 storage_sample begin
 db_clock
 status=0
+[[ ${GFW_LAB_WAL_GIB:-0} =~ ^[01]$ ]]
+if [[ ${GFW_LAB_WAL_GIB:-0} == 1 ]]; then
+  profile+=(--cap-add=IPC_LOCK -e GFW_LAB_WAL_GIB=1)
+fi
 podman run --rm --network "container:$db" --pull=never --memory=2g --cpuset-cpus=1-7 \
   -e GFW_LAB_WAL_QUAD="$quad" -e GFW_LAB_DB_PLACEMENT="$placement" -e GFW_LAB_WAL_ZSTD="${GFW_LAB_WAL_ZSTD:-0}" -e GFW_LAB_WAL_REUSE="$reuse" -e GFW_LAB_WAL_LARGE="$large" -e GFW_FILE_PASSES="$passes" -e GFW_LAB_DB_SPREAD="${GFW_LAB_DB_SPREAD:-0}" \
   -e GFW_LAB_WAL_COALESCE="$coalesce" -e GFW_LAB_WAL_OVERLAP="${GFW_LAB_WAL_OVERLAP:-0}" \
+  -e GFW_LAB_WAL_PIPELINE="$pipeline" \
   -e GFW_LAB_WAL_PAIR="${GFW_LAB_WAL_PAIR:-0}" -e GFW_LAB_WAL_JOIN="${GFW_LAB_WAL_JOIN:-0}" \
   "${profile[@]}" -e GFW_AUDIT_LAB=isolated -e GFW_FILE_MBPS="${GFW_FILE_MBPS:-1000}" -v "$PWD:/tmp/gfwinput:ro" --entrypoint bash localhost/gfw-vpp:202nft \
   /tmp/gfwinput/flow-boot.sh | while IFS= read -r line; do

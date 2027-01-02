@@ -37,6 +37,17 @@ class PrefixTests(unittest.TestCase):
                 patch("sys.stdin", io.StringIO(stream)), redirect_stdout(self.output):
             self.verify(1)
 
+    def test_huge_ring_needs_consistent_kernel_and_producer_counters(self):
+        ring = runpy.run_path(str(Path(__file__).with_name("flow-report.py")))["ring_capacity"]
+        old = "GFW WAL async acked 4 pending 0 capacity 524288 high-water 4"
+        huge = "GFW WAL HugeTLB=1083392 KiB\n"
+        self.assertEqual(ring(old), 524288)
+        full = old.replace("524288", "4194304")
+        self.assertEqual(ring(huge+full), 4194304)
+        for log in (huge+old, huge+huge+full, huge.replace("1083392", "0")+full, full):
+            with self.assertRaises(ValueError):
+                ring(log)
+
     def test_partial_capture_checks_first_row_and_rejects_rate(self):
         with self.assertRaises(SystemExit) as result:
             self.check_export(self.header+self.row)

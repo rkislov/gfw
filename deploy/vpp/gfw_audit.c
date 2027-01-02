@@ -1,6 +1,17 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+// GFW_VPP_JOURNAL is the standalone, isolated two-port module. It has
+// no test identity reader, replay command, payload samples or IPC writer.
+#ifdef GFW_VPP_JOURNAL
+#if defined(GFW_TEST_IDENTITY) || defined(GFW_TEST_TICKETS) || defined(GFW_L7_COMPARE)
+#error "Embedded journal cannot include trial packet instrumentation"
+#endif
+#define GFW_NATIVE_LAB 1
+#define GFW_VPP_WAL 1
+#define GFW_WAL_PACKET_V1 1
+#include <sys/random.h>
+#endif
 // GFW policy and audit at a VPP output arc. In the direct IPS path this
 // records a decision before memif transmission, not an IPS verdict or TX receipt.
 #include <errno.h>
@@ -32,8 +43,8 @@ static int l7_rule_exists (unsigned, const uint8_t *);
 #include "gfw_shadow_tcp.h"
 #include "gfw_shadow_hs.h"
 #ifdef GFW_NATIVE_LAB
-#ifndef GFW_TEST_IDENTITY
-#error "Native qualification requires the isolated test collector"
+#if !defined(GFW_TEST_IDENTITY) && !defined(GFW_VPP_JOURNAL)
+#error "Select an embedded journal or the isolated identity fixture"
 #endif
 #include <stdio.h>
 #endif
@@ -108,10 +119,13 @@ VLIB_CLI_COMMAND(gfw_show_l7,static) = {
   .path="show gfw l7", .short_help="show gfw l7", .function=show_l7,
 };
 
-static __thread int fd = -1;
 static int l7_enabled;
-static __thread size_t mapped_length;
 #define GFW_WIDTH (l7_enabled ? 256 : 128)
+static uint64_t state_contention, state_waits;
+
+#ifndef GFW_VPP_WAL
+static __thread int fd = -1;
+static __thread size_t mapped_length;
 #define GFW_SLOT (256*GFW_WIDTH)
 #define GFW_RING (4*GFW_SLOT)
 static __thread u8 *ring;
@@ -126,9 +140,6 @@ close_ring (void)
   fd=-1;
   serial=0;
 }
-
-// State contention must not stall an entire VPP worker indefinitely.
-static uint64_t state_contention, state_waits;
 
 static int
 retry_receive (u8 worker, unsigned attempt, unsigned limit)
@@ -218,6 +229,11 @@ fail:
   return 0;
 }
 
+#endif // !GFW_VPP_WAL
+#ifdef GFW_VPP_JOURNAL
+static int journal_ready(void);
+static u64 journal_revision;
+#endif
 // Optional additional restriction for routed, untranslated TCP/UDP.
 #include "gfw_async.h"
 #ifdef GFW_VPP_WAL
@@ -228,6 +244,17 @@ static clib_error_t *
 wal_async (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 {
   u32 backlog=GFW_BACKLOG;
+#ifdef GFW_VPP_JOURNAL
+  u64 revision=0;
+  if (async_enabled || !journal_ready() || !unformat(input,"revision %llu",&revision) ||
+      !revision || revision>INT64_MAX)
+    return clib_error_return(0,"load both ACLs, return-only LAN, L7 and native IPS, then supply revision");
+  journal_revision=revision;
+  backlog=GW_GIB_ROWS;
+  int huge=1;
+  if (unformat_check_input(input)!=UNFORMAT_END_OF_INPUT)
+    return clib_error_return(0,"expected revision only, 1 GiB HugeTLB event ring required");
+#else
 #ifdef GFW_VPP_WAL
   int huge=unformat(input,"huge");
 #endif
@@ -235,6 +262,7 @@ wal_async (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
       (!unformat(input,"backlog %u",&backlog) ||
        unformat_check_input(input)!=UNFORMAT_END_OF_INPUT))
     return clib_error_return(0,"expected optional backlog size");
+#endif
 #ifdef GFW_VPP_WAL
   if (!egress[0].head || !egress[1].head || !gw_start(vlib_num_workers(),backlog,huge))
     return clib_error_return(0,"native VPP WAL unavailable, inspect pending segments");
@@ -246,14 +274,79 @@ wal_async (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
   return 0;
 }
 VLIB_CLI_COMMAND(gfw_wal_command,static) = {
-  .path="gfw wal-async", .short_help="gfw wal-async [backlog <32768..524288, power of two>]", .function=wal_async,
+  .path="gfw wal-async", .function=wal_async,
+#ifdef GFW_VPP_JOURNAL
+  .short_help="gfw wal-async revision <positive number> (requires 529 x 2 MiB HugeTLB)",
+#elif defined(GFW_VPP_WAL)
+  .short_help="gfw wal-async [huge] [backlog <32768|524288|4194304 (huge only)>]",
+#else
+  .short_help="gfw wal-async [backlog <32768..524288, power of two>]",
+#endif
 };
+#ifdef GFW_VPP_JOURNAL
+// Only the explicit shutdown CLI can lower these dedicated data ports.
+// A CLI worker barrier separates the final ingress frame from the sample.
+// Never wait for disk, HTTP or a pthread join under the graph barrier.
+static clib_error_t *
+journal_shutdown(vlib_main_t *vm,unformat_input_t *input,vlib_cli_command_t *cmd)
+{
+  u32 pid;
+  if (!unformat(input,"pid %u",&pid) || pid!=(u32)getpid() ||
+      unformat_check_input(input)!=UNFORMAT_END_OF_INPUT)
+    return clib_error_return(0,"expected pid of this VPP process");
+  vnet_main_t *vnm=vnet_get_main();
+  if (!async_enabled || !gw.lane || wan==~0u || lan==~0u ||
+      !vnet_sw_interface_is_valid(vnm,wan) || !vnet_sw_interface_is_valid(vnm,lan))
+    return clib_error_return(0,"GFW journal or data ports unavailable");
+  u32 ports[]={wan,lan};
+  for (unsigned i=0;i<2;i++) {
+    vnet_sw_interface_t *si=vnet_get_sw_interface(vnm,ports[i]);
+    if (si->flags & VNET_SW_INTERFACE_FLAG_ADMIN_UP) {
+      clib_error_t *e=vnet_sw_interface_set_flags(vnm,ports[i],
+                                  si->flags & ~VNET_SW_INTERFACE_FLAG_ADMIN_UP);
+      if (e) return e;
+    }
+  }
+  if (vnet_sw_interface_is_admin_up(vnm,wan) || vnet_sw_interface_is_admin_up(vnm,lan))
+    return clib_error_return(0,"could not quiesce GFW ports");
+  GFW_WRITE(gw.draining,1);
+  gfw_async_lane *q=gw.lane;
+  u64 head=GFW_READ(q->head),acked=GFW_READ(q->acked),tail=GFW_READ(q->tail);
+  u64 flight=GFW_READ(gw.flight);
+  unsigned fence=GFW_READ(gw.fence_error);
+  // acked is incremented only after readback and the unlink fence.
+  int done=acked==head && head==tail && !flight && !fence;
+  vlib_cli_output(vm,"GFW shutdown pid=%u ports=down state=%s received=%llu durable=%llu confirmed=%llu flight=%llu lost=%llu fence=%u",
+    pid,done?"ready":"waiting",(unsigned long long)head,(unsigned long long)tail,
+    (unsigned long long)acked,(unsigned long long)flight,(unsigned long long)GFW_READ(q->lost),fence);
+  return 0;
+}
+VLIB_CLI_COMMAND(gfw_stop_command,static) = {
+  .path="gfw journal shutdown", .short_help="gfw journal shutdown pid <vpp-pid>",
+  .function=journal_shutdown,
+};
+#endif
 static clib_error_t *
 show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 {
 #ifdef GFW_VPP_WAL
+#ifdef GFW_VPP_JOURNAL
+  if (async_enabled && unformat(input,"journal")) {
+    vlib_cli_output(vm,"GFW journal backend=vpp collector=none table=%s revision=%llu run=%s pipeline=%u uploaders=%u",
+                    GW_DEST,journal_revision,gw.run,gw.pipeline,gw_uploaders());
+    return 0;
+  }
+#endif
   if (async_enabled && unformat(input,"format")) {
     vlib_cli_output(vm,"GFW WAL backend=VPP encoding=%s upload=sendfile",gw.native_format?"Native":"RowBinary");
+    return 0;
+  }
+  if (async_enabled && unformat(input,"queue")) {
+    gfw_async_lane *q=gw.lane;
+    u64 ack=GFW_READ(q->acked), tail=GFW_READ(q->tail), head=GFW_READ(q->head);
+    vlib_cli_output(vm,"GFW queue capacity=%u row_bytes=256 huge_kib=%llu in_ram=%llu on_disk=%llu acked=%llu",
+                    q->capacity,(unsigned long long)(gw.huge_bytes/1024),
+                    (unsigned long long)(head-tail),(unsigned long long)(tail-ack),(unsigned long long)ack);
     return 0;
   }
   if (async_enabled && unformat(input,"memory")) {
@@ -298,7 +391,7 @@ show_wal (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
   }
   if (async_enabled && unformat(input,"timing")) {
     vlib_cli_output(vm,"GFW WAL encoders=%u pairs=%llu helper_rows=%llu wait_us=%llu disk_cpu_us=%llu helper_cpu_us=%llu",
-       gw.paired?2:1,(unsigned long long)GFW_READ(gw.pairs),(unsigned long long)GFW_READ(gw.pair_rows),
+       gw.pipeline?gw.pipeline:(gw.paired?2:1),(unsigned long long)GFW_READ(gw.pairs),(unsigned long long)GFW_READ(gw.pair_rows),
        (unsigned long long)(GFW_READ(gw.pair_wait_ns)/1000),(unsigned long long)(GFW_READ(gw.disk_cpu_ns)/1000),
        (unsigned long long)(GFW_READ(gw.pair_cpu_ns)/1000));
     vlib_cli_output(vm,"GFW WAL release_v1 reuse=%u",gw.reuse_wire);
@@ -757,6 +850,13 @@ static gfw_shadow_log shadow_logs[ARRAY_LEN (async_lanes)];
 #ifdef GFW_NATIVE_LAB
 #include "gfw_native_match.h"
 #endif
+#ifdef GFW_VPP_JOURNAL
+static int journal_ready(void)
+{
+  return egress[0].head && egress[1].head && return_side==1 && l7_enabled &&
+         shadow_policy.count && native_ioc.entries && !ips_page;
+}
+#endif
 
 #ifdef GFW_TEST_IDENTITY
 // Compiled only for isolated rate.c trials. No payload in production rows.
@@ -1084,6 +1184,9 @@ gfw_native_decide(u8 *r,const u8 *ip,unsigned avail,u64 now_ms,int timed,unsigne
                   int forward,native_shard *shard,u64 seq)
 {
   unsigned error=gfw_decide_l7(r,ip,avail,now_ms,timed);
+#ifdef GFW_VPP_JOURNAL
+  u8 l7=r[128], ordinal=r[129], udp_ips=0;
+#endif
 #ifdef GFW_L7_COMPARE
   // IOC and signature hits may replace the final application fields.
   u8 l7=r[128], ordinal=r[129], udp_ips=0;
@@ -1094,7 +1197,7 @@ gfw_native_decide(u8 *r,const u8 *ip,unsigned avail,u64 now_ms,int timed,unsigne
     u64 skipped=st->skipped;
     u64 hits=gfw_shadow_scan(&shadow_policy,st,ip,avail,worker,r[1],
                              native_candidates,&native_literals,NULL);
-#ifdef GFW_L7_COMPARE
+#if defined(GFW_L7_COMPARE) || defined(GFW_VPP_JOURNAL)
     udp_ips=st->skipped!=skipped ? 5 : !hits ? 1 : (hits & shadow_policy.drops) ? 3 : 2;
 #endif
     if (st->skipped!=skipped) {
@@ -1115,7 +1218,12 @@ gfw_native_decide(u8 *r,const u8 *ip,unsigned avail,u64 now_ms,int timed,unsigne
   }
   if (forward && !error && native_check(ip,avail,now_ms,r,shard,seq)) error=6;
   if (forward && !error && r[112] && (r[3]==6 || r[3]==17)) state_match(r,1);
+#ifdef GFW_VPP_JOURNAL
+  r[0]=7;
+  gw_stamp_stages(r,journal_revision,l7,ordinal,udp_ips,error ? error : !forward);
+#else
   trial_stamp(r,ip,avail);
+#endif
 #ifdef GFW_L7_COMPARE
   if (native_cache_enabled)
     gw_stamp_stages(r,native_l7h->revision,l7,ordinal,udp_ips,error ? error : !forward);
@@ -1253,7 +1361,9 @@ gfw_audit_frame (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame
       u32 tx = ingress ? wan : vnet_buffer (b)->sw_if_index[VLIB_TX];
       u8 *eth = vlib_buffer_get_current (b);
       vnet_feature_next_u16 (&next[i], b);
-#ifdef GFW_NATIVE_LAB
+#ifdef GFW_VPP_JOURNAL
+      if (!journal_ready() || ingress) goto invalid;
+#elif defined(GFW_NATIVE_LAB)
       if (!lane || !l7_enabled || !shadow_policy.count || !trial_dns || ips_page ||
           return_side != 1 || (ingress ? vnet_buffer (b)->sw_if_index[VLIB_RX] : tx) != lan)
         goto invalid;
@@ -1368,6 +1478,7 @@ gfw_audit_frame (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame
 #if defined(GFW_TEST_IDENTITY) && !defined(GFW_NATIVE_LAB)
       if (trial_dns && ips_page) trial_stamp (r, ip, b->current_length-14);
 #endif
+#ifndef GFW_VPP_WAL
       // Stage only the first validated record before the handshake. The
       // rest go straight into the private slot, published by send() below.
       // On handshake failure keep running every ACL using the scratch row,
@@ -1376,7 +1487,7 @@ gfw_audit_frame (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame
         rows=ring;
         clib_memcpy(rows,r,width);
       }
-#ifdef GFW_VPP_WAL
+#else
       lan_count+=r[1];
       deny_count+=!next[i];
 #endif
@@ -1411,9 +1522,15 @@ invalid:
       }
     }
   }
+  // Retain every available position even when a frame straddles the
+  // capacity limit. Decisions for the overflow are already complete.
+  if ((u64)n>room) {
+    __atomic_fetch_add(&lane->lost,n-room,__ATOMIC_RELAXED);
+    n=(int)room;
+  }
   // Stamp at observation, not after a possible disk backlog. Never touch
   // a slot that is still in use, including a failed full-ring reservation.
-  if ((u64)n<=room) {
+  if (n) {
     struct timespec stamp;
     if (clock_gettime(CLOCK_REALTIME,&stamp)) {
       __atomic_fetch_add(&lane->lost,n,__ATOMIC_RELAXED);
@@ -1427,14 +1544,12 @@ invalid:
         if (gw.clock) gw.clock->stamp[slot]=tick;
       }
     }
-  } else {
-    __atomic_fetch_add(&lane->lost,n,__ATOMIC_RELAXED);
-    n=0;
   }
   __atomic_fetch_add(&gw.lan,lan_count,__ATOMIC_RELAXED);
   __atomic_fetch_add(&gw.denied,deny_count,__ATOMIC_RELAXED);
 #endif
   if (lane && n) async_publish(lane,rows,n);
+#ifndef GFW_VPP_WAL
   if (!lane && n && (!rows || !commit_frame (rows, n*width)))
     for (int j = 0; j < n; j++)
       {
@@ -1442,6 +1557,7 @@ invalid:
         vlib_get_buffer (vm, ids[i])->error = node->errors[0];
         next[i] = 0;
       }
+#endif
 #ifndef GFW_NATIVE_LAB
   else if (return_side!=-1 && !ips_page)
     for (int j=0;j<n;j++)
@@ -1495,7 +1611,7 @@ VLIB_NODE_FN (gfw_audit_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
 {
   return gfw_audit_frame (vm, node, frame, 0);
 }
-#ifdef GFW_NATIVE_LAB
+#if defined(GFW_NATIVE_LAB) && !defined(GFW_VPP_JOURNAL)
 VLIB_NODE_FN (gfw_native_input_node) (vlib_main_t *vm, vlib_node_runtime_t *node,
                                      vlib_frame_t *frame)
 {

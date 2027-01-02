@@ -1,0 +1,470 @@
+{
+  "version": "0.22.7-dev.252",
+  "source": "isolated-file-replay",
+  "vpp": "26.06",
+  "clickhouse": "25.8",
+  "slot_bytes": 256,
+  "capacity": 4194304,
+  "huge_kib": 1083392,
+  "complete": [
+    {
+      "pcap": "fc6851597e386667144b8551df97a9af997f412e78baa01d8ea0f19c620eb47f",
+      "passes": 16,
+      "replay": {
+        "acked": 10753248,
+        "blocks": 166,
+        "deny": 65536,
+        "drain_us": 280104,
+        "inserted": 10753248,
+        "lan": 3704624,
+        "peak": 146161,
+        "processing_us": 16311726,
+        "rows": 10753248,
+        "target_mbps": 500,
+        "wire_bits": 8156266368
+      },
+      "lan": 3704624,
+      "wan": 7048624,
+      "alerts": 887760,
+      "drops": 65536,
+      "upload": {
+        "adjacent": true,
+        "limit": 131072,
+        "pairs": 0,
+        "read_pair": false,
+        "rows": 0,
+        "senders": 4
+      },
+      "coalesce": null,
+      "db": {
+        "insert": {
+          "cpu_wait_us": 221929,
+          "delayed_ms": 0,
+          "dir_sync_us": 813985,
+          "dir_syncs": 332,
+          "elapsed_ms": 16519,
+          "file_sync_us": 7809023,
+          "file_syncs": 2158,
+          "io_wait_us": 0,
+          "marks": 0,
+          "parts": 0,
+          "read_bytes": 2019943072,
+          "read_rows": 10753248,
+          "requests": 166,
+          "rows": 10753248,
+          "system_us": 802580,
+          "user_us": 7011241
+        },
+        "verify": {
+          "cpu_wait_us": 22895,
+          "delayed_ms": 0,
+          "dir_sync_us": 0,
+          "dir_syncs": 0,
+          "elapsed_ms": 3743,
+          "file_sync_us": 0,
+          "file_syncs": 0,
+          "io_wait_us": 0,
+          "marks": 1313,
+          "parts": 166,
+          "read_bytes": 2009950254,
+          "read_rows": 10753248,
+          "requests": 166,
+          "rows": 10753248,
+          "system_us": 525743,
+          "user_us": 2977832
+        }
+      },
+      "latency": {
+        "confirmed": {
+          "ge4096": 0,
+          "invalid": 0,
+          "max_us": 490247,
+          "p50_ms": 296,
+          "p95_ms": 389,
+          "p99_bounds_us": [
+            434000,
+            434999
+          ],
+          "p99_ms": 434,
+          "rows": 10753248
+        },
+        "durable": {
+          "ge4096": 0,
+          "invalid": 0,
+          "max_us": 223824,
+          "p50_ms": 127,
+          "p95_ms": 179,
+          "p99_bounds_us": [
+            193000,
+            193999
+          ],
+          "p99_ms": 193,
+          "rows": 10753248
+        }
+      },
+      "wal": {
+        "codec": "ZSTD",
+        "compressed": 166,
+        "encode_us": 9439355,
+        "row_bytes": 1718885825,
+        "stored_bytes": 217259742,
+        "sync_us": 2052774
+      },
+      "cpu": {
+        "cpu_us": 40001845,
+        "maxrss_kib": 259332
+      }
+    },
+    {
+      "pcap": "fc6851597e386667144b8551df97a9af997f412e78baa01d8ea0f19c620eb47f",
+      "passes": 16,
+      "replay": {
+        "acked": 10753248,
+        "blocks": 166,
+        "deny": 65536,
+        "drain_us": 1741919,
+        "inserted": 10753248,
+        "lan": 3704624,
+        "peak": 1163904,
+        "processing_us": 11651595,
+        "rows": 10753248,
+        "target_mbps": 700,
+        "wire_bits": 8156266368
+      },
+      "lan": 3704624,
+      "wan": 7048624,
+      "alerts": 887760,
+      "drops": 65536,
+      "upload": {
+        "adjacent": true,
+        "limit": 131072,
+        "pairs": 26,
+        "read_pair": false,
+        "rows": 3347680,
+        "senders": 4
+      },
+      "coalesce": null,
+      "db": {
+        "insert": {
+          "cpu_wait_us": 2724872,
+          "delayed_ms": 0,
+          "dir_sync_us": 2528033,
+          "dir_syncs": 280,
+          "elapsed_ms": 27995,
+          "file_sync_us": 12965515,
+          "file_syncs": 1820,
+          "io_wait_us": 0,
+          "marks": 0,
+          "parts": 0,
+          "read_bytes": 2019943072,
+          "read_rows": 10753248,
+          "requests": 140,
+          "rows": 10753248,
+          "system_us": 1465771,
+          "user_us": 8429858
+        },
+        "verify": {
+          "cpu_wait_us": 2134860,
+          "delayed_ms": 0,
+          "dir_sync_us": 0,
+          "dir_syncs": 0,
+          "elapsed_ms": 6969,
+          "file_sync_us": 0,
+          "file_syncs": 0,
+          "io_wait_us": 0,
+          "marks": 1389,
+          "parts": 191,
+          "read_bytes": 2068163311,
+          "read_rows": 11372992,
+          "requests": 166,
+          "rows": 10753248,
+          "system_us": 975319,
+          "user_us": 3655700
+        }
+      },
+      "latency": {
+        "confirmed": {
+          "ge4096": 0,
+          "invalid": 0,
+          "max_us": 2338969,
+          "p50_ms": 1057,
+          "p95_ms": 2071,
+          "p99_bounds_us": [
+            2270000,
+            2270999
+          ],
+          "p99_ms": 2270,
+          "rows": 10753248
+        },
+        "durable": {
+          "ge4096": 0,
+          "invalid": 0,
+          "max_us": 1536476,
+          "p50_ms": 373,
+          "p95_ms": 1419,
+          "p99_bounds_us": [
+            1485000,
+            1485999
+          ],
+          "p99_ms": 1485,
+          "rows": 10753248
+        }
+      },
+      "wal": {
+        "codec": "ZSTD",
+        "compressed": 166,
+        "encode_us": 11193868,
+        "row_bytes": 1718885825,
+        "stored_bytes": 217308519,
+        "sync_us": 7346068
+      },
+      "cpu": {
+        "cpu_us": 38230419,
+        "maxrss_kib": 312400
+      }
+    },
+    {
+      "pcap": "fc6851597e386667144b8551df97a9af997f412e78baa01d8ea0f19c620eb47f",
+      "passes": 16,
+      "replay": {
+        "acked": 10753248,
+        "blocks": 166,
+        "deny": 65536,
+        "drain_us": 4785149,
+        "inserted": 10753248,
+        "lan": 3704624,
+        "peak": 3299498,
+        "processing_us": 8748750,
+        "rows": 10753248,
+        "target_mbps": 1000,
+        "wire_bits": 8156266368
+      },
+      "lan": 3704624,
+      "wan": 7048624,
+      "alerts": 887760,
+      "drops": 65536,
+      "upload": {
+        "adjacent": true,
+        "limit": 131072,
+        "pairs": 3,
+        "read_pair": false,
+        "rows": 393216,
+        "senders": 4
+      },
+      "coalesce": null,
+      "db": {
+        "insert": {
+          "cpu_wait_us": 2361437,
+          "delayed_ms": 0,
+          "dir_sync_us": 4022107,
+          "dir_syncs": 326,
+          "elapsed_ms": 31730,
+          "file_sync_us": 14873376,
+          "file_syncs": 2119,
+          "io_wait_us": 0,
+          "marks": 0,
+          "parts": 0,
+          "read_bytes": 2019943072,
+          "read_rows": 10753248,
+          "requests": 163,
+          "rows": 10753248,
+          "system_us": 1080129,
+          "user_us": 8514723
+        },
+        "verify": {
+          "cpu_wait_us": 1915819,
+          "delayed_ms": 0,
+          "dir_sync_us": 0,
+          "dir_syncs": 0,
+          "elapsed_ms": 6541,
+          "file_sync_us": 0,
+          "file_syncs": 0,
+          "io_wait_us": 0,
+          "marks": 1319,
+          "parts": 166,
+          "read_bytes": 2015665795,
+          "read_rows": 10802400,
+          "requests": 166,
+          "rows": 10753248,
+          "system_us": 852708,
+          "user_us": 3502463
+        }
+      },
+      "latency": {
+        "confirmed": {
+          "ge4096": 1835331,
+          "invalid": 0,
+          "max_us": 5063902,
+          "p50_ms": 2136,
+          "p95_ms": 4096,
+          "p99_bounds_us": [
+            4983998,
+            5043226
+          ],
+          "p99_ms": 4096,
+          "rows": 10753248
+        },
+        "durable": {
+          "ge4096": 529632,
+          "invalid": 0,
+          "max_us": 4506030,
+          "p50_ms": 1815,
+          "p95_ms": 4030,
+          "p99_bounds_us": [
+            4436184,
+            4494949
+          ],
+          "p99_ms": 4096,
+          "rows": 10753248
+        }
+      },
+      "wal": {
+        "codec": "ZSTD",
+        "compressed": 166,
+        "encode_us": 11043112,
+        "row_bytes": 1718885825,
+        "stored_bytes": 217322174,
+        "sync_us": 8620272
+      },
+      "cpu": {
+        "cpu_us": 38160018,
+        "maxrss_kib": 285460
+      }
+    },
+    {
+      "pcap": "fc6851597e386667144b8551df97a9af997f412e78baa01d8ea0f19c620eb47f",
+      "passes": 16,
+      "replay": {
+        "acked": 10753248,
+        "blocks": 166,
+        "deny": 65536,
+        "drain_us": 3918416,
+        "inserted": 10753248,
+        "lan": 3704624,
+        "peak": 2954181,
+        "processing_us": 8948531,
+        "rows": 10753248,
+        "target_mbps": 1000,
+        "wire_bits": 8156266368
+      },
+      "lan": 3704624,
+      "wan": 7048624,
+      "alerts": 887760,
+      "drops": 65536,
+      "upload": {
+        "adjacent": true,
+        "limit": 131072,
+        "pairs": 52,
+        "read_pair": true,
+        "rows": 6755552,
+        "senders": 4
+      },
+      "coalesce": {
+        "budget_ms": 120,
+        "hits": 43,
+        "tries": 67,
+        "wait_ns": 5194607710
+      },
+      "db": {
+        "insert": {
+          "cpu_wait_us": 1570380,
+          "delayed_ms": 0,
+          "dir_sync_us": 2101510,
+          "dir_syncs": 228,
+          "elapsed_ms": 24581,
+          "file_sync_us": 10698681,
+          "file_syncs": 1482,
+          "io_wait_us": 0,
+          "marks": 0,
+          "parts": 0,
+          "read_bytes": 2019943072,
+          "read_rows": 10753248,
+          "requests": 114,
+          "rows": 10753248,
+          "system_us": 1454227,
+          "user_us": 8444770
+        },
+        "verify": {
+          "cpu_wait_us": 1414222,
+          "delayed_ms": 0,
+          "dir_sync_us": 0,
+          "dir_syncs": 0,
+          "elapsed_ms": 6009,
+          "file_sync_us": 0,
+          "file_syncs": 0,
+          "io_wait_us": 0,
+          "marks": 1366,
+          "parts": 167,
+          "read_bytes": 2030708003,
+          "read_rows": 11187424,
+          "requests": 114,
+          "rows": 10753248,
+          "system_us": 827975,
+          "user_us": 3562384
+        }
+      },
+      "latency": {
+        "confirmed": {
+          "ge4096": 0,
+          "invalid": 0,
+          "max_us": 4001723,
+          "p50_ms": 1494,
+          "p95_ms": 3665,
+          "p99_bounds_us": [
+            3952000,
+            3952999
+          ],
+          "p99_ms": 3952,
+          "rows": 10753248
+        },
+        "durable": {
+          "ge4096": 0,
+          "invalid": 0,
+          "max_us": 3260587,
+          "p50_ms": 1010,
+          "p95_ms": 3183,
+          "p99_bounds_us": [
+            3233000,
+            3233999
+          ],
+          "p99_ms": 3233,
+          "rows": 10753248
+        }
+      },
+      "wal": {
+        "codec": "ZSTD",
+        "compressed": 166,
+        "encode_us": 11533123,
+        "row_bytes": 1718885825,
+        "stored_bytes": 217237415,
+        "sync_us": 5841497
+      },
+      "cpu": {
+        "cpu_us": 37888496,
+        "maxrss_kib": 305772
+      }
+    }
+  ],
+  "rejected": {
+    "pressure": {
+      "confirmed": 9175040,
+      "drain_us": 5661345,
+      "durable": 9568256,
+      "processing_us": 11296737,
+      "target_mbps": 1000,
+      "wire_bits": 10439581840
+    },
+    "audit": {
+      "alerts": 1134197,
+      "deny_rules": 4096,
+      "drops": 81920,
+      "lan": 4742143,
+      "passes": 32,
+      "pcap": "fc6851597e386667144b8551df97a9af997f412e78baa01d8ea0f19c620eb47f",
+      "rows": 13762560,
+      "status": "rejected",
+      "wan": 9020417,
+      "wire_bits": 10439581840
+    }
+  }
+}
